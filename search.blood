@@ -229,14 +229,14 @@ pub fn search_file(path: str, display: str, cfg: Cfg, q: query.Query, mut files:
 }
 
 /// Gather examinable candidate paths for a root, in walk order, applying
-/// the kit's noise filter (unless include_noise). Returns (abs, display)
-/// pairs. A single-file root yields itself. Binary detection is NOT done
+/// the kit's noise filter (unless include_noise). Returns
+/// (abs, display, path under root). A single-file root yields itself. Binary detection is NOT done
 /// here (search_file / the indexer decide by content).
-pub fn gather_entries(root: str, cfg: Cfg) -> Vec<(str, str)> needs { std.sys.Fs } {
-    let out: Vec<(str, str)> = []
+pub fn gather_entries(root: str, cfg: Cfg) -> Vec<(str, str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, str)> = []
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        if cfg.include_noise || !is_noise_path(root) { out.push((root.clone(), root.clone())) }
+        if cfg.include_noise || !is_noise_path(root) { out.push((root.clone(), root.clone(), root.clone())) }
         return out
     }
     let opts: walk.Options = walk.Options.new([root.clone()])
@@ -249,27 +249,13 @@ pub fn gather_entries(root: str, cfg: Cfg) -> Vec<(str, str)> needs { std.sys.Fs
                 if e.kind != std.sys.FileKind.File { continue }
                 let rel: str = e.rel
                 if !cfg.include_noise && is_noise_path(rel) { continue }
-                let display: str = if root == "." { rel } else { e.path.clone() }
-                out.push((e.path, display))
+                let display: str = if root == "." { rel.clone() } else { e.path.clone() }
+                out.push((e.path, display, rel))
             },
             .None => break,
         }
     }
     out
-}
-
-/// Full scan (the POC blood-search behaviour) over the given entries.
-/// Returns (files, total_files_matched, total_matches, examined).
-pub fn scan_entries(entries: Vec<(str, str)>, cfg: Cfg, q: query.Query) -> (Vec<FileRec>, u64, u64, u64) needs { std.sys.Fs } {
-    let files: Vec<FileRec> = []
-    let examined: u64 = 0
-    let total_matches: u64 = 0
-    for e in entries {
-        let r: (u64, u64) = search_file(e.0, e.1, cfg, q, mut files)
-        examined += r.0
-        total_matches += r.1
-    }
-    (files, files.len(), total_matches, examined)
 }
 
 pub fn render_search(cfg: Cfg, shown_files: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, shown_matches: u64, omitted_matches: u64, omitted_files: u64, truncated: bool, roots: Vec<str>) -> str {
@@ -415,6 +401,8 @@ test "noise paths mirror the kit" {
 /// One walked file with its freshness facts (stat only, no content read).
 pub struct WalkRow {
     pub abspath: str,
+    /// Path under the walked root, however the root was spelled.
+    pub rel: str,
     pub display: str,
     pub mtime_ns: i64,
     pub size: i64,
@@ -425,11 +413,11 @@ pub struct WalkRow {
 /// between walk and stat are dropped.
 pub fn gather_rows(root: str, cfg: Cfg) -> Vec<WalkRow> needs { std.sys.Fs } {
     let out: Vec<WalkRow> = []
-    let entries: Vec<(str, str)> = gather_entries(root, cfg)
+    let entries: Vec<(str, str, str)> = gather_entries(root, cfg)
     for e in entries {
         let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.0)?) } catch { std.sys.IoError { .. } => .None }
         if st is .Some(s) {
-            out.push(WalkRow { abspath: e.0.clone(), display: e.1.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+            out.push(WalkRow { abspath: e.0.clone(), rel: e.2.clone(), display: e.1.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
         }
     }
     out

@@ -121,10 +121,98 @@ check "freshness: deleted file gone (exit 1)" 1 "$RC"
 STATUS="$("$TRI" status "$BIG" 2>/dev/null)"
 contains "status pending zero after index" "$STATUS" "pending: +0 new, ~0 changed, -0 gone"
 
+# a copied repo does not trust the index it came with, and `index` repairs it
+cp -Rp "$BIG" "$WORK/copy"
+contains "copied index is refused" "$("$TRI" search BLOODGREP_NEW_NEEDLE "$WORK/copy" --index 2>&1)" "index was built for another folder"
+contains "copied index is rebuilt" "$("$TRI" index "$WORK/copy" 2>&1)" "rebuilt from scratch"
+check "copied index is used afterwards" "" "$("$TRI" search BLOODGREP_NEW_NEEDLE "$WORK/copy" --index 2>&1 >/dev/null)"
+
+# two runs at once: one waits for the other, and neither spoils the index
+"$TRI" index "$BIG" --rebuild >/dev/null 2>&1 & FIRST=$!
+"$TRI" index "$BIG" --rebuild >/dev/null 2>&1; RC=$?
+check "second of two index runs exit 0" 0 "$RC"
+wait "$FIRST"; RC=$?
+check "first of two index runs exit 0" 0 "$RC"
+check "index is used after two runs" "" "$("$TRI" search BLOODGREP_NEW_NEEDLE "$BIG" --index 2>&1 >/dev/null)"
+
 "$TRI" drop "$BIG" >/dev/null 2>&1; RC=$?
 check "drop exit 0" 0 "$RC"
-[ ! -f "$BIG/.bloodgrep/index.db" ] && say "ok   drop removes db" || { say "FAIL drop left db"; FAIL=1; }
+[ ! -e "$BIG/.bloodgrep" ] && say "ok   drop removes everything" || { say "FAIL drop left files"; FAIL=1; }
 "$TRI" status "$BIG" >/dev/null 2>&1; RC=$?
 check "status exit 1 without index" 1 "$RC"
+
+# ---- the index knows files however the repo path is spelled ----
+mkdir -p "$WORK/spell/sub"
+printf 'BLOODGREP_SPELL_NEEDLE\n' > "$WORK/spell/sub/a.txt"
+printf '\000BLOODGREP_SPELL_NEEDLE\n' > "$WORK/spell/b.bin"
+printf 'BLOODGREP_SPELL_NEEDLE\n' > "$WORK/spell/locked.txt"
+chmod 000 "$WORK/spell/locked.txt"
+TRI_ABS="$(cd "$(dirname "$TRI")" && pwd)/$(basename "$TRI")"
+(cd "$WORK/spell" && "$TRI_ABS" index . >/dev/null 2>&1)
+STATUS="$("$TRI" status "$WORK/spell" 2>/dev/null)"
+contains "binary file is remembered" "$STATUS" "files: 2 (1 binary), 0 stale entries"
+contains "only the unreadable file is pending" "$STATUS" "pending: +1 new, ~0 changed, -0 gone (2 unchanged)"
+chmod 644 "$WORK/spell/locked.txt"
+OUT="$("$TRI" search BLOODGREP_SPELL_NEEDLE "$WORK/spell/." --index 2>"$WORK/err")"
+contains "file made readable is found" "$OUT" "locked.txt"
+contains "indexed file is found" "$OUT" "a.txt"
+lacks "binary file is not reported" "$OUT" "b.bin"
+check "another spelling uses the index" "" "$(cat "$WORK/err")"
+"$TRI" index "$WORK/spell/sub/.." >/dev/null 2>&1
+contains "nothing left to index" "$("$TRI" index "$WORK/spell" 2>&1)" "index up to date: 3 files unchanged"
+
+# searches that run at the same time never make `index` fail
+for _ in 1 2 3; do
+    (while [ ! -e "$WORK/stop" ]; do "$TRI" search BLOODGREP_SPELL_NEEDLE "$WORK/spell" --index >/dev/null 2>&1; done) &
+done
+I=0; FAILED=0
+while [ "$I" -lt 150 ]; do
+    I=$((I + 1)); printf 'edit %s\n' "$I" > "$WORK/spell/edited.txt"
+    "$TRI" index "$WORK/spell" >/dev/null 2>&1 || FAILED=$((FAILED + 1))
+done
+: > "$WORK/stop"; wait
+check "index runs that failed beside searches" 0 "$FAILED"
+
+# nor do runs that drop the index meanwhile
+(while [ ! -e "$WORK/stop2" ]; do "$TRI" drop "$WORK/spell" >/dev/null 2>&1; done) &
+(while [ ! -e "$WORK/stop2" ]; do "$TRI" index "$WORK/spell" >/dev/null 2>&1; done) &
+I=0; FAILED=0
+while [ "$I" -lt 150 ]; do
+    I=$((I + 1)); "$TRI" index "$WORK/spell" >/dev/null 2>&1 || FAILED=$((FAILED + 1))
+done
+: > "$WORK/stop2"; wait
+check "index runs that failed beside drops" 0 "$FAILED"
+"$TRI" index "$WORK/spell" >/dev/null 2>&1
+
+chmod a-w "$WORK/spell/.bloodgrep"
+"$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
+check "drop that cannot delete exit 1" 1 "$RC"
+chmod u+w "$WORK/spell/.bloodgrep"
+
+# an index cannot vouch for a folder whose full path is unknown
+mkdir -p "$WORK/closed/repo"
+printf 'BLOODGREP_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
+"$TRI" index "$WORK/closed/repo" >/dev/null 2>&1
+python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE meta SET value = \x27.\x27 WHERE key = \x27repo\x27"); c.execute("UPDATE postings SET file_ids = x\x27\x27"); c.commit()' "$WORK/closed/repo/.bloodgrep/index.db"
+OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search BLOODGREP_CLOSED_NEEDLE . --index 2>&1)"
+chmod 755 "$WORK/closed"
+contains "index with a made-up folder hides nothing" "$OUT" "a.txt"
+contains "unknown full path is explained" "$OUT" "cannot tell the full path"
+
+# a .bloodgrep that links elsewhere is left alone
+mkdir -p "$WORK/shipped" "$WORK/outside"
+printf 'BLOODGREP_LINK_NEEDLE\n' > "$WORK/shipped/a.txt"
+printf 'precious' > "$WORK/outside/index.db"
+ln -s "$WORK/outside" "$WORK/shipped/.bloodgrep"
+"$TRI" index "$WORK/shipped" >/dev/null 2>&1; RC=$?
+check "index through a link exit 1" 1 "$RC"
+"$TRI" drop "$WORK/shipped" >/dev/null 2>&1; RC=$?
+check "drop through a link exit 1" 1 "$RC"
+check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/index.db")"
+contains "search beside a link scans" "$("$TRI" search BLOODGREP_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
+
+"$TRI" index "$WORK/nowhere" >/dev/null 2>&1; RC=$?
+check "index of a missing folder exit 1" 1 "$RC"
+[ ! -e "$WORK/nowhere" ] && say "ok   missing folder is not created" || { say "FAIL missing folder created"; FAIL=1; }
 
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

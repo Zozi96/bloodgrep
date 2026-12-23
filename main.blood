@@ -8,8 +8,8 @@ namespace bloodgrep
 // budget with the Prometheus core's rendered-output formula.
 //
 // Exit codes: search 0 = matches found, 1 = no matches, 2 = error.
-// index/status/drop/mcp: 0 = ok, 1 = no index (status/drop report),
-// 2 = usage error. See README.md.
+// index/status/drop/mcp: 0 = ok, 1 = failed, or no index that can be
+// used (status), 2 = usage error. See README.md.
 
 pub fn version() -> str { "0.1.0" }
 
@@ -33,98 +33,38 @@ pub struct SearchOutcome {
     pub total: u64,
 }
 
-pub fn scan_rows(rows: Vec<WalkRow>, cfg: Cfg, q: query.Query) -> (Vec<FileRec>, u64, u64) needs { std.sys.Fs } {
-    let entries: Vec<(str, str)> = []
-    for w in rows { entries.push((w.abspath.clone(), w.display.clone())) }
-    let r: (Vec<FileRec>, u64, u64, u64) = scan_entries(entries, cfg, q)
-    (r.0, r.2, r.3)
+pub fn run_search(root: str, q: query.Query, cfg: Cfg, force_scan: bool, force_index: bool) -> SearchOutcome needs { std.sys.Host } {
+    let n: index.Nomination = files_to_read(root, q, gather_rows(root, cfg), force_scan, force_index)
+    let files: Vec<FileRec> = []
+    let examined: u64 = n.ruled_out
+    let total: u64 = 0
+    for w in n.read {
+        let r: (u64, u64) = search_file(w.abspath, w.display, cfg, q, mut files)
+        examined += r.0
+        total += r.1
+    }
+    SearchOutcome { out: present(cfg, files, total, examined, [root.clone()]), total: total }
 }
 
-pub fn run_search(root: str, q: query.Query, cfg: Cfg, force_scan: bool, force_index: bool) -> SearchOutcome needs { std.sys.Host } {
-    let roots: Vec<str> = [root.clone()]
-    // Decided BEFORE any index or disk work: a query the index cannot
-    // nominate for must cost a scan, never a scan plus index overhead.
-    let required: Vec<str> = query.required_text(q)
-    let usable: bool = can_nominate(required)
-    let rows: Vec<WalkRow> = gather_rows(root, cfg)
+/// What the index nominates, or every file when it cannot help. A scan
+/// nobody asked for says why on stderr.
+pub fn files_to_read(root: str, q: query.Query, move rows: Vec<WalkRow>, force_scan: bool, force_index: bool) -> index.Nomination needs { std.sys.Host } {
     let single: bool = rows.len() == 1 && rows[0].abspath == root
-    if force_scan || single {
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    }
-    if !usable {
-        std.sys.Stdio.eprintln("bloodgrep: scanning (pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    }
-    if !force_index && rows.len() < index_threshold() {
-        std.sys.Stdio.eprintln("bloodgrep: scanning (${rows.len()} examinable files < ${index_threshold()} index threshold; an index would not pay for itself here)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    }
-    let path: str = idx_path(root)
-    let has_idx: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !has_idx {
-        std.sys.Stdio.eprintln("bloodgrep: scanning (no index at $path; run `bloodgrep index` to build one)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    }
-    // Indexed path. Any index problem degrades to a scan, declared.
-    let db: bsqlite.Database = try { bsqlite.Database.open(path)? } catch { _ => {
-        std.sys.Stdio.eprintln("bloodgrep: scanning (index unreadable)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    } }
-    defer bsqlite.Database.close(move db)
-    let owner: str = meta_get(mut db, "repo")
-    if owner != resolve_root(root) {
-        std.sys.Stdio.eprintln("bloodgrep: scanning (index belongs to another root)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    }
-    let manifest0: Option<Vec<IdxRow>> = load_manifest(mut db)
-    let .Some(manifest) = manifest0 else {
-        std.sys.Stdio.eprintln("bloodgrep: scanning (index manifest unreadable)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
-    }
-    let cand: Vec<u32> = candidates_for(mut db, required)
-    let by_path: Map<str, IdxRow> = Map.new()
-    let mi: u64 = 0
-    while mi < manifest.len() {
-        let row: IdxRow = manifest.get_cloned(mi) ?? IdxRow { id: 0, abspath: "", display: "", mtime_ns: 0, size: 0, state: 0 }
-        by_path.insert(row.abspath.clone(), row)
-        mi += 1
-    }
-    // Freshness by fingerprint, per walked file: clean files are only
-    // read when the index nominates them; dirty, changed and new
-    // files are always verified directly over current content, so a
-    // stale index can over-include but never hide a real match.
-    let files: Vec<FileRec> = []
-    let examined: u64 = 0
-    let total_matches: u64 = 0
-    for w in rows {
-        let old: Option<IdxRow> = by_path.lookup(w.abspath)
-        let scan_it: bool = false
-        if old is .Some(o) {
-            if o.state == 2 || o.state == 1 || o.mtime_ns != w.mtime_ns || o.size != w.size {
-                scan_it = true
-            } else if contains_sorted(cand, o.id.to_u32()) {
-                scan_it = true
-            } else {
-                examined += 1
-            }
+    if !force_scan && !single {
+        if !force_index && rows.len() < index_threshold() {
+            std.sys.Stdio.eprintln("bloodgrep: scanning (${rows.len()} examinable files < ${index_threshold()} index threshold; an index would not pay for itself here)")
         } else {
-            scan_it = true
-        }
-        if scan_it {
-            let r: (u64, u64) = search_file(w.abspath, w.display, cfg, q, mut files)
-            examined += r.0
-            total_matches += r.1
+            try { return index.nominate(root, rows, query.required_text(q))? } catch { index.Unusable { why: w } => std.sys.Stdio.eprintln("bloodgrep: scanning ($w)") }
         }
     }
-    SearchOutcome { out: present(cfg, files, total_matches, examined, roots), total: total_matches }
+    index.Nomination { read: move rows, ruled_out: 0 }
 }
+
+/// Milliseconds on a clock that only runs forward, for measuring.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// Milliseconds since 1970.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
 // ---------------- commands ----------------
 
@@ -226,36 +166,22 @@ pub fn cmd_index(args: Vec<str>) -> u8 needs { std.sys.Host } {
             root = a.clone()
         }
     }
-    let cfg: Cfg = default_cfg()
-    let path: str = idx_path(root)
-    let has_idx: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if rebuild || !has_idx {
-        let bs: Option<BuildStats> = build_full(root, cfg, path)
-        let .Some(b) = bs else {
-            std.sys.Stdio.eprintln("bloodgrep index: build failed for $root")
-            return 1
-        }
+    let t0: u64 = now_ms()
+    let r: index.Refreshed = try { index.refresh(root, gather_rows(root, default_cfg()), rebuild)? } catch { index.Unusable { why: w } => {
+        std.sys.Stdio.eprintln("bloodgrep index: $w")
+        return 1
+    } }
+    let ms: u64 = now_ms() - t0
+    if r.replaced.len() > 0 { std.sys.Stdio.eprintln("bloodgrep index: rebuilt from scratch (${r.replaced})") }
+    if r.compacted {
+        println("compacted index for $root (added ${r.added}, changed ${r.changed}, gone ${r.gone}) in $ms ms")
+    } else if r.built is .Some(b) {
         println("indexed ${b.files} files, ${b.trigrams} trigrams, ${b.postings} postings")
-        println("index: $path (${b.bytes} bytes) in ${b.total_ms} ms (collect+sort ${b.walk_ms}, files ${b.insert_files_ms}, postings ${b.insert_postings_ms})")
-        return 0
-    }
-    let us: Option<UpdateStats> = update_incremental(root, cfg, path)
-    let .Some(u) = us else {
-        std.sys.Stdio.eprintln("bloodgrep index: incremental update failed; rebuilding from scratch")
-        let bs: Option<BuildStats> = build_full(root, cfg, path)
-        if bs is .None {
-            std.sys.Stdio.eprintln("bloodgrep index: build failed for $root")
-            return 1
-        }
-        println("rebuilt index for $root")
-        return 0
-    }
-    if u.compacted {
-        println("compacted index for $root (added ${u.added}, changed ${u.changed}, gone ${u.gone}) in ${u.total_ms} ms")
-    } else if u.added == 0 && u.changed == 0 && u.gone == 0 {
-        println("index up to date: ${u.clean} files unchanged in ${u.total_ms} ms")
+        println("index: ${b.bytes} bytes in $ms ms (collect+sort ${b.collect_ms}, files ${b.files_ms}, postings ${b.postings_ms})")
+    } else if r.added + r.changed + r.gone == 0 {
+        println("index up to date: ${r.unchanged} files unchanged in $ms ms")
     } else {
-        println("updated index: +${u.added} new, ~${u.changed} changed (dirty until compaction), -${u.gone} gone, ${u.clean} unchanged in ${u.total_ms} ms")
+        println("updated index: +${r.added} new, ~${r.changed} changed, -${r.gone} gone, ${r.unchanged} unchanged in $ms ms")
     }
     0
 }
@@ -274,39 +200,17 @@ pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         root = a.clone()
     }
-    let path: str = idx_path(root)
-    let has_idx: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !has_idx {
-        println("no index for $root (run: bloodgrep index $root)")
+    let d: index.Described = try { index.describe(root, gather_rows(root, default_cfg()))? } catch { index.Unusable { why: w } => {
+        println(w)
         return 1
-    }
-    let manifest0: Option<Vec<IdxRow>> = manifest_from(path)
-    let .Some(manifest) = manifest0 else {
-        println("index at $path is unreadable")
-        return 1
-    }
-    let clean: u64 = 0
-    let dirty: u64 = 0
-    let gone: u64 = 0
-    let ci: u64 = 0
-    while ci < manifest.len() {
-        let r: IdxRow = manifest.get_cloned(ci) ?? IdxRow { id: 0, abspath: "", display: "", mtime_ns: 0, size: 0, state: 0 }
-        if r.state == 0 { clean += 1 } else if r.state == 1 { dirty += 1 } else { gone += 1 }
-        ci += 1
-    }
-    let created: str = meta_from(path, "created_ms")
-    let updated: str = meta_from(path, "updated_ms")
-    let updated_n: u64 = std.num.parse_u64(updated) ?? 0
-    let age_s: u64 = if updated_n > 0 && now_ms() > updated_n { (now_ms() - updated_n) / 1000 } else { 0 }
-    println("index: $path")
-    println("root: ${meta_from(path, "repo")}")
-    println("files: ${manifest.len()} (clean $clean, dirty $dirty, gone $gone)")
-    println("size: ${file_len(path)} bytes, created_ms: $created, updated_ms: $updated (age ${age_s}s)")
-    // Read-only freshness probe: what an `index` run would fold in.
-    let cfg: Cfg = default_cfg()
-    let rows: Vec<WalkRow> = gather_rows(root, cfg)
-    let d: Diff = diff_manifest(manifest, rows)
-    println("pending: +${d.new_rows.len()} new, ~${d.changed.len()} changed, -${d.gone.len()} gone (${d.clean} unchanged)")
+    } }
+    let now: u64 = wall_ms()
+    let age_s: u64 = if now > d.updated_ms { (now - d.updated_ms) / 1000 } else { 0 }
+    println("index: ${d.path}")
+    println("root: ${d.root}")
+    println("files: ${d.files} (${d.binary} binary), ${d.stale} stale entries")
+    println("size: ${d.bytes} bytes, created_ms: ${d.created_ms}, updated_ms: ${d.updated_ms} (age ${age_s}s)")
+    println("pending: +${d.added} new, ~${d.changed} changed, -${d.gone} gone (${d.unchanged} unchanged)")
     0
 }
 
@@ -319,24 +223,11 @@ pub fn cmd_drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         root = a.clone()
     }
-    let path: str = idx_path(root)
-    let removed: u64 = 0
-    for suffix in ["", "-wal", "-shm"] {
-        let p: str = path.clone()
-        p.push(suffix)
-        let has: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
-        if has {
-            let _ = try { std.sys.Fs.remove(p)? } catch { _ => () }
-            removed += 1
-        }
-    }
-    let dir: str = idx_dir(root)
-    let _ = try { std.sys.Fs.remove(dir)? } catch { _ => () }
-    if removed > 0 {
-        println("dropped index for $root ($path)")
-    } else {
-        println("no index present for $root")
-    }
+    let had: bool = try { index.drop(root)? } catch { index.Unusable { why: w } => {
+        std.sys.Stdio.eprintln("bloodgrep drop: $w")
+        return 1
+    } }
+    println(if had { "dropped index for $root" } else { "no index present for $root" })
     0
 }
 

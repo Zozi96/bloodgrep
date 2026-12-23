@@ -1,187 +1,910 @@
-namespace bloodgrep
+namespace bloodgrep.index
 
-// Index primitives: trigrams over ASCII-lowercased content, delta-varint
-// packed posting lists and sorted-set intersection/union.
+// What is remembered about a repo's files, so a search can skip the ones
+// that cannot match. Callers walk the repo and pass the files in; how
+// files are known, judged fresh and stored is private to this module.
+//
+// Stored in SQLite at <root>/.bloodgrep/index.db: one row per file (path
+// under the root, modified time, size, binary or not) and, per trigram of
+// ASCII-lowercased content, the ids of the files that hold it. A file
+// whose time or size differs from its row is always read, so an index
+// that is behind costs time and hides nothing, short of an edit that
+// keeps both.
+//
+// Ids are not reused: a changed or deleted file leaves its old id in the
+// posting lists, where no row answers to it any more. Once too many ids
+// are stale, a refresh rebuilds and numbers the files afresh.
 
-pub fn lower_byte(c: u8) -> u8 {
-    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+/// Why the index cannot be used, in words for the user.
+pub struct Unusable { pub why: str }
+
+/// The files a search still has to read.
+pub struct Nomination {
+    pub read: Vec<bloodgrep.WalkRow>,
+    /// Text files ruled out without reading them. One that became
+    /// unreadable after it was indexed still counts.
+    pub ruled_out: u64,
 }
 
-pub fn trigram_key(b0: u8, b1: u8, b2: u8) -> u32 {
-    b0.to_u32() + b1.to_u32() * 256 + b2.to_u32() * 65536
+/// What a refresh did.
+pub struct Refreshed {
+    pub added: u64,
+    pub changed: u64,
+    pub gone: u64,
+    pub unchanged: u64,
+    /// Set when the index was written from scratch.
+    pub built: Option<Built>,
+    /// Too much had changed to fold in, so it was written from scratch.
+    pub compacted: bool,
+    /// Why an existing index could not be kept; empty when it could.
+    pub replaced: str,
 }
 
-/// Distinct sorted trigram keys of the lowercased content.
-pub fn distinct_trigrams(data: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = []
-    if data.len() < 3 { return out }
-    let keys: Vec<u32> = []
-    let i: u64 = 0
-    while i + 3 <= data.len() {
-        keys.push(trigram_key(lower_byte(data[i]), lower_byte(data[i + 1]), lower_byte(data[i + 2])))
-        i += 1
+@derive(Copy)
+pub struct Built {
+    pub files: u64,
+    pub trigrams: u64,
+    pub postings: u64,
+    pub bytes: u64,
+    pub collect_ms: u64,
+    pub files_ms: u64,
+    pub postings_ms: u64,
+}
+
+pub struct Described {
+    pub path: str,
+    pub root: str,
+    pub files: u64,
+    pub binary: u64,
+    pub stale: u64,
+    pub bytes: u64,
+    /// Wall clock, milliseconds since 1970.
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    /// What a refresh would fold in.
+    pub added: u64,
+    pub changed: u64,
+    pub gone: u64,
+    pub unchanged: u64,
+}
+
+/// Bump when the tables or the meaning of a column change.
+priv const SCHEMA: str = "3"
+
+/// Rebuild when more than this share of all ids is stale.
+priv const STALE_PERCENT: u64 = 15
+
+/// Rebuild when more files than this are new or changed: merging them
+/// into the posting lists one by one would cost more.
+priv const FOLD_MAX: u64 = 2000
+
+/// The database can be locked for a moment, by a refresh that commits or
+/// a search that reads, so both try again, `RETRY_MS` apart. A search
+/// soon gives up and scans.
+priv const READ_TRIES: u64 = 5
+priv const WRITE_TRIES: u64 = 200
+priv const RETRY_MS: i64 = 10
+
+/// The tables of an index, and all that its database defines. One that
+/// defines anything else was not written by this version.
+priv const META: str = "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"
+priv const FILES: str = "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT, mtime_ns INTEGER, size INTEGER, is_binary INTEGER)"
+priv const POSTINGS: str = "CREATE TABLE postings(trigram INTEGER PRIMARY KEY, file_ids BLOB)"
+
+// ---------------- operations ----------------
+
+/// Which of `files` a search for `required` has to read.
+pub fn nominate(root: str, files: Vec<bloodgrep.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    if !can_nominate(required) {
+        fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
-    keys.sort()
-    let prev: u32 = 0
-    let have_prev: bool = false
-    for k in keys {
-        if !have_prev || k != prev {
-            out.push(k)
-            prev = k
-            have_prev = true
-        }
-    }
-    out
-}
-
-// ---------- delta-varint packing of sorted id lists ----------
-
-pub fn pack_ids(ids: Vec<u32>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let prev: u32 = 0
-    for id in ids {
-        let d: u32 = id - prev
-        prev = id
-        while true {
-            let b: u32 = d % 128
-            d = d / 128
-            if d > 0 {
-                out.push((b + 128).to_u8())
-            } else {
-                out.push(b.to_u8())
-                break
+    let c: Contents = try { contents(root, required, READ_TRIES)? } catch { f => fail Unusable { why: advice(f, root) } }
+    let known: Map<str, Row> = by_path(c.rows)
+    let n: Nomination = Nomination { read: [], ruled_out: 0 }
+    for f in files {
+        if known.lookup(f.rel) is .Some(r) {
+            if fresh(r, f) {
+                if r.binary { continue }
+                if !contains_sorted(c.hits, r.id.to_u32()) {
+                    n.ruled_out += 1
+                    continue
+                }
             }
         }
+        n.read.push(f.clone())
     }
+    n
+}
+
+/// Bring the index up to date with `files`, or write it from scratch.
+/// One refresh runs at a time; a second one waits. Searches keep using
+/// the old index until the new one is complete.
+pub fn refresh(root: str, files: Vec<bloodgrep.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
+    if !exists(root) { fail Unusable { why: "no folder at $root" } }
+    let lock: std.os.Fd = take_lock(root)?
+    defer release(move lock)
+    refresh_locked(root, files, rebuild)?
+}
+
+/// The state of the index, and how far `files` have moved on from it.
+pub fn describe(root: str, files: Vec<bloodgrep.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let c: Contents = try { contents(root, [], READ_TRIES)? } catch { f => fail Unusable { why: advice(f, root) } }
+    let d: Diff = compare(c.rows, files)
+    let binary: u64 = 0
+    for r in c.rows { if r.binary { binary += 1 } }
+    let path: str = path_of(root)
+    Described {
+        bytes: stored_bytes(path), path: path, root: resolved(root) ?? root,
+        files: c.rows.len(), binary: binary, stale: c.next_id - c.rows.len(),
+        created_ms: c.created_ms, updated_ms: c.updated_ms,
+        added: d.fold.len() - d.changed, changed: d.changed,
+        gone: d.dropped.len() - d.changed, unchanged: d.unchanged,
+    }
+}
+
+/// Delete the index. False when there was none.
+pub fn drop(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
+    if !own_folder(root) { fail Unusable { why: reason(.NotAFolder, root) } }
+    if !exists(dir_of(root)) { return false }
+    let lock: std.os.Fd = take_lock(root)?
+    defer release(move lock)
+    let had: bool = remove_files(path_of(root))
+    if exists(path_of(root)) { fail Unusable { why: "cannot delete ${path_of(root)}" } }
+    let _ = remove(lock_of(root))
+    let _ = remove(dir_of(root))
+    had
+}
+
+// ---------------- what is known about files ----------------
+
+/// `path` is under the root, so any spelling of the root finds it.
+priv struct Row {
+    id: u64,
+    path: str,
+    mtime_ns: i64,
+    size: i64,
+    binary: bool,
+}
+
+/// The one freshness rule.
+priv fn fresh(r: Row, f: bloodgrep.WalkRow) -> bool { r.mtime_ns == f.mtime_ns && r.size == f.size }
+
+priv fn by_path(rows: Vec<Row>) -> Map<str, Row> {
+    let out: Map<str, Row> = Map.new()
+    for r in rows { out.insert(r.path.clone(), r.clone()) }
     out
 }
 
-pub fn unpack_ids(blob: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = []
-    let acc: u32 = 0
-    let cur: u32 = 0
-    let shift: u32 = 0
-    for b in blob {
-        cur = cur + (b % 128).to_u32() * pow128(shift)
-        if b < 128 {
-            acc = acc + cur
-            out.push(acc)
-            cur = 0
-            shift = 0
-        } else {
-            shift += 1
+priv struct Diff {
+    /// Files to index: new ones, and changed ones under a new id.
+    fold: Vec<bloodgrep.WalkRow>,
+    /// Ids no file answers to any more: gone ones and changed ones.
+    dropped: Vec<u64>,
+    changed: u64,
+    unchanged: u64,
+}
+
+priv fn compare(rows: Vec<Row>, files: Vec<bloodgrep.WalkRow>) -> Diff {
+    let known: Map<str, Row> = by_path(rows)
+    let seen: Set<str> = Set.new()
+    let d: Diff = Diff { fold: [], dropped: [], changed: 0, unchanged: 0 }
+    for f in files {
+        let _ = seen.insert(f.rel.clone())
+        if known.lookup(f.rel) is .Some(r) {
+            if fresh(r, f) {
+                d.unchanged += 1
+                continue
+            }
+            d.changed += 1
+            d.dropped.push(r.id)
+        }
+        d.fold.push(f.clone())
+    }
+    for r in rows { if !seen.contains(r.path) { d.dropped.push(r.id) } }
+    d
+}
+
+/// Rows and trigrams read from files, ready to store.
+priv struct Gathered {
+    rows: Vec<Row>,
+    /// `trigram << 32 | id`, sorted.
+    pairs: Vec<u64>,
+}
+
+/// What `f` holds, if it is still the file that was walked. Its time and
+/// size vouch for its content from here on, so they must belong to it.
+priv fn read_unchanged(f: bloodgrep.WalkRow) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        if !unchanged(f)? { return .None }
+        let data: Vec<u8> = std.sys.Fs.read(f.abspath)?
+        if unchanged(f)? { .Some(data) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn unchanged(f: bloodgrep.WalkRow) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(f.abspath)?
+    st.modified.ns == f.mtime_ns && st.len.to_i64() == f.size
+}
+
+/// Read `files`, numbering them from `next_id`. A file that cannot be
+/// read, or is no longer the one that was walked, gets no row and stays pending: a change of permissions alters
+/// neither its time nor its size, so nothing else would bring it back.
+priv fn gather(files: Vec<bloodgrep.WalkRow>, next_id: u64) -> Gathered needs { std.sys.Fs } {
+    let g: Gathered = Gathered { rows: [], pairs: [] }
+    for f in files {
+        let .Some(data) = read_unchanged(f) else { continue }
+        let id: u64 = next_id + g.rows.len()
+        let binary: bool = bloodgrep.has_nul(data.view_of())
+        g.rows.push(Row { id: id, path: f.rel.clone(), mtime_ns: f.mtime_ns, size: f.size, binary: binary })
+        if !binary {
+            for t in distinct_trigrams(data.view_of()) { g.pairs.push(t.to_u64() * 4294967296 + id) }
         }
     }
+    g.pairs.sort()
+    g
+}
+
+// ---------------- refreshing ----------------
+
+priv fn refresh_locked(root: str, files: Vec<bloodgrep.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let path: str = path_of(root)
+    let out: Refreshed = Refreshed { added: 0, changed: 0, gone: 0, unchanged: 0, built: .None, compacted: false, replaced: "" }
+    let old: Option<Contents> = try { .Some(contents(root, [], WRITE_TRIES)?) } catch { f => {
+        if f is .Busy || f is .Closed || f is .NoPath { fail Unusable { why: advice(f, root) } }
+        if !(f is .Missing) { out.replaced = reason(f, root) }
+        .None
+    } }
+    if old is .Some(c) {
+        let d: Diff = compare(c.rows, files)
+        if !rebuild {
+            out.unchanged = d.unchanged
+            out.changed = d.changed
+            out.gone = d.dropped.len() - d.changed
+            if d.fold.len() == 0 && d.dropped.len() == 0 { return out }
+            let stale: u64 = c.next_id - c.rows.len() + d.dropped.len()
+            out.compacted = stale * 100 > STALE_PERCENT * c.next_id || d.fold.len() > FOLD_MAX
+        }
+        if !rebuild && !out.compacted {
+            let g: Gathered = gather(d.fold, c.next_id)
+            let known: Map<str, Row> = by_path(c.rows)
+            for r in g.rows { if !known.contains(r.path) { out.added += 1 } }
+            try {
+                fold(path, g, d.dropped, c)?
+                return out
+            } catch { e => {
+                if !(fault_of(e) is .Damaged) { fail Unusable { why: "cannot update the index at $path: ${bsqlite.error_text(e)}" } }
+                out.replaced = reason(.Damaged, root)
+            } }
+        }
+        out.added = d.fold.len() - d.changed
+    }
+    // An index that is refused may hold anything: start from no file.
+    if out.replaced != "" || old is .None { let _ = remove_files(path) }
+    let .Some(home) = resolved(root) else { fail Unusable { why: reason(.NoPath, root) } }
+    let b: Built = try { build(home, path, files)? } catch { e => fail Unusable { why: "cannot write the index at $path: ${bsqlite.error_text(e)}" } }
+    b.bytes = stored_bytes(path)
+    out.built = .Some(b)
     out
 }
 
-pub fn pow128(n: u32) -> u32 {
-    let r: u32 = 1
-    let i: u32 = 0
-    while i < n {
-        r = r * 128
-        i += 1
-    }
-    r
+/// Add rows and postings to the index that `was` was read from, and
+/// forget `dropped`.
+priv fn fold(path: str, g: Gathered, dropped: Vec<u64>, was: Contents) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db: bsqlite.Database = writer(path)?
+    defer bsqlite.Database.close(move db)
+    // Not every file system honours locks, and new ids only fit what
+    // they follow.
+    if meta_num(mut db, "next_id")? != was.next_id || meta_num(mut db, "updated_ms")? != was.updated_ms { fail bsqlite.Error.Busy }
+    for id in dropped { run(mut db, "DELETE FROM files WHERE id = $id")? }
+    insert_rows(mut db, g.rows)?
+    let _ = insert_postings(mut db, g.pairs, true)?
+    meta_set(mut db, "next_id", "${was.next_id + g.rows.len()}")?
+    meta_set(mut db, "updated_ms", "${bloodgrep.wall_ms()}")?
+    run(mut db, "COMMIT")?
 }
 
-// ---------- sorted set ops ----------
+/// Write the whole index in one transaction, so a reader sees either the
+/// old one or the new one, also when this is interrupted.
+priv fn build(home: str, path: str, files: Vec<bloodgrep.WalkRow>) -> Built needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let t0: u64 = bloodgrep.now_ms()
+    let g: Gathered = gather(files, 0)
+    let t1: u64 = bloodgrep.now_ms()
+    let db: bsqlite.Database = writer(path)?
+    defer bsqlite.Database.close(move db)
+    run(mut db, "DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS postings;")?
+    run(mut db, "$META; $FILES; $POSTINGS;")?
+    meta_set(mut db, "schema", SCHEMA)?
+    meta_set(mut db, "repo", home)?
+    meta_set(mut db, "next_id", "${g.rows.len()}")?
+    meta_set(mut db, "created_ms", "${bloodgrep.wall_ms()}")?
+    meta_set(mut db, "updated_ms", "${bloodgrep.wall_ms()}")?
+    insert_rows(mut db, g.rows)?
+    let t2: u64 = bloodgrep.now_ms()
+    let distinct: u64 = insert_postings(mut db, g.pairs, false)?
+    run(mut db, "COMMIT")?
+    Built {
+        files: g.rows.len(), trigrams: distinct, postings: g.pairs.len(), bytes: 0,
+        collect_ms: t1 - t0, files_ms: t2 - t1, postings_ms: bloodgrep.now_ms() - t2,
+    }
+}
 
-pub fn intersect_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() && j < b.len() {
-        let x: u32 = a[i]
-        let y: u32 = b[j]
-        if x == y {
-            out.push(x)
-            i += 1
-            j += 1
-        } else if x < y {
-            i += 1
-        } else {
-            j += 1
+// ---------------- storage ----------------
+
+@derive(Copy)
+priv enum Fault { Missing, OtherVersion, OtherFolder, Damaged, Busy, Closed, NotAFolder, NoPath }
+
+/// Only damage may cost an index its files: a locked one comes back.
+priv fn fault_of(e: bsqlite.Error) -> Fault {
+    match e {
+        .Busy => .Busy,
+        .Io | .Full => .Closed,
+        _ => .Damaged,
+    }
+}
+
+priv fn reason(f: Fault, root: str) -> str {
+    match f {
+        .Missing => "no index at ${path_of(root)}",
+        .OtherVersion => "the index was not written by this version of bloodgrep",
+        .OtherFolder => "the index was built for another folder",
+        .Damaged => "the index is damaged",
+        .Busy => "the index is in use by another program",
+        .Closed => "cannot open the index at ${path_of(root)}",
+        .NotAFolder => "${dir_of(root)} is not a folder of its own; remove it to use an index",
+        .NoPath => "cannot tell the full path of $root, which an index depends on",
+    }
+}
+
+priv fn advice(f: Fault, root: str) -> str {
+    let what: str = reason(f, root)
+    match f {
+        .Missing => "$what; run `bloodgrep index` to build it",
+        .OtherVersion | .OtherFolder | .Damaged => "$what; run `bloodgrep index` to rebuild it",
+        .Busy | .Closed => "$what; if that does not pass, `bloodgrep drop` deletes it",
+        _ => what,
+    }
+}
+
+priv struct Contents {
+    rows: Vec<Row>,
+    /// Sorted ids of the files that hold the required text's trigrams.
+    hits: Vec<u32>,
+    next_id: u64,
+    created_ms: u64,
+    updated_ms: u64,
+}
+
+priv fn contents(root: str, required: Vec<str>, tries: u64) -> Contents needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if !own_folder(root) { fail .NotAFolder }
+    if !exists(path_of(root)) { fail .Missing }
+    for _i in 1..tries {
+        try { return read_contents(root, required)? } catch {
+            Fault.Busy => std.sys.Clock.sleep(std.time.millis(RETRY_MS)),
+            _ => ?,
         }
     }
-    out
+    read_contents(root, required)?
 }
 
-pub fn union_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() && j < b.len() {
-        let x: u32 = a[i]
-        let y: u32 = b[j]
-        if x == y {
-            out.push(x)
-            i += 1
-            j += 1
-        } else if x < y {
-            out.push(x)
-            i += 1
-        } else {
-            out.push(y)
-            j += 1
+priv fn read_contents(root: str, required: Vec<str>) -> Contents needs { std.sys.Fs } fails { Fault } {
+    let db: bsqlite.Database = snapshot(root)?
+    defer bsqlite.Database.close(move db)
+    try { load(mut db, required)? } catch { e => fail fault_of(e) }
+}
+
+/// Open an index that can be trusted, inside a transaction: a rebuild
+/// renumbers the files, so rows from before it and postings from after
+/// it must never be combined.
+priv fn snapshot(root: str) -> bsqlite.Database needs { std.sys.Fs } fails { Fault } {
+    let db: bsqlite.Database = try { bsqlite.Database.open(path_of(root))? } catch { e => fail fault_of(e) }
+    errdefer bsqlite.Database.close(move db)
+    let doubt: Option<Fault> = try { doubt_about(mut db, root)? } catch { e => fail fault_of(e) }
+    if doubt is .Some(f) { fail f }
+    db
+}
+
+/// Begin to read, and say why this database cannot serve `root`, if so.
+/// What it defines comes first, before any of it is used: a view under a
+/// table's name can take any time to answer.
+priv fn doubt_about(mut db: bsqlite.Database, root: str) -> Option<Fault> needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "BEGIN")?
+    let rs: bsqlite.RowSet = db.query("SELECT type || ' ' || name || ' ' || tbl_name || ' ' || coalesce(sql, '-') FROM sqlite_master ORDER BY name LIMIT 5")?
+    // The first build creates the file before it commits any table.
+    if rs.len() == 0 { return .Some(.Missing) }
+    let defined: Vec<str> = []
+    for i in 0..rs.len() { defined.push(cell_str(rs, i, 0)?) }
+    if defined != ["table files files $FILES", "table meta meta $META", "table postings postings $POSTINGS", "index sqlite_autoindex_meta_1 meta -"] { return .Some(.OtherVersion) }
+    if meta_get(mut db, "schema")? != SCHEMA { return .Some(.OtherVersion) }
+    let .Some(home) = resolved(root) else { return .Some(.NoPath) }
+    if !same_folder(meta_get(mut db, "repo")?, home) { return .Some(.OtherFolder) }
+    .None
+}
+
+priv fn load(mut db: bsqlite.Database, required: Vec<str>) -> Contents needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: Vec<Row> = load_rows(mut db)?
+    let next_id: u64 = meta_num(mut db, "next_id")?
+    if next_id < rows.len() || next_id > 4294967295 { fail bsqlite.Error.Corrupt }
+    for r in rows { if r.id >= next_id { fail bsqlite.Error.Corrupt } }
+    Contents {
+        rows: move rows, hits: hits_for(mut db, required)?, next_id: next_id,
+        created_ms: meta_num(mut db, "created_ms")?,
+        updated_ms: meta_num(mut db, "updated_ms")?,
+    }
+}
+
+/// Open for writing, inside a transaction. Waits for its turn.
+priv fn writer(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    for _i in 1..WRITE_TRIES {
+        try { return try_writer(path)? } catch {
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(RETRY_MS)),
+            _ => ?,
         }
     }
-    while i < a.len() { out.push(a[i]); i += 1 }
-    while j < b.len() { out.push(b[j]); j += 1 }
+    try_writer(path)?
+}
+
+priv fn try_writer(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    // WAL + synchronous=NORMAL: measured ~4.5x on insert loops vs the
+    // default DELETE journal (bloodgrep-ref/bsqlite/RESULT.md). The
+    // index is a rebuildable cache, so NORMAL's durability trade-off
+    // is acceptable.
+    run(mut db, "PRAGMA journal_mode=WAL")?
+    run(mut db, "PRAGMA synchronous=NORMAL")?
+    run(mut db, "BEGIN IMMEDIATE")?
+    db
+}
+
+priv fn load_rows(mut db: bsqlite.Database) -> Vec<Row> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs: bsqlite.RowSet = db.query("SELECT id, path, mtime_ns, size, is_binary FROM files ORDER BY id")?
+    let out: Vec<Row> = []
+    for i in 0..rs.len() {
+        out.push(Row { id: cell_i64(rs, i, 0)?.to_u64(), path: cell_str(rs, i, 1)?, mtime_ns: cell_i64(rs, i, 2)?, size: cell_i64(rs, i, 3)?, binary: cell_i64(rs, i, 4)? != 0 })
+    }
     out
 }
 
-pub fn contains_sorted(a: Vec<u32>, v: u32) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = a.len()
-    while lo < hi {
-        let mid: u64 = (lo + hi) / 2
-        let x: u32 = a[mid]
-        if x == v { return true }
-        if x < v { lo = mid + 1 } else { hi = mid }
+/// Files that hold every trigram of at least one required text.
+priv fn hits_for(mut db: bsqlite.Database, required: Vec<str>) -> Vec<u32> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<u32> = []
+    for text in required {
+        let hits: Vec<u32> = []
+        let first: bool = true
+        for t in distinct_trigrams(std.bytes.of_str(text)) {
+            let ids: Vec<u32> = postings_for(mut db, t)?
+            hits = if first { ids } else { intersect_sorted(hits, ids) }
+            first = false
+            if hits.len() == 0 { break }
+        }
+        out = union_sorted(out, hits)
     }
-    false
+    out
 }
 
-// ---------- nomination ----------
-
-/// Can the index nominate files for this required text? Every text must
-/// hold at least one trigram, else the caller degrades to a full scan
-/// (declared), because some match could sit in a file the index would
-/// never nominate.
-pub fn can_nominate(required: Vec<str>) -> bool {
-    if required.len() == 0 { return false }
-    for r in required { if r.len() < 3 { return false } }
-    true
+/// A list that cannot be read is not an empty one: taking it for empty
+/// would rule out files that match.
+priv fn postings_for(mut db: bsqlite.Database, tri: u32) -> Vec<u32> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(tri.to_i64())]
+    let rs: bsqlite.RowSet = db.query_params("SELECT file_ids FROM postings WHERE trigram = ?", qp.view_of())?
+    if rs.len() == 0 { return [] }
+    let .Some(v) = rs.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+    let .Some(blob) = bsqlite.OwnedVal.as_blob(v.clone()) else { fail bsqlite.Error.Corrupt }
+    let .Some(ids) = unpack_ids(blob) else { fail bsqlite.Error.Corrupt }
+    ids
 }
 
-test "trigrams are distinct sorted and lowercased" {
-    let t: Vec<u32> = distinct_trigrams(std.bytes.of_str("Abcabc"))
-    assert t.len() == 3
-    assert t[0] < t[1] && t[1] < t[2]
-    assert contains_sorted(t, trigram_key('a', 'b', 'c'))
-    assert contains_sorted(t, trigram_key('b', 'c', 'a'))
+/// File rows go in as chunked multi-row INSERTs (measured 232k-276k
+/// rows/s vs ~45k for a row-by-row exec_params loop; see
+/// bloodgrep-ref/bsqlite/RESULT.md).
+priv fn insert_rows(mut db: bsqlite.Database, rows: Vec<Row>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at: u64 = 0
+    while at < rows.len() {
+        let sql: std.bytes.Bytes = std.bytes.Bytes.new()
+        sql.push_str("INSERT INTO files(id, path, mtime_ns, size, is_binary) VALUES ")
+        let end: u64 = std.num.min(at + 500, rows.len())
+        for i in at..end {
+            let .Some(r) = rows.get_view(i) else { fail bsqlite.Error.Corrupt }
+            if i > at { sql.push_str(",") }
+            sql.push_str("(")
+            sql.push_u64(r.id)
+            // SQLite string literals have no backslash escapes.
+            sql.push_str(",'")
+            sql.push_str(r.path.replace("'", "''"))
+            sql.push_str("',")
+            sql.push_i64(r.mtime_ns)
+            sql.push_str(",")
+            sql.push_i64(r.size)
+            sql.push_str(if r.binary { ",1)" } else { ",0)" })
+        }
+        run(mut db, try { sql.to_str()? } catch { std.Malformed { .. } => fail bsqlite.Error.Corrupt })?
+        at = end
+    }
 }
 
-test "pack unpack roundtrip" {
-    let ids: Vec<u32> = [0, 1, 5, 130, 50000, 16777215]
-    let back: Vec<u32> = unpack_ids(pack_ids(ids).view_of())
-    assert back.len() == 6
-    assert back[3] == 130
-    assert back[5] == 16777215
+/// Store sorted (trigram, id) pairs, one row per trigram, and answer how
+/// many trigrams there were. `merge` adds to the lists already stored.
+priv fn insert_postings(mut db: bsqlite.Database, pairs: Vec<u64>, merge: bool) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let distinct: u64 = 0
+    let at: u64 = 0
+    while at < pairs.len() {
+        let tri: u64 = pairs[at] / 4294967296
+        let ids: Vec<u32> = []
+        while at < pairs.len() && pairs[at] / 4294967296 == tri {
+            ids.push((pairs[at] % 4294967296).to_u32())
+            at += 1
+        }
+        if merge { ids = union_sorted(postings_for(mut db, tri.to_u32())?, ids) }
+        let blob: Vec<u8> = pack_ids(ids)
+        run_with(mut db, "INSERT OR REPLACE INTO postings(trigram, file_ids) VALUES (?, ?)", [bsqlite.OwnedVal.Int(tri.to_i64()), bsqlite.OwnedVal.blob(blob.view_of())])?
+        distinct += 1
+    }
+    distinct
 }
 
-test "intersect and union" {
-    let a: Vec<u32> = [1, 3, 5, 9]
-    let b: Vec<u32> = [3, 5, 7]
-    let x: Vec<u32> = intersect_sorted(a, b)
-    assert x.len() == 2 && x[0] == 3 && x[1] == 5
-    let u: Vec<u32> = union_sorted(a, b)
-    assert u.len() == 5
+priv fn meta_get(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rs: bsqlite.RowSet = db.query_params("SELECT value FROM meta WHERE key = ?", qp.view_of())?
+    if rs.len() == 0 { return "" }
+    cell_str(rs, 0, 0)?
 }
 
-test "nomination needs a trigram in every text" {
-    assert can_nominate(["foo", "barbaz"])
-    assert !can_nominate(["foo", "ab"])
-    assert !can_nominate([])
+/// A number as this module writes it, and in no other form.
+priv fn meta_num(mut db: bsqlite.Database, key: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let text: str = meta_get(mut db, key)?
+    let n: u64 = std.num.parse_u64(text) ?? 0
+    if "$n" != text { fail bsqlite.Error.Corrupt }
+    n
+}
+
+priv fn meta_set(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_with(mut db, "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)])?
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = rs.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    let .Some(n) = bsqlite.OwnedVal.as_i64(v.clone()) else { fail bsqlite.Error.Corrupt }
+    n
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error } {
+    let .Some(v) = rs.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    let .Some(s) = bsqlite.OwnedVal.as_str(v.clone()) else { fail bsqlite.Error.Corrupt }
+    s
+}
+
+priv fn run(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(sql)?
+}
+
+priv fn run_with(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(sql, params.view_of())?
+}
+
+// ---------------- files on disk ----------------
+
+priv fn dir_of(root: str) -> str { "$root/.bloodgrep" }
+
+priv fn path_of(root: str) -> str { "$root/.bloodgrep/index.db" }
+
+priv fn lock_of(root: str) -> str { "$root/.bloodgrep/lock" }
+
+priv fn resolved(root: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(root)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Is `.bloodgrep` a real folder, or not there yet? A repo can ship it as
+/// a link, and writing or deleting through that would leave the repo.
+priv fn own_folder(root: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(dir_of(root))?.kind is .Dir } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+}
+
+priv fn make_folder(root: str) needs { std.sys.Fs } fails { Unusable } {
+    try { std.sys.Fs.make_dir_all(dir_of(root))? } catch { std.sys.IoError { .. } => fail Unusable { why: "cannot create ${dir_of(root)}" } }
+}
+
+/// Wait until no other run works on this index.
+priv fn take_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
+    let path: str = lock_of(root)
+    for _i in 0..WRITE_TRIES {
+        if !own_folder(root) { fail Unusable { why: reason(.NotAFolder, root) } }
+        make_folder(root)?
+        try { return try_lock(path)? } catch { std.sys.IoError { kind, .. } => {
+            // What cannot be opened is not a lock that a run holds.
+            if !(kind is .NotFound) { let _ = remove(path) }
+            std.sys.Clock.sleep(std.time.millis(RETRY_MS))
+        } }
+    }
+    fail Unusable { why: "cannot lock $path" }
+}
+
+/// Dropping an index removes its lock file, so the file that is locked
+/// has to be the one that is there: `NotFound` when it is not.
+priv fn try_lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    errdefer release(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { std.sys.IoError { kind, path: at } => {
+        if !(kind is .WouldBlock) { fail std.sys.IoError { kind: kind, path: at } }
+        std.sys.Stdio.eprintln("bloodgrep: waiting for another run on this index to finish")
+        std.sys.Fs.lock(fd, .Exclusive)?
+    } }
+    if std.sys.Fs.stat_fd(fd)?.file_id() != file_id(path) { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    fd
+}
+
+/// Closing the file gives up the lock.
+priv fn release(move fd: std.os.Fd) needs { std.sys.Fs } {
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Some file systems take a folder's name in any letter case. Only ASCII
+/// letters are matched that way; other names cost a rebuild. The names
+/// must agree otherwise: an index shipped with a repo could call its
+/// folder "." and pass for one built here.
+priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    if bloodgrep.lower_ascii(a) != bloodgrep.lower_ascii(b) { return false }
+    let .Some(id) = file_id(a) else { return false }
+    file_id(b) == .Some(id)
+}
+
+priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// SQLite keeps recent writes in the -wal file until it folds them in.
+priv fn stored_bytes(path: str) -> u64 needs { std.sys.Fs } { file_len(path) + file_len("$path-wal") }
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn remove(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The database and what SQLite keeps beside it; an interrupted first
+/// build leaves only the latter. False when there was nothing.
+priv fn remove_files(path: str) -> bool needs { std.sys.Fs } {
+    let had: bool = false
+    for end in ["", "-journal", "-wal", "-shm"] { if remove("$path$end") { had = true } }
+    had
+}
+
+// ---------------- tests ----------------
+
+/// Search `files` for `q` as a search does: which files match how often,
+/// and how many text files were looked at.
+priv fn search_all(q: bloodgrep.query.Query, files: Vec<bloodgrep.WalkRow>) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let recs: Vec<bloodgrep.FileRec> = []
+    let examined: u64 = 0
+    for f in files { examined += bloodgrep.search_file(f.abspath, f.display, bloodgrep.default_cfg(), q, mut recs).0 }
+    let out: Vec<str> = []
+    for r in recs { out.push("${r.path}: ${r.total}") }
+    (out, examined)
+}
+
+priv fn walk_all(root: str) -> Vec<bloodgrep.WalkRow> needs { std.sys.Fs } { bloodgrep.gather_rows(root, bloodgrep.default_cfg()) }
+
+/// Does the index find in `root` exactly what a scan finds?
+priv fn agrees(root: str, q: bloodgrep.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let files: Vec<bloodgrep.WalkRow> = walk_all(root)
+    let n: Nomination = nominate(root, files, bloodgrep.query.required_text(q))?
+    let indexed: (Vec<str>, u64) = search_all(q, n.read)
+    let scanned: (Vec<str>, u64) = search_all(q, files)
+    indexed.0 == scanned.0 && indexed.1 + n.ruled_out == scanned.1
+}
+
+priv fn pick(mut seed: u64, below: u64) -> u64 {
+    seed = seed * 48271 % 2147483647
+    seed / 7 % below
+}
+
+test "an indexed search finds what a scan finds, whatever happens to the files" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all("$root/sub dir")?
+        let names: Vec<str> = ["a.txt", "b.rs", "it's.txt", "año.txt", "sub dir/c.txt", "sub dir/kiosk.md", "d", "e.txt"]
+        let words: Vec<str> = ["alpha", "Kiosk", "needle_one", "AÑO", "task", "\n", " ", "ab", "\u{17f}et", "needle_two"]
+        let queries: Vec<bloodgrep.query.Query> = [
+            bloodgrep.query.compile("needle_one", bloodgrep.query.Rules {})?,
+            bloodgrep.query.compile("kiosk|set", bloodgrep.query.Rules { icase: true })?,
+            bloodgrep.query.compile("needle_[a-z]+", bloodgrep.query.Rules {})?,
+            bloodgrep.query.compile("taskaño", bloodgrep.query.Rules { fixed: true, icase: true })?,
+        ]
+        let seed: u64 = 20261223
+        let read: u64 = 0
+        let _ = refresh(root, walk_all(root), false)?
+        for _step in 0..250 {
+            let file: str = "$root/${names[pick(mut seed, names.len())]}"
+            let there: bool = exists(file)
+            match pick(mut seed, 6) {
+                0 => { if there { std.sys.Fs.remove(file)? } },
+                1 => {
+                    if there {
+                        let data: Vec<u8> = std.sys.Fs.read(file)?
+                        std.sys.Fs.remove(file)?
+                        std.sys.Fs.write("$root/${names[pick(mut seed, names.len())]}", data)?
+                    }
+                },
+                kind => {
+                    let text: str = if kind == 2 { "\0" } else { "" }
+                    for _w in 0..pick(mut seed, 9) { text.push(words[pick(mut seed, words.len())]) }
+                    std.sys.write_text(file, text)?
+                },
+            }
+            if pick(mut seed, 3) == 0 { let _ = refresh(root, walk_all(root), pick(mut seed, 8) == 0)? }
+            for q in queries { assert agrees(root, q)? }
+            read += nominate(root, walk_all(root), ["needle_one"])?.read.len()
+        }
+        // The index did rule files out: a scan would have read them all.
+        assert read < 250 * 5
+        let _ = refresh(root, walk_all(root), false)?
+        let d: Described = describe(root, walk_all(root))?
+        assert d.added + d.changed + d.gone == 0
+    }
+}
+
+test "every spelling of the root finds the same files" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/sub/a.txt", "needle")?
+        let _ = refresh("$root/sub/..", walk_all("$root/sub/.."), false)?
+        for other in [root.clone(), "$root/", "$root/."] {
+            let d: Described = describe(other, walk_all(other))?
+            assert d.unchanged == 1 && d.added == 0 && d.gone == 0
+            assert nominate(other, walk_all(other), ["absent"])?.read.len() == 0
+        }
+        // Where the file system takes any letter case, so does the index.
+        let _ = refresh("$root/sub", walk_all("$root/sub"), false)?
+        if exists("$root/SUB") {
+            assert nominate("$root/SUB", walk_all("$root/SUB"), ["absent"])?.read.len() == 0
+        }
+    }
+}
+
+test "binary files are remembered and not read again" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.bin", "\0needle")?
+        let _ = refresh(root, walk_all(root), false)?
+        let d: Described = describe(root, walk_all(root))?
+        assert d.files == 1 && d.binary == 1 && d.added == 0
+        let n: Nomination = nominate(root, walk_all(root), ["needle"])?
+        assert n.read.len() == 0 && n.ruled_out == 0
+        std.sys.write_text("$root/a.bin", "now text: needle")?
+        assert nominate(root, walk_all(root), ["needle"])?.read.len() == 1
+    }
+}
+
+test "a file swapped after the walk stays pending" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "needle")?
+        let walked: Vec<bloodgrep.WalkRow> = walk_all(root)
+        std.sys.Fs.rename("$root/a.txt", "$root/aside")?
+        std.sys.write_text("$root/a.txt", "thread")?
+        let _ = refresh(root, walked, false)?
+        std.sys.Fs.rename("$root/aside", "$root/a.txt")?
+        assert nominate(root, walk_all(root), ["needle"])?.read.len() == 1
+        assert describe(root, walk_all(root))?.added == 1
+    }
+}
+
+test "stale entries add up until they force a rebuild" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        for i in 0..40 { std.sys.write_text("$root/f$i.txt", "needle $i")? }
+        assert refresh(root, walk_all(root), false)?.built is .Some(_)
+        // 3 of 40, then 6 of 40 are stale (15%); 9 of 40 are too many.
+        let stale: Vec<u64> = [3, 6, 0]
+        for round in 0..3 {
+            for i in 0..3 { std.sys.Fs.remove("$root/f${round * 3 + i}.txt")? }
+            let r: Refreshed = refresh(root, walk_all(root), false)?
+            assert r.gone == 3 && r.compacted == (round == 2)
+            assert describe(root, walk_all(root))?.stale == stale[round]
+        }
+        // A changed file is folded in at once and leaves one stale entry.
+        std.sys.write_text("$root/f39.txt", "other words")?
+        let r: Refreshed = refresh(root, walk_all(root), false)?
+        assert r.changed == 1 && r.added == 0 && r.gone == 0 && !r.compacted
+        assert describe(root, walk_all(root))?.stale == 1
+        assert nominate(root, walk_all(root), ["other"])?.read.len() == 1
+        assert nominate(root, walk_all(root), ["needle 39"])?.read.len() == 0
+    }
+}
+
+/// Run SQL on the index behind the module's back.
+priv fn tamper(root: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path_of(root))?
+    defer bsqlite.Database.close(move db)
+    run(mut db, sql)?
+}
+
+priv fn refusal(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { let _ = nominate(root, walk_all(root), ["needle"])?; "" } catch { Unusable { why: w } => w }
+}
+
+test "an index that cannot be trusted is refused, then replaced" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "needle")?
+        assert refusal(root).contains("no index at")
+        let _ = refresh(root, walk_all(root), false)?
+        assert refusal(root) == ""
+        let cases: Vec<(str, str)> = [
+            ("UPDATE meta SET value = '2' WHERE key = 'schema'", "not written by this version"),
+            ("UPDATE meta SET value = '/elsewhere' WHERE key = 'repo'", "another folder"),
+            ("DROP TABLE meta", "not written by this version"),
+            ("DROP TABLE files", "not written by this version"),
+            ("DROP TABLE files; CREATE VIEW files AS SELECT 1 AS id", "not written by this version"),
+            ("CREATE TRIGGER t AFTER INSERT ON files BEGIN DELETE FROM files; END", "not written by this version"),
+            ("UPDATE meta SET value = '18446744073709551615' WHERE key = 'next_id'", "damaged"),
+            ("UPDATE files SET id = 7", "damaged"),
+            ("UPDATE meta SET value = '01' WHERE key = 'next_id'", "damaged"),
+            ("UPDATE meta SET value = 'x' WHERE key = 'updated_ms'", "damaged"),
+        ]
+        for c in cases {
+            tamper(root, c.0)?
+            assert refusal(root).contains(c.1)
+            assert refresh(root, walk_all(root), false)?.replaced.contains(c.1)
+            assert refusal(root) == ""
+        }
+        std.sys.write_text(path_of(root), "not a database")?
+        assert refusal(root).contains("damaged")
+        assert refresh(root, walk_all(root), false)?.replaced.contains("damaged")
+        assert refusal(root) == ""
+        // Lists that cannot be read must not pass for "no file has it".
+        tamper(root, "UPDATE postings SET file_ids = x'05C8'")?
+        assert refusal(root).contains("damaged")
+        // A refresh that has to add to such a list replaces the index.
+        std.sys.write_text("$root/b.txt", "needle")?
+        assert refresh(root, walk_all(root), false)?.replaced.contains("damaged")
+        assert refusal(root) == ""
+        // An interrupted first build can leave a journal and nothing else.
+        assert drop(root)?
+        std.sys.Fs.make_dir_all(dir_of(root))?
+        std.sys.write_text("${path_of(root)}-journal", "left over")?
+        let _ = refresh(root, walk_all(root), false)?
+        assert refusal(root) == "" && !exists("${path_of(root)}-journal")
+        // A lock that no run can take is replaced.
+        std.sys.Fs.remove(lock_of(root))?
+        std.sys.Fs.make_dir_all(lock_of(root))?
+        let _ = refresh(root, walk_all(root), true)?
+        assert drop(root)? && !drop(root)? && !exists(dir_of(root))
+    }
+}
+
+test "a reader keeps its version while the index is rebuilt" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/b.txt", "needle")?
+        let _ = refresh(root, walk_all(root), false)?
+        let db: bsqlite.Database = snapshot(root)?
+        defer bsqlite.Database.close(move db)
+        assert load_rows(mut db)?[0].path == "b.txt"
+        std.sys.write_text("$root/a.txt", "nothing")?
+        let _ = refresh(root, walk_all(root), true)?
+        assert load_rows(mut db)?.len() == 1
+        assert hits_for(mut db, ["needle"])? == [0]
+    }
 }

@@ -1,0 +1,190 @@
+namespace bloodgrep.index
+
+// Index primitives: trigrams over ASCII-lowercased content, delta-varint
+// packed posting lists and sorted-set intersection/union.
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn trigram_key(b0: u8, b1: u8, b2: u8) -> u32 {
+    b0.to_u32() + b1.to_u32() * 256 + b2.to_u32() * 65536
+}
+
+/// Distinct sorted trigram keys of the lowercased content.
+priv fn distinct_trigrams(data: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if data.len() < 3 { return out }
+    let keys: Vec<u32> = []
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        keys.push(trigram_key(lower_byte(data[i]), lower_byte(data[i + 1]), lower_byte(data[i + 2])))
+        i += 1
+    }
+    keys.sort()
+    let prev: u32 = 0
+    let have_prev: bool = false
+    for k in keys {
+        if !have_prev || k != prev {
+            out.push(k)
+            prev = k
+            have_prev = true
+        }
+    }
+    out
+}
+
+// ---------- delta-varint packing of sorted id lists ----------
+
+priv fn pack_ids(ids: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let prev: u32 = 0
+    for id in ids {
+        let d: u32 = id - prev
+        prev = id
+        while true {
+            let b: u32 = d % 128
+            d = d / 128
+            if d > 0 {
+                out.push((b + 128).to_u8())
+            } else {
+                out.push(b.to_u8())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// None when the bytes are not a list `pack_ids` could have written.
+priv fn unpack_ids(blob: [u8]) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let acc: u64 = 0
+    let cur: u64 = 0
+    let scale: u64 = 1
+    for b in blob {
+        cur += (b % 128).to_u64() * scale
+        if cur > std.u32.MAX.to_u64() { return .None }
+        if b < 128 {
+            acc += cur
+            if acc > std.u32.MAX.to_u64() { return .None }
+            out.push(acc.to_u32())
+            cur = 0
+            scale = 1
+        } else {
+            scale *= 128
+            if scale > 268435456 { return .None }
+        }
+    }
+    if scale != 1 { return .None }
+    .Some(out)
+}
+
+// ---------- sorted set ops ----------
+
+priv fn intersect_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x: u32 = a[i]
+        let y: u32 = b[j]
+        if x == y {
+            out.push(x)
+            i += 1
+            j += 1
+        } else if x < y {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+priv fn union_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x: u32 = a[i]
+        let y: u32 = b[j]
+        if x == y {
+            out.push(x)
+            i += 1
+            j += 1
+        } else if x < y {
+            out.push(x)
+            i += 1
+        } else {
+            out.push(y)
+            j += 1
+        }
+    }
+    while i < a.len() { out.push(a[i]); i += 1 }
+    while j < b.len() { out.push(b[j]); j += 1 }
+    out
+}
+
+priv fn contains_sorted(a: Vec<u32>, v: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = a.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let x: u32 = a[mid]
+        if x == v { return true }
+        if x < v { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+// ---------- nomination ----------
+
+/// Can the index nominate files for this required text? Every text must
+/// hold at least one trigram, else the caller degrades to a full scan
+/// (declared), because some match could sit in a file the index would
+/// never nominate.
+priv fn can_nominate(required: Vec<str>) -> bool {
+    if required.len() == 0 { return false }
+    for r in required { if r.len() < 3 { return false } }
+    true
+}
+
+test "trigrams are distinct sorted and lowercased" {
+    let t: Vec<u32> = distinct_trigrams(std.bytes.of_str("Abcabc"))
+    assert t.len() == 3
+    assert t[0] < t[1] && t[1] < t[2]
+    assert contains_sorted(t, trigram_key('a', 'b', 'c'))
+    assert contains_sorted(t, trigram_key('b', 'c', 'a'))
+}
+
+test "pack unpack roundtrip" {
+    let ids: Vec<u32> = [0, 1, 5, 130, 50000, 16777215]
+    let .Some(back) = unpack_ids(pack_ids(ids).view_of()) else { assert false; return }
+    assert back.len() == 6
+    assert back[3] == 130
+    assert back[5] == 16777215
+    let .Some(top) = unpack_ids(pack_ids([std.u32.MAX]).view_of()) else { assert false; return }
+    assert top[0] == std.u32.MAX
+}
+
+test "damaged id lists are refused" {
+    assert unpack_ids([5, 200]) is .None
+    assert unpack_ids([255, 255, 255, 255, 255, 1]) is .None
+    assert unpack_ids([255, 255, 255, 255, 127]) is .None
+}
+
+test "intersect and union" {
+    let a: Vec<u32> = [1, 3, 5, 9]
+    let b: Vec<u32> = [3, 5, 7]
+    let x: Vec<u32> = intersect_sorted(a, b)
+    assert x.len() == 2 && x[0] == 3 && x[1] == 5
+    let u: Vec<u32> = union_sorted(a, b)
+    assert u.len() == 5
+}
+
+test "nomination needs a trigram in every text" {
+    assert can_nominate(["foo", "barbaz"])
+    assert !can_nominate(["foo", "ab"])
+    assert !can_nominate([])
+}

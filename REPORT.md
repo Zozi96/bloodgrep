@@ -48,17 +48,26 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   (RepoOnly policy). A directory with a `.gitignore` but no `.git`
   gets no ignore handling — same as rg and the kit; the integration
   fixtures carry a `.git` marker for this reason.
-- **File states instead of posting surgery.** files.state:
-  0 clean / 1 dirty / 2 gone. Changed files are marked dirty (facts
-  refreshed) and are always scanned directly at search time; their
-  stale postings can only over-include, and verification is exact over
-  current content, so correctness never depends on postings being
-  fresh. New files are folded into postings immediately (only the
-  affected trigram blobs are merged). Gone files keep their row until
-  compaction so stale nominations are recognised. Compaction (full
-  rebuild) triggers at >15% dirty+gone or >2,000 pending new files.
+- **One Index module** (after v0.1). index.blood answers which files a
+  search must read, or why it cannot say; paths, freshness, trigrams and
+  SQLite are private to it. Files are known by their path under the
+  root, so any spelling of the root works. Binary files get a row and
+  are not read again until they change; files that cannot be read stay
+  pending. Changed files are folded in at once under a new id (v0.1
+  marked them dirty and re-read them on every search until compaction).
+  Their old ids stay in the posting lists, where no row answers to them.
+  Compaction (full rebuild) triggers when more than 15% of all ids are
+  stale, or when more than 2,000 files are new or changed. A rebuild is
+  one transaction and `index` runs take turns, so an interrupted or
+  parallel run leaves a usable index. Searches read rows and postings
+  from one snapshot. An index from another folder or another version, or
+  a damaged one, is refused with the reason and replaced by the next
+  `index`. One that is only locked is waited for, never deleted. A file
+  counts as indexed only if its time and size are still those of the
+  walk before and after it was read. A `.bloodgrep` that is a link is
+  left alone: a repo could ship one that leads outside.
 - **Freshness at search time is a walk + stat sweep** (no content
-  reads except candidates/dirty/changed/new). Modified, added and
+  reads except nominated, changed and new files). Modified, added and
   deleted files are reflected in the very next search with no manual
   reindex — proven by the CLI suite on a 2,100-file fixture.
 - **Threshold.** Below 2,000 examinable files, search always scans

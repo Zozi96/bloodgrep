@@ -10,7 +10,8 @@ when results arrive unbounded. bloodgrep attacks both:
   nominates a small candidate set per query; matches are then verified
   exactly over current file content with a linear-time regex engine.
   The index stores facts (paths, mtimes, sizes, trigrams), never
-  verdicts: a stale index can over-include, it cannot hide a match.
+  verdicts: a stale index can over-include, it does not hide a match
+  (one kind of edit excepted, see "Honest limits").
 - **Output shaped for context windows**: per-file match caps and a
   token budget measured over the rendered output (4 bytes per token,
   the formula used by Prometheus' core), so a search result is a
@@ -50,13 +51,15 @@ run of 3+ bytes guaranteed in every alternative, it scans and says so
 on stderr — degradation is always declared, never silent. Regex and
 `-F` searches share one engine, so `-i` and `-w` follow Unicode in both
 (`-F -i año` finds `AÑO`). Freshness
-needs no manual re-indexing: dirty, changed and brand-new files are
-always verified directly at search time; `bloodgrep index` folds them
-into the index incrementally when you run it.
+needs no manual re-indexing: changed and brand-new files are always
+read at search time; `bloodgrep index` folds them into the index when
+you run it. An index only serves the folder and the bloodgrep version
+it was built with: after moving, copying or upgrading, search scans and
+says so until the next `bloodgrep index` rebuilds it.
 
 Exit codes: `search` returns 0 when something matched, 1 when nothing
 did, 2 on usage errors or a refused pattern. `status` returns 1 when
-no index exists.
+there is no index it can use, `index` and `drop` when they fail.
 
 Add `.bloodgrep/` to your project's `.gitignore` — the index is a
 rebuildable cache, not source.

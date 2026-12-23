@@ -11,3 +11,11 @@ _Avoid_: Cfg, search config
 **Required Text**:
 The set of texts of which every line matching a **Query** contains at least one. A **Query** may have none that can be named.
 _Avoid_: Run, literal run
+
+**Index**:
+What is remembered about a repo's files since they were last indexed. It can rule files out of a search, but it never decides that a line matches.
+_Avoid_: Store, cache, database
+
+**Nomination**:
+The files a search still has to read for a **Query**, because the **Index** cannot rule them out.
+_Avoid_: Candidates, hits

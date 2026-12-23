@@ -210,6 +210,20 @@ chmod a-w "$WORK/spell/.bloodgrep"
 check "drop that cannot delete exit 1" 1 "$RC"
 chmod u+w "$WORK/spell/.bloodgrep"
 
+# a lock that must not be opened may be held by someone else
+chmod 444 "$WORK/spell/.bloodgrep/lock"
+"$TRI" index "$WORK/spell" >/dev/null 2>&1; RC=$?
+check "index with a foreign lock exit 1" 1 "$RC"
+[ -e "$WORK/spell/.bloodgrep/lock" ] && [ ! -w "$WORK/spell/.bloodgrep/lock" ] && say "ok   foreign lock is kept" || { say "FAIL foreign lock was replaced"; FAIL=1; }
+chmod 644 "$WORK/spell/.bloodgrep/lock"
+
+# an index that cannot be looked at is not a missing one
+chmod 000 "$WORK/spell/.bloodgrep"
+lacks "status of an unreadable .bloodgrep" "$("$TRI" status "$WORK/spell" 2>&1)" "no index"
+"$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
+check "drop of an unreadable .bloodgrep exit 1" 1 "$RC"
+chmod 755 "$WORK/spell/.bloodgrep"
+
 # an index cannot vouch for a folder whose full path is unknown
 mkdir -p "$WORK/closed/repo"
 printf 'BLOODGREP_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
@@ -231,6 +245,21 @@ check "index through a link exit 1" 1 "$RC"
 check "drop through a link exit 1" 1 "$RC"
 check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/index.db")"
 contains "search beside a link scans" "$("$TRI" search BLOODGREP_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
+
+# nor is a file that an unpacked archive linked under an index's names
+mkdir "$WORK/unpacked"
+printf 'BLOODGREP_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
+"$TRI" index "$WORK/unpacked" >/dev/null 2>&1
+printf 'my notes\n' > "$WORK/notes.txt"
+for SIDE in shm wal; do
+    rm -f "$WORK/unpacked/.bloodgrep/index.db-$SIDE"
+    ln "$WORK/notes.txt" "$WORK/unpacked/.bloodgrep/index.db-$SIDE"
+    contains "search beside a linked -$SIDE scans" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
+    "$TRI" index "$WORK/unpacked" >/dev/null 2>&1; RC=$?
+    check "index beside a linked -$SIDE exit 0" 0 "$RC"
+    check "file linked as -$SIDE is untouched" "my notes" "$(cat "$WORK/notes.txt")"
+done
+check "index is used once the links are gone" "" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
 
 "$TRI" index "$WORK/nowhere" >/dev/null 2>&1; RC=$?
 check "index of a missing folder exit 1" 1 "$RC"

@@ -44,6 +44,17 @@ JSON="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
 echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=6, d' \
     && say "ok   json shape" || { say "FAIL json shape: $JSON"; FAIL=1; }
 
+# ---- non-ASCII file name ----
+mkdir "$WORK/accent"
+printf '// BLOODGREP_ACCENT_NEEDLE\n' > "$WORK/accent/año.rs"
+"$TRI" index "$WORK/accent" >/dev/null 2>&1; RC=$?
+check "index non-ASCII name exit 0" 0 "$RC"
+for MODE in --index --scan; do
+    OUT="$("$TRI" search BLOODGREP_ACCENT_NEEDLE "$WORK/accent" "$MODE" 2>/dev/null)"; RC=$?
+    check "non-ASCII name $MODE exit 0" 0 "$RC"
+    contains "non-ASCII name $MODE finds file" "$OUT" "año.rs"
+done
+
 # ---- indexed path on the big fixture ----
 python3 tests/gen_fixture.py --big "$WORK/big" >/dev/null
 BIG="$WORK/big"

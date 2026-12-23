@@ -11,37 +11,124 @@ namespace bloodgrep
 // so searches run in a worker process (`bloodgrep mcp-worker`) that the
 // server kills when one outlives the time limit.
 
-pub fn rpc_result(id_render: str, result_json: str) -> str {
-    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
-    out.push(id_render)
-    out.push(",\"result\":")
-    out.push(result_json)
-    out.push("}")
-    out
+/// The start of a reply up to its result or error, which the caller
+/// writes before `sent` closes the reply.
+priv fn reply(id: std.json.Value) -> std.json.Writer {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field("id", id)
+    w
 }
 
-pub fn rpc_error(id_render: str, code: i64, message: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_str(id_render)
-    out.push_str(",\"error\":{\"code\":")
-    out.push_i64(code)
-    out.push_str(",\"message\":\"")
-    json_escape_into(message, mut out)
-    out.push_str("\"}}")
-    out.to_str() ?? "{}"
+priv fn sent(move w: std.json.Writer) -> str {
+    w.end_object()
+    std.json.Writer.finish(move w)
 }
 
-pub fn quoted(s: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('"')
-    json_escape_into(s, mut out)
-    out.push_byte('"')
-    out.to_str() ?? "\"\""
+priv fn rpc_error(id: std.json.Value, code: i64, message: str) -> str {
+    let w: std.json.Writer = reply(id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    sent(move w)
 }
 
-pub fn tools_list_json() -> str {
-    "{\"tools\":[{\"name\":\"search_code\",\"description\":\"Search code in a repository with bloodgrep: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. Falls back to a full scan (declared on stderr) when no index exists or the pattern has no usable literal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex pattern (linear-time engine), or a literal when fixed is true\"},\"path\":{\"type\":\"string\",\"description\":\"Repository root or file to search (default: current directory)\"},\"fixed\":{\"type\":\"boolean\",\"description\":\"Treat pattern as a literal string\"},\"ignore_case\":{\"type\":\"boolean\"},\"word\":{\"type\":\"boolean\",\"description\":\"Match whole words only\"},\"budget\":{\"type\":\"integer\",\"description\":\"Token budget for the rendered output (default 2000, 0 = unlimited)\"},\"json\":{\"type\":\"boolean\",\"description\":\"Emit the JSON result shape instead of text\"}},\"required\":[\"pattern\"]}}]}"
+/// The reply to a tool call, one content block for each text.
+priv fn tool_result(id: std.json.Value, texts: Vec<str>, is_error: bool) -> str {
+    let w: std.json.Writer = reply(id)
+    w.key("result")
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    for t in texts {
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", t)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    sent(move w)
+}
+
+priv fn tool_error(id: std.json.Value, message: str) -> str { tool_result(id, ["search_code: $message"], true) }
+
+priv fn initialized(id: std.json.Value, protocol: str) -> str {
+    let w: std.json.Writer = reply(id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("protocolVersion", protocol)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "bloodgrep")
+    w.field_str("version", version())
+    w.end_object()
+    w.end_object()
+    sent(move w)
+}
+
+priv fn tools(id: std.json.Value) -> str {
+    let w: std.json.Writer = reply(id)
+    w.key("result")
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("name", "search_code")
+    w.field_str("description", "Search code in a repository with bloodgrep: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. When the index cannot be used, every file is read instead and a second text says why.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    let properties: Vec<(str, str, str)> = [
+        ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
+        ("path", "string", "Repository root or file to search (default: current directory)"),
+        ("fixed", "boolean", "Treat pattern as a literal string"),
+        ("ignore_case", "boolean", ""),
+        ("word", "boolean", "Match whole words only"),
+        ("budget", "integer", "Token budget for the rendered output (default 2000, 0 = unlimited)"),
+        ("json", "boolean", "Emit the JSON result shape instead of text"),
+    ]
+    for (name, kind, description) in properties {
+        w.key(name)
+        w.begin_object()
+        w.field_str("type", kind)
+        if description.len() > 0 { w.field_str("description", description) }
+        w.end_object()
+    }
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("pattern")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    sent(move w)
+}
+
+/// The value of `key`, or null when there is none.
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { std.NotFound { .. } => .Null }
+}
+
+/// What a reply gives back as the request's id: null unless the request
+/// had a string or a number.
+priv fn id_of(request: std.json.Value) -> std.json.Value {
+    let id: std.json.Value = member(request, "id")
+    if id.is_str() || id.is_number() { id } else { .Null }
 }
 
 /// The process that runs searches, started by the first one and again
@@ -51,67 +138,48 @@ pub linear struct Searcher {
     priv limit_s: u64,
 }
 
-pub fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std.sys.Host } {
+/// The reply to one line of input, or None when it gets none.
+priv fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std.sys.Host } {
     let trimmed: str = line.trim()
     if trimmed.len() == 0 { return .None }
-    let v0: Option<JVal> = jparse(trimmed)
-    let .Some(v) = v0 else { return .Some(rpc_error("null", -32700, "parse error: not valid JSON, or nested too deep")) }
-    let method: str = jstr(jget(v, "method") ?? .JNull)
-    let idv: Option<JVal> = jget(v, "id")
-    let has_id: bool = idv is .Some(iv) && !(iv is .JNull)
-    let id_render: str = if has_id { jid_render(idv ?? .JNull) } else { "null" }
+    let v: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return .Some(rpc_error(.Null, -32700, "parse error: not valid JSON, or nested too deep")) }
+    // A request without an id is a notification, which gets no reply.
+    if member(v, "id").is_null() { return .None }
+    let id: std.json.Value = id_of(v)
+    let params: std.json.Value = member(v, "params")
+    let method: str = member(v, "method").as_str() ?? ""
     if method == "initialize" {
-        if !has_id { return .None }
-        let params: JVal = jget(v, "params") ?? .JNull
-        let proto: str = jstr(jget(params, "protocolVersion") ?? .JNull)
-        let use_proto: str = if proto.len() > 0 { proto } else { "2024-11-05" }
-        let result: str = "{\"protocolVersion\":"
-        result.push(quoted(use_proto))
-        result.push(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodgrep\",\"version\":\"")
-        result.push(version())
-        result.push("\"}}")
-        return .Some(rpc_result(id_render, result))
+        let protocol: str = member(params, "protocolVersion").as_str() ?? ""
+        return .Some(initialized(id, if protocol.len() > 0 { protocol } else { "2024-11-05" }))
     }
     if method.starts_with("notifications/") { return .None }
     if method == "ping" {
-        if !has_id { return .None }
-        return .Some(rpc_result(id_render, "{}"))
+        let w: std.json.Writer = reply(id)
+        w.key("result")
+        w.begin_object()
+        w.end_object()
+        return .Some(sent(move w))
     }
-    if method == "tools/list" {
-        if !has_id { return .None }
-        return .Some(rpc_result(id_render, tools_list_json()))
-    }
+    if method == "tools/list" { return .Some(tools(id)) }
     if method == "tools/call" {
-        if !has_id { return .None }
-        let params: JVal = jget(v, "params") ?? .JNull
-        let name: str = jstr(jget(params, "name") ?? .JNull)
-        if name != "search_code" {
-            return .Some(rpc_error(id_render, -32602, "unknown tool: $name"))
-        }
-        return .Some(supervised_search(mut searcher, line, id_render))
+        let name: str = member(params, "name").as_str() ?? ""
+        if name != "search_code" { return .Some(rpc_error(id, -32602, "unknown tool: $name")) }
+        return .Some(supervised_search(mut searcher, line, id))
     }
-    if !has_id { return .None }
-    .Some(rpc_error(id_render, -32601, "method not found: $method"))
-}
-
-pub fn tool_error(id_render: str, message: str) -> str {
-    let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
-    res.push(quoted("search_code: $message"))
-    res.push("}],\"isError\":true}")
-    rpc_result(id_render, res)
+    .Some(rpc_error(id, -32601, "method not found: $method"))
 }
 
 /// Pass a search_code request to the worker and return its reply, or a
 /// tool error once the time limit is over. The limit covers everything a
 /// search does: compiling, walking, reading the index and matching.
-pub fn supervised_search(mut searcher: Searcher, request: str, id_render: str) -> str needs { std.sys.Host } {
+priv fn supervised_search(mut searcher: Searcher, request: str, id: std.json.Value) -> str needs { std.sys.Host } {
     let running: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .None)
     let ready: std.Result<std.sys.IoChild, std.sys.IoError> = match move running {
         .Some(c) => .Ok(move c),
         .None => try start_worker(),
     }
     match move ready {
-        .Err(e) => tool_error(id_render, "cannot start the search process: ${e.kind}"),
+        .Err(e) => tool_error(id, "cannot start the search process: ${e.kind}"),
         .Ok(c) => {
             let reply: std.Result<str, std.sys.IoError> = try ask_worker(mut c, request, searcher.limit_s * 1000000000)
             match reply {
@@ -123,9 +191,9 @@ pub fn supervised_search(mut searcher: Searcher, request: str, id_render: str) -
                 .Err(e) => {
                     std.sys.IoChild.abort(move c)
                     if e.kind == .TimedOut {
-                        tool_error(id_render, "stopped after the ${searcher.limit_s} s time limit, no results; search a narrower path or simplify the pattern")
+                        tool_error(id, "stopped after the ${searcher.limit_s} s time limit, no results; search a narrower path, simplify the pattern, or run `bloodgrep index` if a large repo has no index")
                     } else {
-                        tool_error(id_render, "the search process ended unexpectedly (${e.kind}), no results")
+                        tool_error(id, "the search process ended unexpectedly (${e.kind}), no results")
                     }
                 },
             }
@@ -170,32 +238,27 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
 
 /// Run one tools/call search_code request, in the worker.
 priv fn search_reply(request: str) -> str needs { std.sys.Host } {
-    let v: JVal = jparse(request.trim()) ?? .JNull
-    let id_render: str = jid_render(jget(v, "id") ?? .JNull)
-    let params: JVal = jget(v, "params") ?? .JNull
-    let argsj: JVal = jget(params, "arguments") ?? .JNull
-    let pattern: str = jstr(jget(argsj, "pattern") ?? .JNull)
-    if pattern.len() == 0 {
-        return tool_error(id_render, "argument 'pattern' is required")
-    }
-    let cfg: Cfg = default_cfg()
+    let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
+    let id: std.json.Value = id_of(v)
+    let args: std.json.Value = member(member(v, "params"), "arguments")
+    let pattern: str = member(args, "pattern").as_str() ?? ""
+    if pattern.len() == 0 { return tool_error(id, "argument 'pattern' is required") }
     let rules: query.Rules = query.Rules {
-        fixed: jbool(jget(argsj, "fixed") ?? .JNull, false),
-        icase: jbool(jget(argsj, "ignore_case") ?? .JNull, false),
-        word: jbool(jget(argsj, "word") ?? .JNull, false),
+        fixed: member(args, "fixed").as_bool() ?? false,
+        icase: member(args, "ignore_case").as_bool() ?? false,
+        word: member(args, "word").as_bool() ?? false,
     }
-    cfg.json = jbool(jget(argsj, "json") ?? .JNull, false)
-    if jget(argsj, "budget") is .Some(bv) { cfg.max_tokens = ju64(bv, cfg.max_tokens) }
-    let path_arg: str = jstr(jget(argsj, "path") ?? .JNull)
-    let root: str = if path_arg.len() > 0 { path_arg } else { "." }
+    let shape: budget.Shape = budget.Shape { json: member(args, "json").as_bool() ?? false }
+    shape.max_tokens = member(args, "budget").as_u64() ?? shape.max_tokens
+    let path: str = member(args, "path").as_str() ?? ""
     let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
-        return tool_error(id_render, "pattern refused at bytes $f..$t: $w")
+        return tool_error(id, "pattern refused at bytes $f..$t: $w")
     } }
-    let oc: SearchOutcome = run_search(root, q, cfg, false, false)
-    let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
-    res.push(quoted(oc.out))
-    res.push("}],\"isError\":false}")
-    rpc_result(id_render, res)
+    let found: search.Found = search.run(if path.len() > 0 { path } else { "." }, q, search.Options {})
+    let texts: Vec<str> = [budget.present(found, shape)]
+    // A repo too small for an index is no news; the rest can be acted on.
+    if found.route is .NoIndex(w) { texts.push("note: read every file, without the index ($w)") }
+    tool_result(id, texts, false)
 }
 
 /// Lines from stdin.

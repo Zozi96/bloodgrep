@@ -52,7 +52,9 @@ bloodgrep mcp [--timeout 30]    # MCP server on stdio (tool: search_code)
 to pay for it (2,000+ examinable files; `--index` forces it, `--scan`
 forbids it). Below that threshold, or when the pattern has no literal
 run of 3+ bytes guaranteed in every alternative, it scans and says so
-on stderr — degradation is always declared, never silent. Regex and
+on stderr — degradation is always declared, never silent. Text
+output that leaves something out says how much in its last line, also
+with `--files-only`. Regex and
 `-F` searches share one engine, so `-i` and `-w` follow Unicode in both
 (`-F -i año` finds `AÑO`). Freshness
 needs no manual re-indexing: changed and brand-new files are always
@@ -78,7 +80,10 @@ Point any MCP host at the binary:
 
 The `search_code` tool takes `pattern` (required), `path`, `fixed`,
 `ignore_case`, `word`, `budget` and `json`. A pattern the engine refuses
-comes back as a tool error saying where and why.
+comes back as a tool error saying where and why. When a repo is large
+enough for an index but the search could not use one, a second text
+after the result says why, so the agent can run `bloodgrep index` or
+pick a longer literal. That line is not counted in `budget`.
 
 A search that takes longer than 10 seconds is stopped and comes back as
 a tool error without results, so one slow pattern cannot block the

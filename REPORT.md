@@ -14,17 +14,18 @@ no GitHub repo, no push, no publication (Zozi's call, as with FastScope).
 | `bloodgrep drop [path]` | ✅ removes db + WAL sidecars + `.bloodgrep/` dir |
 | `bloodgrep mcp` | ✅ stdio MCP: initialize, ping, tools/list, tools/call (`search_code`); tested with a real client (tests/mcp_client.py) |
 
-LOC: 2,452 lines of Blood total (search 512, store 474, index 440,
-main 375, json 254, budget 247, mcp 144), including inline tests.
+LOC: 2,753 lines of Blood total (index 1043, mcp 329, query 298,
+search 267, budget 266, main 242, trigrams 190, files 118), including
+inline tests.
 Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
 
 ## Design decisions
 
 - **Reuse, then harden.** The scan engine, trigram primitives and
   literal extraction are the spike code (itself a port of
-  prometheus-kit's semantics), restructured: `emit` split into a pure
-  `render_search` (returns a string) so the budget layer and the MCP
-  server can consume output without touching stdout.
+  prometheus-kit's semantics), restructured: `search` returns its matches and
+  how it picked the files as data, and `budget.present` turns them into
+  a string, so neither the CLI nor the MCP server owns search logic.
 - **One parser per pattern** (after v0.1). The spike's hand-written
   literal extraction disagreed with the engine on `[[:alpha:]]`,
   `\p{Lu}`, `\<`, `(?x)`, `\x{41}`, `\u0041` and Unicode `-i`, and an
@@ -84,7 +85,8 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   deleted files are reflected in the very next search with no manual
   reindex — proven by the CLI suite on a 2,100-file fixture.
 - **Threshold.** Below 2,000 examinable files, search always scans
-  and says so on stderr; `--index` overrides, `--scan` forbids.
+  and says so on stderr (MCP callers are only told when an index would
+  have paid off); `--index` overrides, `--scan` forbids.
 - **Budget: the core formula, implemented from its spec.** The trim
   loop (budget.rs semantics: bytes = tokens×4 saturating, measurement
   over the rendered output, head step ceding matches then files,
@@ -114,9 +116,10 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   rebuildable cache, so NORMAL is the right trade). bsqlite's
   prepared Statement API also exists and measured 68–79k rows/s —
   not needed given the multivalue numbers.
-- **MCP by hand.** No JSON library: json.blood is a 254-line reader
-  written for JSON-RPC payloads (numbers keep raw token text so ids
-  echo byte-exact). The server is deliberately minimal: no resources,
+- **MCP by hand.** Messages are read and written with `std.json`, so
+  only strict JSON is accepted (numbers keep raw token text so ids
+  echo byte-exact; of a repeated key the last one counts, and half of
+  a surrogate pair is read as U+FFFD). The server is deliberately minimal: no resources,
   prompts, progress or cancellation.
 
 ## Measurements (median of 7 unless noted; JSON, budgets off)

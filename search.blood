@@ -1,22 +1,37 @@
-namespace bloodgrep
+namespace bloodgrep.search
 
-// Search core reused from the POC-2 blood-search subset (itself a port of
-// prometheus-kit search): per-file/per-run limits, centered clipping,
-// noise exclusion, text and --json output in the kit's shapes. WHAT to
-// match is a query.Query; the index layer decides WHICH files reach
-// search_file; everything here is exact verification over current file
-// content, never a cached verdict.
+// One search of a repo: pick the files to read, read them, and report
+// what matched. The index only says which files can be skipped; every
+// match is checked against current file content. Nothing is printed here:
+// callers get the matches and how the files were picked, and put both in
+// their own words.
 
-pub struct Cfg {
-    pub max_per_file: u64,
-    pub max_files: u64,
-    pub max_tokens: u64,
-    pub max_line_chars: u64,
-    pub include_noise: bool,
-    pub hidden: bool,
-    pub no_ignore: bool,
-    pub json: bool,
-    pub files_only: bool,
+pub struct Options {
+    pub filters: bloodgrep.files.Filters = bloodgrep.files.Filters {},
+    /// Matching lines kept per file (0 = all). The rest still count.
+    pub max_per_file: u64 = 5,
+    /// Longer lines are clipped around the match (0 = never).
+    pub max_line_chars: u64 = 180,
+    pub use_index: UseIndex = .WhenWorthIt,
+}
+
+@derive(Copy)
+pub enum UseIndex {
+    WhenWorthIt
+    Always
+    Never
+}
+
+/// How the files to read were picked.
+pub enum Route {
+    /// The index ruled files out.
+    Index
+    /// Every file, as asked: no index was wanted, or the root is a file.
+    Scan
+    /// Every file, because they are too few for an index to pay off.
+    FewFiles { why: str }
+    /// Every file, because the index could not help.
+    NoIndex { why: str }
 }
 
 pub struct MatchRec {
@@ -27,64 +42,128 @@ pub struct MatchRec {
 
 pub struct FileRec {
     pub path: str,
+    /// Matching lines, of which `shown` holds the first ones.
     pub total: u64,
     pub shown: Vec<MatchRec>,
 }
 
-pub fn lower_ascii(s: str) -> str {
-    let d: [u8] = std.bytes.of_str(s)
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < d.len() {
-        let c: u8 = d[i]
-        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
-        i += 1
+pub struct Found {
+    pub root: str,
+    pub filters: bloodgrep.files.Filters,
+    /// The files with a match, in walk order.
+    pub files: Vec<FileRec>,
+    /// Matching lines in all of them.
+    pub total: u64,
+    /// Text files whose content was read or ruled out by the index.
+    pub examined: u64,
+    pub route: Route,
+}
+
+/// Repos with fewer examinable files than this are always scanned
+/// directly: at that size a full scan costs single-digit milliseconds
+/// and an index cannot pay for its own upkeep (SPIKE.md §4: parity of
+/// scan/index/kit at 700 files, first clear index win on selective
+/// queries only as repos grow).
+priv const INDEX_THRESHOLD: u64 = 2000
+
+/// A search whose files are picked but not read yet.
+pub struct Plan {
+    pub route: Route,
+    priv root: str,
+    priv options: Options,
+    priv files: bloodgrep.index.Nomination,
+}
+
+/// Pick the files. Reading them can take long, so whoever wants to tell
+/// the route first calls this and then `carry_out`; others call `run`.
+pub fn plan(root: str, q: bloodgrep.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock } {
+    let (n, route) = files_to_read(root, q, bloodgrep.files.walked(root, options.filters), options.use_index)
+    Plan { route: move route, root: root.clone(), options: options.clone(), files: move n }
+}
+
+/// Read the files of a plan made for the same query.
+pub fn carry_out(move p: Plan, q: bloodgrep.query.Query) -> Found needs { std.sys.Fs } {
+    let found: Vec<FileRec> = []
+    let examined: u64 = p.files.ruled_out
+    let total: u64 = 0
+    for f in p.files.read {
+        let r: (u64, u64) = search_file(f.abspath, f.display, p.options, q, mut found)
+        examined += r.0
+        total += r.1
     }
-    out.to_str() ?? s
+    Found { root: p.root.clone(), filters: p.options.filters, files: move found, total: total, examined: examined, route: p.route.clone() }
 }
 
-// ---------- noise: 1:1 port of kit_util::is_noise_path ----------
-
-pub fn is_noise_seg(seg: str) -> bool {
-    seg == ".git" || seg == ".bloodgrep" || seg == "node_modules" || seg == "target" || seg == "obj" || seg == "dist" || seg == "__pycache__" || seg == ".venv" || seg == ".next" || seg == ".nuxt" || seg == ".pytest_cache" || seg == ".mypy_cache" || seg == ".ruff_cache"
+pub fn run(root: str, q: bloodgrep.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock } {
+    carry_out(plan(root, q, options), q)
 }
 
-pub fn is_lock_name(base: str) -> bool {
-    base == "Cargo.lock" || base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" || base == "poetry.lock" || base == "uv.lock" || base == "composer.lock" || base == "Gemfile.lock" || base == "packages.lock.json" || base == "flake.lock" || base == "bun.lockb" || base == "bun.lock"
-}
-
-pub fn is_noise_path(rel: str) -> bool {
-    let parts: Vec<str> = rel.split("/")
-    let kept: Vec<str> = []
-    for p in parts { if p.len() > 0 && p != "." { kept.push(p.clone()) } }
-    if kept.len() == 0 { return false }
-    let base: str = kept[kept.len() - 1]
-    let i: u64 = 0
-    while i + 1 < kept.len() {
-        let seg: str = kept[i]
-        if is_noise_seg(seg) { return true }
-        if seg == "bin" {
-            if i == 0 { return true }
-            if kept[i - 1] != "src" { return true }
+/// What the index nominates, or every file when it cannot help.
+priv fn files_to_read(root: str, q: bloodgrep.query.Query, move all: Vec<bloodgrep.files.WalkRow>, use_index: UseIndex) -> (bloodgrep.index.Nomination, Route) needs { std.sys.Fs, std.sys.Clock } {
+    let single: bool = all.len() == 1 && all[0].abspath == root
+    let route: Route = .Scan
+    if !(use_index is .Never) && !single {
+        if use_index is .WhenWorthIt && all.len() < INDEX_THRESHOLD {
+            route = .FewFiles("${all.len()} examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
+        } else {
+            try { return (bloodgrep.index.nominate(root, all, bloodgrep.query.required_text(q))?, .Index) } catch { bloodgrep.index.Unusable { why: w } => { route = .NoIndex(w.clone()) } }
         }
-        i += 1
     }
-    if is_lock_name(base) { return true }
-    let lower: str = lower_ascii(base)
-    if lower.contains(".generated.") { return true }
-    lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".bundle.js") || lower.ends_with(".chunk.js") || lower.ends_with(".js.map") || lower.ends_with(".css.map") || lower.ends_with(".designer.cs") || lower.ends_with(".g.cs") || lower.ends_with(".g.i.cs") || lower.ends_with(".pb.go") || lower.ends_with(".pb.rs")
+    (bloodgrep.index.Nomination { read: move all, ruled_out: 0 }, move route)
+}
+
+/// Search one file's current bytes; appends a FileRec to `found` when it
+/// matches. Returns (examined_delta, total_matches_in_file). Binary files
+/// (NUL in the first 8 KiB) are not examined, mirroring the kit.
+priv fn search_file(path: str, display: str, options: Options, q: bloodgrep.query.Query, mut found: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    if got is .None { return (0, 0) }
+    let data: Vec<u8> = got ?? []
+    let d: [u8] = data.view_of()
+    if bloodgrep.files.is_binary(d) { return (0, 0) }
+    let rec: FileRec = FileRec { path: display.clone(), total: 0, shown: [] }
+    let start: u64 = 0
+    let lineno: u64 = 0
+    while start <= d.len() {
+        let nl: u64 = std.bytes.find_byte(d, start, d.len(), '\n')
+        let lend: u64 = if nl > start && d[nl - 1] == '\r' { nl - 1 } else { nl }
+        lineno += 1
+        if lend > start || nl < d.len() {
+            // Bad bytes become U+FFFD, as in the kit, so the rest of the
+            // line is still searched; bloodgrep.query.required_text allows for it.
+            let line: str = std.text.from_utf8_lossy(d[start..lend])
+            if line.len() > 0 || lend > start {
+                if bloodgrep.query.find(q, line) is .Some(at) {
+                    rec.total += 1
+                    if options.max_per_file == 0 || rec.shown.len() < options.max_per_file {
+                        let clipped: (str, bool) = clip_centered(line, at.0, at.1, options.max_line_chars)
+                        rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
+                    }
+                }
+            }
+        }
+        if nl >= d.len() { break }
+        start = nl + 1
+        if start == d.len() { break }
+    }
+    if rec.total > 0 {
+        let t: u64 = rec.total
+        found.push(move rec)
+        return (1, t)
+    }
+    (1, 0)
 }
 
 // ---------- centered clipping: port of kit_util::clip_centered ----------
 
-pub fn utf8_len(c: u8) -> u64 {
+priv fn utf8_len(c: u8) -> u64 {
     if c < 128 { return 1 }
     if c < 224 { return 2 }
     if c < 240 { return 3 }
     4
 }
 
-pub fn byte_to_char_idx(d: [u8], byte_off: u64) -> u64 {
+priv fn byte_to_char_idx(d: [u8], byte_off: u64) -> u64 {
     let idx: u64 = 0
     let pos: u64 = 0
     while pos < d.len() && pos < byte_off {
@@ -94,7 +173,7 @@ pub fn byte_to_char_idx(d: [u8], byte_off: u64) -> u64 {
     idx
 }
 
-pub fn char_to_byte_idx(d: [u8], ci: u64) -> u64 {
+priv fn char_to_byte_idx(d: [u8], ci: u64) -> u64 {
     let idx: u64 = 0
     let pos: u64 = 0
     while pos < d.len() && idx < ci {
@@ -104,7 +183,7 @@ pub fn char_to_byte_idx(d: [u8], ci: u64) -> u64 {
     pos
 }
 
-pub fn char_count(d: [u8]) -> u64 {
+priv fn char_count(d: [u8]) -> u64 {
     let n: u64 = 0
     let pos: u64 = 0
     while pos < d.len() {
@@ -114,7 +193,7 @@ pub fn char_count(d: [u8]) -> u64 {
     n
 }
 
-pub fn clip_centered(line: str, m_start: u64, m_end: u64, max_chars: u64) -> (str, bool) {
+priv fn clip_centered(line: str, m_start: u64, m_end: u64, max_chars: u64) -> (str, bool) {
     if max_chars == 0 { return (line.clone(), false) }
     let d: [u8] = std.bytes.of_str(line)
     let total: u64 = char_count(d)
@@ -141,256 +220,7 @@ pub fn clip_centered(line: str, m_start: u64, m_end: u64, max_chars: u64) -> (st
     (out, true)
 }
 
-// ---------- JSON escaping ----------
-
-pub fn json_escape_into(s: str, mut out: std.bytes.Bytes) {
-    let d: [u8] = std.bytes.of_str(s)
-    let i: u64 = 0
-    while i < d.len() {
-        let c: u8 = d[i]
-        if c == '"' {
-            out.push_byte('\\')
-            out.push_byte('"')
-        } else if c == '\\' {
-            out.push_byte('\\')
-            out.push_byte('\\')
-        } else if c == '\n' {
-            out.push_byte('\\')
-            out.push_byte('n')
-        } else if c == '\r' {
-            out.push_byte('\\')
-            out.push_byte('r')
-        } else if c == '\t' {
-            out.push_byte('\\')
-            out.push_byte('t')
-        } else if c < 32 {
-            out.push_str("\\u00")
-            let hex: str = "0123456789abcdef"
-            let hd: [u8] = std.bytes.of_str(hex)
-            out.push_byte(hd[(c / 16).to_u64()])
-            out.push_byte(hd[(c % 16).to_u64()])
-        } else {
-            out.push_byte(c)
-        }
-        i += 1
-    }
-}
-
-// ---------- matching ----------
-
-pub fn has_nul(d: [u8]) -> bool {
-    let lim: u64 = if d.len() < 8192 { d.len() } else { 8192 }
-    let i: u64 = 0
-    while i < lim {
-        if d[i] == 0 { return true }
-        i += 1
-    }
-    false
-}
-
-/// Search one file's current bytes; appends a FileRec to `files` when it
-/// matches. Returns (examined_delta, total_matches_in_file). Binary files
-/// (NUL in the first 8 KiB) are not examined, mirroring the kit.
-pub fn search_file(path: str, display: str, cfg: Cfg, q: query.Query, mut files: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
-    let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
-    if got is .None { return (0, 0) }
-    let data: Vec<u8> = got ?? []
-    let d: [u8] = data.view_of()
-    if has_nul(d) { return (0, 0) }
-    let rec: FileRec = FileRec { path: display.clone(), total: 0, shown: [] }
-    let start: u64 = 0
-    let lineno: u64 = 0
-    while start <= d.len() {
-        let nl: u64 = std.bytes.find_byte(d, start, d.len(), '\n')
-        let lend: u64 = if nl > start && d[nl - 1] == '\r' { nl - 1 } else { nl }
-        lineno += 1
-        if lend > start || nl < d.len() {
-            // Bad bytes become U+FFFD, as in the kit, so the rest of the
-            // line is still searched; query.required_text allows for it.
-            let line: str = std.text.from_utf8_lossy(d[start..lend])
-            if line.len() > 0 || lend > start {
-                if query.find(q, line) is .Some(at) {
-                    rec.total += 1
-                    if cfg.max_per_file == 0 || rec.shown.len() < cfg.max_per_file {
-                        let clipped: (str, bool) = clip_centered(line, at.0, at.1, cfg.max_line_chars)
-                        rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
-                    }
-                }
-            }
-        }
-        if nl >= d.len() { break }
-        start = nl + 1
-        if start == d.len() { break }
-    }
-    if rec.total > 0 {
-        let t: u64 = rec.total
-        files.push(move rec)
-        return (1, t)
-    }
-    (1, 0)
-}
-
-/// Gather examinable candidate paths for a root, in walk order, applying
-/// the kit's noise filter (unless include_noise). Returns
-/// (abs, display, path under root). A single-file root yields itself. Binary detection is NOT done
-/// here (search_file / the indexer decide by content).
-pub fn gather_entries(root: str, cfg: Cfg) -> Vec<(str, str, str)> needs { std.sys.Fs } {
-    let out: Vec<(str, str, str)> = []
-    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
-    if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        if cfg.include_noise || !is_noise_path(root) { out.push((root.clone(), root.clone(), root.clone())) }
-        return out
-    }
-    let opts: walk.Options = walk.Options.new([root.clone()])
-    opts.hidden = cfg.hidden
-    opts.no_ignore = cfg.no_ignore
-    let w: walk.Walk = walk.Walk.new(opts)
-    loop {
-        match w.next() {
-            .Some(e) => {
-                if e.kind != std.sys.FileKind.File { continue }
-                let rel: str = e.rel
-                if !cfg.include_noise && is_noise_path(rel) { continue }
-                let display: str = if root == "." { rel.clone() } else { e.path.clone() }
-                out.push((e.path, display, rel))
-            },
-            .None => break,
-        }
-    }
-    out
-}
-
-pub fn render_search(cfg: Cfg, shown_files: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, shown_matches: u64, omitted_matches: u64, omitted_files: u64, truncated: bool, roots: Vec<str>) -> str {
-    render_search_s(cfg, shown_files, total_files, total_matches, examined, shown_matches, omitted_matches, omitted_files, truncated, roots, true)
-}
-
-/// Render the result state. `scoped` controls the trailing scope:
-/// line in the text modes; the budget layer retries without it when
-/// the scoped render would be trimmed to zero files (the core's
-/// render_search_text does the same).
-pub fn render_search_s(cfg: Cfg, shown_files: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, shown_matches: u64, omitted_matches: u64, omitted_files: u64, truncated: bool, roots: Vec<str>, scoped: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    if cfg.json {
-        out.push_str("{\"files\":[")
-        let fi: u64 = 0
-        for f in shown_files {
-            if fi > 0 { out.push_str(",") }
-            fi += 1
-            out.push_str("{\"path\":\"")
-            json_escape_into(f.path, mut out)
-            out.push_str("\",\"total_matches\":")
-            out.push_u64(f.total)
-            out.push_str(",\"matches\":[")
-            let mi: u64 = 0
-            for mr in f.shown {
-                if mi > 0 { out.push_str(",") }
-                mi += 1
-                out.push_str("{\"line\":")
-                out.push_u64(mr.line)
-                out.push_str(",\"text\":\"")
-                json_escape_into(mr.text, mut out)
-                out.push_str("\"")
-                if mr.clipped { out.push_str(",\"clipped\":true") }
-                out.push_str("}")
-            }
-            out.push_str("]}")
-        }
-        out.push_str("],\"total_matches\":")
-        out.push_u64(total_matches)
-        out.push_str(",\"total_files\":")
-        out.push_u64(total_files)
-        out.push_str(",\"examined_files\":")
-        out.push_u64(examined)
-        out.push_str(",\"shown_matches\":")
-        out.push_u64(shown_matches)
-        out.push_str(",\"shown_files\":")
-        out.push_u64(shown_files.len())
-        out.push_str(",\"omitted_matches\":")
-        out.push_u64(omitted_matches)
-        out.push_str(",\"omitted_files\":")
-        out.push_u64(omitted_files)
-        out.push_str(",\"truncated\":")
-        out.push_str(if truncated { "true" } else { "false" })
-        out.push_str(",\"roots\":[")
-        let ri: u64 = 0
-        for r in roots {
-            if ri > 0 { out.push_str(",") }
-            ri += 1
-            out.push_str("\"")
-            json_escape_into(r, mut out)
-            out.push_str("\"")
-        }
-        out.push_str("],\"filters\":{\"hidden\":")
-        out.push_str(if cfg.hidden { "true" } else { "false" })
-        out.push_str(",\"no_ignore\":")
-        out.push_str(if cfg.no_ignore { "true" } else { "false" })
-        out.push_str(",\"include_noise\":")
-        out.push_str(if cfg.include_noise { "true" } else { "false" })
-        out.push_str(",\"globs\":[]}}\n")
-    } else if cfg.files_only {
-        for f in shown_files {
-            out.push_str(f.path)
-            out.push_str(" (")
-            out.push_u64(f.total)
-            out.push_str(" matches)\n")
-        }
-        if scoped {
-            out.push_str("scope: ")
-            out.push_u64(examined)
-            out.push_str(" examined, ")
-            out.push_u64(total_files)
-            out.push_str(" matched\n")
-        }
-    } else {
-        for f in shown_files {
-            out.push_str(f.path)
-            out.push_str(" (")
-            out.push_u64(f.total)
-            out.push_str(" matches")
-            if f.shown.len() < f.total {
-                out.push_str(", +")
-                out.push_u64(f.total - f.shown.len())
-                out.push_str(" omitted")
-            }
-            out.push_str(")\n")
-            for mr in f.shown {
-                out.push_str("  L")
-                out.push_u64(mr.line)
-                out.push_str(": ")
-                out.push_str(mr.text)
-                out.push_str("\n")
-            }
-        }
-        if scoped {
-        out.push_str("scope: ")
-        out.push_u64(examined)
-        out.push_str(" examined, ")
-        out.push_u64(total_files)
-        out.push_str(" matched, roots=")
-        let ri: u64 = 0
-        for r in roots {
-            if ri > 0 { out.push_str(",") }
-            ri += 1
-            out.push_str(r)
-        }
-        out.push_str(", hidden=")
-        out.push_str(if cfg.hidden { "true" } else { "false" })
-        out.push_str(", no_ignore=")
-        out.push_str(if cfg.no_ignore { "true" } else { "false" })
-        out.push_str(", include_noise=")
-        out.push_str(if cfg.include_noise { "true" } else { "false" })
-        out.push_str("\n")
-        }
-        if truncated {
-            out.push_str("... (+")
-            out.push_u64(omitted_matches)
-            out.push_str(" omitted matches across ")
-            out.push_u64(omitted_files)
-            out.push_str(" files; narrow with --max-tokens)\n")
-        }
-    }
-    out.to_str() ?? ""
-}
+// ---------- tests ----------
 
 test "a line with bad bytes is still searched" {
     provide { std.sys.MemFs } {
@@ -402,45 +232,36 @@ test "a line with bad bytes is still searched" {
         data.push_byte(0xE9)
         data.push_str("LE\nplain NEEDLE\n")
         std.sys.Fs.write("latin1.txt", std.bytes.Bytes.into_vec(move data))?
-        let files: Vec<FileRec> = []
-        let whole: (u64, u64) = search_file("latin1.txt", "latin1.txt", default_cfg(), query.compile("NEEDLE", query.Rules {})?, mut files)
+        let found: Vec<FileRec> = []
+        let whole: (u64, u64) = search_file("latin1.txt", "latin1.txt", Options {}, bloodgrep.query.compile("NEEDLE", bloodgrep.query.Rules {})?, mut found)
         assert whole.0 == 1 && whole.1 == 2
-        assert files[0].shown[0].line == 1 && files[0].shown[0].text == "caf\u{fffd} NEEDLE"
-        assert files[0].shown[1].line == 3
-        let across: (u64, u64) = search_file("latin1.txt", "latin1.txt", default_cfg(), query.compile("NEED.LE", query.Rules {})?, mut files)
-        assert across.1 == 1 && files[1].shown[0].text == "NEED\u{fffd}LE"
+        assert found[0].shown[0].line == 1 && found[0].shown[0].text == "caf\u{fffd} NEEDLE"
+        assert found[0].shown[1].line == 3
+        let across: (u64, u64) = search_file("latin1.txt", "latin1.txt", Options {}, bloodgrep.query.compile("NEED.LE", bloodgrep.query.Rules {})?, mut found)
+        assert across.1 == 1 && found[1].shown[0].text == "NEED\u{fffd}LE"
     }
 }
 
-test "noise paths mirror the kit" {
-    assert is_noise_path("core/Cargo.lock")
-    assert is_noise_path("wwwroot/app.min.js")
-    assert !is_noise_path("core/src/bin/prometheus-kit.rs")
-    assert !is_noise_path("build/deployment/targets.json")
-    assert is_noise_path("x/target/out.rs")
-}
-
-/// One walked file with its freshness facts (stat only, no content read).
-pub struct WalkRow {
-    pub abspath: str,
-    /// Path under the walked root, however the root was spelled.
-    pub rel: str,
-    pub display: str,
-    pub mtime_ns: i64,
-    pub size: i64,
-}
-
-/// gather_entries + stat for every entry: the freshness sweep shared by
-/// the indexer, the indexed search and `status`. Files that vanish
-/// between walk and stat are dropped.
-pub fn gather_rows(root: str, cfg: Cfg) -> Vec<WalkRow> needs { std.sys.Fs } {
-    let out: Vec<WalkRow> = []
-    let entries: Vec<(str, str, str)> = gather_entries(root, cfg)
-    for e in entries {
-        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.0)?) } catch { std.sys.IoError { .. } => .None }
-        if st is .Some(s) {
-            out.push(WalkRow { abspath: e.0.clone(), rel: e.2.clone(), display: e.1.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+test "a search tells how it picked its files" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "needle")?
+        std.sys.write_text("$root/b.txt", "thread")?
+        let q: bloodgrep.query.Query = bloodgrep.query.compile("needle", bloodgrep.query.Rules {})?
+        let always: Options = Options { use_index: .Always }
+        assert run(root, q, Options {}).route is .FewFiles(few) && few.contains("2 examinable files")
+        assert run(root, q, Options { use_index: .Never }).route is .Scan
+        assert run("$root/a.txt", q, always).route is .Scan
+        assert run(root, q, always).route is .NoIndex(none) && none.contains("no index at")
+        let _ = bloodgrep.index.refresh(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}), false)?
+        assert run(root, q, always).route is .Index
+        assert run(root, bloodgrep.query.compile("n|t", bloodgrep.query.Rules {})?, always).route is .NoIndex(short) && short.contains("no literal run")
+        // Whatever the route, the result is the same.
+        for use_index in [UseIndex.WhenWorthIt, UseIndex.Always, UseIndex.Never] {
+            let f: Found = run(root, q, Options { use_index: use_index })
+            assert f.total == 1 && f.examined == 2 && f.files.len() == 1 && f.files[0].shown[0].text == "needle"
         }
     }
-    out
 }

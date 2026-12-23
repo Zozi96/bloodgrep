@@ -19,3 +19,11 @@ _Avoid_: Store, cache, database
 **Nomination**:
 The files a search still has to read for a **Query**, because the **Index** cannot rule them out.
 _Avoid_: Candidates, hits
+
+**Scan**:
+A search that reads every file, because no **Index** was wanted or none could help.
+_Avoid_: Fallback, full search
+
+**Budget**:
+The most text a search may show. What does not fit is left out and counted, never dropped in silence.
+_Avoid_: Limit, truncation

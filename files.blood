@@ -1,0 +1,118 @@
+namespace bloodgrep.files
+
+// Which files a repo has to search: the walk, what counts as noise, and
+// what counts as binary. Ported from prometheus-kit.
+
+/// What the walk leaves out. By default all three kinds.
+@derive(Copy)
+pub struct Filters {
+    pub include_noise: bool = false,
+    pub hidden: bool = false,
+    pub no_ignore: bool = false,
+}
+
+/// One walked file with its freshness facts (stat only, no content read).
+pub struct WalkRow {
+    pub abspath: str,
+    /// Path under the walked root, however the root was spelled.
+    pub rel: str,
+    pub display: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+}
+
+/// The examinable files under `root`, in walk order: the freshness sweep
+/// shared by the indexer, the search and `status`. Files that vanish
+/// between walk and stat are dropped.
+pub fn walked(root: str, filters: Filters) -> Vec<WalkRow> needs { std.sys.Fs } {
+    let out: Vec<WalkRow> = []
+    for e in entries(root, filters) {
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.0)?) } catch { std.sys.IoError { .. } => .None }
+        if st is .Some(s) {
+            out.push(WalkRow { abspath: e.0.clone(), rel: e.2.clone(), display: e.1.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        }
+    }
+    out
+}
+
+/// Binary files hold a NUL in their first 8 KiB. They are not searched,
+/// mirroring the kit.
+pub fn is_binary(d: [u8]) -> bool {
+    let lim: u64 = if d.len() < 8192 { d.len() } else { 8192 }
+    let i: u64 = 0
+    while i < lim {
+        if d[i] == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Gather examinable candidate paths for a root, in walk order, applying
+/// the kit's noise filter (unless include_noise). Returns
+/// (abs, display, path under root). A single-file root yields itself.
+/// Binary detection is NOT done here (whoever reads a file decides).
+priv fn entries(root: str, filters: Filters) -> Vec<(str, str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, str)> = []
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if st is .Some(s) && s.kind == std.sys.FileKind.File {
+        if filters.include_noise || !is_noise_path(root) { out.push((root.clone(), root.clone(), root.clone())) }
+        return out
+    }
+    let opts: walk.Options = walk.Options.new([root.clone()])
+    opts.hidden = filters.hidden
+    opts.no_ignore = filters.no_ignore
+    let w: walk.Walk = walk.Walk.new(opts)
+    loop {
+        match w.next() {
+            .Some(e) => {
+                if e.kind != std.sys.FileKind.File { continue }
+                let rel: str = e.rel
+                if !filters.include_noise && is_noise_path(rel) { continue }
+                let display: str = if root == "." { rel.clone() } else { e.path.clone() }
+                out.push((e.path, display, rel))
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+// ---------- noise: 1:1 port of kit_util::is_noise_path ----------
+
+priv fn is_noise_seg(seg: str) -> bool {
+    seg == ".git" || seg == ".bloodgrep" || seg == "node_modules" || seg == "target" || seg == "obj" || seg == "dist" || seg == "__pycache__" || seg == ".venv" || seg == ".next" || seg == ".nuxt" || seg == ".pytest_cache" || seg == ".mypy_cache" || seg == ".ruff_cache"
+}
+
+priv fn is_lock_name(base: str) -> bool {
+    base == "Cargo.lock" || base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" || base == "poetry.lock" || base == "uv.lock" || base == "composer.lock" || base == "Gemfile.lock" || base == "packages.lock.json" || base == "flake.lock" || base == "bun.lockb" || base == "bun.lock"
+}
+
+priv fn is_noise_path(rel: str) -> bool {
+    let parts: Vec<str> = rel.split("/")
+    let kept: Vec<str> = []
+    for p in parts { if p.len() > 0 && p != "." { kept.push(p.clone()) } }
+    if kept.len() == 0 { return false }
+    let base: str = kept[kept.len() - 1]
+    let i: u64 = 0
+    while i + 1 < kept.len() {
+        let seg: str = kept[i]
+        if is_noise_seg(seg) { return true }
+        if seg == "bin" {
+            if i == 0 { return true }
+            if kept[i - 1] != "src" { return true }
+        }
+        i += 1
+    }
+    if is_lock_name(base) { return true }
+    let lower: str = std.text.ascii_lower_str(base)
+    if lower.contains(".generated.") { return true }
+    lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".bundle.js") || lower.ends_with(".chunk.js") || lower.ends_with(".js.map") || lower.ends_with(".css.map") || lower.ends_with(".designer.cs") || lower.ends_with(".g.cs") || lower.ends_with(".g.i.cs") || lower.ends_with(".pb.go") || lower.ends_with(".pb.rs")
+}
+
+test "noise paths mirror the kit" {
+    assert is_noise_path("core/Cargo.lock")
+    assert is_noise_path("wwwroot/app.min.js")
+    assert !is_noise_path("core/src/bin/prometheus-kit.rs")
+    assert !is_noise_path("build/deployment/targets.json")
+    assert is_noise_path("x/target/out.rs")
+}

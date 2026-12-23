@@ -172,8 +172,8 @@ priv struct Case {
 /// ASCII-lowercase containment: what the index can tell about a line.
 priv fn index_would_nominate(line: str, required: Vec<str>) -> bool {
     if required.len() == 0 { return true }
-    let hay: str = bloodgrep.lower_ascii(line)
-    for r in required { if hay.contains(bloodgrep.lower_ascii(r)) { return true } }
+    let hay: str = std.text.ascii_lower_str(line)
+    for r in required { if hay.contains(std.text.ascii_lower_str(r)) { return true } }
     false
 }
 

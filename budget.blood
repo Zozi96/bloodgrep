@@ -1,9 +1,8 @@
-namespace bloodgrep
+namespace bloodgrep.budget
 
-// Output budget, implementing the exact formula of the Prometheus
-// core (budget.rs, ADR-0017 D5/D6), specialised onto bloodgrep's
-// result types (Blood 0.0.19 has no generic trim_structured with
-// render/step closures, so the loop is instantiated here):
+// What a search shows: its result as text or JSON, cut to fit the
+// caller's token budget. Implements the exact formula of the Prometheus
+// core (budget.rs, ADR-0017 D5/D6):
 //
 //   budget_bytes = max_tokens * 4 (saturating); max_tokens == 0 means
 //   UNLIMITED. Measurement is always over the RENDERED output in the
@@ -24,222 +23,244 @@ namespace bloodgrep
 // pathological-scope vector shrinking (same residual the Prometheus
 // PR #143 declared).
 
-pub fn budget_bytes(max_tokens: u64) -> u64 {
-    if max_tokens > 4611686018427387903 {
-        std.u64.MAX
-    } else {
-        max_tokens * 4
-    }
+pub struct Shape {
+    pub json: bool = false,
+    /// Paths and counts, without the matching lines.
+    pub files_only: bool = false,
+    /// 0 = unlimited, for both.
+    pub max_files: u64 = 30,
+    pub max_tokens: u64 = 2000,
 }
 
-pub fn notice_text(omitted_matches: u64, omitted_files: u64) -> str {
-    let out: str = "... (+"
-    out.push_u64(omitted_matches)
-    out.push(" omitted matches across ")
-    out.push_u64(omitted_files)
-    out.push(" files; narrow with --max-tokens)")
-    out
+/// The output for `found`, ready to print.
+pub fn present(found: bloodgrep.search.Found, shape: Shape) -> str {
+    let budget: u64 = budget_bytes(shape.max_tokens)
+    let best: Page = fit(found, shape, budget, true)
+    if shape.json { return best.text }
+    if found.total == 0 {
+        if best.text.len() <= budget { return best.text }
+        let head: str = "0 matches (${found.examined} examined)\n"
+        return if head.len() <= budget { head } else { "0 matches\n" }
+    }
+    if best.files == 0 {
+        // Go without the scope line if that leaves room for a file.
+        let bare: Page = fit(found, shape, budget, false)
+        if bare.files > 0 { best = move bare }
+    }
+    finish_text(best.text, budget, best.notice)
 }
 
-@derive(Copy)
-pub struct Counts {
-    pub shown_matches: u64,
-    pub omitted_matches: u64,
-    pub omitted_files: u64,
-    pub truncated: bool,
+priv fn budget_bytes(max_tokens: u64) -> u64 {
+    if max_tokens == 0 || max_tokens > std.u64.MAX / 4 { std.u64.MAX } else { max_tokens * 4 }
 }
 
-pub fn recompute(work: Vec<FileRec>, total_files: u64, total_matches: u64, files_only: bool) -> Counts {
-    let shown_matches: u64 = 0
-    for f in work {
-        if files_only { shown_matches += f.total } else { shown_matches += f.shown.len() }
-    }
-    let omitted_matches: u64 = if total_matches > shown_matches { total_matches - shown_matches } else { 0 }
-    let omitted_files: u64 = if total_files > work.len() { total_files - work.len() } else { 0 }
-    let any_partial: bool = false
-    if !files_only {
-        for f in work { if f.shown.len() < f.total { any_partial = true } }
-    }
-    Counts {
-        shown_matches: shown_matches,
-        omitted_matches: omitted_matches,
-        omitted_files: omitted_files,
-        truncated: omitted_files > 0 || omitted_matches > 0 || any_partial,
+/// One rendering, and what `present` has to know about it.
+priv struct Page {
+    text: str,
+    files: u64,
+    /// The last line of a text that leaves something out, else empty.
+    notice: str,
+}
+
+/// Render, ceding one piece at a time until the page fits or is empty.
+priv fn fit(found: bloodgrep.search.Found, shape: Shape, budget: u64, scoped: bool) -> Page {
+    let cap: u64 = if shape.max_files == 0 { found.files.len() } else { std.num.min(shape.max_files, found.files.len()) }
+    let work: Vec<bloodgrep.search.FileRec> = found.files.slice(0, cap)
+    loop {
+        let page: Page = render(found, work, shape, scoped)
+        if page.text.len() <= budget || !trim_step(mut work, shape.files_only) { return page }
     }
 }
 
 /// One trim step: cede the last shown match of the last file (while
 /// it shows more than one), else the last file. False when nothing
 /// is left to cede.
-pub fn trim_step(mut work: Vec<FileRec>, files_only: bool) -> bool {
-    if work.len() == 0 { return false }
-    if !files_only {
-        let last: FileRec = try { work.pop()? } catch { std.NotFound { .. } => return false }
-        if last.shown.len() > 1 {
-            last.shown = last.shown.slice(0, last.shown.len() - 1)
-            work.push(move last)
-            return true
-        }
-        // shown <= 1: cede the whole file (already popped).
-        return true
+priv fn trim_step(mut work: Vec<bloodgrep.search.FileRec>, files_only: bool) -> bool {
+    let last: bloodgrep.search.FileRec = try { work.pop()? } catch { std.NotFound { .. } => return false }
+    if !files_only && last.shown.len() > 1 {
+        last.shown = last.shown.slice(0, last.shown.len() - 1)
+        work.push(move last)
     }
-    let dropped: FileRec = try { work.pop()? } catch { std.NotFound { .. } => return false }
-    let _ = dropped
     true
-}
-
-pub fn render_with(cfg: Cfg, work: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, roots: Vec<str>, scoped: bool) -> str {
-    let c: Counts = recompute(work, total_files, total_matches, cfg.files_only)
-    render_search_s(cfg, work, total_files, total_matches, examined, c.shown_matches, c.omitted_matches, c.omitted_files, c.truncated, roots, scoped)
 }
 
 /// finish_text (Head policy): if the rendered text still exceeds the
 /// budget, keep whole lines from the top while they fit alongside the
 /// reserved notice; the notice always survives (alone if the budget
 /// cannot even hold it plus one line).
-pub fn finish_text(rendered: str, budget: u64, notice: str) -> str {
+priv fn finish_text(rendered: str, budget: u64, notice: str) -> str {
     if rendered.len() <= budget { return rendered.clone() }
-    if notice.len() > 0 && budget < notice.len() + 1 {
-        let out: str = notice.clone()
-        out.push("\n")
-        return out
-    }
-    let reserve: u64 = if notice.len() > 0 { notice.len() + 1 } else { 0 }
+    let last: str = if notice.len() > 0 { "$notice\n" } else { "" }
     let out: str = ""
-    let used: u64 = 0
-    let lines: Vec<str> = rendered.split("\n")
-    let li: u64 = 0
-    while li < lines.len() {
-        let line: str = lines[li]
-        li += 1
-        if line.len() == 0 && li >= lines.len() { break }
-        if notice.len() > 0 && line == notice { continue }
-        let cost: u64 = line.len() + 1
-        if used + cost + reserve > budget { break }
-        used += cost
+    for line in rendered.split("\n") {
+        if line.len() == 0 || line == notice { continue }
+        if out.len() + line.len() + 1 + last.len() > budget { break }
         out.push(line)
         out.push("\n")
     }
-    if notice.len() > 0 {
-        out.push(notice)
-        out.push("\n")
-    }
+    out.push(last)
     out
 }
 
-/// Render `files` under max_files + the token budget and return the
-/// final output string. total_matches counts every match found
-/// (before budgets); examined counts files verified over content or
-/// fingerprint.
-pub fn present(cfg: Cfg, files: Vec<FileRec>, total_matches: u64, examined: u64, roots: Vec<str>) -> str {
-    let total_files: u64 = files.len()
-    // Collection-layer cap: max_files (0 = unlimited).
-    let work: Vec<FileRec> = []
-    let fi: u64 = 0
-    while fi < files.len() {
-        if cfg.max_files > 0 && work.len() >= cfg.max_files { break }
-        let f: FileRec = files.get_cloned(fi) ?? FileRec { path: "", total: 0, shown: [] }
-        work.push(move f)
-        fi += 1
+/// Render `work`, the part of `found` that is shown. `scoped` controls
+/// the trailing scope: line in the text modes.
+priv fn render(found: bloodgrep.search.Found, work: Vec<bloodgrep.search.FileRec>, shape: Shape, scoped: bool) -> Page {
+    let shown_matches: u64 = 0
+    for f in work { shown_matches += if shape.files_only { f.total } else { f.shown.len() } }
+    let omitted_matches: u64 = found.total - shown_matches
+    let omitted_files: u64 = found.files.len() - work.len()
+    let truncated: bool = omitted_matches > 0 || omitted_files > 0
+    if shape.json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("files")
+        w.begin_array()
+        for f in work {
+            w.begin_object()
+            w.field_str("path", f.path)
+            w.field_u64("total_matches", f.total)
+            w.key("matches")
+            w.begin_array()
+            for m in f.shown {
+                w.begin_object()
+                w.field_u64("line", m.line)
+                w.field_str("text", m.text)
+                if m.clipped { w.field_bool("clipped", true) }
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.field_u64("total_matches", found.total)
+        w.field_u64("total_files", found.files.len())
+        w.field_u64("examined_files", found.examined)
+        w.field_u64("shown_matches", shown_matches)
+        w.field_u64("shown_files", work.len())
+        w.field_u64("omitted_matches", omitted_matches)
+        w.field_u64("omitted_files", omitted_files)
+        w.field_bool("truncated", truncated)
+        w.key("roots")
+        w.begin_array()
+        w.str(found.root)
+        w.end_array()
+        w.key("filters")
+        w.begin_object()
+        w.field_bool("hidden", found.filters.hidden)
+        w.field_bool("no_ignore", found.filters.no_ignore)
+        w.field_bool("include_noise", found.filters.include_noise)
+        w.key("globs")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        w.newline()
+        return Page { text: std.json.Writer.finish(move w), files: work.len(), notice: "" }
     }
-    if cfg.max_tokens == 0 {
-        return render_with(cfg, work, total_files, total_matches, examined, roots, true)
-    }
-    let budget: u64 = budget_bytes(cfg.max_tokens)
-    if cfg.json {
-        // JSON: trim on the serialization itself; no finish guarantee.
-        while true {
-            let out: str = render_with(cfg, work, total_files, total_matches, examined, roots, true)
-            if out.len() <= budget { return out }
-            if !trim_step(mut work, cfg.files_only) { return out }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for f in work {
+        // Pushed piece by piece: this runs again for every trim step.
+        out.push_str(f.path)
+        out.push_str(" (")
+        out.push_u64(f.total)
+        out.push_str(" matches")
+        if shape.files_only {
+            out.push_str(")\n")
+            continue
+        }
+        if f.shown.len() < f.total { out.push_str(", +${f.total - f.shown.len()} omitted") }
+        out.push_str(")\n")
+        for m in f.shown {
+            out.push_str("  L")
+            out.push_u64(m.line)
+            out.push_str(": ")
+            out.push_str(m.text)
+            out.push_str("\n")
         }
     }
-    // Text modes.
-    if total_matches == 0 {
-        let full: str = render_with(cfg, work, total_files, total_matches, examined, roots, true)
-        if full.len() <= budget { return full }
-        let head: str = "0 matches ("
-        head.push_u64(examined)
-        head.push(" examined)\n")
-        if head.len() <= budget { return head }
-        return "0 matches\n"
-    }
-    let rendered: str = ""
-    while true {
-        rendered = render_with(cfg, work, total_files, total_matches, examined, roots, true)
-        if rendered.len() <= budget { break }
-        if !trim_step(mut work, cfg.files_only) { break }
-    }
-    if work.len() == 0 && total_files > 0 {
-        // Retry without the scope line; keep it only if it preserves
-        // at least one file.
-        let work2: Vec<FileRec> = []
-        let fj: u64 = 0
-        while fj < files.len() {
-            if cfg.max_files > 0 && work2.len() >= cfg.max_files { break }
-            let f: FileRec = files.get_cloned(fj) ?? FileRec { path: "", total: 0, shown: [] }
-            work2.push(move f)
-            fj += 1
+    if scoped {
+        out.push_str("scope: ${found.examined} examined, ${found.files.len()} matched")
+        if !shape.files_only {
+            out.push_str(", roots=${found.root}, hidden=${found.filters.hidden}, no_ignore=${found.filters.no_ignore}, include_noise=${found.filters.include_noise}")
         }
-        let rendered2: str = ""
-        while true {
-            rendered2 = render_with(cfg, work2, total_files, total_matches, examined, roots, false)
-            if rendered2.len() <= budget { break }
-            if !trim_step(mut work2, cfg.files_only) { break }
+        out.push_str("\n")
+    }
+    let notice: str = if truncated { "... (+$omitted_matches omitted matches across $omitted_files files; narrow with --max-tokens)" } else { "" }
+    if truncated { out.push_str("$notice\n") }
+    Page { text: out.to_str() ?? "", files: work.len(), notice: notice }
+}
+
+// ---------- tests, all through present ----------
+
+/// `files` files with `each` matching lines, of which 5 are kept.
+priv fn sample(files: u64, each: u64) -> bloodgrep.search.Found {
+    let found: bloodgrep.search.Found = bloodgrep.search.Found { root: "root", filters: bloodgrep.files.Filters {}, files: [], total: files * each, examined: 42, route: .Scan }
+    for i in 0..files {
+        let shown: Vec<bloodgrep.search.MatchRec> = []
+        for l in 0..std.num.min(each, 5) { shown.push(bloodgrep.search.MatchRec { line: l + 1, text: "x marks the \"spot\"", clipped: false }) }
+        found.files.push(bloodgrep.search.FileRec { path: "src/f$i.rs", total: each, shown: move shown })
+    }
+    found
+}
+
+priv fn field(json: str, key: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(std.bytes.of_str(json)).u64_or(key, 0)? }
+
+test "a result that fits is shown whole" {
+    assert present(sample(1, 2), Shape {}) == "src/f0.rs (2 matches)\n  L1: x marks the \"spot\"\n  L2: x marks the \"spot\"\nscope: 42 examined, 1 matched, roots=root, hidden=false, no_ignore=false, include_noise=false\n"
+    assert present(sample(1, 7), Shape { files_only: true }) == "src/f0.rs (7 matches)\nscope: 42 examined, 1 matched\n"
+}
+
+test "text never exceeds its budget and says what it leaves out" {
+    for files_only in [false, true] {
+        for tokens in 1u64..400 {
+            let out: str = present(sample(20, 3), Shape { files_only: files_only, max_tokens: tokens })
+            let whole: bool = !out.contains("omitted matches across")
+            // Only the notice itself may be longer than the budget.
+            assert out.len() <= tokens * 4 || (out.starts_with("... (+") && out.split("\n").len() == 2)
+            assert !whole || out == present(sample(20, 3), Shape { files_only: files_only, max_tokens: 0 })
         }
-        if work2.len() > 0 {
-            let c2: Counts = recompute(work2, total_files, total_matches, cfg.files_only)
-            let notice2: str = if c2.truncated { notice_text(c2.omitted_matches, c2.omitted_files) } else { "" }
-            return finish_text(rendered2, budget, notice2)
-        }
     }
-    let c: Counts = recompute(work, total_files, total_matches, cfg.files_only)
-    let notice: str = if c.truncated { notice_text(c.omitted_matches, c.omitted_files) } else { "" }
-    finish_text(rendered, budget, notice)
 }
 
-test "budget bytes saturates" {
-    assert budget_bytes(0) == 0
-    assert budget_bytes(2000) == 8000
-    assert budget_bytes(std.u64.MAX) == std.u64.MAX
+test "the largest budgets do not wrap around" {
+    for tokens in [std.u64.MAX, std.u64.MAX / 4 + 1, std.u64.MAX / 4] {
+        assert present(sample(9, 9), Shape { max_tokens: tokens }) == present(sample(9, 9), Shape { max_tokens: 0 })
+    }
 }
 
-test "trim step cedes matches before files" {
-    let work: Vec<FileRec> = [
-        FileRec { path: "a", total: 3, shown: [MatchRec { line: 1, text: "x", clipped: false }, MatchRec { line: 2, text: "y", clipped: false }, MatchRec { line: 3, text: "z", clipped: false }] },
-        FileRec { path: "b", total: 1, shown: [MatchRec { line: 1, text: "q", clipped: false }] },
-    ]
-    // last file shows a single match: the step cedes the whole file
-    assert trim_step(mut work, false)
-    assert work.len() == 1
-    // now the last (only) file shows 3: the step cedes one match
-    assert trim_step(mut work, false)
-    assert work.len() == 1 && work[0].shown.len() == 2
+test "the scope line goes before the last file does" {
+    let one: str = "src/f0.rs (1 matches)\n  L1: x marks the \"spot\"\n"
+    assert present(sample(1, 1), Shape { max_tokens: one.len() / 4 + 1 }) == one
 }
 
-test "present finishes within budget with notice" {
-    let cfg: Cfg = Cfg {
-        max_per_file: 5, max_files: 30, max_tokens: 10, max_line_chars: 180,
-        include_noise: false, hidden: false, no_ignore: false,
-        json: false, files_only: false,
-    }
-    let files: Vec<FileRec> = []
-    let i: u64 = 0
-    while i < 20 {
-        files.push(FileRec { path: "some/long/path/file.rs", total: 1, shown: [MatchRec { line: 1, text: "x marks the spot with a fairly long line of text", clipped: false }] })
-        i += 1
-    }
-    let out: str = present(cfg, files, 20, 20, ["root"])
-    assert out.len() <= 40 || out.contains("omitted matches")
-    assert out.contains("scope:") || out.contains("omitted matches")
+test "clipped lines are marked in json" {
+    let found: bloodgrep.search.Found = sample(1, 2)
+    found.files[0].shown[1].clipped = true
+    let out: str = present(found, Shape { json: true })
+    assert out.split("\"clipped\":true").len() == 2 && out.contains("{\"line\":2,\"text\":\"x marks the \\\"spot\\\"\",\"clipped\":true}")
 }
 
-test "zero matches headline guarantee" {
-    let cfg: Cfg = Cfg {
-        max_per_file: 5, max_files: 30, max_tokens: 1, max_line_chars: 180,
-        include_noise: false, hidden: false, no_ignore: false,
-        json: false, files_only: false,
+test "every format says when files are left out by the file cap" {
+    let cut: str = "... (+140 omitted matches across 70 files; narrow with --max-tokens)\n"
+    assert present(sample(100, 2), Shape { max_tokens: 0 }).ends_with(cut)
+    assert present(sample(100, 2), Shape { max_tokens: 0, files_only: true }).ends_with("scope: 42 examined, 100 matched\n$cut")
+    assert field(present(sample(100, 2), Shape { max_tokens: 0, json: true }), "omitted_files")? == 70
+}
+
+test "json gives up matches before files and stays valid" {
+    let kept: u64 = std.u64.MAX
+    for tokens in [0u64, 500, 300, 200, 100, 1] {
+        let out: str = present(sample(8, 5), Shape { json: true, max_tokens: tokens })
+        let shown: u64 = field(out, "shown_matches")?
+        assert shown + field(out, "omitted_matches")? == 40 && field(out, "total_files")? == 8
+        assert shown < kept
+        kept = shown
     }
-    let out: str = present(cfg, [], 0, 42, ["root"])
-    assert out == "0 matches\n" || out.starts_with("0 matches (")
+    assert kept == 0
+}
+
+test "no matches still get an answer in the smallest budget" {
+    assert present(sample(0, 0), Shape { max_tokens: 0 }).starts_with("scope: 42 examined, 0 matched")
+    assert present(sample(0, 0), Shape { max_tokens: 6 }) == "0 matches (42 examined)\n"
+    assert present(sample(0, 0), Shape { max_tokens: 1 }) == "0 matches\n"
 }

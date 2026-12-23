@@ -20,7 +20,7 @@ pub struct Unusable { pub why: str }
 
 /// The files a search still has to read.
 pub struct Nomination {
-    pub read: Vec<bloodgrep.WalkRow>,
+    pub read: Vec<bloodgrep.files.WalkRow>,
     /// Text files ruled out without reading them. One that became
     /// unreadable after it was indexed still counts.
     pub ruled_out: u64,
@@ -96,7 +96,7 @@ priv const POSTINGS: str = "CREATE TABLE postings(trigram INTEGER PRIMARY KEY, f
 // ---------------- operations ----------------
 
 /// Which of `files` a search for `required` has to read.
-pub fn nominate(root: str, files: Vec<bloodgrep.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn nominate(root: str, files: Vec<bloodgrep.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     if !can_nominate(required) {
         fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
@@ -121,7 +121,7 @@ pub fn nominate(root: str, files: Vec<bloodgrep.WalkRow>, required: Vec<str>) ->
 /// Bring the index up to date with `files`, or write it from scratch.
 /// One refresh runs at a time; a second one waits. Searches keep using
 /// the old index until the new one is complete.
-pub fn refresh(root: str, files: Vec<bloodgrep.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
+pub fn refresh(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
     if !exists(root) { fail Unusable { why: "no folder at $root" } }
     let lock: std.os.Fd = take_lock(root)?
     defer release(move lock)
@@ -129,7 +129,7 @@ pub fn refresh(root: str, files: Vec<bloodgrep.WalkRow>, rebuild: bool) -> Refre
 }
 
 /// The state of the index, and how far `files` have moved on from it.
-pub fn describe(root: str, files: Vec<bloodgrep.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn describe(root: str, files: Vec<bloodgrep.files.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     let c: Contents = try { contents(root, [], READ_TRIES)? } catch { f => fail Unusable { why: advice(f, root) } }
     let d: Diff = compare(c.rows, files)
     let binary: u64 = 0
@@ -168,7 +168,7 @@ priv struct Row {
 }
 
 /// The one freshness rule.
-priv fn fresh(r: Row, f: bloodgrep.WalkRow) -> bool { r.mtime_ns == f.mtime_ns && r.size == f.size }
+priv fn fresh(r: Row, f: bloodgrep.files.WalkRow) -> bool { r.mtime_ns == f.mtime_ns && r.size == f.size }
 
 priv fn by_path(rows: Vec<Row>) -> Map<str, Row> {
     let out: Map<str, Row> = Map.new()
@@ -178,14 +178,14 @@ priv fn by_path(rows: Vec<Row>) -> Map<str, Row> {
 
 priv struct Diff {
     /// Files to index: new ones, and changed ones under a new id.
-    fold: Vec<bloodgrep.WalkRow>,
+    fold: Vec<bloodgrep.files.WalkRow>,
     /// Ids no file answers to any more: gone ones and changed ones.
     dropped: Vec<u64>,
     changed: u64,
     unchanged: u64,
 }
 
-priv fn compare(rows: Vec<Row>, files: Vec<bloodgrep.WalkRow>) -> Diff {
+priv fn compare(rows: Vec<Row>, files: Vec<bloodgrep.files.WalkRow>) -> Diff {
     let known: Map<str, Row> = by_path(rows)
     let seen: Set<str> = Set.new()
     let d: Diff = Diff { fold: [], dropped: [], changed: 0, unchanged: 0 }
@@ -214,7 +214,7 @@ priv struct Gathered {
 
 /// What `f` holds, if it is still the file that was walked. Its time and
 /// size vouch for its content from here on, so they must belong to it.
-priv fn read_unchanged(f: bloodgrep.WalkRow) -> Option<Vec<u8>> needs { std.sys.Fs } {
+priv fn read_unchanged(f: bloodgrep.files.WalkRow) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try {
         if !unchanged(f)? { return .None }
         let data: Vec<u8> = std.sys.Fs.read(f.abspath)?
@@ -222,7 +222,7 @@ priv fn read_unchanged(f: bloodgrep.WalkRow) -> Option<Vec<u8>> needs { std.sys.
     } catch { std.sys.IoError { .. } => .None }
 }
 
-priv fn unchanged(f: bloodgrep.WalkRow) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn unchanged(f: bloodgrep.files.WalkRow) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let st: std.sys.Stat = std.sys.Fs.stat(f.abspath)?
     st.modified.ns == f.mtime_ns && st.len.to_i64() == f.size
 }
@@ -230,12 +230,12 @@ priv fn unchanged(f: bloodgrep.WalkRow) -> bool needs { std.sys.Fs } fails { std
 /// Read `files`, numbering them from `next_id`. A file that cannot be
 /// read, or is no longer the one that was walked, gets no row and stays pending: a change of permissions alters
 /// neither its time nor its size, so nothing else would bring it back.
-priv fn gather(files: Vec<bloodgrep.WalkRow>, next_id: u64) -> Gathered needs { std.sys.Fs } {
+priv fn gather(files: Vec<bloodgrep.files.WalkRow>, next_id: u64) -> Gathered needs { std.sys.Fs } {
     let g: Gathered = Gathered { rows: [], pairs: [] }
     for f in files {
         let .Some(data) = read_unchanged(f) else { continue }
         let id: u64 = next_id + g.rows.len()
-        let binary: bool = bloodgrep.has_nul(data.view_of())
+        let binary: bool = bloodgrep.files.is_binary(data.view_of())
         g.rows.push(Row { id: id, path: f.rel.clone(), mtime_ns: f.mtime_ns, size: f.size, binary: binary })
         if !binary {
             for t in distinct_trigrams(data.view_of()) { g.pairs.push(t.to_u64() * 4294967296 + id) }
@@ -247,7 +247,7 @@ priv fn gather(files: Vec<bloodgrep.WalkRow>, next_id: u64) -> Gathered needs { 
 
 // ---------------- refreshing ----------------
 
-priv fn refresh_locked(root: str, files: Vec<bloodgrep.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+priv fn refresh_locked(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     let path: str = path_of(root)
     let out: Refreshed = Refreshed { added: 0, changed: 0, gone: 0, unchanged: 0, built: .None, compacted: false, replaced: "" }
     let old: Option<Contents> = try { .Some(contents(root, [], WRITE_TRIES)?) } catch { f => {
@@ -306,7 +306,7 @@ priv fn fold(path: str, g: Gathered, dropped: Vec<u64>, was: Contents) needs { s
 
 /// Write the whole index in one transaction, so a reader sees either the
 /// old one or the new one, also when this is interrupted.
-priv fn build(home: str, path: str, files: Vec<bloodgrep.WalkRow>) -> Built needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn build(home: str, path: str, files: Vec<bloodgrep.files.WalkRow>) -> Built needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let t0: u64 = bloodgrep.now_ms()
     let g: Gathered = gather(files, 0)
     let t1: u64 = bloodgrep.now_ms()
@@ -715,7 +715,7 @@ priv fn release(move fd: std.os.Fd) needs { std.sys.Fs } {
 /// folder "." and pass for one built here.
 priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
     if a == b { return true }
-    if bloodgrep.lower_ascii(a) != bloodgrep.lower_ascii(b) { return false }
+    if std.text.ascii_lower_str(a) != std.text.ascii_lower_str(b) { return false }
     let .Some(id) = file_id(a) else { return false }
     file_id(b) == .Some(id)
 }
@@ -761,26 +761,19 @@ priv fn remove_files(root: str) -> bool needs { std.sys.Fs } fails { Unusable } 
 
 // ---------------- tests ----------------
 
-/// Search `files` for `q` as a search does: which files match how often,
-/// and how many text files were looked at.
-priv fn search_all(q: bloodgrep.query.Query, files: Vec<bloodgrep.WalkRow>) -> (Vec<str>, u64) needs { std.sys.Fs } {
-    let recs: Vec<bloodgrep.FileRec> = []
-    let examined: u64 = 0
-    for f in files { examined += bloodgrep.search_file(f.abspath, f.display, bloodgrep.default_cfg(), q, mut recs).0 }
-    let out: Vec<str> = []
-    for r in recs { out.push("${r.path}: ${r.total}") }
-    (out, examined)
+priv fn walk_all(root: str) -> Vec<bloodgrep.files.WalkRow> needs { std.sys.Fs } { bloodgrep.files.walked(root, bloodgrep.files.Filters {}) }
+
+/// Does a search with the index find in `root` exactly what a scan finds?
+priv fn agrees(root: str, q: bloodgrep.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let indexed: bloodgrep.search.Found = bloodgrep.search.run(root, q, bloodgrep.search.Options { use_index: .Always })
+    let scanned: bloodgrep.search.Found = bloodgrep.search.run(root, q, bloodgrep.search.Options { use_index: .Never })
+    indexed.route is .Index && counts(indexed) == counts(scanned) && indexed.examined == scanned.examined
 }
 
-priv fn walk_all(root: str) -> Vec<bloodgrep.WalkRow> needs { std.sys.Fs } { bloodgrep.gather_rows(root, bloodgrep.default_cfg()) }
-
-/// Does the index find in `root` exactly what a scan finds?
-priv fn agrees(root: str, q: bloodgrep.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
-    let files: Vec<bloodgrep.WalkRow> = walk_all(root)
-    let n: Nomination = nominate(root, files, bloodgrep.query.required_text(q))?
-    let indexed: (Vec<str>, u64) = search_all(q, n.read)
-    let scanned: (Vec<str>, u64) = search_all(q, files)
-    indexed.0 == scanned.0 && indexed.1 + n.ruled_out == scanned.1
+priv fn counts(found: bloodgrep.search.Found) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in found.files { out.push("${f.path}: ${f.total}") }
+    out
 }
 
 priv fn pick(mut seed: u64, below: u64) -> u64 {
@@ -824,7 +817,7 @@ test "an indexed search finds what a scan finds, whatever happens to the files" 
                 },
             }
             if pick(mut seed, 3) == 0 { let _ = refresh(root, walk_all(root), pick(mut seed, 8) == 0)? }
-            for q in queries { assert agrees(root, q)? }
+            for q in queries { assert agrees(root, q) }
             read += nominate(root, walk_all(root), ["needle_one"])?.read.len()
         }
         // The index did rule files out: a scan would have read them all.
@@ -878,7 +871,7 @@ test "a file swapped after the walk stays pending" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         std.sys.write_text("$root/a.txt", "needle")?
-        let walked: Vec<bloodgrep.WalkRow> = walk_all(root)
+        let walked: Vec<bloodgrep.files.WalkRow> = walk_all(root)
         std.sys.Fs.rename("$root/a.txt", "$root/aside")?
         std.sys.write_text("$root/a.txt", "thread")?
         let _ = refresh(root, walked, false)?

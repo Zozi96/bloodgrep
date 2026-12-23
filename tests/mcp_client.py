@@ -6,6 +6,7 @@ Usage: mcp_client.py <bloodgrep_bin> <fixture_dir>
 """
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -50,16 +51,49 @@ def check_time_limit(tri, fixture, slow_dir):
     assert proc.wait(timeout=30) == 0
 
 
-def check_no_orphan(tri, slow_dir):
+def check_no_orphan(tri, fixture, slow_dir):
     proc = subprocess.Popen([tri, "mcp", "--timeout", "600"], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    proc.stdin.write(search_request(1, SLOW_PATTERN, slow_dir))
+    # The first reply shows that the search process is up.
+    proc.stdin.write(search_request(1, "BLOODGREP_NEEDLE", fixture))
+    proc.stdin.write(search_request(2, SLOW_PATTERN, slow_dir))
     proc.stdin.flush()
-    assert "scanning" in proc.stderr.readline()  # the search is under way
+    assert json.loads(proc.stdout.readline())["id"] == 1
+    time.sleep(0.5)
+    assert not select.select([proc.stdout], [], [], 0)[0], "the slow search is already over"
     proc.kill()
     # The search process shares stderr, so it only ends when both are gone.
     proc.communicate(timeout=5)
     print("ok   killing the server also ends a search in progress")
+
+
+def check_scan_note(tri, repo):
+    """A search that had to do without the index says so to the agent."""
+    for i in range(2000):
+        with open(os.path.join(repo, f"f{i}.txt"), "w") as f:
+            f.write("BLOODGREP_NOTE_NEEDLE\n" if i == 7 else "hay\n")
+    proc = subprocess.Popen([tri, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+    def texts(pattern):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": "search_code",
+                                                "arguments": {"pattern": pattern, "path": repo, "json": True}}}) + "\n")
+        proc.stdin.flush()
+        r = json.loads(proc.stdout.readline())["result"]
+        assert r["isError"] is False, r
+        assert json.loads(r["content"][0]["text"])["examined_files"] == 2000, r
+        return [c["text"] for c in r["content"]]
+
+    note = texts("BLOODGREP_NOTE_NEEDLE")
+    assert len(note) == 2 and "without the index" in note[1] and "bloodgrep index" in note[1], note
+    subprocess.run([tri, "index", repo], check=True, stdout=subprocess.DEVNULL)
+    assert len(texts("BLOODGREP_NOTE_NEEDLE")) == 1
+    note = texts("[0-9]{4}")
+    assert len(note) == 2 and "no literal run" in note[1], note
+    print("ok   a search without the index tells the agent why")
+    proc.stdin.close()
+    assert proc.wait(timeout=30) == 0 and proc.stderr.read() == ""
 
 
 def main():
@@ -99,6 +133,7 @@ def main():
     content = r["result"]["content"][0]["text"]
     assert r["result"]["isError"] is False, r
     assert "main.rs" in content and "secret.rs" not in content, content
+    assert len(r["result"]["content"]) == 1, r  # too small a repo for an index is no news
     print("ok   tools/call search_code finds needle, respects .gitignore")
 
     send({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -130,6 +165,17 @@ def main():
         assert recv()["id"] == 8
     print("ok   deeply nested request is an error, and the server goes on")
 
+    for text in ('{"id":-e+.,"method":"ping"}', '{"id":1,"method":"ping"} x'):
+        proc.stdin.write(text + "\n")
+        proc.stdin.flush()
+        assert recv()["error"]["code"] == -32700, text
+    print("ok   a malformed number or trailing text is a parse error")
+
+    for rid in (0, -5, 12345678901234567890123, "a\"\\\u0001\n\u00f1\U0001f600"):
+        send({"jsonrpc": "2.0", "id": rid, "method": "ping"})
+        assert recv() == {"jsonrpc": "2.0", "id": rid, "result": {}}
+    print("ok   ids come back unchanged")
+
     proc.stdin.close()
     rc = proc.wait(timeout=30)
     assert rc == 0, rc
@@ -138,7 +184,9 @@ def main():
         with open(os.path.join(slow_dir, "line.txt"), "w") as f:
             f.write("a" * 2_000_000 + "\n")
         check_time_limit(tri, fixture, slow_dir)
-        check_no_orphan(tri, slow_dir)
+        check_no_orphan(tri, fixture, slow_dir)
+    with tempfile.TemporaryDirectory() as repo:
+        check_scan_note(tri, repo)
     print("ALL MCP TESTS PASSED")
 
 

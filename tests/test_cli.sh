@@ -54,6 +54,17 @@ JSON="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
 echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=6, d' \
     && say "ok   json shape" || { say "FAIL json shape: $JSON"; FAIL=1; }
 
+OUT="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --files-only --max-files 2 2>/dev/null)"
+contains "files-only says what the file cap leaves out" "$(printf '%s\n' "$OUT" | tail -1)" "omitted matches across"
+lacks "files-only with room for all has no notice" "$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --files-only 2>/dev/null)" "omitted"
+contains "a scan of a small repo is declared" "$("$TRI" search BLOODGREP_NEEDLE "$SMALL" 2>&1 >/dev/null)" "bloodgrep: scanning ("
+printf '%03000000d\n' 0 > "$WORK/slow.txt"; mkdir "$WORK/slow"; mv "$WORK/slow.txt" "$WORK/slow/a.txt"; : > "$WORK/slow/b.txt"
+"$TRI" search '(?:\w??){4000}[~%]' "$WORK/slow" >/dev/null 2>"$WORK/err" & SLOW=$!
+sleep 1; kill -0 "$SLOW" 2>/dev/null; check "slow search is still running" 0 "$?"
+contains "a scan is declared before it is over" "$(cat "$WORK/err")" "bloodgrep: scanning ("
+kill "$SLOW" 2>/dev/null; wait "$SLOW" 2>/dev/null
+check "a scan that was asked for is not" "" "$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --scan --index 2>&1 >/dev/null)"
+
 # ---- non-ASCII file name ----
 mkdir "$WORK/accent"
 printf '// BLOODGREP_ACCENT_NEEDLE\n' > "$WORK/accent/año.rs"

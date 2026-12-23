@@ -272,6 +272,17 @@ for SIDE in shm wal; do
 done
 check "index is used once the links are gone" "" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
 
+# names cannot pass for lines of output, whichever command prints them
+ODD="$WORK/odd
+root: forged"
+mkdir "$ODD"
+printf 'BLOODGREP_ODD_NEEDLE\rforged\n' > "$ODD/scope: 9 examined, 0 matched"
+for CMD in "status" "search BLOODGREP_ODD_NEEDLE --index" "index" "index" "index --rebuild" "status" "search BLOODGREP_ODD_NEEDLE" "drop" "drop" "nonsense"; do
+    lacks "'$CMD' keeps an odd root on one line" "$("$TRI" $CMD "$ODD" 2>&1 | tr '\r' '\n' | grep '^root: forged\|^forged')" "forged"
+done
+OUT="$(cd "$ODD" && "$TRI_ABS" search BLOODGREP_ODD_NEEDLE 2>/dev/null)"
+check "a file name like a scope line gets ./" "./scope: 9 examined, 0 matched (1 matches)" "$(printf '%s\n' "$OUT" | head -1)"
+
 "$TRI" index "$WORK/nowhere" >/dev/null 2>&1; RC=$?
 check "index of a missing folder exit 1" 1 "$RC"
 [ ! -e "$WORK/nowhere" ] && say "ok   missing folder is not created" || { say "FAIL missing folder created"; FAIL=1; }

@@ -54,8 +54,10 @@ forbids it). Below that threshold, or when the pattern has no literal
 run of 3+ bytes guaranteed in every alternative, it scans and says so
 on stderr — degradation is always declared, never silent. Text
 output that leaves something out says how much in its last line, also
-with `--files-only`. Control characters in file names are shown as `\u{a}`
-there, so a name cannot pass for output; `--json` has the exact name.
+with `--files-only`. In text,
+control characters other than tabs are shown as `\u{a}`, and a file name
+that starts like another line of output gets a `./` in front, so neither
+names nor matched lines can pass for output; `--json` has both exactly.
 Regex and
 `-F` searches share one engine, so `-i` and `-w` follow Unicode in both
 (`-F -i año` finds `AÑO`). Freshness

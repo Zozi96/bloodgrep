@@ -153,7 +153,6 @@ priv fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std
         let protocol: str = member(params, "protocolVersion").as_str() ?? ""
         return .Some(initialized(id, if protocol.len() > 0 { protocol } else { "2024-11-05" }))
     }
-    if method.starts_with("notifications/") { return .None }
     if method == "ping" {
         let w: std.json.Writer = reply(id)
         w.key("result")
@@ -258,7 +257,7 @@ priv fn search_reply(request: str) -> str needs { std.sys.Host } {
     let found: search.Found = search.run(if path.len() > 0 { path } else { "." }, q, search.Options {})
     let texts: Vec<str> = [budget.present(found, shape)]
     // A repo too small for an index is no news; the rest can be acted on.
-    if found.route is .NoIndex(w) { texts.push("note: read every file, without the index ($w)") }
+    if found.route is .NoIndex(w) { texts.push(budget.one_line("note: read every file, without the index ($w)")) }
     tool_result(id, texts, false)
 }
 

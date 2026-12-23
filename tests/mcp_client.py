@@ -87,6 +87,7 @@ def check_scan_note(tri, repo):
 
     note = texts("BLOODGREP_NOTE_NEEDLE")
     assert len(note) == 2 and "without the index" in note[1] and "bloodgrep index" in note[1], note
+    assert "\n" not in note[1] and "repo\\u{a}note: forged" in note[1], note
     subprocess.run([tri, "index", repo], check=True, stdout=subprocess.DEVNULL)
     assert len(texts("BLOODGREP_NOTE_NEEDLE")) == 1
     note = texts("[0-9]{4}")
@@ -153,6 +154,9 @@ def main():
     send({"jsonrpc": "2.0", "id": 5, "method": "no/such"})
     r = recv()
     assert r["error"]["code"] == -32601, r
+    send({"jsonrpc": "2.0", "id": 10, "method": "notifications/initialized"})
+    r = recv()
+    assert r["id"] == 10 and r["error"]["code"] == -32601, r
     print("ok   unknown method -> -32601")
 
     for deep in ("[" * 20000 + "]" * 20000, '{"a":' * 20000 + "1" + "}" * 20000):
@@ -202,7 +206,10 @@ def main():
             f.write("a" * 2_000_000 + "\n")
         check_time_limit(tri, fixture, slow_dir)
         check_no_orphan(tri, fixture, slow_dir)
-    with tempfile.TemporaryDirectory() as repo:
+    with tempfile.TemporaryDirectory() as parent:
+        # A line break in the path must not start a new line in the note.
+        repo = os.path.join(parent, "repo\nnote: forged")
+        os.mkdir(repo)
         check_scan_note(tri, repo)
     print("ALL MCP TESTS PASSED")
 

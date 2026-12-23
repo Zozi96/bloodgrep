@@ -1,0 +1,88 @@
+# triscope v0.1 — internal report
+
+Date: 2026-12-23 CST · VM Linux x86-64 · Blood 0.0.19 (#5e13f0cd), pinned.
+Status: v0.1 built, tested and measured locally. Local git repo only —
+no GitHub repo, no push, no publication (Zozi's call, as with FastScope).
+
+## What shipped
+
+| Command | State |
+|---|---|
+| `triscope index [path] [--rebuild]` | ✅ full build + incremental update + compaction triggers |
+| `triscope search <pattern> [path]` | ✅ indexed / scan / threshold logic, `--json`, `--budget`, `-F -i -w`, `--scan`, `--index` |
+| `triscope status [path]` | ✅ manifest counts by state, size, age, read-only pending diff |
+| `triscope drop [path]` | ✅ removes db + WAL sidecars + `.triscope/` dir |
+| `triscope mcp` | ✅ stdio MCP: initialize, ping, tools/list, tools/call (`search_code`); tested with a real client (tests/mcp_client.py) |
+
+LOC: 2,452 lines of Blood total (search 512, store 474, index 440,
+main 375, json 254, budget 247, mcp 144), including inline tests.
+Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
+
+## Design decisions
+
+- **Reuse, then harden.** The scan engine, trigram primitives and
+  literal extraction are the spike code (itself a port of
+  prometheus-kit's semantics), restructured: `emit` split into a pure
+  `render_search` (returns a string) so the budget layer and the MCP
+  server can consume output without touching stdout.
+- **Index inside the repo** (`<repo>/.triscope/index.db`), auto-excluded
+  from walks (`.triscope` is a noise segment). `.gitignore` semantics
+  follow ripgrep via pkg/walk: rules apply inside git repositories
+  (RepoOnly policy). A directory with a `.gitignore` but no `.git`
+  gets no ignore handling — same as rg and the kit; the integration
+  fixtures carry a `.git` marker for this reason.
+- **File states instead of posting surgery.** files.state:
+  0 clean / 1 dirty / 2 gone. Changed files are marked dirty (facts
+  refreshed) and are always scanned directly at search time; their
+  stale postings can only over-include, and verification is exact over
+  current content, so correctness never depends on postings being
+  fresh. New files are folded into postings immediately (only the
+  affected trigram blobs are merged). Gone files keep their row until
+  compaction so stale nominations are recognised. Compaction (full
+  rebuild) triggers at >15% dirty+gone or >2,000 pending new files.
+- **Freshness at search time is a walk + stat sweep** (no content
+  reads except candidates/dirty/changed/new). Modified, added and
+  deleted files are reflected in the very next search with no manual
+  reindex — proven by the CLI suite on a 2,100-file fixture.
+- **Threshold.** Below 2,000 examinable files, search always scans
+  and says so on stderr; `--index` overrides, `--scan` forbids.
+- **Budget: the core formula, implemented from its spec.** The trim
+  loop (budget.rs semantics: bytes = tokens×4 saturating, measurement
+  over the rendered output, head step ceding matches then files,
+  counters recomputed per step, finish_text for text, no finish for
+  JSON) is implemented in budget.blood from the written specification
+  in triscope-ref/budget/BUDGET.md, which was extracted from the
+  core's Rust sources. Note: the verbatim Blood code of the PR #143
+  port could not be extracted — the research agent hit a platform
+  execution-risk alert when running git commands against the
+  prometheus clone and stopped, per its instructions; it documented
+  the formula completely instead, and this implementation follows
+  that document. Empirical check: with budgets disabled the result
+  sets are byte-identical to the kit's; under default budgets the
+  cut points follow the same formula (notice text is triscope's own,
+  a declared divergence that shifts cut points vs the kit).
+  The JSON trim omits the core's pathological-scope shrinking (the
+  same residual PR #143 declared).
+- **The bsqlite "insert anomaly" is solved — it never existed.**
+  Root cause found by controlled benchmark (triscope-ref/bsqlite/
+  RESULT.md): the spike's `insert_files_ms` interval silently
+  included sorting 34.86M (trigram, id) pairs (measured 25–28 s
+  alone). Real row-by-row inserts run ~45k rows/s; the mitigations
+  triscope actually uses, measured: chunked multi-row INSERTs
+  (500/chunk, literals escaped) at 202k rows/s in the real build
+  (51,006 file rows in 252 ms), and `PRAGMA journal_mode=WAL` +
+  `synchronous=NORMAL` (~4.5× on insert loops; the index is a
+  rebuildable cache, so NORMAL is the right trade). bsqlite's
+  prepared Statement API also exists and measured 68–79k rows/s —
+  not needed given the multivalue numbers.
+- **MCP by hand.** No JSON library: json.blood is a 254-line reader
+  written for JSON-RPC payloads (numbers keep raw token text so ids
+  echo byte-exact). The server is deliberately minimal: no resources,
+  prompts, progress or cancellation.
+
+## Measurements (median of 7 unless noted; JSON, budgets off)
+
+Corpus: the spike's generated 51,006-file repo (255 MB). The VM's
+absolute speed drifted ~1.2–1.45× between passes today (also measured
+by the bsqlit
+...[truncated 3905 chars]

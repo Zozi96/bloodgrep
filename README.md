@@ -1,0 +1,116 @@
+# triscope
+
+Indexed code search built for agents, written in [Blood](https://github.com/anomalyco/blood).
+
+Agents search code constantly, and they pay for it twice: in wall-clock
+time when every query re-scans the whole tree, and in context window
+when results arrive unbounded. triscope attacks both:
+
+- **A persistent trigram index** (SQLite, stored in `<repo>/.triscope/`)
+  nominates a small candidate set per query; matches are then verified
+  exactly over current file content with a linear-time regex engine.
+  The index stores facts (paths, mtimes, sizes, trigrams), never
+  verdicts: a stale index can over-include, it cannot hide a match.
+- **Output shaped for context windows**: per-file match caps and a
+  token budget measured over the rendered output (4 bytes per token,
+  the formula used by Prometheus' core), so a search result is a
+  bounded, predictable chunk of context — in text or stable JSON.
+- **An MCP server** (`triscope mcp`, stdio) exposing one `search_code`
+  tool, so any MCP host discovers it with no configuration files,
+  hooks, or prompt instructions.
+
+## Install
+
+Requires Blood **0.0.19** (pinned; see below) and Clang 16+.
+
+```sh
+git clone <this repo> && cd triscope
+./build.sh            # produces ./triscope
+```
+
+There are no other dependencies: the SQLite store, the regex engine
+and the directory walker are Blood packages pinned in `package.lock`.
+
+## Usage
+
+```sh
+triscope index <repo>          # build or incrementally update the index
+triscope search <pattern> <repo>
+triscope search <pattern> <repo> --json --budget 4000
+triscope search -F 'fn main(' <repo> --scan   # force a plain scan
+triscope status <repo>         # index state + pending changes
+triscope drop <repo>           # delete the index, nothing else
+triscope mcp                   # MCP server on stdio (tool: search_code)
+```
+
+`search` uses the index when one exists and the repo is large enough
+to pay for it (2,000+ examinable files; `--index` forces it, `--scan`
+forbids it). Below that threshold, or when the pattern has no literal
+run of 3+ bytes guaranteed in every alternative, it scans and says so
+on stderr — degradation is always declared, never silent. Freshness
+needs no manual re-indexing: dirty, changed and brand-new files are
+always verified directly at search time; `triscope index` folds them
+into the index incrementally when you run it.
+
+Exit codes: `search` returns 0 when something matched, 1 when nothing
+did, 2 on usage errors or a refused pattern. `status` returns 1 when
+no index exists.
+
+Add `.triscope/` to your project's `.gitignore` — the index is a
+rebuildable cache, not source.
+
+### MCP
+
+Point any MCP host at the binary:
+
+```json
+{ "mcpServers": { "triscope": { "command": "triscope", "args": ["mcp"] } } }
+```
+
+The `search_code` tool takes `pattern` (required), `path`, `fixed`,
+`ignore_case`, `word`, `budget` and `json`.
+
+## Benchmarks
+
+Measured on the development VM (Linux x86-64), median of 7 runs, JSON
+output with budgets disabled, against a generated 51,006-file corpus
+(255 MB) and triscope's own scan mode:
+
+| Query | Indexed | Scan | prometheus-kit (Rust) |
+|---|---|---|---|
+| `ZQX_NEEDLE_SYMBOL` (5 files match) | **430 ms** | 1,381 ms | 1,337 ms |
+| `fn [a-z_]+_handler` (3,065 files) | **814 ms** | 1,360 ms | 1,396 ms |
+| `def [a-z_]+\(` (49k files) | 1,811 ms | **1,641 ms** | 1,843 ms |
+| `compute_total` (51k files) | 2,575 ms | **2,183 ms** | 2,354 ms |
+| `[0-9]{4}` (no literal → declared scan) | 2,822 ms | 3,058 ms | 3,134 ms |
+
+The pattern is the product in one table: the index wins exactly where
+agents live (selective symbol searches, 0.3–0.6× of scan) and loses on
+near-ubiquitous patterns, where verifying candidates costs more than
+scanning — which is why the scan is always there and degradations are
+declared. Cold index build for the 51k corpus: ~23–39 s (of which
+file-row inserts are 0.25 s; trigram generation and sorting dominate),
+index size 46 MB, incremental re-index 0.44 s with no changes and
+0.52 s with 10 files touched. Full methodology, the parity battery
+(indexed ≡ scan ≡ prometheus-kit on the Prometheus and hash-forge
+repos, 9/9 + 5/5 + 4/4 queries) and the design log are in REPORT.md.
+
+## Honest limits
+
+- **Blood is pre-alpha.** triscope pins Blood 0.0.19 exactly; a future
+  Blood release may break the build until triscope is updated. Blood's
+  own crypto/TLS warnings do not apply here (triscope uses neither),
+  but the no-back-compat-before-1.0 warning does.
+- **Unix only** for now (Linux x86-64/arm64, macOS arm64): those are
+  the platforms Blood 0.0.19 supports natively. Windows is untested.
+- **No `--symbols` mode yet**: triscope matches text lines, it does
+  not annotate matches with enclosing symbols.
+- **Small repos do not benefit** from the index and triscope will not
+  pretend otherwise: below ~2,000 files it scans.
+- The fingerprint is mtime + size. A content change that preserves
+  both is invisible to the index until a rebuild — the same trade-off
+  every fingerprint-based tool makes.
+
+## License
+
+MIT — see LICENSE.

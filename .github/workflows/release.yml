@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package for dry-run builds (without leading v)'
+        required: false
+        default: '0.1.0'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: '0.0.19'
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-15
+            blood_sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+            blood_cpu: ''
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            blood_sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+            blood_cpu: ''
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood_sha256: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+            blood_cpu: generic
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve and validate version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="${INPUT_VERSION:-0.1.0}"
+            ver="${ver#v}"
+          fi
+          case "$ver" in
+            *[!0-9.]*|""|.*|*.|*..*)
+              echo "::error::Invalid version: $ver (expected X.Y.Z)"
+              exit 1
+              ;;
+          esac
+          old_ifs=$IFS
+          IFS=.
+          set -- $ver
+          IFS=$old_ifs
+          if [ $# -ne 3 ]; then
+            echo "::error::Invalid version: $ver (expected exact 3-segment X.Y.Z)"
+            exit 1
+          fi
+          for seg in "$1" "$2" "$3"; do
+            case "$seg" in
+              ""|0[0-9]*)
+                echo "::error::Invalid version segment '$seg' in $ver (expected X.Y.Z without leading zeros)"
+                exit 1
+                ;;
+            esac
+          done
+          pkg_ver=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)
+          main_ver=$(sed -n 's/^priv const VERSION: str = "\([^"]*\)".*/\1/p' src/main.blood | head -n 1)
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            if [ "$ver" != "$pkg_ver" ] || [ "$ver" != "$main_ver" ]; then
+              echo "::error::Tag version ($ver) must match package.blood ($pkg_ver) and src/main.blood ($main_ver)"
+              exit 1
+            fi
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Install pinned Blood toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${BLOOD_VERSION}-${TARGET}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL "$url" -o "$tmp/$archive"
+          echo "${BLOOD_SHA256}  $tmp/$archive" > "$tmp/archive.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "$tmp/archive.sha256"
+          else
+            shasum -a 256 -c "$tmp/archive.sha256"
+          fi
+          dest="$HOME/.local/blood"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xzf "$tmp/$archive" -C "$dest"
+          test -x "$dest/blood"
+          test -s "$dest/std-store/sysroot.k2"
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/blood" --version
+          clang --version
+
+      - name: Check and run Blood tests
+        run: |
+          blood check
+          blood test
+
+      - name: Build release binary
+        env:
+          BLOOD_CPU_OVERRIDE: ${{ matrix.blood_cpu }}
+        run: |
+          if [ -n "$BLOOD_CPU_OVERRIDE" ]; then
+            BLOOD_CPU="$BLOOD_CPU_OVERRIDE" blood build bloodgrep.main --release -o ./bloodgrep
+          else
+            blood build bloodgrep.main --release -o ./bloodgrep
+          fi
+          ./bloodgrep --version
+
+      - name: Run E2E and installer tests
+        run: |
+          sh tests/test_cli.sh ./bloodgrep
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          python3 tests/gen_fixture.py "$tmp/small" >/dev/null
+          python3 tests/mcp_client.py ./bloodgrep "$tmp/small"
+          sh tests/test_install.sh ./bloodgrep
+
+      - name: Package and smoke-test release archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          archive="bloodgrep-${VERSION}-${TARGET}.tar.gz"
+          mkdir -p stage dist
+          cp ./bloodgrep stage/bloodgrep
+          chmod 0755 stage/bloodgrep
+          COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C stage bloodgrep
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$archive" > "$tmp/SHA256SUMS.txt")
+          else
+            (cd dist && shasum -a 256 "$archive" > "$tmp/SHA256SUMS.txt")
+          fi
+          sh ./install.sh --archive "dist/${archive}" --checksums "$tmp/SHA256SUMS.txt" --dir "$tmp/bin"
+          "$tmp/bin/bloodgrep" --version
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodgrep-${{ matrix.target }}
+          path: dist/bloodgrep-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify exact assets and generate SHA256SUMS.txt
+        run: |
+          set -eu
+          ver="${GITHUB_REF_NAME#v}"
+          case "$ver" in
+            *[!0-9.]*|""|.*|*.|*..*)
+              echo "::error::Invalid tag version: $ver"
+              exit 1
+              ;;
+          esac
+          old_ifs=$IFS
+          IFS=.
+          set -- $ver
+          IFS=$old_ifs
+          if [ $# -ne 3 ]; then
+            echo "::error::Invalid tag version: $ver"
+            exit 1
+          fi
+          for seg in "$1" "$2" "$3"; do
+            case "$seg" in
+              ""|0[0-9]*)
+                echo "::error::Invalid tag version segment '$seg' in $ver"
+                exit 1
+                ;;
+            esac
+          done
+          cd release-assets
+          a1="bloodgrep-${ver}-linux-arm64.tar.gz"
+          a2="bloodgrep-${ver}-linux-x86_64.tar.gz"
+          a3="bloodgrep-${ver}-macos-arm64.tar.gz"
+          for f in "$a1" "$a2" "$a3"; do
+            if [ ! -f "$f" ] || [ -L "$f" ]; then
+              echo "::error::Missing or non-regular expected release asset: $f"
+              exit 1
+            fi
+          done
+          total=$(ls -A | wc -l | tr -d ' ')
+          if [ "$total" -ne 3 ]; then
+            echo "::error::Expected exactly 3 release assets, found $total"
+            ls -la
+            exit 1
+          fi
+          sha256sum "$a1" "$a2" "$a3" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          ver="${GITHUB_REF_NAME#v}"
+          a1="release-assets/bloodgrep-${ver}-linux-arm64.tar.gz"
+          a2="release-assets/bloodgrep-${ver}-linux-x86_64.tar.gz"
+          a3="release-assets/bloodgrep-${ver}-macos-arm64.tar.gz"
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            "$a1" "$a2" "$a3" release-assets/SHA256SUMS.txt \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

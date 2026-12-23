@@ -26,10 +26,30 @@ when results arrive unbounded. bloodgrep attacks both:
 
 ## Install
 
+Install the prebuilt binary without cloning the repository (no Blood or
+Clang required):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh
+```
+
+This downloads the latest release for macOS arm64, Linux x86-64, or
+Linux arm64, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and
+installs `bloodgrep` to `~/.local/bin/bloodgrep`.
+
+Customize the version or destination with environment variables or flags:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.1.0 --dir /usr/local/bin
+# or: BLOODGREP_VERSION=0.1.0 BLOODGREP_INSTALL_DIR=/usr/local/bin
+```
+
+### From source
+
 Requires Blood **0.0.19** (pinned; see below) and Clang 16+.
 
 ```sh
-git clone <this repo> && cd bloodgrep
+git clone https://github.com/Zozi96/bloodgrep.git && cd bloodgrep
 ./build.sh            # produces ./bloodgrep
 ```
 
@@ -45,6 +65,7 @@ bloodgrep search <pattern> <repo> --json --budget 4000
 bloodgrep search -F 'fn main(' <repo> --scan   # force a plain scan
 bloodgrep status <repo>         # index state + pending changes
 bloodgrep drop <repo>           # delete the index, nothing else
+bloodgrep uninstall [--dry-run] [--yes]  # remove this binary and links to it
 bloodgrep mcp [--timeout 30]    # MCP server on stdio (tool: search_code)
 ```
 
@@ -69,7 +90,15 @@ says so until the next `bloodgrep index` rebuilds it.
 
 Exit codes: `search` returns 0 when something matched, 1 when nothing
 did, 2 on usage errors or a refused pattern. `status` returns 1 when
-there is no index it can use, `index` and `drop` when they fail.
+there is no index it can use, `index` and `drop` when they fail, and
+`uninstall` when it fails or is cancelled.
+
+`bloodgrep uninstall` removes only the running binary and verified
+symlinks or hardlinks pointing to it found via `argv[0]`, `PATH`, or
+`~/.local/bin`. It asks for confirmation on a terminal (requiring
+`--yes` non-interactively), supports `--dry-run` to preview, and does
+not remove repository `.bloodgrep/` indexes, source files, or MCP host
+configurations.
 
 Add `.bloodgrep/` to your project's `.gitignore` — the index is a
 rebuildable cache, not source.

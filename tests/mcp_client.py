@@ -171,6 +171,23 @@ def main():
         assert recv()["error"]["code"] == -32700, text
     print("ok   a malformed number or trailing text is a parse error")
 
+    for raw in (b'{"id":1,"method":"\xff"}', b"\xff"):
+        proc.stdin.buffer.write(raw + b"\n")
+        proc.stdin.flush()
+        r = recv()
+        assert r["id"] is None and r["error"]["code"] == -32700, r
+    print("ok   a line that is not UTF-8 is a parse error")
+
+    for value in ([{"jsonrpc": "2.0", "id": 1, "method": "ping"}], [], 5, "x", None):
+        send(value)
+        r = recv()
+        assert r["id"] is None and r["error"]["code"] == -32600, r
+    proc.stdin.write("\n")  # an empty line is no message
+    send({"jsonrpc": "2.0", "method": "no/such"})  # nor is a notification answered
+    send({"jsonrpc": "2.0", "id": 9, "method": "ping"})
+    assert recv()["id"] == 9
+    print("ok   a message that is no object is an invalid request")
+
     for rid in (0, -5, 12345678901234567890123, "a\"\\\u0001\n\u00f1\U0001f600"):
         send({"jsonrpc": "2.0", "id": rid, "method": "ping"})
         assert recv() == {"jsonrpc": "2.0", "id": rid, "result": {}}

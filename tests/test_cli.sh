@@ -49,6 +49,13 @@ JSON="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
 echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=6, d' \
     && say "ok   json shape" || { say "FAIL json shape: $JSON"; FAIL=1; }
 
+# a bad UTF-8 byte must not hide its line
+mkdir "$WORK/latin"
+printf 'caf\351 NEEDLE_LATIN\nplain NEEDLE_LATIN\nNEED\351LE_MID\n' > "$WORK/latin/latin1.txt"
+total() { python3 -c 'import json,sys; print(json.loads(sys.stdin.buffer.read().decode("utf-8"))["total_matches"])'; }
+check "Latin-1 line is searched" 2 "$("$TRI" search NEEDLE_LATIN "$WORK/latin" --json 2>/dev/null | total)"
+check "bad byte inside a match" 1 "$("$TRI" search 'NEED.LE_MID' "$WORK/latin" --json 2>/dev/null | total)"
+
 # ---- indexed path on the big fixture ----
 python3 tests/gen_fixture.py --big "$WORK/big" >/dev/null
 BIG="$WORK/big"
@@ -62,6 +69,8 @@ let ABCD_x = 3;
 let KioskTask = 4;
 let xAbar = 5;
 SRC
+cp "$WORK/latin/latin1.txt" "$BIG/pkg00/latin1.txt"
+printf 'real \357\277\275 char\n' > "$BIG/pkg00/replacement.txt"
 "$TRI" index "$BIG" >/dev/null 2>&1; RC=$?
 check "index exit 0" 0 "$RC"
 [ -f "$BIG/.bloodgrep/index.db" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
@@ -93,6 +102,14 @@ same "literal metacharacters" -F 'xy_handler() {}'
 same "ignore-case word with many s and k" -i 'kiosktask'
 same "ignore-case word with s and k" -i 'kiosk'
 check "ignore-case word with s and k uses the index" "" "$(cat "$WORK/err")"
+same "Latin-1 line" 'NEEDLE_LATIN'
+check "Latin-1 line uses the index" "" "$(cat "$WORK/err")"
+same "bad byte inside a match" 'NEED.LE_MID'
+same "replacement character" "$(printf '\357\277\275')"
+same "escaped replacement character" '\x{FFFD}'
+same "literal replacement character" -F "$(printf 'caf\357\277\275 NEEDLE_LATIN')"
+check "text around a replacement character uses the index" "" "$(cat "$WORK/err")"
+same "replacement character as one branch" "$(printf 'KioskTask|\357\277\275')"
 
 # freshness: modify, add, delete AFTER indexing; no manual reindex
 printf 'pub const LATE: &str = "BLOODGREP_LATE_NEEDLE";\n' >> "$BIG/pkg07/file_0707.rs"

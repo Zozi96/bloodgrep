@@ -63,7 +63,7 @@ pub fn compile(pattern: str, rules: Rules) -> Query fails { Refused } {
     let budget: regex.BudgetMode = if rules.fixed { regex.BudgetMode.Runtime } else { regex.BudgetMode.ConstBounded }
     let options: regex.CompileOptions = regex.CompileOptions { word: rules.word, budget: budget }
     let matcher: regex.Matcher = try { regex.Matcher.from_parsed(parsed, options)? } catch { regex.Refused { why: w, .. } => fail refused(pattern, rules, 0, pattern.len(), w) }
-    Query { matcher: move matcher, required: move required }
+    Query { matcher: move matcher, required: without_replacement(required) }
 }
 
 /// The first match in `line`, as a byte range.
@@ -73,7 +73,8 @@ pub fn find(q: Query, line: str) -> Option<(u64, u64)> {
 }
 
 /// Every matching line contains at least one of these texts, up to ASCII
-/// case. Empty when no such text can be named.
+/// case, both as searched and as the bytes on disk. Empty when no such
+/// text can be named.
 pub fn required_text(q: Query) -> Vec<str> { q.required.clone() }
 
 priv fn refused(pattern: str, rules: Rules, from: u64, to: u64, why: str) -> Refused {
@@ -102,6 +103,19 @@ priv fn escape(literal: str) -> str {
 priv fn texts(literals: Vec<regex.RequiredLiteral>) -> Vec<str> {
     let out: Vec<str> = []
     for l in literals { out.push(l.text.clone()) }
+    out
+}
+
+/// A U+FFFD in a searched line may stand for bad bytes in the file, so it
+/// cannot be required; the longest piece of the text around it still is.
+priv fn without_replacement(required: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in required {
+        let longest: str = ""
+        for piece in r.split("\u{fffd}") { if piece.len() > longest.len() { longest = piece.clone() } }
+        if longest.len() == 0 { return [] }
+        out.push(longest)
+    }
     out
 }
 
@@ -225,6 +239,16 @@ test "required text is the most a pattern guarantees" {
     let d: Vec<str> = required_text(compile("user", Rules { icase: true })?)
     assert d.len() == 2 && d[0] == "user" && d[1] == "u\u{17f}er"
     assert required_text(compile("[0-9]{4}", Rules {})?).len() == 0
+}
+
+test "required text never holds the replacement character" {
+    let a: Vec<str> = required_text(compile("caf\u{fffd} noir", Rules {})?)
+    assert a.len() == 1 && a[0] == " noir"
+    let b: Vec<str> = required_text(compile("CAF\u{fffd}", Rules { fixed: true, icase: true })?)
+    assert b.len() == 1 && b[0] == "CAF"
+    assert required_text(compile("\u{fffd}", Rules {})?).len() == 0
+    assert required_text(compile("noir|\u{fffd}", Rules {})?).len() == 0
+    assert required_text(compile(r"\x{FFFD}", Rules {})?).len() == 0
 }
 
 test "whole word follows Unicode letters, literal or not" {

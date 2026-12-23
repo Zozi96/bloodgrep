@@ -1,0 +1,138 @@
+namespace bloodgrep.query
+
+// ---------- tests, all through compile / find / required_text ----------
+
+priv struct Case {
+    priv pattern: str,
+    priv rules: Rules,
+    priv line: str,
+    priv hit: bool,
+}
+
+/// ASCII-lowercase containment: what the index can tell about a line.
+priv fn index_would_nominate(line: str, required: Vec<str>) -> bool {
+    if required.len() == 0 { return true }
+    let hay: str = std.text.ascii_lower_str(line)
+    for r in required { if hay.contains(std.text.ascii_lower_str(r)) { return true } }
+    false
+}
+
+priv fn matches(pattern: str, rules: Rules, line: str) -> bool fails { Refused } {
+    let q: Query = compile(pattern, rules)?
+    find(q, line) is .Some(_)
+}
+
+test "a matching line always contains required text" {
+    let re: Rules = Rules {}
+    let i: Rules = Rules { icase: true }
+    let f: Rules = Rules { fixed: true }
+    let fi: Rules = Rules { fixed: true, icase: true }
+    let cases: Vec<Case> = [
+        Case { pattern: r"[[:alpha:]]_handler", rules: re, line: "fn xy_handler() {}", hit: true },
+        Case { pattern: r"[[:space:]]+main", rules: re, line: "fn main() {}", hit: true },
+        Case { pattern: r"\p{Lu}foo", rules: re, line: "let Éfoo = 1;", hit: true },
+        Case { pattern: r"\<main\>", rules: re, line: "fn main() {}", hit: true },
+        Case { pattern: r"\<main\>", rules: re, line: "fn domain() {}", hit: false },
+        Case { pattern: "(?x)foo bar", rules: re, line: "let foobar = 2;", hit: true },
+        Case { pattern: r"\x{41}BCD", rules: re, line: "let ABCD_x = 3;", hit: true },
+        Case { pattern: r"\u0041BCD", rules: re, line: "let ABCD_x = 3;", hit: true },
+        Case { pattern: "colou?r", rules: re, line: "the color red", hit: true },
+        Case { pattern: "foo|barbaz", rules: re, line: "a barbaz", hit: true },
+        Case { pattern: "(get|set)_user_id", rules: re, line: "x.set_user_id()", hit: true },
+        Case { pattern: "fn [a-z_]+_handler", rules: re, line: "fn xy_handler() {}", hit: true },
+        Case { pattern: "(?i)task", rules: re, line: "a TASK", hit: true },
+        Case { pattern: "a++ab", rules: re, line: "aab", hit: true },
+        Case { pattern: "función", rules: re, line: "una función", hit: true },
+        Case { pattern: "AÑO", rules: re, line: "el AÑO nuevo", hit: true },
+        Case { pattern: "año", rules: i, line: "el AÑO nuevo", hit: true },
+        Case { pattern: "kiosk", rules: i, line: "KIOSK", hit: true },
+        Case { pattern: "kiosk", rules: i, line: "\u{212a}io\u{17f}k", hit: true },
+        Case { pattern: "mississippi", rules: i, line: "MIS\u{17f}ISSIPPI", hit: true },
+        Case { pattern: "[ak&&[Ak]]bar", rules: i, line: "xAbar", hit: true },
+        Case { pattern: "[^[^ak][^Ak]]bar", rules: i, line: "xAbar", hit: true },
+        Case { pattern: "[ak--[a--A]]bar", rules: i, line: "xAbar", hit: true },
+        Case { pattern: "(?-i:task)_ID", rules: i, line: "a task_id", hit: true },
+        Case { pattern: "(?-i:task)_ID", rules: i, line: "a TASK_ID", hit: false },
+        Case { pattern: "slice|task", rules: i, line: "a TA\u{17f}K", hit: true },
+        Case { pattern: "a+b (c)", rules: f, line: "x = a+b (c)", hit: true },
+        Case { pattern: "a+b (c)", rules: f, line: "x = aab c", hit: false },
+        Case { pattern: "<main>", rules: f, line: "x <main> y", hit: true },
+        Case { pattern: "<main>", rules: f, line: "x main y", hit: false },
+        Case { pattern: r"C:\new[0].{2}^$|*?", rules: f, line: r"at C:\new[0].{2}^$|*? here", hit: true },
+        Case { pattern: "año", rules: fi, line: "el AÑO nuevo", hit: true },
+    ]
+    for c in cases {
+        let q: Query = compile(c.pattern, c.rules)?
+        let hit: bool = find(q, c.line) is .Some(_)
+        assert hit == c.hit
+        assert !hit || index_would_nominate(c.line, required_text(q))
+    }
+}
+
+test "required text is the most a pattern guarantees" {
+    let a: Vec<str> = required_text(compile(r"[[:alpha:]]_handler", Rules {})?)
+    assert a.len() == 1 && a[0] == "_handler"
+    let b: Vec<str> = required_text(compile("foo|barbaz", Rules {})?)
+    assert b.len() == 2 && b[0] == "foo" && b[1] == "barbaz"
+    let c: Vec<str> = required_text(compile("año", Rules {})?)
+    assert c.len() == 1 && c[0] == "año"
+    let d: Vec<str> = required_text(compile("user", Rules { icase: true })?)
+    assert d.len() == 2 && d[0] == "user" && d[1] == "u\u{17f}er"
+    assert required_text(compile("[0-9]{4}", Rules {})?).len() == 0
+}
+
+test "required text never holds the replacement character" {
+    let a: Vec<str> = required_text(compile("caf\u{fffd} noir", Rules {})?)
+    assert a.len() == 1 && a[0] == " noir"
+    let b: Vec<str> = required_text(compile("CAF\u{fffd}", Rules { fixed: true, icase: true })?)
+    assert b.len() == 1 && b[0] == "CAF"
+    assert required_text(compile("\u{fffd}", Rules {})?).len() == 0
+    assert required_text(compile("noir|\u{fffd}", Rules {})?).len() == 0
+    assert required_text(compile(r"\x{FFFD}", Rules {})?).len() == 0
+}
+
+test "whole word follows Unicode letters, literal or not" {
+    for fixed in [false, true] {
+        let w: Rules = Rules { fixed: fixed, word: true }
+        assert matches("search", w, "the search tool")?
+        assert !matches("search", w, "the searcher")?
+        assert !matches("a", w, "añ")?
+    }
+}
+
+test "find reports the byte range" {
+    let q: Query = compile("b+", Rules { fixed: true })?
+    let at: (u64, u64) = find(q, "a b+ c") ?? (0, 0)
+    assert at.0 == 2 && at.1 == 4
+}
+
+test "a refusal points into the caller's pattern" {
+    for icase in [false, true] {
+        let at: (u64, u64) = try { let _ = compile("ab(?=c)", Rules { icase: icase })?; (0, 0) } catch { Refused { from: f, to: t, .. } => (f, t) }
+        assert at.0 == 2 && at.1 == 5
+    }
+}
+
+test "a regex too costly to run is refused" {
+    let refusal: str = try { let _ = compile("((a{1,100}){1,100}){1,100}Z", Rules {})?; "" } catch { Refused { why: w, .. } => w }
+    assert refusal.contains("budget")
+}
+
+test "a long regex is refused before it is parsed" {
+    let long: str = ""
+    for _i in 0..5000 { long.push("x") }
+    for icase in [false, true] {
+        let at: (u64, u64) = try { let _ = compile(long, Rules { icase: icase })?; (0, 0) } catch { Refused { from: f, to: t, .. } => (f, t) }
+        assert at.0 == 4096 && at.1 == 5000
+    }
+}
+
+test "offsets before the flag stay in the pattern" {
+    assert unflagged(0) == 0 && unflagged(4) == 0 && unflagged(9) == 5
+}
+
+test "long literals are accepted" {
+    let long: str = ""
+    for _i in 0..5000 { long.push("x") }
+    assert matches(long, Rules { fixed: true }, long)?
+}

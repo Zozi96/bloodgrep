@@ -1,0 +1,223 @@
+namespace bloodgrep.index
+
+// What is remembered about a repo's files, so a search can skip the ones
+// that cannot match. Callers walk the repo and pass the files in; how
+// files are known, judged fresh and stored is private to this module.
+//
+// Stored in SQLite at <root>/.bloodgrep/index.db: one row per file (path
+// under the root, modified time, size, binary or not) and, per trigram of
+// ASCII-lowercased content, the ids of the files that hold it. A file
+// whose time or size differs from its row is always read, so an index
+// that is behind costs time and hides nothing, short of an edit that
+// keeps both.
+//
+// Ids are not reused: a changed or deleted file leaves its old id in the
+// posting lists, where no row answers to it any more. Once too many ids
+// are stale, a refresh rebuilds and numbers the files afresh.
+
+/// Why the index cannot be used, in words for the user.
+pub struct Unusable { pub why: str }
+
+/// The files a search still has to read.
+pub struct Nomination {
+    pub read: Vec<bloodgrep.files.WalkRow>,
+    /// Text files ruled out without reading them. One that became
+    /// unreadable after it was indexed still counts.
+    pub ruled_out: u64,
+}
+
+/// What a refresh did.
+pub struct Refreshed {
+    pub added: u64,
+    pub changed: u64,
+    pub gone: u64,
+    pub unchanged: u64,
+    /// Set when the index was written from scratch.
+    pub built: Option<Built>,
+    /// Too much had changed to fold in, so it was written from scratch.
+    pub compacted: bool,
+    /// Why an existing index could not be kept; empty when it could.
+    pub replaced: str,
+}
+
+@derive(Copy)
+pub struct Built {
+    pub files: u64,
+    pub trigrams: u64,
+    pub postings: u64,
+    pub bytes: u64,
+    pub collect_ms: u64,
+    pub files_ms: u64,
+    pub postings_ms: u64,
+}
+
+pub struct Described {
+    pub path: str,
+    pub root: str,
+    pub files: u64,
+    pub binary: u64,
+    pub stale: u64,
+    pub bytes: u64,
+    /// Wall clock, milliseconds since 1970.
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    /// What a refresh would fold in.
+    pub added: u64,
+    pub changed: u64,
+    pub gone: u64,
+    pub unchanged: u64,
+}
+
+/// Rebuild when more than this share of all ids is stale.
+priv const STALE_PERCENT: u64 = 15
+
+/// Rebuild when more files than this are new or changed: merging them
+/// into the posting lists one by one would cost more.
+priv const FOLD_MAX: u64 = 2000
+
+priv const LAST_RESORT: str = "if that does not pass, `bloodgrep drop` deletes it"
+
+// ---------------- operations ----------------
+
+/// Which of `files` a search for `required` has to read.
+pub fn nominate(root: str, files: Vec<bloodgrep.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    if !can_nominate(required) {
+        fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
+    }
+    let c: Contents = try { contents(root, required, READ_TRIES)? } catch { f => fail Unusable { why: advice(f, root) } }
+    let known: Map<str, Row> = by_path(c.rows)
+    let n: Nomination = Nomination { read: [], ruled_out: 0 }
+    for f in files {
+        if known.lookup(f.rel) is .Some(r) {
+            if fresh(r, f) {
+                if r.binary { continue }
+                if !contains_sorted(c.hits, r.id.to_u32()) {
+                    n.ruled_out += 1
+                    continue
+                }
+            }
+        }
+        n.read.push(f.clone())
+    }
+    n
+}
+
+/// Bring the index up to date with `files`, or write it from scratch.
+/// One refresh runs at a time; a second one waits. Searches keep using
+/// the old index until the new one is complete.
+pub fn refresh(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
+    if !exists(root) { fail Unusable { why: "no folder at $root" } }
+    let lock: std.os.Fd = take_lock(root)?
+    defer release(move lock)
+    refresh_locked(root, files, rebuild)?
+}
+
+/// The state of the index, and how far `files` have moved on from it.
+pub fn describe(root: str, files: Vec<bloodgrep.files.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let c: Contents = try { contents(root, [], READ_TRIES)? } catch { f => fail Unusable { why: advice(f, root) } }
+    let d: Diff = compare(c.rows, files)
+    let binary: u64 = 0
+    for r in c.rows { if r.binary { binary += 1 } }
+    let path: str = path_of(root)
+    Described {
+        bytes: stored_bytes(path), path: path, root: resolved(root) ?? root,
+        files: c.rows.len(), binary: binary, stale: c.next_id - c.rows.len(),
+        created_ms: c.created_ms, updated_ms: c.updated_ms,
+        added: d.fold.len() - d.changed, changed: d.changed,
+        gone: d.dropped.len() - d.changed, unchanged: d.unchanged,
+    }
+}
+
+/// Delete the index. False when there was none.
+pub fn drop(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
+    let there: Option<std.sys.FileKind> = try { kind_of(dir_of(root))? } catch { std.sys.IoError { .. } => fail Unusable { why: reason(.Sealed, root) } }
+    if there is .None { return false }
+    let lock: std.os.Fd = take_lock(root)?
+    defer release(move lock)
+    let had: bool = remove_files(root)?
+    let _ = remove(lock_of(root))
+    let _ = remove(dir_of(root))
+    had
+}
+
+// ---------------- refreshing ----------------
+
+priv fn refresh_locked(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let path: str = path_of(root)
+    let out: Refreshed = Refreshed { added: 0, changed: 0, gone: 0, unchanged: 0, built: .None, compacted: false, replaced: "" }
+    let old: Option<Contents> = try { .Some(contents(root, [], WRITE_TRIES)?) } catch { f => {
+        if f is .Busy || f is .Closed || f is .Sealed || f is .NoPath { fail Unusable { why: advice(f, root) } }
+        if !(f is .Missing) { out.replaced = reason(f, root) }
+        .None
+    } }
+    if old is .Some(c) {
+        let d: Diff = compare(c.rows, files)
+        if !rebuild {
+            out.unchanged = d.unchanged
+            out.changed = d.changed
+            out.gone = d.dropped.len() - d.changed
+            if d.fold.len() == 0 && d.dropped.len() == 0 { return out }
+            let stale: u64 = c.next_id - c.rows.len() + d.dropped.len()
+            out.compacted = stale * 100 > STALE_PERCENT * c.next_id || d.fold.len() > FOLD_MAX
+        }
+        if !rebuild && !out.compacted {
+            let g: Gathered = gather(d.fold, c.next_id)
+            let known: Map<str, Row> = by_path(c.rows)
+            for r in g.rows { if !known.contains(r.path) { out.added += 1 } }
+            try {
+                fold(path, g, d.dropped, c)?
+                return out
+            } catch { e => {
+                if !(fault_of(e) is .Damaged) { fail Unusable { why: "cannot update the index at $path: ${bsqlite.error_text(e)}; $LAST_RESORT" } }
+                out.replaced = reason(.Damaged, root)
+            } }
+        }
+        out.added = d.fold.len() - d.changed
+    }
+    // An index that is refused may hold anything: start from no file.
+    if out.replaced != "" || old is .None { let _ = remove_files(root)? }
+    let .Some(home) = resolved(root) else { fail Unusable { why: reason(.NoPath, root) } }
+    let b: Built = try { build(home, path, files)? } catch { e => fail Unusable { why: "cannot write the index at $path: ${bsqlite.error_text(e)}; $LAST_RESORT" } }
+    b.bytes = stored_bytes(path)
+    out.built = .Some(b)
+    out
+}
+
+// ---------------- faults ----------------
+
+@derive(Copy)
+priv enum Fault { Missing, OtherVersion, OtherFolder, Damaged, Busy, Closed, Sealed, NotAFolder, Foreign, NoPath }
+
+/// Only damage may cost an index its files: a locked one comes back.
+priv fn fault_of(e: bsqlite.Error) -> Fault {
+    match e {
+        .Busy => .Busy,
+        .Io | .Full => .Closed,
+        _ => .Damaged,
+    }
+}
+
+priv fn reason(f: Fault, root: str) -> str {
+    match f {
+        .Missing => "no index at ${path_of(root)}",
+        .OtherVersion => "the index was not written by this version of bloodgrep",
+        .OtherFolder => "the index was built for another folder",
+        .Damaged => "the index is damaged",
+        .Busy => "the index is in use by another program",
+        .Closed => "cannot open the index at ${path_of(root)}",
+        .NotAFolder => "${dir_of(root)} is not a folder of its own; remove it to use an index",
+        .Sealed => "cannot look into ${dir_of(root)}; check its path and permissions",
+        .Foreign => "the index comes with a file that SQLite did not make",
+        .NoPath => "cannot tell the full path of $root, which an index depends on",
+    }
+}
+
+priv fn advice(f: Fault, root: str) -> str {
+    let what: str = reason(f, root)
+    match f {
+        .Missing => "$what; run `bloodgrep index` to build it",
+        .OtherVersion | .OtherFolder | .Damaged | .Foreign => "$what; run `bloodgrep index` to rebuild it",
+        .Busy | .Closed => "$what; $LAST_RESORT",
+        _ => what,
+    }
+}

@@ -1,0 +1,175 @@
+namespace bloodgrep.index
+
+/// The size SQLite gives a -shm, or a multiple of it.
+priv const SHM_REGION: u64 = 32_768
+
+// ---------------- files on disk ----------------
+
+priv fn dir_of(root: str) -> str { "$root/.bloodgrep" }
+
+priv fn path_of(root: str) -> str { "$root/.bloodgrep/index.db" }
+
+priv fn lock_of(root: str) -> str { "$root/.bloodgrep/lock" }
+
+priv fn resolved(root: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(root)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// What rules an index out before SQLite opens it. SQLite writes to its
+/// files even to read, and a repo can come with links under their names:
+/// symbolic ones, or hard ones when it was unpacked from an archive. So
+/// each has to be a plain file, and start as SQLite starts it. What still
+/// passes is an empty file, which SQLite then fills, the same kind of file
+/// of another database, and the rare file that looks like a -shm cut short;
+/// SQLite empties that one, so what it held is lost.
+priv fn obstacle(root: str) -> Option<Fault> needs { std.sys.Fs } {
+    let path: str = path_of(root)
+    try {
+        match kind_of(dir_of(root))? {
+            .None => return .Some(.Missing),
+            .Some(.Dir) => {},
+            _ => return .Some(.NotAFolder),
+        }
+        if kind_of(path)? is .None { return .Some(.Missing) }
+        for file in files_of(root) {
+            if kind_of(file)? is .Some(kind) { if !(kind is .File) { return .Some(.Foreign) } }
+        }
+    } catch { std.sys.IoError { .. } => return .Some(.Sealed) }
+    try {
+        // SQLite leaves empty ones when it gives up or is interrupted, and
+        // uses them again later. They hold nothing to lose.
+        if start_of("$path-shm", SHM_REGION)? is .Some((b, len)) { if !is_shm(b, len) { return .Some(.Foreign) } }
+        if start_of("$path-wal", 4)? is .Some((b, _)) { if b != [] && b != [0x37, 0x7F, 0x06, 0x82] && b != [0x37, 0x7F, 0x06, 0x83] { return .Some(.Foreign) } }
+        .None
+    } catch { std.sys.IoError { .. } => .Some(.Closed) }
+}
+
+/// Whether a -shm of `len` bytes that starts with `b` is SQLite's. A run
+/// that is killed while it sets one up leaves it without its first header,
+/// and SQLite repairs that. It writes the page numbers at 136 first, then
+/// the read marks at 104, the second header at 48 and the first one at 0.
+/// A longer one whose first region is all zero is refused, although a kill
+/// while SQLite resets a large log could leave it: disk images look so too.
+priv fn is_shm(b: Vec<u8>, len: u64) -> bool {
+    let at: u64 = 0
+    while at < b.len() && b[at] == 0 { at += 1 }
+    if at == b.len() { return at == 0 || len == SHM_REGION }
+    if at == 0 || at == 48 { return b.len() >= at + 4 && b[at] == 0x18 && b[at + 1] == 0xE2 && b[at + 2] == 0x2D && b[at + 3] == 0 }
+    len % SHM_REGION == 0 && (at / 4 == 26 || at / 4 == 34)
+}
+
+/// The first `count` bytes of a file, or fewer when it has no more, and
+/// its size.
+priv fn start_of(path: str, count: u64) -> Option<(Vec<u8>, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    defer release(move fd)
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let len: u64 = std.sys.Fs.stat_fd(fd)?.len
+    let _ = std.sys.Fs.read_at(fd, 0, count, mut got)?
+    .Some((got.view_of().to_vec(), len))
+}
+
+/// What stands at `path` itself, links not followed. A folder that must
+/// not be entered is an error: nobody can tell what is in it.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Wait until no other run works on this index.
+priv fn take_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
+    let dir: str = dir_of(root)
+    let path: str = lock_of(root)
+    let said: bool = false
+    for _i in 0..WRITE_TRIES {
+        if obstacle(root) is .Some(.NotAFolder) { fail Unusable { why: reason(.NotAFolder, root) } }
+        let kind: std.sys.IoKind = try {
+            std.sys.Fs.make_dir_all(dir)?
+            return try_lock(path, mut said)?
+        } catch { std.sys.IoError { kind, .. } => kind }
+        // A link or a folder is not a lock that a run holds, but a file
+        // that must not be opened can be. Whatever else fails while the
+        // index is being dropped works the next time.
+        let there: Option<std.sys.FileKind> = try { kind_of(path)? } catch { std.sys.IoError { .. } => .None }
+        if there is .Some(k) && !(k is .File) {
+            if !remove(path) { break }
+        } else if kind is .Denied { break }
+    }
+    if !exists(dir) { fail Unusable { why: "cannot create $dir" } }
+    fail Unusable { why: "cannot lock $path; if no other run uses this index, delete $dir" }
+}
+
+/// Dropping an index removes its lock file, so the file that is locked
+/// has to be the one that is there: `NotFound` when it is not.
+priv fn try_lock(path: str, mut said: bool) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    errdefer release(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { std.sys.IoError { kind, path: at } => {
+        if !(kind is .WouldBlock) { fail std.sys.IoError { kind: kind, path: at } }
+        if !said { std.sys.Stdio.eprintln("bloodgrep: waiting for another run on this index to finish") }
+        said = true
+        std.sys.Fs.lock(fd, .Exclusive)?
+    } }
+    if std.sys.Fs.stat_fd(fd)?.file_id() != file_id(path) { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    fd
+}
+
+/// Closing the file gives up the lock.
+priv fn release(move fd: std.os.Fd) needs { std.sys.Fs } {
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Some file systems take a folder's name in any letter case. Only ASCII
+/// letters are matched that way; other names cost a rebuild. The names
+/// must agree otherwise: an index shipped with a repo could call its
+/// folder "." and pass for one built here.
+priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    if std.text.ascii_lower_str(a) != std.text.ascii_lower_str(b) { return false }
+    let .Some(id) = file_id(a) else { return false }
+    file_id(b) == .Some(id)
+}
+
+priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// SQLite keeps recent writes in the -wal file until it folds them in.
+priv fn stored_bytes(path: str) -> u64 needs { std.sys.Fs } { file_len(path) + file_len("$path-wal") }
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn remove(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The database and what SQLite keeps beside it; an interrupted first
+/// build leaves only the latter. The database comes first: without the
+/// others it could pass for a whole index and lack its last changes.
+priv fn files_of(root: str) -> Vec<str> {
+    let path: str = path_of(root)
+    [path, "$path-journal", "$path-wal", "$path-shm"]
+}
+
+/// False when there was nothing. A folder with files in it stays: the
+/// module did not make it, so it does not empty it.
+priv fn remove_files(root: str) -> bool needs { std.sys.Fs } fails { Unusable } {
+    let had: bool = false
+    for path in files_of(root) {
+        if remove(path) { had = true }
+        let left: Option<std.sys.FileKind> = try { kind_of(path)? } catch { std.sys.IoError { .. } => .None }
+        if left is .Some(_) { fail Unusable { why: "cannot delete $path; delete ${dir_of(root)} by hand" } }
+    }
+    had
+}

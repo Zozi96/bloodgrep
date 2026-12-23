@@ -1,28 +1,15 @@
-namespace bloodgrep
-
-// bloodgrep: indexed code search built for agents. An optional
-// persistent trigram index (SQLite, in <repo>/.bloodgrep/) nominates
-// candidate files; every reported match is verified exactly over
-// current file content with a linear-time regex engine. Output is
-// shaped for agent context windows: per-file limits and a token
-// budget with the Prometheus core's rendered-output formula.
-//
-// Exit codes: search 0 = matches found, 1 = no matches, 2 = error.
-// index/status/drop/mcp: 0 = ok, 1 = failed, or no index that can be
-// used (status), 2 = usage error. See README.md.
-
-pub fn version() -> str { "0.1.0" }
+namespace bloodgrep.cli
 
 /// Milliseconds on a clock that only runs forward, for measuring.
-pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 
 /// Milliseconds since 1970.
-pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
 // ---------------- commands ----------------
 
-pub fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloodgrep ${version()} — indexed code search for agents")
+pub fn usage(version: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodgrep $version — indexed code search for agents")
     std.sys.Stdio.eprintln("usage:")
     std.sys.Stdio.eprintln("  bloodgrep search <pattern> [path] [options]")
     std.sys.Stdio.eprintln("  bloodgrep index [path] [--rebuild]")
@@ -34,10 +21,10 @@ pub fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --json --files-only --scan")
 }
 
-pub fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
-    let options: search.Options = search.Options {}
-    let shape: budget.Shape = budget.Shape {}
-    let rules: query.Rules = query.Rules {}
+pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
+    let options: bloodgrep.search.Options = bloodgrep.search.Options {}
+    let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape {}
+    let rules: bloodgrep.query.Rules = bloodgrep.query.Rules {}
     let pattern: str = ""
     let have_pattern: bool = false
     let root: str = "."
@@ -94,25 +81,25 @@ pub fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     if !have_pattern {
         complain("bloodgrep search: missing <pattern>")
-        usage()
+        usage(version)
         return 2
     }
-    let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
+    let q: bloodgrep.query.Query = try { bloodgrep.query.compile(pattern, rules)? } catch { bloodgrep.query.Refused { from: f, to: t, why: w } => {
         complain("bloodgrep: regex refused from=${f} to=${t} why=$w")
         return 2
     } }
     if force_scan { options.use_index = .Never }
-    let plan: search.Plan = search.plan(root, q, options)
+    let plan: bloodgrep.search.Plan = bloodgrep.search.plan(root, q, options)
     match plan.route {
         .FewFiles(why) | .NoIndex(why) => complain("bloodgrep: scanning ($why)"),
         .Index | .Scan => (),
     }
-    let found: search.Found = search.carry_out(move plan, q)
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(budget.present(found, shape)))? } catch { std.sys.IoError { .. } => () }
+    let found: bloodgrep.search.Found = bloodgrep.search.carry_out(move plan, q)
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(bloodgrep.budget.present(found, shape)))? } catch { std.sys.IoError { .. } => () }
     if found.total > 0 { 0 } else { 1 }
 }
 
-pub fn cmd_index(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn index(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let root: str = "."
     let rebuild: bool = false
     for a in args {
@@ -126,7 +113,7 @@ pub fn cmd_index(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
     }
     let t0: u64 = now_ms()
-    let r: index.Refreshed = try { index.refresh(root, files.walked(root, files.Filters {}), rebuild)? } catch { index.Unusable { why: w } => {
+    let r: bloodgrep.index.Refreshed = try { bloodgrep.index.refresh(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}), rebuild)? } catch { bloodgrep.index.Unusable { why: w } => {
         complain("bloodgrep index: $w")
         return 1
     } }
@@ -145,17 +132,17 @@ pub fn cmd_index(args: Vec<str>) -> u8 needs { std.sys.Host } {
     0
 }
 
-pub fn println(s: str) needs { std.sys.Stdio } {
+priv fn println(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
 }
 
 /// Lines for people. They can hold names the user or a repo chose, so
 /// each is kept to one line.
-priv fn say(line: str) needs { std.sys.Stdio } { println(budget.one_line(line)) }
-priv fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(budget.one_line(line)) }
+pub fn say(line: str) needs { std.sys.Stdio } { println(bloodgrep.budget.one_line(line)) }
+pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(bloodgrep.budget.one_line(line)) }
 
-pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let root: str = "."
     for a in args {
         if a.starts_with("-") && a.len() > 1 {
@@ -164,7 +151,7 @@ pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         root = a.clone()
     }
-    let d: index.Described = try { index.describe(root, files.walked(root, files.Filters {}))? } catch { index.Unusable { why: w } => {
+    let d: bloodgrep.index.Described = try { bloodgrep.index.describe(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}))? } catch { bloodgrep.index.Unusable { why: w } => {
         say(w)
         return 1
     } }
@@ -178,7 +165,7 @@ pub fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host } {
     0
 }
 
-pub fn cmd_drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let root: str = "."
     for a in args {
         if a.starts_with("-") && a.len() > 1 {
@@ -187,7 +174,7 @@ pub fn cmd_drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         root = a.clone()
     }
-    let had: bool = try { index.drop(root)? } catch { index.Unusable { why: w } => {
+    let had: bool = try { bloodgrep.index.drop(root)? } catch { bloodgrep.index.Unusable { why: w } => {
         complain("bloodgrep drop: $w")
         return 1
     } }
@@ -199,49 +186,16 @@ pub fn cmd_drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
 priv const MCP_TIMEOUT_S: u64 = 10
 priv const MCP_TIMEOUT_MAX_S: u64 = 86400
 
-pub fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Host } {
-    if args.len() == 0 { return run_mcp(MCP_TIMEOUT_S) }
+pub fn parse_mcp_timeout(args: Vec<str>) -> Option<u64> needs { std.sys.Stdio } {
+    if args.len() == 0 { return .Some(MCP_TIMEOUT_S) }
     if args[0] != "--timeout" || args.len() > 2 {
         complain("bloodgrep mcp: unexpected arguments; usage: bloodgrep mcp [--timeout SECONDS]")
-        return 2
+        return .None
     }
     let limit_s: u64 = if args.len() == 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
     if limit_s == 0 || limit_s > MCP_TIMEOUT_MAX_S {
         complain("bloodgrep mcp: --timeout needs whole seconds, 1 to $MCP_TIMEOUT_MAX_S")
-        return 2
+        return .None
     }
-    run_mcp(limit_s)
-}
-
-pub fn main() -> u8 needs { std.sys.Host } {
-    let args: Vec<str> = std.os.args()
-    if args.len() == 0 {
-        usage()
-        return 2
-    }
-    let cmd: str = args[0]
-    let rest: Vec<str> = []
-    let i: u64 = 1
-    while i < args.len() {
-        rest.push(args[i].clone())
-        i += 1
-    }
-    if cmd == "search" { return cmd_search(rest) }
-    if cmd == "index" { return cmd_index(rest) }
-    if cmd == "status" { return cmd_status(rest) }
-    if cmd == "drop" { return cmd_drop(rest) }
-    if cmd == "mcp" { return cmd_mcp(rest) }
-    // Not in usage: only the MCP server starts it.
-    if cmd == "mcp-worker" { provide { std.tasks.PoolTasks } { return run_mcp_worker() } }
-    if cmd == "--version" || cmd == "version" {
-        say("bloodgrep ${version()}")
-        return 0
-    }
-    if cmd == "--help" || cmd == "help" || cmd == "-h" {
-        usage()
-        return 0
-    }
-    complain("bloodgrep: unknown command $cmd")
-    usage()
-    2
+    .Some(limit_s)
 }

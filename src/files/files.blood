@@ -108,11 +108,3 @@ priv fn is_noise_path(rel: str) -> bool {
     if lower.contains(".generated.") { return true }
     lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".bundle.js") || lower.ends_with(".chunk.js") || lower.ends_with(".js.map") || lower.ends_with(".css.map") || lower.ends_with(".designer.cs") || lower.ends_with(".g.cs") || lower.ends_with(".g.i.cs") || lower.ends_with(".pb.go") || lower.ends_with(".pb.rs")
 }
-
-test "noise paths mirror the kit" {
-    assert is_noise_path("core/Cargo.lock")
-    assert is_noise_path("wwwroot/app.min.js")
-    assert !is_noise_path("core/src/bin/prometheus-kit.rs")
-    assert !is_noise_path("build/deployment/targets.json")
-    assert is_noise_path("x/target/out.rs")
-}

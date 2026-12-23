@@ -1,4 +1,4 @@
-namespace bloodgrep
+namespace bloodgrep.mcp
 
 // Minimal MCP server over stdio (newline-delimited JSON-RPC).
 // Implements initialize, ping, tools/list and tools/call for the
@@ -57,7 +57,7 @@ priv fn tool_result(id: std.json.Value, texts: Vec<str>, is_error: bool) -> str 
 
 priv fn tool_error(id: std.json.Value, message: str) -> str { tool_result(id, ["search_code: $message"], true) }
 
-priv fn initialized(id: std.json.Value, protocol: str) -> str {
+priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     let w: std.json.Writer = reply(id)
     w.key("result")
     w.begin_object()
@@ -71,7 +71,7 @@ priv fn initialized(id: std.json.Value, protocol: str) -> str {
     w.key("serverInfo")
     w.begin_object()
     w.field_str("name", "bloodgrep")
-    w.field_str("version", version())
+    w.field_str("version", version)
     w.end_object()
     w.end_object()
     sent(move w)
@@ -131,15 +131,8 @@ priv fn id_of(request: std.json.Value) -> std.json.Value {
     if id.is_str() || id.is_number() { id } else { .Null }
 }
 
-/// The process that runs searches, started by the first one and again
-/// after one is killed.
-pub linear struct Searcher {
-    priv child: Option<std.sys.IoChild>,
-    priv limit_s: u64,
-}
-
 /// The reply to one line of input, or None when it gets none.
-priv fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std.sys.Host } {
+priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<str> needs { std.sys.Host } {
     let trimmed: str = line.trim()
     if trimmed.len() == 0 { return .None }
     let v: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return .Some(rpc_error(.Null, -32700, "parse error: not valid JSON, or nested too deep")) }
@@ -151,7 +144,7 @@ priv fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std
     let method: str = member(v, "method").as_str() ?? ""
     if method == "initialize" {
         let protocol: str = member(params, "protocolVersion").as_str() ?? ""
-        return .Some(initialized(id, if protocol.len() > 0 { protocol } else { "2024-11-05" }))
+        return .Some(initialized(id, if protocol.len() > 0 { protocol } else { "2024-11-05" }, version))
     }
     if method == "ping" {
         let w: std.json.Writer = reply(id)
@@ -169,98 +162,6 @@ priv fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std
     .Some(rpc_error(id, -32601, "method not found: $method"))
 }
 
-/// Pass a search_code request to the worker and return its reply, or a
-/// tool error once the time limit is over. The limit covers everything a
-/// search does: compiling, walking, reading the index and matching.
-priv fn supervised_search(mut searcher: Searcher, request: str, id: std.json.Value) -> str needs { std.sys.Host } {
-    let running: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .None)
-    let ready: std.Result<std.sys.IoChild, std.sys.IoError> = match move running {
-        .Some(c) => .Ok(move c),
-        .None => try start_worker(),
-    }
-    match move ready {
-        .Err(e) => tool_error(id, "cannot start the search process: ${e.kind}"),
-        .Ok(c) => {
-            let reply: std.Result<str, std.sys.IoError> = try ask_worker(mut c, request, searcher.limit_s * 1000000000)
-            match reply {
-                .Ok(r) => {
-                    let before: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .Some(move c))
-                    if move before is .Some(old) { std.sys.IoChild.abort(move old) }
-                    r
-                },
-                .Err(e) => {
-                    std.sys.IoChild.abort(move c)
-                    if e.kind == .TimedOut {
-                        tool_error(id, "stopped after the ${searcher.limit_s} s time limit, no results; search a narrower path, simplify the pattern, or run `bloodgrep index` if a large repo has no index")
-                    } else {
-                        tool_error(id, "the search process ended unexpectedly (${e.kind}), no results")
-                    }
-                },
-            }
-        },
-    }
-}
-
-priv fn start_worker() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
-    cmd.args = ["mcp-worker"]
-    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
-    options.stderr = std.sys.Stream.Inherit
-    std.sys.spawn_io(cmd, options)?
-}
-
-/// One request line out, one reply line back, without its newline.
-priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
-    let deadline: u64 = std.sys.Clock.now() + limit_ns
-    // `write_all` would wait for a worker that stopped reading.
-    let line: Vec<u8> = std.bytes.of_str("$request\n")
-    let sent: u64 = 0
-    while sent < line.len() {
-        if std.sys.Clock.now() >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "mcp-worker" } }
-        let n: std.Result<u64, std.sys.IoError> = try c.write_some(line.view_of()[sent..line.len()])
-        match n {
-            .Ok(k) => { sent += k },
-            .Err(e) => {
-                if e.kind != .WouldBlock { fail e }
-                std.sys.Clock.sleep(std.time.nanos(100000))
-            },
-        }
-    }
-    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
-    while reply.len() == 0 || reply.view_of()[reply.len() - 1] != '\n' {
-        let now: u64 = std.sys.Clock.now()
-        if now >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "mcp-worker" } }
-        if c.read_stdout_within(mut reply, deadline - now)? == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "mcp-worker" } }
-    }
-    let text: str = try { reply.to_str()? } catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "mcp-worker" } }
-    text.trim()
-}
-
-/// Run one tools/call search_code request, in the worker.
-priv fn search_reply(request: str) -> str needs { std.sys.Host } {
-    let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
-    let id: std.json.Value = id_of(v)
-    let args: std.json.Value = member(member(v, "params"), "arguments")
-    let pattern: str = member(args, "pattern").as_str() ?? ""
-    if pattern.len() == 0 { return tool_error(id, "argument 'pattern' is required") }
-    let rules: query.Rules = query.Rules {
-        fixed: member(args, "fixed").as_bool() ?? false,
-        icase: member(args, "ignore_case").as_bool() ?? false,
-        word: member(args, "word").as_bool() ?? false,
-    }
-    let shape: budget.Shape = budget.Shape { json: member(args, "json").as_bool() ?? false }
-    shape.max_tokens = member(args, "budget").as_u64() ?? shape.max_tokens
-    let path: str = member(args, "path").as_str() ?? ""
-    let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
-        return tool_error(id, "pattern refused at bytes $f..$t: $w")
-    } }
-    let found: search.Found = search.run(if path.len() > 0 { path } else { "." }, q, search.Options {})
-    let texts: Vec<str> = [budget.present(found, shape)]
-    // A repo too small for an index is no news; the rest can be acted on.
-    if found.route is .NoIndex(w) { texts.push(budget.one_line("note: read every file, without the index ($w)")) }
-    tool_result(id, texts, false)
-}
-
 /// Lines from stdin.
 priv struct Lines {
     priv pending: Vec<u8> = [],
@@ -268,6 +169,8 @@ priv struct Lines {
     priv searched: u64 = 0,
     priv ended: bool = false,
 }
+
+priv fn new_lines() -> Lines { Lines {} }
 
 /// Stands for a line that is not UTF-8. It is not JSON either, so such a
 /// line gets a parse error like any other.
@@ -298,36 +201,17 @@ priv fn next_line(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
     .Some(try { std.text.from_utf8(last)? } catch { std.Malformed { .. } => NOT_UTF8 })
 }
 
-pub fn run_mcp(limit_s: u64) -> u8 needs { std.sys.Host } {
-    let searcher: Searcher = Searcher { child: .None, limit_s: limit_s }
-    let input: Lines = Lines {}
-    while next_line(mut input) is .Some(line) {
-        if mcp_handle(line, mut searcher) is .Some(r) { println(r) }
-    }
-    let Searcher { child, .. } = move searcher
-    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
-    0
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
 }
 
-/// The worker's side: a reply line for every request line. Input is read
-/// by a second thread so that the end of input, which is also how the
-/// worker learns that the server died, stops it in the middle of a search.
-pub fn run_mcp_worker() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
-    let requests: std.sync.Channel<str> = std.sync.Channel.new(0)
-    scope {
-        let reader: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let input: Lines = Lines {}
-            while next_line(mut input) is .Some(line) {
-                let _ = requests.try_send(line)
-            }
-            std.sys.Process.exit(0)
-        }
-        while true {
-            let request: str = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            println(search_reply(request))
-        }
-        std.tasks.Task.join_ok(move reader)
+pub fn run(limit_s: u64, version: str) -> u8 needs { std.sys.Host } {
+    let searcher: Searcher = new_searcher(limit_s)
+    let input: Lines = new_lines()
+    while next_line(mut input) is .Some(line) {
+        if mcp_handle(line, mut searcher, version) is .Some(r) { write_line(r) }
     }
-    std.sync.Channel.release(move requests)
+    close_searcher(move searcher)
     0
 }

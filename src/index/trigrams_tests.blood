@@ -1,0 +1,40 @@
+namespace bloodgrep.index
+
+test "trigrams are distinct sorted and lowercased" {
+    let t: Vec<u32> = distinct_trigrams(std.bytes.of_str("Abcabc"))
+    assert t.len() == 3
+    assert t[0] < t[1] && t[1] < t[2]
+    assert contains_sorted(t, trigram_key('a', 'b', 'c'))
+    assert contains_sorted(t, trigram_key('b', 'c', 'a'))
+}
+
+test "pack unpack roundtrip" {
+    let ids: Vec<u32> = [0, 1, 5, 130, 50000, 16777215]
+    let .Some(back) = unpack_ids(pack_ids(ids).view_of()) else { assert false; return }
+    assert back.len() == 6
+    assert back[3] == 130
+    assert back[5] == 16777215
+    let .Some(top) = unpack_ids(pack_ids([std.u32.MAX]).view_of()) else { assert false; return }
+    assert top[0] == std.u32.MAX
+}
+
+test "damaged id lists are refused" {
+    assert unpack_ids([5, 200]) is .None
+    assert unpack_ids([255, 255, 255, 255, 255, 1]) is .None
+    assert unpack_ids([255, 255, 255, 255, 127]) is .None
+}
+
+test "intersect and union" {
+    let a: Vec<u32> = [1, 3, 5, 9]
+    let b: Vec<u32> = [3, 5, 7]
+    let x: Vec<u32> = intersect_sorted(a, b)
+    assert x.len() == 2 && x[0] == 3 && x[1] == 5
+    let u: Vec<u32> = union_sorted(a, b)
+    assert u.len() == 5
+}
+
+test "nomination needs a trigram in every text" {
+    assert can_nominate(["foo", "barbaz"])
+    assert !can_nominate(["foo", "ab"])
+    assert !can_nominate([])
+}

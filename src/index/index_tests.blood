@@ -1,0 +1,219 @@
+namespace bloodgrep.index
+
+// ---------------- tests ----------------
+
+priv fn walk_all(root: str) -> Vec<bloodgrep.files.WalkRow> needs { std.sys.Fs } { bloodgrep.files.walked(root, bloodgrep.files.Filters {}) }
+
+test "every spelling of the root finds the same files" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/sub/a.txt", "needle")?
+        let _ = refresh("$root/sub/..", walk_all("$root/sub/.."), false)?
+        for other in [root.clone(), "$root/", "$root/."] {
+            let d: Described = describe(other, walk_all(other))?
+            assert d.unchanged == 1 && d.added == 0 && d.gone == 0
+            assert nominate(other, walk_all(other), ["absent"])?.read.len() == 0
+        }
+        // Where the file system takes any letter case, so does the index.
+        let _ = refresh("$root/sub", walk_all("$root/sub"), false)?
+        if exists("$root/SUB") {
+            assert nominate("$root/SUB", walk_all("$root/SUB"), ["absent"])?.read.len() == 0
+        }
+    }
+}
+
+test "binary files are remembered and not read again" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.bin", "\0needle")?
+        let _ = refresh(root, walk_all(root), false)?
+        let d: Described = describe(root, walk_all(root))?
+        assert d.files == 1 && d.binary == 1 && d.added == 0
+        let n: Nomination = nominate(root, walk_all(root), ["needle"])?
+        assert n.read.len() == 0 && n.ruled_out == 0
+        std.sys.write_text("$root/a.bin", "now text: needle")?
+        assert nominate(root, walk_all(root), ["needle"])?.read.len() == 1
+    }
+}
+
+test "a file swapped after the walk stays pending" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "needle")?
+        let walked: Vec<bloodgrep.files.WalkRow> = walk_all(root)
+        std.sys.Fs.rename("$root/a.txt", "$root/aside")?
+        std.sys.write_text("$root/a.txt", "thread")?
+        let _ = refresh(root, walked, false)?
+        std.sys.Fs.rename("$root/aside", "$root/a.txt")?
+        assert nominate(root, walk_all(root), ["needle"])?.read.len() == 1
+        assert describe(root, walk_all(root))?.added == 1
+    }
+}
+
+test "stale entries add up until they force a rebuild" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        for i in 0..40 { std.sys.write_text("$root/f$i.txt", "needle $i")? }
+        assert refresh(root, walk_all(root), false)?.built is .Some(_)
+        // 3 of 40, then 6 of 40 are stale (15%); 9 of 40 are too many.
+        let stale: Vec<u64> = [3, 6, 0]
+        for round in 0..3 {
+            for i in 0..3 { std.sys.Fs.remove("$root/f${round * 3 + i}.txt")? }
+            let r: Refreshed = refresh(root, walk_all(root), false)?
+            assert r.gone == 3 && r.compacted == (round == 2)
+            assert describe(root, walk_all(root))?.stale == stale[round]
+        }
+        // A changed file is folded in at once and leaves one stale entry.
+        std.sys.write_text("$root/f39.txt", "other words")?
+        let r: Refreshed = refresh(root, walk_all(root), false)?
+        assert r.changed == 1 && r.added == 0 && r.gone == 0 && !r.compacted
+        assert describe(root, walk_all(root))?.stale == 1
+        assert nominate(root, walk_all(root), ["other"])?.read.len() == 1
+        assert nominate(root, walk_all(root), ["needle 39"])?.read.len() == 0
+    }
+}
+
+/// Run SQL on the index behind the module's back.
+priv fn tamper(root: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path_of(root))?
+    defer bsqlite.Database.close(move db)
+    run(mut db, sql)?
+}
+
+priv fn refusal(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { let _ = nominate(root, walk_all(root), ["needle"])?; "" } catch { Unusable { why: w } => w }
+}
+
+test "an index that cannot be trusted is refused, then replaced" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "needle")?
+        assert refusal(root).contains("no index at")
+        let _ = refresh(root, walk_all(root), false)?
+        assert refusal(root) == ""
+        let cases: Vec<(str, str)> = [
+            ("UPDATE meta SET value = '2' WHERE key = 'schema'", "not written by this version"),
+            ("UPDATE meta SET value = '/elsewhere' WHERE key = 'repo'", "another folder"),
+            ("DROP TABLE meta", "not written by this version"),
+            ("DROP TABLE files", "not written by this version"),
+            ("DROP TABLE files; CREATE VIEW files AS SELECT 1 AS id", "not written by this version"),
+            ("CREATE TRIGGER t AFTER INSERT ON files BEGIN DELETE FROM files; END", "not written by this version"),
+            ("UPDATE meta SET value = '18446744073709551615' WHERE key = 'next_id'", "damaged"),
+            ("UPDATE files SET id = 7", "damaged"),
+            ("UPDATE meta SET value = '01' WHERE key = 'next_id'", "damaged"),
+            ("UPDATE meta SET value = 'x' WHERE key = 'updated_ms'", "damaged"),
+        ]
+        for c in cases {
+            tamper(root, c.0)?
+            assert refusal(root).contains(c.1)
+            assert refresh(root, walk_all(root), false)?.replaced.contains(c.1)
+            assert refusal(root) == ""
+        }
+        std.sys.write_text(path_of(root), "not a database")?
+        assert refusal(root).contains("damaged")
+        assert refresh(root, walk_all(root), false)?.replaced.contains("damaged")
+        assert refusal(root) == ""
+        // Lists that cannot be read must not pass for "no file has it".
+        tamper(root, "UPDATE postings SET file_ids = x'05C8'")?
+        assert refusal(root).contains("damaged")
+        // A refresh that has to add to such a list replaces the index.
+        std.sys.write_text("$root/b.txt", "needle")?
+        assert refresh(root, walk_all(root), false)?.replaced.contains("damaged")
+        assert refusal(root) == ""
+        // An interrupted first build can leave a journal and nothing else.
+        assert drop(root)?
+        std.sys.Fs.make_dir_all(dir_of(root))?
+        std.sys.write_text("${path_of(root)}-journal", "left over")?
+        let _ = refresh(root, walk_all(root), false)?
+        assert refusal(root) == "" && !exists("${path_of(root)}-journal")
+        // Links are refused before anything is opened, then replaced.
+        std.sys.write_text("$root/outside", "precious")?
+        for path in files_of(root) {
+            let _ = remove(path)
+            std.sys.Fs.symlink("$root/outside", path)?
+            assert refusal(root).contains("SQLite did not make")
+            let _ = refresh(root, walk_all(root), false)?
+            assert refusal(root) == "" && std.sys.Fs.read_text("$root/outside")? == "precious"
+        }
+        // A hard link looks like any file, but does not start like one.
+        for path in ["${path_of(root)}-shm", "${path_of(root)}-wal"] {
+            let _ = remove(path)
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$root/outside"), std.path.OsPath.from_str(path))?
+            assert refusal(root).contains("SQLite did not make")
+            let _ = refresh(root, walk_all(root), false)?
+            assert refusal(root) == "" && std.sys.Fs.read_text("$root/outside")? == "precious"
+        }
+        // SQLite can leave empty files behind; those do not cost the index.
+        std.sys.write_text("${path_of(root)}-shm", "")?
+        assert refusal(root) == "" && refresh(root, walk_all(root), false)?.replaced == ""
+        // Nor does what a run leaves that is killed while SQLite sets up
+        // -shm: the index is used, and not built again.
+        let shapes: Vec<(u64, Vec<u8>, u64, bool)> = [
+            (0, [0], SHM_REGION, true),
+            (136, [0, 1], SHM_REGION, true),
+            (136, [7], 3 * SHM_REGION, true),
+            (104, [0xFF], SHM_REGION, true),
+            (48, [0x18, 0xE2, 0x2D, 0x00], SHM_REGION, true),
+            // Not SQLite's: other places, sizes and data.
+            (0, [0], 2 * SHM_REGION, false),
+            (SHM_REGION, [1], 2 * SHM_REGION, false),
+            (136, [7], SHM_REGION + 1, false),
+            (48, [1], SHM_REGION, false),
+            (96, [1], SHM_REGION, false),
+            (140, [1], SHM_REGION, false),
+            (440, [1], SHM_REGION, false),
+        ]
+        for (at, data, len, ours) in shapes {
+            let shm: std.bytes.Bytes = std.bytes.Bytes.zeroed(len)
+            shm.copy_from_slice(at, data, 0, data.len())
+            std.sys.Fs.write_atomic("${path_of(root)}-shm", shm.view_of())?
+            assert (refusal(root) == "") == ours
+            assert (refresh(root, walk_all(root), false)?.replaced == "") == ours
+        }
+        // A folder with something in it is left for the user to delete.
+        for path in files_of(root) {
+            assert drop(root)?
+            std.sys.Fs.make_dir_all("$path/inside")?
+            for tried in ["index", "drop"] {
+                let why: str = try { if tried == "drop" { let _ = drop(root)? } else { let _ = refresh(root, walk_all(root), false)? }; "" } catch { Unusable { why: w } => w }
+                assert why.contains("by hand")
+            }
+            std.sys.Fs.remove("$path/inside")?
+            std.sys.Fs.remove(path)?
+            let _ = refresh(root, walk_all(root), false)?
+        }
+        // A lock that no run can take is replaced.
+        std.sys.Fs.remove(lock_of(root))?
+        std.sys.Fs.make_dir_all(lock_of(root))?
+        let _ = refresh(root, walk_all(root), true)?
+        assert drop(root)? && !drop(root)? && !exists(dir_of(root))
+    }
+}
+
+test "a reader keeps its version while the index is rebuilt" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/b.txt", "needle")?
+        let _ = refresh(root, walk_all(root), false)?
+        let db: bsqlite.Database = snapshot(root)?
+        defer bsqlite.Database.close(move db)
+        assert load_rows(mut db)?[0].path == "b.txt"
+        std.sys.write_text("$root/a.txt", "nothing")?
+        let _ = refresh(root, walk_all(root), true)?
+        assert load_rows(mut db)?.len() == 1
+        assert hits_for(mut db, ["needle"])? == [0]
+    }
+}

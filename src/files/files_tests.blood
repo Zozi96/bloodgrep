@@ -1,0 +1,9 @@
+namespace bloodgrep.files
+
+test "noise paths mirror the kit" {
+    assert is_noise_path("core/Cargo.lock")
+    assert is_noise_path("wwwroot/app.min.js")
+    assert !is_noise_path("core/src/bin/prometheus-kit.rs")
+    assert !is_noise_path("build/deployment/targets.json")
+    assert is_noise_path("x/target/out.rs")
+}

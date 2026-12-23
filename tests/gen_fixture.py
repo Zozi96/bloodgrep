@@ -18,6 +18,7 @@ def write(path, text):
 
 
 def small(root):
+    os.makedirs(os.path.join(root, ".git"), exist_ok=True)  # repo marker: .gitignore applies (rg semantics)
     write(os.path.join(root, ".gitignore"), "ignored/\n*.log\n!keep.log\n")
     write(os.path.join(root, "src/main.rs"),
           f"fn main() {{ let {NEEDLE.lower()}_count = 1; println!(\"{NEEDLE}\"); }}\n")
@@ -37,6 +38,7 @@ def small(root):
 
 
 def big(root, n=2100):
+    os.makedirs(os.path.join(root, ".git"), exist_ok=True)
     write(os.path.join(root, ".gitignore"), "gen/\n")
     for i in range(n):
         d = os.path.join(root, f"pkg{i % 50:02d}")

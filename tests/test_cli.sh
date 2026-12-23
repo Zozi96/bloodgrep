@@ -41,7 +41,7 @@ check "bad flag exit 2" 2 "$RC"
 check "missing pattern exit 2" 2 "$RC"
 
 JSON="$("$TRI" search TRISCOPE_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
-echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=8, d' \
+echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=6, d' \
     && say "ok   json shape" || { say "FAIL json shape: $JSON"; FAIL=1; }
 
 # ---- indexed path on the big fixture ----

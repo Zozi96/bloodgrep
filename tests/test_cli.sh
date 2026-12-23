@@ -39,6 +39,11 @@ check "no match exit 1" 1 "$RC"
 check "bad flag exit 2" 2 "$RC"
 "$TRI" search >/dev/null 2>&1; RC=$?
 check "missing pattern exit 2" 2 "$RC"
+"$TRI" mcp --timeout 0 </dev/null >/dev/null 2>&1; RC=$?
+check "bad mcp timeout exit 2" 2 "$RC"
+OUT="$(printf '{"id":1,"method":"ping"}' | "$TRI" mcp 2>/dev/null)"; RC=$?
+check "mcp exit 0 when the last line has no newline" 0 "$RC"
+contains "mcp answers a last line with no newline" "$OUT" '"result":{}'
 ERR="$("$TRI" search 'ab(?=c)' "$SMALL" 2>&1 >/dev/null)"; RC=$?
 check "refused pattern exit 2" 2 "$RC"
 contains "refusal names the pattern bytes" "$ERR" "from=2 to=5"

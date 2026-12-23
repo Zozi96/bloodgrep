@@ -1,11 +1,65 @@
 #!/usr/bin/env python3
 """MCP smoke client for `bloodgrep mcp`: real handshake over stdio,
-tools/list, and a tools/call search against the small fixture.
+tools/list, a tools/call search against the small fixture, and the time
+limit on slow patterns.
 Usage: mcp_client.py <bloodgrep_bin> <fixture_dir>
 """
 import json
+import os
 import subprocess
 import sys
+import tempfile
+import time
+
+# Slow inside a single line, where no check between lines could stop it.
+SLOW_PATTERN = r"(?:\w??){4000}[~%]"
+
+
+def search_request(rid, pattern, path):
+    return json.dumps({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                       "params": {"name": "search_code",
+                                  "arguments": {"pattern": pattern, "path": path}}}) + "\n"
+
+
+def check_time_limit(tri, fixture, slow_dir):
+    proc = subprocess.Popen([tri, "mcp", "--timeout", "1"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+    start = time.monotonic()
+    proc.stdin.write(search_request(1, SLOW_PATTERN, slow_dir))
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n")
+    proc.stdin.flush()
+    r = json.loads(proc.stdout.readline())
+    took = time.monotonic() - start
+    assert r["id"] == 1 and r["result"]["isError"] is True, r
+    assert "1 s time limit" in r["result"]["content"][0]["text"], r
+    assert 1 <= took < 3, took
+    print("ok   slow search stops at the time limit with a clear error")
+
+    r = json.loads(proc.stdout.readline())
+    assert r["id"] == 2 and r["result"] == {}, r
+    print("ok   ping after a stopped search is answered")
+
+    proc.stdin.write(search_request(3, "BLOODGREP_NEEDLE", fixture))
+    proc.stdin.flush()
+    r = json.loads(proc.stdout.readline())
+    assert r["id"] == 3 and r["result"]["isError"] is False, r
+    assert "main.rs" in r["result"]["content"][0]["text"], r
+    print("ok   the next search works")
+
+    proc.stdin.close()
+    assert proc.wait(timeout=30) == 0
+
+
+def check_no_orphan(tri, slow_dir):
+    proc = subprocess.Popen([tri, "mcp", "--timeout", "600"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc.stdin.write(search_request(1, SLOW_PATTERN, slow_dir))
+    proc.stdin.flush()
+    assert "scanning" in proc.stderr.readline()  # the search is under way
+    proc.kill()
+    # The search process shares stderr, so it only ends when both are gone.
+    proc.communicate(timeout=5)
+    print("ok   killing the server also ends a search in progress")
 
 
 def main():
@@ -69,6 +123,12 @@ def main():
     proc.stdin.close()
     rc = proc.wait(timeout=30)
     assert rc == 0, rc
+
+    with tempfile.TemporaryDirectory() as slow_dir:
+        with open(os.path.join(slow_dir, "line.txt"), "w") as f:
+            f.write("a" * 2_000_000 + "\n")
+        check_time_limit(tri, fixture, slow_dir)
+        check_no_orphan(tri, slow_dir)
     print("ALL MCP TESTS PASSED")
 
 

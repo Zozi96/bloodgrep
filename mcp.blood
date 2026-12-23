@@ -6,6 +6,10 @@ namespace bloodgrep
 // any MCP host that launches `bloodgrep mcp` sees the tool on its own,
 // no role files or hooks required. Deliberately austere: no resources,
 // no prompts, no sampling.
+//
+// Patterns are untrusted and a match in progress cannot be interrupted,
+// so searches run in a worker process (`bloodgrep mcp-worker`) that the
+// server kills when one outlives the time limit.
 
 pub fn rpc_result(id_render: str, result_json: str) -> str {
     let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
@@ -40,7 +44,14 @@ pub fn tools_list_json() -> str {
     "{\"tools\":[{\"name\":\"search_code\",\"description\":\"Search code in a repository with bloodgrep: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. Falls back to a full scan (declared on stderr) when no index exists or the pattern has no usable literal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex pattern (linear-time engine), or a literal when fixed is true\"},\"path\":{\"type\":\"string\",\"description\":\"Repository root or file to search (default: current directory)\"},\"fixed\":{\"type\":\"boolean\",\"description\":\"Treat pattern as a literal string\"},\"ignore_case\":{\"type\":\"boolean\"},\"word\":{\"type\":\"boolean\",\"description\":\"Match whole words only\"},\"budget\":{\"type\":\"integer\",\"description\":\"Token budget for the rendered output (default 2000, 0 = unlimited)\"},\"json\":{\"type\":\"boolean\",\"description\":\"Emit the JSON result shape instead of text\"}},\"required\":[\"pattern\"]}}]}"
 }
 
-pub fn mcp_handle(line: str) -> Option<str> needs { std.sys.Host } {
+/// The process that runs searches, started by the first one and again
+/// after one is killed.
+pub linear struct Searcher {
+    priv child: Option<std.sys.IoChild>,
+    priv limit_s: u64,
+}
+
+pub fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std.sys.Host } {
     let trimmed: str = line.trim()
     if trimmed.len() == 0 { return .None }
     let v0: Option<JVal> = jparse(trimmed)
@@ -77,71 +88,179 @@ pub fn mcp_handle(line: str) -> Option<str> needs { std.sys.Host } {
         if name != "search_code" {
             return .Some(rpc_error(id_render, -32602, "unknown tool: $name"))
         }
-        let argsj: JVal = jget(params, "arguments") ?? .JNull
-        let pattern: str = jstr(jget(argsj, "pattern") ?? .JNull)
-        if pattern.len() == 0 {
-            let res: str = "{\"content\":[{\"type\":\"text\",\"text\":\"search_code: argument 'pattern' is required\"}],\"isError\":true}"
-            return .Some(rpc_result(id_render, res))
-        }
-        let cfg: Cfg = default_cfg()
-        let rules: query.Rules = query.Rules {
-            fixed: jbool(jget(argsj, "fixed") ?? .JNull, false),
-            icase: jbool(jget(argsj, "ignore_case") ?? .JNull, false),
-            word: jbool(jget(argsj, "word") ?? .JNull, false),
-        }
-        cfg.json = jbool(jget(argsj, "json") ?? .JNull, false)
-        if jget(argsj, "budget") is .Some(bv) { cfg.max_tokens = ju64(bv, cfg.max_tokens) }
-        let path_arg: str = jstr(jget(argsj, "path") ?? .JNull)
-        let root: str = if path_arg.len() > 0 { path_arg } else { "." }
-        let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
-            let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
-            res.push(quoted("search_code: pattern refused at bytes $f..$t: $w"))
-            res.push("}],\"isError\":true}")
-            return .Some(rpc_result(id_render, res))
-        } }
-        let oc: SearchOutcome = run_search(root, q, cfg, false, false)
-        let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
-        res.push(quoted(oc.out))
-        res.push("}],\"isError\":false}")
-        return .Some(rpc_result(id_render, res))
+        return .Some(supervised_search(mut searcher, line, id_render))
     }
     if !has_id { return .None }
     .Some(rpc_error(id_render, -32601, "method not found: $method"))
 }
 
-pub fn run_mcp() -> u8 needs { std.sys.Host } {
-    let pending: Vec<u8> = []
+pub fn tool_error(id_render: str, message: str) -> str {
+    let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
+    res.push(quoted("search_code: $message"))
+    res.push("}],\"isError\":true}")
+    rpc_result(id_render, res)
+}
+
+/// Pass a search_code request to the worker and return its reply, or a
+/// tool error once the time limit is over. The limit covers everything a
+/// search does: compiling, walking, reading the index and matching.
+pub fn supervised_search(mut searcher: Searcher, request: str, id_render: str) -> str needs { std.sys.Host } {
+    let running: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .None)
+    let ready: std.Result<std.sys.IoChild, std.sys.IoError> = match move running {
+        .Some(c) => .Ok(move c),
+        .None => try start_worker(),
+    }
+    match move ready {
+        .Err(e) => tool_error(id_render, "cannot start the search process: ${e.kind}"),
+        .Ok(c) => {
+            let reply: std.Result<str, std.sys.IoError> = try ask_worker(mut c, request, searcher.limit_s * 1000000000)
+            match reply {
+                .Ok(r) => {
+                    let before: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .Some(move c))
+                    if move before is .Some(old) { std.sys.IoChild.abort(move old) }
+                    r
+                },
+                .Err(e) => {
+                    std.sys.IoChild.abort(move c)
+                    if e.kind == .TimedOut {
+                        tool_error(id_render, "stopped after the ${searcher.limit_s} s time limit, no results; search a narrower path or simplify the pattern")
+                    } else {
+                        tool_error(id_render, "the search process ended unexpectedly (${e.kind}), no results")
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn start_worker() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["mcp-worker"]
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Inherit
+    std.sys.spawn_io(cmd, options)?
+}
+
+/// One request line out, one reply line back, without its newline.
+priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let deadline: u64 = std.sys.Clock.now() + limit_ns
+    // `write_all` would wait for a worker that stopped reading.
+    let line: Vec<u8> = std.bytes.of_str("$request\n")
+    let sent: u64 = 0
+    while sent < line.len() {
+        if std.sys.Clock.now() >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "mcp-worker" } }
+        let n: std.Result<u64, std.sys.IoError> = try c.write_some(line.view_of()[sent..line.len()])
+        match n {
+            .Ok(k) => { sent += k },
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e }
+                std.sys.Clock.sleep(std.time.nanos(100000))
+            },
+        }
+    }
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    while reply.len() == 0 || reply.view_of()[reply.len() - 1] != '\n' {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "mcp-worker" } }
+        if c.read_stdout_within(mut reply, deadline - now)? == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "mcp-worker" } }
+    }
+    let text: str = try { reply.to_str()? } catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "mcp-worker" } }
+    text.trim()
+}
+
+/// Run one tools/call search_code request, in the worker.
+priv fn search_reply(request: str) -> str needs { std.sys.Host } {
+    let v: JVal = jparse(request.trim()) ?? .JNull
+    let id_render: str = jid_render(jget(v, "id") ?? .JNull)
+    let params: JVal = jget(v, "params") ?? .JNull
+    let argsj: JVal = jget(params, "arguments") ?? .JNull
+    let pattern: str = jstr(jget(argsj, "pattern") ?? .JNull)
+    if pattern.len() == 0 {
+        return tool_error(id_render, "argument 'pattern' is required")
+    }
+    let cfg: Cfg = default_cfg()
+    let rules: query.Rules = query.Rules {
+        fixed: jbool(jget(argsj, "fixed") ?? .JNull, false),
+        icase: jbool(jget(argsj, "ignore_case") ?? .JNull, false),
+        word: jbool(jget(argsj, "word") ?? .JNull, false),
+    }
+    cfg.json = jbool(jget(argsj, "json") ?? .JNull, false)
+    if jget(argsj, "budget") is .Some(bv) { cfg.max_tokens = ju64(bv, cfg.max_tokens) }
+    let path_arg: str = jstr(jget(argsj, "path") ?? .JNull)
+    let root: str = if path_arg.len() > 0 { path_arg } else { "." }
+    let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
+        return tool_error(id_render, "pattern refused at bytes $f..$t: $w")
+    } }
+    let oc: SearchOutcome = run_search(root, q, cfg, false, false)
+    let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
+    res.push(quoted(oc.out))
+    res.push("}],\"isError\":false}")
+    rpc_result(id_render, res)
+}
+
+/// Lines from stdin.
+priv struct Lines {
+    priv pending: Vec<u8> = [],
+    /// How much of `pending` is known to hold no newline.
+    priv searched: u64 = 0,
+    priv ended: bool = false,
+}
+
+/// The next line without its newline, `""` if it is not UTF-8, None at
+/// the end of input. A last line may lack its newline.
+priv fn next_line(mut l: Lines) -> Option<str> needs { std.sys.Stdio } {
     let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
     while true {
+        let nl: u64 = std.bytes.find_byte(l.pending.view_of(), l.searched, l.pending.len(), '\n')
+        l.searched = nl
+        if nl < l.pending.len() {
+            l.searched = 0
+            let line: Vec<u8> = l.pending.slice(0, nl)
+            l.pending = l.pending.slice(nl + 1, l.pending.len())
+            return .Some(try { std.text.from_utf8(line)? } catch { std.Malformed { .. } => "" })
+        }
+        if l.ended { break }
         chunk.clear()
         let n: u64 = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0 }
-        if n == 0 { break }
-        for b in chunk.view_of() { pending.push(b) }
-        // Drain every complete line.
+        if n == 0 { l.ended = true }
+        for b in chunk.view_of() { l.pending.push(b) }
+    }
+    l.searched = 0
+    if l.pending.len() == 0 { return .None }
+    let last: Vec<u8> = std.mem.take(mut l.pending)
+    .Some(try { std.text.from_utf8(last)? } catch { std.Malformed { .. } => "" })
+}
+
+pub fn run_mcp(limit_s: u64) -> u8 needs { std.sys.Host } {
+    let searcher: Searcher = Searcher { child: .None, limit_s: limit_s }
+    let input: Lines = Lines {}
+    while next_line(mut input) is .Some(line) {
+        if mcp_handle(line, mut searcher) is .Some(r) { println(r) }
+    }
+    let Searcher { child, .. } = move searcher
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    0
+}
+
+/// The worker's side: a reply line for every request line. Input is read
+/// by a second thread so that the end of input, which is also how the
+/// worker learns that the server died, stops it in the middle of a search.
+pub fn run_mcp_worker() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let requests: std.sync.Channel<str> = std.sync.Channel.new(0)
+    scope {
+        let reader: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let input: Lines = Lines {}
+            while next_line(mut input) is .Some(line) {
+                let _ = requests.try_send(line)
+            }
+            std.sys.Process.exit(0)
+        }
         while true {
-            let nl: u64 = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
-            if nl >= pending.len() { break }
-            let line_bytes: Vec<u8> = pending.slice(0, nl)
-            pending = pending.slice(nl + 1, pending.len())
-            let line: str = try { std.text.from_utf8(line_bytes)? } catch { std.Malformed { .. } => "" }
-            if line.len() > 0 {
-                let resp: Option<str> = mcp_handle(line)
-                if resp is .Some(r) {
-                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(r))? } catch { std.sys.IoError { .. } => () }
-                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
-                }
-            }
+            let request: str = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            println(search_reply(request))
         }
+        std.tasks.Task.join_ok(move reader)
     }
-    if pending.len() > 0 {
-        let line: str = try { std.text.from_utf8(pending)? } catch { std.Malformed { .. } => "" }
-        if line.len() > 0 {
-            let resp: Option<str> = mcp_handle(line)
-            if resp is .Some(r) {
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(r))? } catch { std.sys.IoError { .. } => () }
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
-            }
-        }
-    }
+    std.sync.Channel.release(move requests)
     0
 }

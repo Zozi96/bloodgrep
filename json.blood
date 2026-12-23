@@ -26,19 +26,26 @@ pub fn jskip(d: [u8], i: u64) -> u64 {
     j
 }
 
+/// How deep arrays and objects may nest. The reader calls itself for each
+/// level, so without a limit one message could overflow the stack.
+priv const MAX_DEPTH: u64 = 128
+
 pub fn jparse(s: str) -> Option<JVal> {
     let d: [u8] = std.bytes.of_str(s)
-    let r: Option<(JVal, u64)> = jvalue(d, jskip(d, 0))
+    let r: Option<(JVal, u64)> = jvalue(d, jskip(d, 0), MAX_DEPTH)
     let .Some(pair) = r else { return .None }
     .Some(pair.0)
 }
 
-pub fn jvalue(d: [u8], i: u64) -> Option<(JVal, u64)> {
+/// The value at `i`, in which arrays and objects may nest `depth` deep.
+pub fn jvalue(d: [u8], i: u64, depth: u64) -> Option<(JVal, u64)> {
     let j: u64 = jskip(d, i)
     if j >= d.len() { return .None }
     let c: u8 = d[j]
-    if c == '{' { return jobj(d, j) }
-    if c == '[' { return jarr(d, j) }
+    if c == '{' || c == '[' {
+        if depth == 0 { return .None }
+        return if c == '{' { jobj(d, j, depth - 1) } else { jarr(d, j, depth - 1) }
+    }
     if c == '"' {
         let r: Option<(str, u64)> = jstring(d, j)
         let .Some((s, k)) = r else { return .None }
@@ -64,7 +71,7 @@ pub fn jvalue(d: [u8], i: u64) -> Option<(JVal, u64)> {
     .Some((.JNum(tok), k))
 }
 
-pub fn jobj(d: [u8], i: u64) -> Option<(JVal, u64)> {
+pub fn jobj(d: [u8], i: u64, depth: u64) -> Option<(JVal, u64)> {
     let pairs: Vec<JPair> = []
     let j: u64 = jskip(d, i + 1)
     if j < d.len() && d[j] == '}' { return .Some((.JObj(pairs), j + 1)) }
@@ -73,7 +80,7 @@ pub fn jobj(d: [u8], i: u64) -> Option<(JVal, u64)> {
         let .Some((key, after_key)) = kr else { return .None }
         let colon: u64 = jskip(d, after_key)
         if colon >= d.len() || d[colon] != ':' { return .None }
-        let vr: Option<(JVal, u64)> = jvalue(d, colon + 1)
+        let vr: Option<(JVal, u64)> = jvalue(d, colon + 1, depth)
         let .Some((val, after_val)) = vr else { return .None }
         pairs.push(JPair { key: key, val: val })
         let next: u64 = jskip(d, after_val)
@@ -87,12 +94,12 @@ pub fn jobj(d: [u8], i: u64) -> Option<(JVal, u64)> {
     .None
 }
 
-pub fn jarr(d: [u8], i: u64) -> Option<(JVal, u64)> {
+pub fn jarr(d: [u8], i: u64, depth: u64) -> Option<(JVal, u64)> {
     let items: Vec<JVal> = []
     let j: u64 = jskip(d, i + 1)
     if j < d.len() && d[j] == ']' { return .Some((.JArr(items), j + 1)) }
     while j < d.len() {
-        let vr: Option<(JVal, u64)> = jvalue(d, j)
+        let vr: Option<(JVal, u64)> = jvalue(d, j, depth)
         let .Some((val, after_val)) = vr else { return .None }
         items.push(val)
         let next: u64 = jskip(d, after_val)
@@ -251,4 +258,14 @@ test "json arrays and literals" {
 test "json rejects garbage" {
     assert jparse("{not json") is .None
     assert jparse("") is .None
+}
+
+test "json refuses deep nesting instead of overflowing the stack" {
+    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+        assert jparse("${open.repeat(128)}1${close.repeat(128)}") is .Some(_)
+        assert jparse("${open.repeat(129)}1${close.repeat(129)}") is .None
+        assert jparse(open.repeat(100000)) is .None
+    }
+    // Only depth counts, not how many there are.
+    assert jparse("[${"[],".repeat(1000)}[]]") is .Some(_)
 }

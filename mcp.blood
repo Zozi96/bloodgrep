@@ -55,7 +55,7 @@ pub fn mcp_handle(line: str, mut searcher: Searcher) -> Option<str> needs { std.
     let trimmed: str = line.trim()
     if trimmed.len() == 0 { return .None }
     let v0: Option<JVal> = jparse(trimmed)
-    let .Some(v) = v0 else { return .Some(rpc_error("null", -32700, "parse error")) }
+    let .Some(v) = v0 else { return .Some(rpc_error("null", -32700, "parse error: not valid JSON, or nested too deep")) }
     let method: str = jstr(jget(v, "method") ?? .JNull)
     let idv: Option<JVal> = jget(v, "id")
     let has_id: bool = idv is .Some(iv) && !(iv is .JNull)

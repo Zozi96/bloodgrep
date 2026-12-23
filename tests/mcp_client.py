@@ -120,6 +120,16 @@ def main():
     assert r["error"]["code"] == -32601, r
     print("ok   unknown method -> -32601")
 
+    for deep in ("[" * 20000 + "]" * 20000, '{"a":' * 20000 + "1" + "}" * 20000):
+        proc.stdin.write('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_code",'
+                         '"arguments":' + deep + "}}\n")
+        proc.stdin.flush()
+        r = recv()
+        assert r["error"]["code"] == -32700, r
+        send({"jsonrpc": "2.0", "id": 8, "method": "ping"})
+        assert recv()["id"] == 8
+    print("ok   deeply nested request is an error, and the server goes on")
+
     proc.stdin.close()
     rc = proc.wait(timeout=30)
     assert rc == 0, rc

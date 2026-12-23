@@ -1,0 +1,9 @@
+prometheus	Prometheus
+hook	hook_rewrite
+adr	ADR-[0-9]+
+fixed	-F	a+b
+word	-w	search
+icase	-i	PROMETHEUS-KIT
+none	zzz_no_such_token_zzz
+degrade	[0-9]{4}
+alt	slice|diff

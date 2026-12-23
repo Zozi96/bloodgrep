@@ -1,0 +1,4 @@
+needle	ZQX_NEEDLE_SYMBOL
+handler	fn [a-z_]+_handler
+defpat	def [a-z_]+\(
+compute	compute_total

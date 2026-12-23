@@ -1,0 +1,512 @@
+namespace triscope
+
+// Search core reused from the POC-2 blood-search subset (itself a port of
+// prometheus-kit search): regex (default DFA/Pike engine) or -F literal
+// matching, per-file/per-run limits, centered clipping, noise exclusion,
+// text and --json output in the kit's shapes. The index layer decides
+// WHICH files reach search_file; everything here is exact verification
+// over current file content, never a cached verdict.
+
+pub struct Cfg {
+    pub pattern: str,
+    pub fixed: bool,
+    pub icase: bool,
+    pub word: bool,
+    pub max_per_file: u64,
+    pub max_files: u64,
+    pub max_tokens: u64,
+    pub max_line_chars: u64,
+    pub include_noise: bool,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub json: bool,
+    pub files_only: bool,
+}
+
+pub struct MatchRec {
+    pub line: u64,
+    pub text: str,
+    pub clipped: bool,
+}
+
+pub struct FileRec {
+    pub path: str,
+    pub total: u64,
+    pub shown: Vec<MatchRec>,
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let d: [u8] = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let c: u8 = d[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? s
+}
+
+pub fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+pub fn find_bytes_from(d: [u8], needle: [u8], from: u64) -> u64 {
+    if needle.len() == 0 { return from }
+    if d.len() < needle.len() { return d.len() }
+    let last: u64 = d.len() - needle.len()
+    let i: u64 = from
+    while i <= last {
+        let j: u64 = 0
+        let ok: bool = true
+        while j < needle.len() {
+            if d[i + j] != needle[j] { ok = false }
+            j += 1
+            if !ok { j = needle.len() }
+        }
+        if ok { return i }
+        i += 1
+    }
+    d.len()
+}
+
+// ---------- noise: 1:1 port of kit_util::is_noise_path ----------
+
+pub fn is_noise_seg(seg: str) -> bool {
+    seg == ".git" || seg == ".triscope" || seg == "node_modules" || seg == "target" || seg == "obj" || seg == "dist" || seg == "__pycache__" || seg == ".venv" || seg == ".next" || seg == ".nuxt" || seg == ".pytest_cache" || seg == ".mypy_cache" || seg == ".ruff_cache"
+}
+
+pub fn is_lock_name(base: str) -> bool {
+    base == "Cargo.lock" || base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" || base == "poetry.lock" || base == "uv.lock" || base == "composer.lock" || base == "Gemfile.lock" || base == "packages.lock.json" || base == "flake.lock" || base == "bun.lockb" || base == "bun.lock"
+}
+
+pub fn is_noise_path(rel: str) -> bool {
+    let parts: Vec<str> = rel.split("/")
+    let kept: Vec<str> = []
+    for p in parts { if p.len() > 0 && p != "." { kept.push(p.clone()) } }
+    if kept.len() == 0 { return false }
+    let base: str = kept[kept.len() - 1]
+    let i: u64 = 0
+    while i + 1 < kept.len() {
+        let seg: str = kept[i]
+        if is_noise_seg(seg) { return true }
+        if seg == "bin" {
+            if i == 0 { return true }
+            if kept[i - 1] != "src" { return true }
+        }
+        i += 1
+    }
+    if is_lock_name(base) { return true }
+    let lower: str = lower_ascii(base)
+    if lower.contains(".generated.") { return true }
+    lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".bundle.js") || lower.ends_with(".chunk.js") || lower.ends_with(".js.map") || lower.ends_with(".css.map") || lower.ends_with(".designer.cs") || lower.ends_with(".g.cs") || lower.ends_with(".g.i.cs") || lower.ends_with(".pb.go") || lower.ends_with(".pb.rs")
+}
+
+// ---------- centered clipping: port of kit_util::clip_centered ----------
+
+pub fn utf8_len(c: u8) -> u64 {
+    if c < 128 { return 1 }
+    if c < 224 { return 2 }
+    if c < 240 { return 3 }
+    4
+}
+
+pub fn byte_to_char_idx(d: [u8], byte_off: u64) -> u64 {
+    let idx: u64 = 0
+    let pos: u64 = 0
+    while pos < d.len() && pos < byte_off {
+        pos += utf8_len(d[pos])
+        idx += 1
+    }
+    idx
+}
+
+pub fn char_to_byte_idx(d: [u8], ci: u64) -> u64 {
+    let idx: u64 = 0
+    let pos: u64 = 0
+    while pos < d.len() && idx < ci {
+        pos += utf8_len(d[pos])
+        idx += 1
+    }
+    pos
+}
+
+pub fn char_count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < d.len() {
+        pos += utf8_len(d[pos])
+        n += 1
+    }
+    n
+}
+
+pub fn clip_centered(line: str, m_start: u64, m_end: u64, max_chars: u64) -> (str, bool) {
+    if max_chars == 0 { return (line.clone(), false) }
+    let d: [u8] = std.bytes.of_str(line)
+    let total: u64 = char_count(d)
+    if total <= max_chars { return (line.clone(), false) }
+    let cs: u64 = byte_to_char_idx(d, m_start)
+    let ce: u64 = byte_to_char_idx(d, m_end)
+    let center: u64 = cs + (if ce > cs { ce - cs } else { 0 }) / 2
+    let window: u64 = if max_chars > 26 { max_chars - 10 } else { 16 }
+    let win_start: u64 = if center > window / 2 { center - window / 2 } else { 0 }
+    let win_end: u64 = if win_start + window < total { win_start + window } else { total }
+    let ws: u64 = if win_end - win_start < window && win_end > window { win_end - window } else { win_start }
+    let we: u64 = if win_end < total { win_end } else { total }
+    let b0: u64 = char_to_byte_idx(d, ws)
+    let b1: u64 = char_to_byte_idx(d, we)
+    let out: str = ""
+    if ws > 0 { out.push("...") }
+    let slice: str = try { std.text.from_utf8_slice(d[b0..b1])? } catch { std.Malformed { .. } => "" }
+    out.push(slice)
+    if we < total {
+        out.push("... (+")
+        out.push_u64(total - we)
+        out.push(" chars)")
+    }
+    (out, true)
+}
+
+// ---------- JSON escaping ----------
+
+pub fn json_escape_into(s: str, mut out: std.bytes.Bytes) {
+    let d: [u8] = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < d.len() {
+        let c: u8 = d[i]
+        if c == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if c == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if c == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if c == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if c == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if c < 32 {
+            out.push_str("\\u00")
+            let hex: str = "0123456789abcdef"
+            let hd: [u8] = std.bytes.of_str(hex)
+            out.push_byte(hd[(c / 16).to_u64()])
+            out.push_byte(hd[(c % 16).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+// ---------- matching ----------
+
+pub fn fixed_find(line: str, needle: str, icase: bool, word: bool) -> (bool, u64, u64) {
+    let hay: str = if icase { lower_ascii(line) } else { line }
+    let ndl: str = if icase { lower_ascii(needle) } else { needle }
+    let d: [u8] = std.bytes.of_str(hay)
+    let n: [u8] = std.bytes.of_str(ndl)
+    if n.len() == 0 { return (false, 0, 0) }
+    let from: u64 = 0
+    while true {
+        let at: u64 = find_bytes_from(d, n, from)
+        if at == d.len() { return (false, 0, 0) }
+        if word {
+            let before_ok: bool = at == 0 || !is_word_byte(d[at - 1])
+            let after: u64 = at + n.len()
+            let after_ok: bool = after >= d.len() || !is_word_byte(d[after])
+            if before_ok && after_ok { return (true, at, after) }
+            from = at + 1
+        } else {
+            return (true, at, at + n.len())
+        }
+    }
+    (false, 0, 0)
+}
+
+pub fn has_nul(d: [u8]) -> bool {
+    let lim: u64 = if d.len() < 8192 { d.len() } else { 8192 }
+    let i: u64 = 0
+    while i < lim {
+        if d[i] == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Search one file's current bytes; appends a FileRec to `files` when it
+/// matches. Returns (examined_delta, total_matches_in_file). Binary files
+/// (NUL in the first 8 KiB) are not examined, mirroring the kit.
+pub fn search_file(path: str, display: str, cfg: Cfg, m: regex.Matcher, mut files: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    if got is .None { return (0, 0) }
+    let data: Vec<u8> = got ?? []
+    let d: [u8] = data.view_of()
+    if has_nul(d) { return (0, 0) }
+    let rec: FileRec = FileRec { path: display.clone(), total: 0, shown: [] }
+    let start: u64 = 0
+    let lineno: u64 = 0
+    while start <= d.len() {
+        let nl: u64 = std.bytes.find_byte(d, start, d.len(), '\n')
+        let lend: u64 = if nl > start && d[nl - 1] == '\r' { nl - 1 } else { nl }
+        lineno += 1
+        if lend > start || nl < d.len() {
+            let line: str = try { std.text.from_utf8_slice(d[start..lend])? } catch { std.Malformed { .. } => "" }
+            if line.len() > 0 || lend > start {
+                let hit: (bool, u64, u64) = if cfg.fixed {
+                    fixed_find(line, cfg.pattern, cfg.icase, cfg.word)
+                } else if regex.is_match(m, line) {
+                    match regex.find(m, line) { .Some(sp) => (true, sp.lo, sp.hi), .None => (true, 0, 0) }
+                } else {
+                    (false, 0, 0)
+                }
+                if hit.0 {
+                    rec.total += 1
+                    if cfg.max_per_file == 0 || rec.shown.len() < cfg.max_per_file {
+                        let clipped: (str, bool) = clip_centered(line, hit.1, hit.2, cfg.max_line_chars)
+                        rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
+                    }
+                }
+            }
+        }
+        if nl >= d.len() { break }
+        start = nl + 1
+        if start == d.len() { break }
+    }
+    if rec.total > 0 {
+        let t: u64 = rec.total
+        files.push(move rec)
+        return (1, t)
+    }
+    (1, 0)
+}
+
+/// Compile the configured pattern; on refusal prints and returns None.
+pub fn compile_matcher(cfg: Cfg) -> Option<regex.Matcher> needs { std.sys.Stdio } {
+    let m: regex.Matcher = try { regex.Matcher.compile("zzz_never_searched_zzz", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    if cfg.fixed { return .Some(m) }
+    let pat: str = if cfg.icase { "(?i)" } else { "" }
+    pat.push(cfg.pattern)
+    let got: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pat, regex.CompileOptions { word: cfg.word })?) } catch { regex.Refused { from: f, to: t, why: w } => { std.sys.Stdio.eprintln("triscope: regex refused from=${f} to=${t} why=$w"); .None } }
+    got
+}
+
+/// Gather examinable candidate paths for a root, in walk order, applying
+/// the kit's noise filter (unless include_noise). Returns (abs, display)
+/// pairs. A single-file root yields itself. Binary detection is NOT done
+/// here (search_file / the indexer decide by content).
+pub fn gather_entries(root: str, cfg: Cfg) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if st is .Some(s) && s.kind == std.sys.FileKind.File {
+        if cfg.include_noise || !is_noise_path(root) { out.push((root.clone(), root.clone())) }
+        return out
+    }
+    let opts: walk.Options = walk.Options.new([root.clone()])
+    opts.hidden = cfg.hidden
+    opts.no_ignore = cfg.no_ignore
+    let w: walk.Walk = walk.Walk.new(opts)
+    loop {
+        match w.next() {
+            .Some(e) => {
+                if e.kind != std.sys.FileKind.File { continue }
+                let rel: str = e.rel
+                if !cfg.include_noise && is_noise_path(rel) { continue }
+                let display: str = if root == "." { rel } else { e.path.clone() }
+                out.push((e.path, display))
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Full scan (the POC blood-search behaviour) over the given entries.
+/// Returns (files, total_files_matched, total_matches, examined).
+pub fn scan_entries(entries: Vec<(str, str)>, cfg: Cfg, m: regex.Matcher) -> (Vec<FileRec>, u64, u64, u64) needs { std.sys.Fs } {
+    let files: Vec<FileRec> = []
+    let examined: u64 = 0
+    let total_matches: u64 = 0
+    for e in entries {
+        let r: (u64, u64) = search_file(e.0, e.1, cfg, m, mut files)
+        examined += r.0
+        total_matches += r.1
+    }
+    (files, files.len(), total_matches, examined)
+}
+
+pub fn render_search(cfg: Cfg, shown_files: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, shown_matches: u64, omitted_matches: u64, omitted_files: u64, truncated: bool, roots: Vec<str>) -> str {
+    render_search_s(cfg, shown_files, total_files, total_matches, examined, shown_matches, omitted_matches, omitted_files, truncated, roots, true)
+}
+
+/// Render the result state. `scoped` controls the trailing scope:
+/// line in the text modes; the budget layer retries without it when
+/// the scoped render would be trimmed to zero files (the core's
+/// render_search_text does the same).
+pub fn render_search_s(cfg: Cfg, shown_files: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, shown_matches: u64, omitted_matches: u64, omitted_files: u64, truncated: bool, roots: Vec<str>, scoped: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if cfg.json {
+        out.push_str("{\"files\":[")
+        let fi: u64 = 0
+        for f in shown_files {
+            if fi > 0 { out.push_str(",") }
+            fi += 1
+            out.push_str("{\"path\":\"")
+            json_escape_into(f.path, mut out)
+            out.push_str("\",\"total_matches\":")
+            out.push_u64(f.total)
+            out.push_str(",\"matches\":[")
+            let mi: u64 = 0
+            for mr in f.shown {
+                if mi > 0 { out.push_str(",") }
+                mi += 1
+                out.push_str("{\"line\":")
+                out.push_u64(mr.line)
+                out.push_str(",\"text\":\"")
+                json_escape_into(mr.text, mut out)
+                out.push_str("\"")
+                if mr.clipped { out.push_str(",\"clipped\":true") }
+                out.push_str("}")
+            }
+            out.push_str("]}")
+        }
+        out.push_str("],\"total_matches\":")
+        out.push_u64(total_matches)
+        out.push_str(",\"total_files\":")
+        out.push_u64(total_files)
+        out.push_str(",\"examined_files\":")
+        out.push_u64(examined)
+        out.push_str(",\"shown_matches\":")
+        out.push_u64(shown_matches)
+        out.push_str(",\"shown_files\":")
+        out.push_u64(shown_files.len())
+        out.push_str(",\"omitted_matches\":")
+        out.push_u64(omitted_matches)
+        out.push_str(",\"omitted_files\":")
+        out.push_u64(omitted_files)
+        out.push_str(",\"truncated\":")
+        out.push_str(if truncated { "true" } else { "false" })
+        out.push_str(",\"roots\":[")
+        let ri: u64 = 0
+        for r in roots {
+            if ri > 0 { out.push_str(",") }
+            ri += 1
+            out.push_str("\"")
+            json_escape_into(r, mut out)
+            out.push_str("\"")
+        }
+        out.push_str("],\"filters\":{\"hidden\":")
+        out.push_str(if cfg.hidden { "true" } else { "false" })
+        out.push_str(",\"no_ignore\":")
+        out.push_str(if cfg.no_ignore { "true" } else { "false" })
+        out.push_str(",\"include_noise\":")
+        out.push_str(if cfg.include_noise { "true" } else { "false" })
+        out.push_str(",\"globs\":[]}}\n")
+    } else if cfg.files_only {
+        for f in shown_files {
+            out.push_str(f.path)
+            out.push_str(" (")
+            out.push_u64(f.total)
+            out.push_str(" matches)\n")
+        }
+        if scoped {
+            out.push_str("scope: ")
+            out.push_u64(examined)
+            out.push_str(" examined, ")
+            out.push_u64(total_files)
+            out.push_str(" matched\n")
+        }
+    } else {
+        for f in shown_files {
+            out.push_str(f.path)
+            out.push_str(" (")
+            out.push_u64(f.total)
+            out.push_str(" matches")
+            if f.shown.len() < f.total {
+                out.push_str(", +")
+                out.push_u64(f.total - f.shown.len())
+                out.push_str(" omitted")
+            }
+            out.push_str(")\n")
+            for mr in f.shown {
+                out.push_str("  L")
+                out.push_u64(mr.line)
+                out.push_str(": ")
+                out.push_str(mr.text)
+                out.push_str("\n")
+            }
+        }
+        if scoped {
+        out.push_str("scope: ")
+        out.push_u64(examined)
+        out.push_str(" examined, ")
+        out.push_u64(total_files)
+        out.push_str(" matched, roots=")
+        let ri: u64 = 0
+        for r in roots {
+            if ri > 0 { out.push_str(",") }
+            ri += 1
+            out.push_str(r)
+        }
+        out.push_str(", hidden=")
+        out.push_str(if cfg.hidden { "true" } else { "false" })
+        out.push_str(", no_ignore=")
+        out.push_str(if cfg.no_ignore { "true" } else { "false" })
+        out.push_str(", include_noise=")
+        out.push_str(if cfg.include_noise { "true" } else { "false" })
+        out.push_str("\n")
+        }
+        if truncated {
+            out.push_str("... (+")
+            out.push_u64(omitted_matches)
+            out.push_str(" omitted matches across ")
+            out.push_u64(omitted_files)
+            out.push_str(" files; narrow with --max-tokens)\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "noise paths mirror the kit" {
+    assert is_noise_path("core/Cargo.lock")
+    assert is_noise_path("wwwroot/app.min.js")
+    assert !is_noise_path("core/src/bin/prometheus-kit.rs")
+    assert !is_noise_path("build/deployment/targets.json")
+    assert is_noise_path("x/target/out.rs")
+}
+
+test "fixed find honors word boundaries" {
+    let a: (bool, u64, u64) = fixed_find("the searcher", "search", false, false)
+    assert a.0
+    let b: (bool, u64, u64) = fixed_find("the searcher", "search", false, true)
+    assert !b.0
+    let c: (bool, u64, u64) = fixed_find("the search tool", "search", false, true)
+    assert c.0
+}
+
+/// One walked file with its freshness facts (stat only, no content read).
+pub struct WalkRow {
+    pub abspath: str,
+    pub display: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+}
+
+/// gather_entries + stat for every entry: the freshness sweep shared by
+/// the indexer, the indexed search and `status`. Files that vanish
+/// between walk and stat are dropped.
+pub fn gather_rows(root: str, cfg: Cfg) -> Vec<WalkRow> needs { std.sys.Fs } {
+    let out: Vec<WalkRow> = []
+    let entries: Vec<(str, str)> = gather_entries(root, cfg)
+    for e in entries {
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.0)?) } catch { std.sys.IoError { .. } => .None }
+        if st is .Some(s) {
+            out.push(WalkRow { abspath: e.0.clone(), display: e.1.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        }
+    }
+    out
+}

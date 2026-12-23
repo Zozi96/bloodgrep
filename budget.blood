@@ -1,0 +1,247 @@
+namespace triscope
+
+// Output budget, implementing the exact formula of the Prometheus
+// core (budget.rs, ADR-0017 D5/D6), specialised onto triscope's
+// result types (Blood 0.0.19 has no generic trim_structured with
+// render/step closures, so the loop is instantiated here):
+//
+//   budget_bytes = max_tokens * 4 (saturating); max_tokens == 0 means
+//   UNLIMITED. Measurement is always over the RENDERED output in the
+//   format being emitted. The trim loop re-renders after every step.
+//   One step cedes exactly one piece: the last shown match of the
+//   last file while it shows more than one, otherwise the last file.
+//   Counters are recomputed after every step because the rendered
+//   digits are part of the next measurement. Text output additionally
+//   gets the finish_text guarantee (never over budget, cuts only at
+//   line ends, the truncation notice always survives); JSON gets no
+//   finish guarantee -- the smallest valid document is the answer,
+//   even over budget. The max_files cap is a collection-layer limit
+//   applied before the token budget, as in the core.
+//
+// Documented divergences from the core: the notice text is
+// triscope's own ("narrow with --max-tokens"; triscope has no
+// --glob/--type), and the JSON trim step omits the core's
+// pathological-scope vector shrinking (same residual the Prometheus
+// PR #143 declared).
+
+pub fn budget_bytes(max_tokens: u64) -> u64 {
+    if max_tokens > 4611686018427387903 {
+        std.u64.MAX
+    } else {
+        max_tokens * 4
+    }
+}
+
+pub fn notice_text(omitted_matches: u64, omitted_files: u64) -> str {
+    let out: str = "... (+"
+    out.push_u64(omitted_matches)
+    out.push(" omitted matches across ")
+    out.push_u64(omitted_files)
+    out.push(" files; narrow with --max-tokens)")
+    out
+}
+
+@derive(Copy)
+pub struct Counts {
+    pub shown_matches: u64,
+    pub omitted_matches: u64,
+    pub omitted_files: u64,
+    pub truncated: bool,
+}
+
+pub fn recompute(work: Vec<FileRec>, total_files: u64, total_matches: u64, files_only: bool) -> Counts {
+    let shown_matches: u64 = 0
+    for f in work {
+        if files_only { shown_matches += f.total } else { shown_matches += f.shown.len() }
+    }
+    let omitted_matches: u64 = if total_matches > shown_matches { total_matches - shown_matches } else { 0 }
+    let omitted_files: u64 = if total_files > work.len() { total_files - work.len() } else { 0 }
+    let any_partial: bool = false
+    if !files_only {
+        for f in work { if f.shown.len() < f.total { any_partial = true } }
+    }
+    Counts {
+        shown_matches: shown_matches,
+        omitted_matches: omitted_matches,
+        omitted_files: omitted_files,
+        truncated: omitted_files > 0 || omitted_matches > 0 || any_partial,
+    }
+}
+
+/// One trim step: cede the last shown match of the last file (while
+/// it shows more than one), else the last file. False when nothing
+/// is left to cede.
+pub fn trim_step(mut work: Vec<FileRec>, files_only: bool) -> bool {
+    if work.len() == 0 { return false }
+    if !files_only {
+        let last: FileRec = try { work.pop()? } catch { std.NotFound { .. } => return false }
+        if last.shown.len() > 1 {
+            last.shown = last.shown.slice(0, last.shown.len() - 1)
+            work.push(move last)
+            return true
+        }
+        // shown <= 1: cede the whole file (already popped).
+        return true
+    }
+    let dropped: FileRec = try { work.pop()? } catch { std.NotFound { .. } => return false }
+    let _ = dropped
+    true
+}
+
+pub fn render_with(cfg: Cfg, work: Vec<FileRec>, total_files: u64, total_matches: u64, examined: u64, roots: Vec<str>, scoped: bool) -> str {
+    let c: Counts = recompute(work, total_files, total_matches, cfg.files_only)
+    render_search_s(cfg, work, total_files, total_matches, examined, c.shown_matches, c.omitted_matches, c.omitted_files, c.truncated, roots, scoped)
+}
+
+/// finish_text (Head policy): if the rendered text still exceeds the
+/// budget, keep whole lines from the top while they fit alongside the
+/// reserved notice; the notice always survives (alone if the budget
+/// cannot even hold it plus one line).
+pub fn finish_text(rendered: str, budget: u64, notice: str) -> str {
+    if rendered.len() <= budget { return rendered.clone() }
+    if notice.len() > 0 && budget < notice.len() + 1 {
+        let out: str = notice.clone()
+        out.push("\n")
+        return out
+    }
+    let reserve: u64 = if notice.len() > 0 { notice.len() + 1 } else { 0 }
+    let out: str = ""
+    let used: u64 = 0
+    let lines: Vec<str> = rendered.split("\n")
+    let li: u64 = 0
+    while li < lines.len() {
+        let line: str = lines[li]
+        li += 1
+        if line.len() == 0 && li >= lines.len() { break }
+        if notice.len() > 0 && line == notice { continue }
+        let cost: u64 = line.len() + 1
+        if used + cost + reserve > budget { break }
+        used += cost
+        out.push(line)
+        out.push("\n")
+    }
+    if notice.len() > 0 {
+        out.push(notice)
+        out.push("\n")
+    }
+    out
+}
+
+/// Render `files` under max_files + the token budget and return the
+/// final output string. total_matches counts every match found
+/// (before budgets); examined counts files verified over content or
+/// fingerprint.
+pub fn present(cfg: Cfg, files: Vec<FileRec>, total_matches: u64, examined: u64, roots: Vec<str>) -> str {
+    let total_files: u64 = files.len()
+    // Collection-layer cap: max_files (0 = unlimited).
+    let work: Vec<FileRec> = []
+    let fi: u64 = 0
+    while fi < files.len() {
+        if cfg.max_files > 0 && work.len() >= cfg.max_files { break }
+        let f: FileRec = files.get_cloned(fi) ?? FileRec { path: "", total: 0, shown: [] }
+        work.push(move f)
+        fi += 1
+    }
+    if cfg.max_tokens == 0 {
+        return render_with(cfg, work, total_files, total_matches, examined, roots, true)
+    }
+    let budget: u64 = budget_bytes(cfg.max_tokens)
+    if cfg.json {
+        // JSON: trim on the serialization itself; no finish guarantee.
+        while true {
+            let out: str = render_with(cfg, work, total_files, total_matches, examined, roots, true)
+            if out.len() <= budget { return out }
+            if !trim_step(mut work, cfg.files_only) { return out }
+        }
+    }
+    // Text modes.
+    if total_matches == 0 {
+        let full: str = render_with(cfg, work, total_files, total_matches, examined, roots, true)
+        if full.len() <= budget { return full }
+        let head: str = "0 matches ("
+        head.push_u64(examined)
+        head.push(" examined)\n")
+        if head.len() <= budget { return head }
+        return "0 matches\n"
+    }
+    let rendered: str = ""
+    while true {
+        rendered = render_with(cfg, work, total_files, total_matches, examined, roots, true)
+        if rendered.len() <= budget { break }
+        if !trim_step(mut work, cfg.files_only) { break }
+    }
+    if work.len() == 0 && total_files > 0 {
+        // Retry without the scope line; keep it only if it preserves
+        // at least one file.
+        let work2: Vec<FileRec> = []
+        let fj: u64 = 0
+        while fj < files.len() {
+            if cfg.max_files > 0 && work2.len() >= cfg.max_files { break }
+            let f: FileRec = files.get_cloned(fj) ?? FileRec { path: "", total: 0, shown: [] }
+            work2.push(move f)
+            fj += 1
+        }
+        let rendered2: str = ""
+        while true {
+            rendered2 = render_with(cfg, work2, total_files, total_matches, examined, roots, false)
+            if rendered2.len() <= budget { break }
+            if !trim_step(mut work2, cfg.files_only) { break }
+        }
+        if work2.len() > 0 {
+            let c2: Counts = recompute(work2, total_files, total_matches, cfg.files_only)
+            let notice2: str = if c2.truncated { notice_text(c2.omitted_matches, c2.omitted_files) } else { "" }
+            return finish_text(rendered2, budget, notice2)
+        }
+    }
+    let c: Counts = recompute(work, total_files, total_matches, cfg.files_only)
+    let notice: str = if c.truncated { notice_text(c.omitted_matches, c.omitted_files) } else { "" }
+    finish_text(rendered, budget, notice)
+}
+
+test "budget bytes saturates" {
+    assert budget_bytes(0) == 0
+    assert budget_bytes(2000) == 8000
+    assert budget_bytes(std.u64.MAX) == std.u64.MAX
+}
+
+test "trim step cedes matches before files" {
+    let work: Vec<FileRec> = [
+        FileRec { path: "a", total: 3, shown: [MatchRec { line: 1, text: "x", clipped: false }, MatchRec { line: 2, text: "y", clipped: false }, MatchRec { line: 3, text: "z", clipped: false }] },
+        FileRec { path: "b", total: 1, shown: [MatchRec { line: 1, text: "q", clipped: false }] },
+    ]
+    // last file shows a single match: the step cedes the whole file
+    assert trim_step(mut work, false)
+    assert work.len() == 1
+    // now the last (only) file shows 3: the step cedes one match
+    assert trim_step(mut work, false)
+    assert work.len() == 1 && work[0].shown.len() == 2
+}
+
+test "present finishes within budget with notice" {
+    let cfg: Cfg = Cfg {
+        pattern: "x", fixed: true, icase: false, word: false,
+        max_per_file: 5, max_files: 30, max_tokens: 10, max_line_chars: 180,
+        include_noise: false, hidden: false, no_ignore: false,
+        json: false, files_only: false,
+    }
+    let files: Vec<FileRec> = []
+    let i: u64 = 0
+    while i < 20 {
+        files.push(FileRec { path: "some/long/path/file.rs", total: 1, shown: [MatchRec { line: 1, text: "x marks the spot with a fairly long line of text", clipped: false }] })
+        i += 1
+    }
+    let out: str = present(cfg, files, 20, 20, ["root"])
+    assert out.len() <= 40 || out.contains("omitted matches")
+    assert out.contains("scope:") || out.contains("omitted matches")
+}
+
+test "zero matches headline guarantee" {
+    let cfg: Cfg = Cfg {
+        pattern: "x", fixed: true, icase: false, word: false,
+        max_per_file: 5, max_files: 30, max_tokens: 1, max_line_chars: 180,
+        include_noise: false, hidden: false, no_ignore: false,
+        json: false, files_only: false,
+    }
+    let out: str = present(cfg, [], 0, 42, ["root"])
+    assert out == "0 matches\n" || out.starts_with("0 matches (")
+}

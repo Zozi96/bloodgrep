@@ -1,0 +1,144 @@
+namespace triscope
+
+// Minimal MCP server over stdio (newline-delimited JSON-RPC).
+// Implements initialize, ping, tools/list and tools/call for the
+// single tool `search_code`. This is the discovery path for agents:
+// any MCP host that launches `triscope mcp` sees the tool on its own,
+// no role files or hooks required. Deliberately austere: no resources,
+// no prompts, no sampling.
+
+pub fn rpc_result(id_render: str, result_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_render)
+    out.push(",\"result\":")
+    out.push(result_json)
+    out.push("}")
+    out
+}
+
+pub fn rpc_error(id_render: str, code: i64, message: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_render)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":\"")
+    json_escape_into(message, mut out)
+    out.push_str("\"}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn quoted(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('"')
+    json_escape_into(s, mut out)
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+pub fn tools_list_json() -> str {
+    "{\"tools\":[{\"name\":\"search_code\",\"description\":\"Search code in a repository with triscope: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. Falls back to a full scan (declared on stderr) when no index exists or the pattern has no usable literal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex pattern (linear-time engine), or a literal when fixed is true\"},\"path\":{\"type\":\"string\",\"description\":\"Repository root or file to search (default: current directory)\"},\"fixed\":{\"type\":\"boolean\",\"description\":\"Treat pattern as a literal string\"},\"ignore_case\":{\"type\":\"boolean\"},\"word\":{\"type\":\"boolean\",\"description\":\"Match whole words only\"},\"budget\":{\"type\":\"integer\",\"description\":\"Token budget for the rendered output (default 2000, 0 = unlimited)\"},\"json\":{\"type\":\"boolean\",\"description\":\"Emit the JSON result shape instead of text\"}},\"required\":[\"pattern\"]}}]}"
+}
+
+pub fn mcp_handle(line: str) -> Option<str> needs { std.sys.Host } {
+    let trimmed: str = line.trim()
+    if trimmed.len() == 0 { return .None }
+    let v0: Option<JVal> = jparse(trimmed)
+    let .Some(v) = v0 else { return .Some(rpc_error("null", -32700, "parse error")) }
+    let method: str = jstr(jget(v, "method") ?? .JNull)
+    let idv: Option<JVal> = jget(v, "id")
+    let has_id: bool = idv is .Some(iv) && !(iv is .JNull)
+    let id_render: str = if has_id { jid_render(idv ?? .JNull) } else { "null" }
+    if method == "initialize" {
+        if !has_id { return .None }
+        let params: JVal = jget(v, "params") ?? .JNull
+        let proto: str = jstr(jget(params, "protocolVersion") ?? .JNull)
+        let use_proto: str = if proto.len() > 0 { proto } else { "2024-11-05" }
+        let result: str = "{\"protocolVersion\":"
+        result.push(quoted(use_proto))
+        result.push(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"triscope\",\"version\":\"")
+        result.push(version())
+        result.push("\"}}")
+        return .Some(rpc_result(id_render, result))
+    }
+    if method.starts_with("notifications/") { return .None }
+    if method == "ping" {
+        if !has_id { return .None }
+        return .Some(rpc_result(id_render, "{}"))
+    }
+    if method == "tools/list" {
+        if !has_id { return .None }
+        return .Some(rpc_result(id_render, tools_list_json()))
+    }
+    if method == "tools/call" {
+        if !has_id { return .None }
+        let params: JVal = jget(v, "params") ?? .JNull
+        let name: str = jstr(jget(params, "name") ?? .JNull)
+        if name != "search_code" {
+            return .Some(rpc_error(id_render, -32602, "unknown tool: $name"))
+        }
+        let argsj: JVal = jget(params, "arguments") ?? .JNull
+        let pattern: str = jstr(jget(argsj, "pattern") ?? .JNull)
+        if pattern.len() == 0 {
+            let res: str = "{\"content\":[{\"type\":\"text\",\"text\":\"search_code: argument 'pattern' is required\"}],\"isError\":true}"
+            return .Some(rpc_result(id_render, res))
+        }
+        let cfg: Cfg = default_cfg()
+        cfg.pattern = pattern
+        cfg.fixed = jbool(jget(argsj, "fixed") ?? .JNull, false)
+        cfg.icase = jbool(jget(argsj, "ignore_case") ?? .JNull, false)
+        cfg.word = jbool(jget(argsj, "word") ?? .JNull, false)
+        cfg.json = jbool(jget(argsj, "json") ?? .JNull, false)
+        if jget(argsj, "budget") is .Some(bv) { cfg.max_tokens = ju64(bv, cfg.max_tokens) }
+        let path_arg: str = jstr(jget(argsj, "path") ?? .JNull)
+        let root: str = if path_arg.len() > 0 { path_arg } else { "." }
+        let oc: SearchOutcome = run_search(root, cfg, false)
+        if oc.error {
+            let res: str = "{\"content\":[{\"type\":\"text\",\"text\":\"search_code: search failed (the pattern was refused by the regex engine; see stderr)\"}],\"isError\":true}"
+            return .Some(rpc_result(id_render, res))
+        }
+        let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
+        res.push(quoted(oc.out))
+        res.push("}],\"isError\":false}")
+        return .Some(rpc_result(id_render, res))
+    }
+    if !has_id { return .None }
+    .Some(rpc_error(id_render, -32601, "method not found: $method"))
+}
+
+pub fn run_mcp() -> u8 needs { std.sys.Host } {
+    let pending: Vec<u8> = []
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let n: u64 = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        for b in chunk.view_of() { pending.push(b) }
+        // Drain every complete line.
+        while true {
+            let nl: u64 = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
+            if nl >= pending.len() { break }
+            let line_bytes: Vec<u8> = pending.slice(0, nl)
+            pending = pending.slice(nl + 1, pending.len())
+            let line: str = try { std.text.from_utf8(line_bytes)? } catch { std.Malformed { .. } => "" }
+            if line.len() > 0 {
+                let resp: Option<str> = mcp_handle(line)
+                if resp is .Some(r) {
+                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(r))? } catch { std.sys.IoError { .. } => () }
+                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+        }
+    }
+    if pending.len() > 0 {
+        let line: str = try { std.text.from_utf8(pending)? } catch { std.Malformed { .. } => "" }
+        if line.len() > 0 {
+            let resp: Option<str> = mcp_handle(line)
+            if resp is .Some(r) {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(r))? } catch { std.sys.IoError { .. } => () }
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+    }
+    0
+}

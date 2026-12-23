@@ -1,6 +1,10 @@
-# bloodgrep
+<div align="center">
 
-Indexed code search built for agents, written in [Blood](https://github.com/anomalyco/blood).
+<img src="docs/assets/bloodgrep.svg" alt="bloodgrep" width="460">
+
+**Indexed code search built for agents, written in [Blood](https://github.com/anomalyco/blood).**
+
+</div>
 
 Agents search code constantly, and they pay for it twice: in wall-clock
 time when every query re-scans the whole tree, and in context window

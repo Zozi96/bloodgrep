@@ -205,7 +205,9 @@ pub fn search_file(path: str, display: str, cfg: Cfg, q: query.Query, mut files:
         let lend: u64 = if nl > start && d[nl - 1] == '\r' { nl - 1 } else { nl }
         lineno += 1
         if lend > start || nl < d.len() {
-            let line: str = try { std.text.from_utf8_slice(d[start..lend])? } catch { std.Malformed { .. } => "" }
+            // Bad bytes become U+FFFD, as in the kit, so the rest of the
+            // line is still searched; query.required_text allows for it.
+            let line: str = std.text.from_utf8_lossy(d[start..lend])
             if line.len() > 0 || lend > start {
                 if query.find(q, line) is .Some(at) {
                     rec.total += 1
@@ -388,6 +390,26 @@ pub fn render_search_s(cfg: Cfg, shown_files: Vec<FileRec>, total_files: u64, to
         }
     }
     out.to_str() ?? ""
+}
+
+test "a line with bad bytes is still searched" {
+    provide { std.sys.MemFs } {
+        // caf<E9> NEEDLE / NEED<E9>LE / plain NEEDLE
+        let data: std.bytes.Bytes = std.bytes.Bytes.new()
+        data.push_str("caf")
+        data.push_byte(0xE9)
+        data.push_str(" NEEDLE\nNEED")
+        data.push_byte(0xE9)
+        data.push_str("LE\nplain NEEDLE\n")
+        std.sys.Fs.write("latin1.txt", std.bytes.Bytes.into_vec(move data))?
+        let files: Vec<FileRec> = []
+        let whole: (u64, u64) = search_file("latin1.txt", "latin1.txt", default_cfg(), query.compile("NEEDLE", query.Rules {})?, mut files)
+        assert whole.0 == 1 && whole.1 == 2
+        assert files[0].shown[0].line == 1 && files[0].shown[0].text == "caf\u{fffd} NEEDLE"
+        assert files[0].shown[1].line == 3
+        let across: (u64, u64) = search_file("latin1.txt", "latin1.txt", default_cfg(), query.compile("NEED.LE", query.Rules {})?, mut files)
+        assert across.1 == 1 && files[1].shown[0].text == "NEED\u{fffd}LE"
+    }
 }
 
 test "noise paths mirror the kit" {

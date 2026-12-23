@@ -39,9 +39,22 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   `a**` stack, and `(?x)` ignores spaces inside classes. Unlike the kit,
   which refuses it, `(?-u)x.$` is accepted and matches raw bytes, so it
   no longer finds `xé`. Regexes keep the default length and compile
-  budget, which refuses many costly patterns, but search time itself has
-  no limit: `(?:\w??){4000}[~%]` still runs for over 12 s on 44 MB, as
-  it did in v0.1; `-F` text may be up to 1 MiB once escaped.
+  budget, which refuses many costly patterns but does not bound search
+  time: `(?:\w??){4000}[~%]` still runs for over 12 s on 44 MB, as it
+  did in v0.1 (see the next point). `-F` text may be up to 1 MiB once
+  escaped.
+- **MCP searches run in a process that can be killed.** The regex engine
+  cannot be interrupted in the middle of a match, and one 2 MB line can
+  keep it busy for over 25 s, so a deadline checked between lines would
+  not hold. `bloodgrep mcp` passes each search to a worker process and
+  kills it after 10 s (`--timeout` changes that); the caller gets a tool
+  error and the next search starts a new worker. The limit covers
+  compiling, walking, index reads and matching. It does not cover
+  `bloodgrep search`, memory use, or the wait of other requests, which
+  are still answered one at a time. The worker exits when the server
+  does, even in the middle of a search. Cost on a generated 44 MB tree
+  (Apple silicon): about 3 ms on a 125 ms search, and 3 ms once to start
+  the worker.
 - **Index inside the repo** (`<repo>/.bloodgrep/index.db`), auto-excluded
   from walks (`.bloodgrep` is a noise segment). `.gitignore` semantics
   follow ripgrep via pkg/walk: rules apply inside git repositories

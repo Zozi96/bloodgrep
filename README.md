@@ -41,7 +41,7 @@ bloodgrep search <pattern> <repo> --json --budget 4000
 bloodgrep search -F 'fn main(' <repo> --scan   # force a plain scan
 bloodgrep status <repo>         # index state + pending changes
 bloodgrep drop <repo>           # delete the index, nothing else
-bloodgrep mcp                   # MCP server on stdio (tool: search_code)
+bloodgrep mcp [--timeout 30]    # MCP server on stdio (tool: search_code)
 ```
 
 `search` uses the index when one exists and the repo is large enough
@@ -75,6 +75,12 @@ Point any MCP host at the binary:
 The `search_code` tool takes `pattern` (required), `path`, `fixed`,
 `ignore_case`, `word`, `budget` and `json`. A pattern the engine refuses
 comes back as a tool error saying where and why.
+
+A search that takes longer than 10 seconds is stopped and comes back as
+a tool error without results, so one slow pattern cannot block the
+server. For very large repositories, raise the limit with
+`"args": ["mcp", "--timeout", "30"]` (whole seconds). `bloodgrep search`
+has no limit.
 
 ## Benchmarks
 

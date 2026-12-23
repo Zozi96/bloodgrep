@@ -66,16 +66,7 @@ pub fn db_exec_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.Owned
 
 /// Escape a string for a SQL single-quoted literal ('' doubling; SQLite
 /// string literals have no backslash escapes).
-pub fn sql_escape(s: str) -> str {
-    let out: str = ""
-    let d: [u8] = std.bytes.of_str(s)
-    let i: u64 = 0
-    while i < d.len() {
-        if d[i] == '\'' { out.push("''") } else { out.push_byte(d[i]) }
-        i += 1
-    }
-    out
-}
+pub fn sql_escape(s: str) -> str { s.replace("'", "''") }
 
 pub fn create_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     db_exec(mut db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE files(id INTEGER PRIMARY KEY, abspath TEXT, display TEXT, mtime_ns INTEGER, size INTEGER, state INTEGER); CREATE TABLE postings(trigram INTEGER PRIMARY KEY, file_ids BLOB);")
@@ -453,6 +444,11 @@ pub fn update_incremental(root: str, cfg: Cfg, path: str) -> Option<UpdateStats>
 test "sql escape doubles quotes" {
     assert sql_escape("a'b") == "a''b"
     assert sql_escape("plain") == "plain"
+}
+
+test "sql escape keeps non-ascii text" {
+    assert sql_escape("año.rs") == "año.rs"
+    assert sql_escape("l'año d'été.rs") == "l''año d''été.rs"
 }
 
 test "diff detects new changed gone" {

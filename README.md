@@ -47,7 +47,9 @@ bloodgrep mcp                   # MCP server on stdio (tool: search_code)
 to pay for it (2,000+ examinable files; `--index` forces it, `--scan`
 forbids it). Below that threshold, or when the pattern has no literal
 run of 3+ bytes guaranteed in every alternative, it scans and says so
-on stderr — degradation is always declared, never silent. Freshness
+on stderr — degradation is always declared, never silent. Regex and
+`-F` searches share one engine, so `-i` and `-w` follow Unicode in both
+(`-F -i año` finds `AÑO`). Freshness
 needs no manual re-indexing: dirty, changed and brand-new files are
 always verified directly at search time; `bloodgrep index` folds them
 into the index incrementally when you run it.
@@ -68,7 +70,8 @@ Point any MCP host at the binary:
 ```
 
 The `search_code` tool takes `pattern` (required), `path`, `fixed`,
-`ignore_case`, `word`, `budget` and `json`.
+`ignore_case`, `word`, `budget` and `json`. A pattern the engine refuses
+comes back as a tool error saying where and why.
 
 ## Benchmarks
 

@@ -1,17 +1,13 @@
 namespace bloodgrep
 
 // Search core reused from the POC-2 blood-search subset (itself a port of
-// prometheus-kit search): regex (default DFA/Pike engine) or -F literal
-// matching, per-file/per-run limits, centered clipping, noise exclusion,
-// text and --json output in the kit's shapes. The index layer decides
-// WHICH files reach search_file; everything here is exact verification
-// over current file content, never a cached verdict.
+// prometheus-kit search): per-file/per-run limits, centered clipping,
+// noise exclusion, text and --json output in the kit's shapes. WHAT to
+// match is a query.Query; the index layer decides WHICH files reach
+// search_file; everything here is exact verification over current file
+// content, never a cached verdict.
 
 pub struct Cfg {
-    pub pattern: str,
-    pub fixed: bool,
-    pub icase: bool,
-    pub word: bool,
     pub max_per_file: u64,
     pub max_files: u64,
     pub max_tokens: u64,
@@ -45,29 +41,6 @@ pub fn lower_ascii(s: str) -> str {
         i += 1
     }
     out.to_str() ?? s
-}
-
-pub fn is_word_byte(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
-pub fn find_bytes_from(d: [u8], needle: [u8], from: u64) -> u64 {
-    if needle.len() == 0 { return from }
-    if d.len() < needle.len() { return d.len() }
-    let last: u64 = d.len() - needle.len()
-    let i: u64 = from
-    while i <= last {
-        let j: u64 = 0
-        let ok: bool = true
-        while j < needle.len() {
-            if d[i + j] != needle[j] { ok = false }
-            j += 1
-            if !ok { j = needle.len() }
-        }
-        if ok { return i }
-        i += 1
-    }
-    d.len()
 }
 
 // ---------- noise: 1:1 port of kit_util::is_noise_path ----------
@@ -205,29 +178,6 @@ pub fn json_escape_into(s: str, mut out: std.bytes.Bytes) {
 
 // ---------- matching ----------
 
-pub fn fixed_find(line: str, needle: str, icase: bool, word: bool) -> (bool, u64, u64) {
-    let hay: str = if icase { lower_ascii(line) } else { line }
-    let ndl: str = if icase { lower_ascii(needle) } else { needle }
-    let d: [u8] = std.bytes.of_str(hay)
-    let n: [u8] = std.bytes.of_str(ndl)
-    if n.len() == 0 { return (false, 0, 0) }
-    let from: u64 = 0
-    while true {
-        let at: u64 = find_bytes_from(d, n, from)
-        if at == d.len() { return (false, 0, 0) }
-        if word {
-            let before_ok: bool = at == 0 || !is_word_byte(d[at - 1])
-            let after: u64 = at + n.len()
-            let after_ok: bool = after >= d.len() || !is_word_byte(d[after])
-            if before_ok && after_ok { return (true, at, after) }
-            from = at + 1
-        } else {
-            return (true, at, at + n.len())
-        }
-    }
-    (false, 0, 0)
-}
-
 pub fn has_nul(d: [u8]) -> bool {
     let lim: u64 = if d.len() < 8192 { d.len() } else { 8192 }
     let i: u64 = 0
@@ -241,7 +191,7 @@ pub fn has_nul(d: [u8]) -> bool {
 /// Search one file's current bytes; appends a FileRec to `files` when it
 /// matches. Returns (examined_delta, total_matches_in_file). Binary files
 /// (NUL in the first 8 KiB) are not examined, mirroring the kit.
-pub fn search_file(path: str, display: str, cfg: Cfg, m: regex.Matcher, mut files: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
+pub fn search_file(path: str, display: str, cfg: Cfg, q: query.Query, mut files: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
     let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
     if got is .None { return (0, 0) }
     let data: Vec<u8> = got ?? []
@@ -257,17 +207,10 @@ pub fn search_file(path: str, display: str, cfg: Cfg, m: regex.Matcher, mut file
         if lend > start || nl < d.len() {
             let line: str = try { std.text.from_utf8_slice(d[start..lend])? } catch { std.Malformed { .. } => "" }
             if line.len() > 0 || lend > start {
-                let hit: (bool, u64, u64) = if cfg.fixed {
-                    fixed_find(line, cfg.pattern, cfg.icase, cfg.word)
-                } else if regex.is_match(m, line) {
-                    match regex.find(m, line) { .Some(sp) => (true, sp.lo, sp.hi), .None => (true, 0, 0) }
-                } else {
-                    (false, 0, 0)
-                }
-                if hit.0 {
+                if query.find(q, line) is .Some(at) {
                     rec.total += 1
                     if cfg.max_per_file == 0 || rec.shown.len() < cfg.max_per_file {
-                        let clipped: (str, bool) = clip_centered(line, hit.1, hit.2, cfg.max_line_chars)
+                        let clipped: (str, bool) = clip_centered(line, at.0, at.1, cfg.max_line_chars)
                         rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
                     }
                 }
@@ -283,16 +226,6 @@ pub fn search_file(path: str, display: str, cfg: Cfg, m: regex.Matcher, mut file
         return (1, t)
     }
     (1, 0)
-}
-
-/// Compile the configured pattern; on refusal prints and returns None.
-pub fn compile_matcher(cfg: Cfg) -> Option<regex.Matcher> needs { std.sys.Stdio } {
-    let m: regex.Matcher = try { regex.Matcher.compile("zzz_never_searched_zzz", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
-    if cfg.fixed { return .Some(m) }
-    let pat: str = if cfg.icase { "(?i)" } else { "" }
-    pat.push(cfg.pattern)
-    let got: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pat, regex.CompileOptions { word: cfg.word })?) } catch { regex.Refused { from: f, to: t, why: w } => { std.sys.Stdio.eprintln("bloodgrep: regex refused from=${f} to=${t} why=$w"); .None } }
-    got
 }
 
 /// Gather examinable candidate paths for a root, in walk order, applying
@@ -327,12 +260,12 @@ pub fn gather_entries(root: str, cfg: Cfg) -> Vec<(str, str)> needs { std.sys.Fs
 
 /// Full scan (the POC blood-search behaviour) over the given entries.
 /// Returns (files, total_files_matched, total_matches, examined).
-pub fn scan_entries(entries: Vec<(str, str)>, cfg: Cfg, m: regex.Matcher) -> (Vec<FileRec>, u64, u64, u64) needs { std.sys.Fs } {
+pub fn scan_entries(entries: Vec<(str, str)>, cfg: Cfg, q: query.Query) -> (Vec<FileRec>, u64, u64, u64) needs { std.sys.Fs } {
     let files: Vec<FileRec> = []
     let examined: u64 = 0
     let total_matches: u64 = 0
     for e in entries {
-        let r: (u64, u64) = search_file(e.0, e.1, cfg, m, mut files)
+        let r: (u64, u64) = search_file(e.0, e.1, cfg, q, mut files)
         examined += r.0
         total_matches += r.1
     }
@@ -477,15 +410,6 @@ test "noise paths mirror the kit" {
     assert !is_noise_path("core/src/bin/prometheus-kit.rs")
     assert !is_noise_path("build/deployment/targets.json")
     assert is_noise_path("x/target/out.rs")
-}
-
-test "fixed find honors word boundaries" {
-    let a: (bool, u64, u64) = fixed_find("the searcher", "search", false, false)
-    assert a.0
-    let b: (bool, u64, u64) = fixed_find("the searcher", "search", false, true)
-    assert !b.0
-    let c: (bool, u64, u64) = fixed_find("the search tool", "search", false, true)
-    assert c.0
 }
 
 /// One walked file with its freshness facts (stat only, no content read).

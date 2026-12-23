@@ -84,19 +84,22 @@ pub fn mcp_handle(line: str) -> Option<str> needs { std.sys.Host } {
             return .Some(rpc_result(id_render, res))
         }
         let cfg: Cfg = default_cfg()
-        cfg.pattern = pattern
-        cfg.fixed = jbool(jget(argsj, "fixed") ?? .JNull, false)
-        cfg.icase = jbool(jget(argsj, "ignore_case") ?? .JNull, false)
-        cfg.word = jbool(jget(argsj, "word") ?? .JNull, false)
+        let rules: query.Rules = query.Rules {
+            fixed: jbool(jget(argsj, "fixed") ?? .JNull, false),
+            icase: jbool(jget(argsj, "ignore_case") ?? .JNull, false),
+            word: jbool(jget(argsj, "word") ?? .JNull, false),
+        }
         cfg.json = jbool(jget(argsj, "json") ?? .JNull, false)
         if jget(argsj, "budget") is .Some(bv) { cfg.max_tokens = ju64(bv, cfg.max_tokens) }
         let path_arg: str = jstr(jget(argsj, "path") ?? .JNull)
         let root: str = if path_arg.len() > 0 { path_arg } else { "." }
-        let oc: SearchOutcome = run_search(root, cfg, false, false)
-        if oc.error {
-            let res: str = "{\"content\":[{\"type\":\"text\",\"text\":\"search_code: search failed (the pattern was refused by the regex engine; see stderr)\"}],\"isError\":true}"
+        let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
+            let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
+            res.push(quoted("search_code: pattern refused at bytes $f..$t: $w"))
+            res.push("}],\"isError\":true}")
             return .Some(rpc_result(id_render, res))
-        }
+        } }
+        let oc: SearchOutcome = run_search(root, q, cfg, false, false)
         let res: str = "{\"content\":[{\"type\":\"text\",\"text\":"
         res.push(quoted(oc.out))
         res.push("}],\"isError\":false}")

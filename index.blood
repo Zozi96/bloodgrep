@@ -1,9 +1,7 @@
 namespace bloodgrep
 
 // Index primitives: trigrams over ASCII-lowercased content, delta-varint
-// packed posting lists, sorted-set intersection/union, and safe literal
-// extraction from regex patterns (codesearch-style: a run is only used
-// when every match of the pattern is guaranteed to contain it).
+// packed posting lists and sorted-set intersection/union.
 
 pub fn lower_byte(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32 } else { c }
@@ -21,29 +19,6 @@ pub fn distinct_trigrams(data: [u8]) -> Vec<u32> {
     let i: u64 = 0
     while i + 3 <= data.len() {
         keys.push(trigram_key(lower_byte(data[i]), lower_byte(data[i + 1]), lower_byte(data[i + 2])))
-        i += 1
-    }
-    keys.sort()
-    let prev: u32 = 0
-    let have_prev: bool = false
-    for k in keys {
-        if !have_prev || k != prev {
-            out.push(k)
-            prev = k
-            have_prev = true
-        }
-    }
-    out
-}
-
-/// Distinct sorted trigram keys of an already-lowercase query literal.
-pub fn literal_trigrams(lit: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = []
-    if lit.len() < 3 { return out }
-    let keys: Vec<u32> = []
-    let i: u64 = 0
-    while i + 3 <= lit.len() {
-        keys.push(trigram_key(lit[i], lit[i + 1], lit[i + 2]))
         i += 1
     }
     keys.sort()
@@ -168,227 +143,15 @@ pub fn contains_sorted(a: Vec<u32>, v: u32) -> bool {
     false
 }
 
-// ---------- literal extraction ----------
+// ---------- nomination ----------
 
-/// Split a pattern into top-level branches on unescaped '|' at group
-/// depth 0 (classes and escapes respected).
-pub fn split_branches(p: [u8]) -> Vec<Vec<u8>> {
-    let branches: Vec<Vec<u8>> = []
-    let cur: Vec<u8> = []
-    let depth: u64 = 0
-    let in_class: bool = false
-    let i: u64 = 0
-    while i < p.len() {
-        let c: u8 = p[i]
-        if c == '\\' && i + 1 < p.len() {
-            cur.push(c)
-            cur.push(p[i + 1])
-            i += 2
-            continue
-        }
-        if in_class {
-            cur.push(c)
-            if c == ']' { in_class = false }
-            i += 1
-            continue
-        }
-        if c == '[' { in_class = true; cur.push(c); i += 1; continue }
-        if c == '(' { depth += 1; cur.push(c); i += 1; continue }
-        if c == ')' { if depth > 0 { depth -= 1 }; cur.push(c); i += 1; continue }
-        if c == '|' && depth == 0 {
-            branches.push(cur)
-            cur = []
-            i += 1
-            continue
-        }
-        cur.push(c)
-        i += 1
-    }
-    branches.push(cur)
-    branches
-}
-
-/// Index just past the group that starts at p[i]=='(' (matching ')',
-/// escapes/classes respected); p.len() when unbalanced. For "(?i)"-style
-/// flag groups the caller treats the group as skippable too -- skipping
-/// the whole group is always safe for extraction (we only lose literal
-/// characters, never invent required ones), EXCEPT a bare "(?i)" does not
-/// end a run; that loss is accepted and documented.
-pub fn skip_group(p: [u8], i0: u64) -> u64 {
-    let depth: u64 = 0
-    let in_class: bool = false
-    let i: u64 = i0
-    while i < p.len() {
-        let c: u8 = p[i]
-        if c == '\\' && i + 1 < p.len() { i += 2; continue }
-        if in_class {
-            if c == ']' { in_class = false }
-            i += 1
-            continue
-        }
-        if c == '[' { in_class = true; i += 1; continue }
-        if c == '(' { depth += 1; i += 1; continue }
-        if c == ')' {
-            depth -= 1
-            i += 1
-            if depth == 0 { return i }
-            continue
-        }
-        i += 1
-    }
-    p.len()
-}
-
-/// Longest guaranteed literal run of ONE branch (no top-level '|').
-/// A run is a byte sequence every match of the branch must contain
-/// contiguously on one line. Quantifier handling: '?'/'*' make the
-/// preceding char optional (dropped, run flushed); '+' keeps it (a+
-/// followed by b still guarantees "ab" appears); {n..} with n>=1 keeps,
-/// n==0 drops. Groups are skipped wholesale; classes, '.', anchors break
-/// the run; escaped literals (\., \\, \t...) count as their char, class
-/// escapes (\d, \w...) and \n/\r break it.
-pub fn branch_run(p: [u8]) -> Vec<u8> {
-    let cur: Vec<u8> = []
-    let best: Vec<u8> = []
-    let i: u64 = 0
-    while i < p.len() {
-        let c: u8 = p[i]
-        if c == '\\' && i + 1 < p.len() {
-            let n: u8 = p[i + 1]
-            if n == 'd' || n == 'D' || n == 'w' || n == 'W' || n == 's' || n == 'S' || n == 'b' || n == 'B' || n == 'A' || n == 'G' || n == 'z' || (n >= '0' && n <= '9') || n == 'n' || n == 'r' || n == 'x' || n == 'u' {
-                if cur.len() > best.len() { best = cur.clone() }
-                cur = []
-                i += 2
-                if n == 'x' { i += 2 }
-                continue
-            }
-            let ch: u8 = if n == 't' { '\t' } else { n }
-            // quantifier lookahead after this char
-            let adv: (bool, u64) = quantifier_after(p, i + 2)
-            if adv.0 {
-                cur.push(ch)
-                i = adv.1
-            } else {
-                if cur.len() > best.len() { best = cur.clone() }
-                cur = []
-                i = adv.1
-            }
-            continue
-        }
-        if c == '[' {
-            if cur.len() > best.len() { best = cur.clone() }
-            cur = []
-            i += 1
-            if i < p.len() && p[i] == '^' { i += 1 }
-            if i < p.len() && p[i] == ']' { i += 1 }
-            while i < p.len() && p[i] != ']' {
-                if p[i] == '\\' && i + 1 < p.len() { i += 1 }
-                i += 1
-            }
-            if i < p.len() { i += 1 }
-            continue
-        }
-        if c == '(' {
-            if cur.len() > best.len() { best = cur.clone() }
-            cur = []
-            i = skip_group(p, i)
-            continue
-        }
-        if c == '.' || c == '^' || c == '$' || c == ')' {
-            if cur.len() > best.len() { best = cur.clone() }
-            cur = []
-            i += 1
-            continue
-        }
-        if c == '*' || c == '+' || c == '?' {
-            // stray quantifier (after group/class): breaks nothing, skip
-            i += 1
-            continue
-        }
-        if c == '{' {
-            // stray brace: skip it if it parses as a quantifier, else
-            // it is a literal brace character
-            let adv: (bool, u64) = quantifier_after(p, i)
-            if adv.1 > i {
-                i = adv.1
-            } else {
-                cur.push(c)
-                i += 1
-            }
-            continue
-        }
-        // plain literal char, with quantifier lookahead
-        let adv: (bool, u64) = quantifier_after(p, i + 1)
-        if adv.0 {
-            cur.push(c)
-            i = adv.1
-        } else {
-            if cur.len() > best.len() { best = cur.clone() }
-            cur = []
-            i = adv.1
-        }
-    }
-    if cur.len() > best.len() { best = cur.clone() }
-    best
-}
-
-/// Look at a possible quantifier starting at p[j]. Returns
-/// (char_is_guaranteed, index_after). No quantifier -> (true, j).
-/// '?'/'*' -> (false, j+1). '+' -> (true, j+1).
-/// '{n}'/'{n,}'/'{n,m}' with n>=1 -> (true, past '}'); n==0 -> false.
-/// '{' that is not a quantifier -> (true, j) (literal brace).
-pub fn quantifier_after(p: [u8], j: u64) -> (bool, u64) {
-    if j >= p.len() { return (true, j) }
-    let c: u8 = p[j]
-    if c == '?' || c == '*' { return (false, j + 1) }
-    if c == '+' { return (true, j + 1) }
-    if c == '{' {
-        let k: u64 = j + 1
-        let minv: u64 = 0
-        let digits: bool = false
-        while k < p.len() && p[k] >= '0' && p[k] <= '9' {
-            minv = minv * 10 + (p[k] - '0').to_u64()
-            digits = true
-            k += 1
-        }
-        if digits && k < p.len() && (p[k] == '}' || p[k] == ',') {
-            while k < p.len() && p[k] != '}' { k += 1 }
-            if k < p.len() { k += 1 }
-            return (minv >= 1, k)
-        }
-        return (true, j)
-    }
-    (true, j)
-}
-
-/// One longest guaranteed literal run per top-level branch, lowercased
-/// (the index is built over lowercased content, so candidate lookup is
-/// case-insensitive-safe for both plain and -i searches; exact
-/// verification always runs on original content).
-pub fn extract_runs(pattern: str, fixed: bool) -> Vec<str> {
-    let out: Vec<str> = []
-    if fixed {
-        out.push(lower_ascii(pattern))
-        return out
-    }
-    let p: [u8] = std.bytes.of_str(pattern)
-    let branches: Vec<Vec<u8>> = split_branches(p)
-    for b in branches {
-        let run: Vec<u8> = branch_run(b.view_of())
-        let low: Vec<u8> = []
-        for ch in run { low.push(lower_byte(ch)) }
-        let s: str = try { std.text.from_utf8_slice(low.view_of())? } catch { std.Malformed { .. } => "" }
-        out.push(s)
-    }
-    out
-}
-
-/// All runs usable? Every branch must yield >= 3 bytes, else the caller
-/// degrades to a full scan (declared), because some alternative could
-/// match files the index would never nominate.
-pub fn runs_usable(runs: Vec<str>) -> bool {
-    if runs.len() == 0 { return false }
-    for r in runs { if r.len() < 3 { return false } }
+/// Can the index nominate files for this required text? Every text must
+/// hold at least one trigram, else the caller degrades to a full scan
+/// (declared), because some match could sit in a file the index would
+/// never nominate.
+pub fn can_nominate(required: Vec<str>) -> bool {
+    if required.len() == 0 { return false }
+    for r in required { if r.len() < 3 { return false } }
     true
 }
 
@@ -417,24 +180,8 @@ test "intersect and union" {
     assert u.len() == 5
 }
 
-test "extract plain and class patterns" {
-    let r1: Vec<str> = extract_runs("hook_rewrite", false)
-    assert r1.len() == 1 && r1[0] == "hook_rewrite"
-    let r2: Vec<str> = extract_runs("ADR-[0-9]+", false)
-    assert r2.len() == 1 && r2[0] == "adr-"
-    let r3: Vec<str> = extract_runs("def [a-z_]+\\(", false)
-    assert r3.len() == 1 && r3[0] == "def "
-}
-
-test "extract alternation and groups" {
-    let r: Vec<str> = extract_runs("foo|barbaz", false)
-    assert r.len() == 2 && r[0] == "foo" && r[1] == "barbaz"
-    let g: Vec<str> = extract_runs("(a+)+$", false)
-    assert g.len() == 1 && g[0].len() == 0
-    assert !runs_usable(g)
-}
-
-test "extract optional char drops the run tail" {
-    let r: Vec<str> = extract_runs("colou?r", false)
-    assert r.len() == 1 && r[0] == "colo"
+test "nomination needs a trigram in every text" {
+    assert can_nominate(["foo", "barbaz"])
+    assert !can_nominate(["foo", "ab"])
+    assert !can_nominate([])
 }

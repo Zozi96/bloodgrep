@@ -1,0 +1,274 @@
+namespace bloodgrep.query
+
+// What to look for: a pattern plus its matching rules. This is the only
+// module that knows regex syntax, and it learns it from the engine: one
+// parser decides both where a line matches and which text every match
+// must contain, so the index can never disagree with verification.
+
+/// How a pattern is read.
+@derive(Copy)
+pub struct Rules {
+    /// The pattern is literal text, not a regex.
+    pub fixed: bool = false,
+    pub icase: bool = false,
+    pub word: bool = false,
+}
+
+/// The engine's refusal; `from..to` are byte offsets into the pattern
+/// as the caller wrote it.
+pub struct Refused {
+    pub from: u64,
+    pub to: u64,
+    pub why: str,
+}
+
+pub struct Query {
+    priv matcher: regex.Matcher,
+    priv required: Vec<str>,
+}
+
+/// More letters than this with a second spelling (see `spellings`) would
+/// cost more index lookups than the extra text is worth.
+priv const MAX_RESPELLED: u64 = 3
+
+/// The runtime parser reads up to 1 MiB, and a hostile regex that long
+/// takes seconds to parse, so regexes keep the engine's default length.
+priv const MAX_REGEX_BYTES: u64 = 4096
+
+pub fn compile(pattern: str, rules: Rules) -> Query fails { Refused } {
+    if !rules.fixed && pattern.len() > MAX_REGEX_BYTES {
+        fail Refused { from: MAX_REGEX_BYTES, to: pattern.len(), why: "a pattern may be at most $MAX_REGEX_BYTES bytes" }
+    }
+    let source: str = if rules.fixed { escape(pattern) } else { pattern.clone() }
+    // Parsed without the flag first: refusals then carry the caller's
+    // own offsets, and `respelled` needs the tree before folding.
+    let plain: regex.Parsed = try { regex.parse_runtime(source)? } catch { regex.Refused { from: f, to: t, why: w } => fail refused(pattern, rules, f, t, w) }
+    let info: regex.PatternInfo = plain.info()
+    let parsed: regex.Parsed = move plain
+    let required: Vec<str> = []
+    if rules.icase {
+        let flagged: str = "(?i)"
+        flagged.push(source)
+        parsed = try { regex.parse_runtime(flagged)? } catch { regex.Refused { from: f, to: t, why: w } => fail refused(pattern, rules, unflagged(f), unflagged(t), w) }
+        let whole: Option<Vec<str>> = if rules.fixed || !source.contains("[") { respelled(info.required_literals) } else { .None }
+        required = whole ?? texts(parsed.info().required_literals)
+    } else if info.literal_alts.len() > 0 {
+        required = info.literal_alts.clone()
+    } else {
+        required = texts(info.required_literals)
+    }
+    // The default budget refuses many regexes that would take very long
+    // over a whole tree, though not all: it bounds the program's size, not
+    // the search. Long literals are cheap, so they skip it.
+    let budget: regex.BudgetMode = if rules.fixed { regex.BudgetMode.Runtime } else { regex.BudgetMode.ConstBounded }
+    let options: regex.CompileOptions = regex.CompileOptions { word: rules.word, budget: budget }
+    let matcher: regex.Matcher = try { regex.Matcher.from_parsed(parsed, options)? } catch { regex.Refused { why: w, .. } => fail refused(pattern, rules, 0, pattern.len(), w) }
+    Query { matcher: move matcher, required: move required }
+}
+
+/// The first match in `line`, as a byte range.
+pub fn find(q: Query, line: str) -> Option<(u64, u64)> {
+    if !regex.is_match(q.matcher, line) { return .None }
+    match regex.find(q.matcher, line) { .Some(sp) => .Some((sp.lo, sp.hi)), .None => .Some((0, 0)) }
+}
+
+/// Every matching line contains at least one of these texts, up to ASCII
+/// case. Empty when no such text can be named.
+pub fn required_text(q: Query) -> Vec<str> { q.required.clone() }
+
+priv fn refused(pattern: str, rules: Rules, from: u64, to: u64, why: str) -> Refused {
+    // Escaping moves offsets, and a literal is only ever refused whole.
+    if rules.fixed { return Refused { from: 0, to: pattern.len(), why: why.clone() } }
+    Refused { from: from, to: to, why: why.clone() }
+}
+
+/// An offset into `(?i)` + pattern, moved back into the pattern. The
+/// engine reports some whole-pattern refusals at 0, before the flag ends.
+priv fn unflagged(at: u64) -> u64 { if at >= 4 { at - 4 } else { 0 } }
+
+/// `\<` and `\>` are word edges to the engine, so only the characters
+/// that mean something unescaped are escaped.
+priv fn escape(literal: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(literal) {
+        if c == '\\' || c == '.' || c == '+' || c == '*' || c == '?' || c == '(' || c == ')' || c == '|' || c == '[' || c == ']' || c == '{' || c == '}' || c == '^' || c == '$' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? literal
+}
+
+priv fn texts(literals: Vec<regex.RequiredLiteral>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in literals { out.push(l.text.clone()) }
+    out
+}
+
+/// Required text of a pattern before case folding, with every spelling
+/// folding can give it. None when some text has too many. Only for
+/// patterns without a bracket class: folding happens inside a class,
+/// before its set operators, so `(?i)[ak&&[Ak]]` gains an `a` that the
+/// unfolded class does not have.
+priv fn respelled(literals: Vec<regex.RequiredLiteral>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for l in literals {
+        let some: Option<Vec<str>> = spellings(l.text)
+        let .Some(all) = some else { return .None }
+        for s in all { out.push(s.clone()) }
+    }
+    .Some(out)
+}
+
+/// Unicode folds exactly two non-ASCII letters onto ASCII ones: U+017F
+/// (long s) onto `s` and U+212A (Kelvin sign) onto `k`. Any other ASCII
+/// letter only varies by ASCII case.
+priv fn spellings(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = [""]
+    let respelled_letters: u64 = 0
+    for c in text.chars() {
+        let other: str = if c == 's' || c == 'S' { "\u{17f}" } else if c == 'k' || c == 'K' { "\u{212a}" } else { "" }
+        let next: Vec<str> = []
+        for s in out {
+            let same: str = s.clone()
+            same.push_char(c)
+            next.push(same)
+            if other.len() > 0 {
+                let alt: str = s.clone()
+                alt.push(other)
+                next.push(alt)
+            }
+        }
+        if other.len() > 0 { respelled_letters += 1 }
+        if respelled_letters > MAX_RESPELLED { return .None }
+        out = next
+    }
+    .Some(out)
+}
+
+// ---------- tests, all through compile / find / required_text ----------
+
+priv struct Case {
+    priv pattern: str,
+    priv rules: Rules,
+    priv line: str,
+    priv hit: bool,
+}
+
+/// ASCII-lowercase containment: what the index can tell about a line.
+priv fn index_would_nominate(line: str, required: Vec<str>) -> bool {
+    if required.len() == 0 { return true }
+    let hay: str = bloodgrep.lower_ascii(line)
+    for r in required { if hay.contains(bloodgrep.lower_ascii(r)) { return true } }
+    false
+}
+
+priv fn matches(pattern: str, rules: Rules, line: str) -> bool fails { Refused } {
+    let q: Query = compile(pattern, rules)?
+    find(q, line) is .Some(_)
+}
+
+test "a matching line always contains required text" {
+    let re: Rules = Rules {}
+    let i: Rules = Rules { icase: true }
+    let f: Rules = Rules { fixed: true }
+    let fi: Rules = Rules { fixed: true, icase: true }
+    let cases: Vec<Case> = [
+        Case { pattern: r"[[:alpha:]]_handler", rules: re, line: "fn xy_handler() {}", hit: true },
+        Case { pattern: r"[[:space:]]+main", rules: re, line: "fn main() {}", hit: true },
+        Case { pattern: r"\p{Lu}foo", rules: re, line: "let Éfoo = 1;", hit: true },
+        Case { pattern: r"\<main\>", rules: re, line: "fn main() {}", hit: true },
+        Case { pattern: r"\<main\>", rules: re, line: "fn domain() {}", hit: false },
+        Case { pattern: "(?x)foo bar", rules: re, line: "let foobar = 2;", hit: true },
+        Case { pattern: r"\x{41}BCD", rules: re, line: "let ABCD_x = 3;", hit: true },
+        Case { pattern: r"\u0041BCD", rules: re, line: "let ABCD_x = 3;", hit: true },
+        Case { pattern: "colou?r", rules: re, line: "the color red", hit: true },
+        Case { pattern: "foo|barbaz", rules: re, line: "a barbaz", hit: true },
+        Case { pattern: "(get|set)_user_id", rules: re, line: "x.set_user_id()", hit: true },
+        Case { pattern: "fn [a-z_]+_handler", rules: re, line: "fn xy_handler() {}", hit: true },
+        Case { pattern: "(?i)task", rules: re, line: "a TASK", hit: true },
+        Case { pattern: "a++ab", rules: re, line: "aab", hit: true },
+        Case { pattern: "función", rules: re, line: "una función", hit: true },
+        Case { pattern: "AÑO", rules: re, line: "el AÑO nuevo", hit: true },
+        Case { pattern: "año", rules: i, line: "el AÑO nuevo", hit: true },
+        Case { pattern: "kiosk", rules: i, line: "KIOSK", hit: true },
+        Case { pattern: "kiosk", rules: i, line: "\u{212a}io\u{17f}k", hit: true },
+        Case { pattern: "mississippi", rules: i, line: "MIS\u{17f}ISSIPPI", hit: true },
+        Case { pattern: "[ak&&[Ak]]bar", rules: i, line: "xAbar", hit: true },
+        Case { pattern: "[^[^ak][^Ak]]bar", rules: i, line: "xAbar", hit: true },
+        Case { pattern: "[ak--[a--A]]bar", rules: i, line: "xAbar", hit: true },
+        Case { pattern: "(?-i:task)_ID", rules: i, line: "a task_id", hit: true },
+        Case { pattern: "(?-i:task)_ID", rules: i, line: "a TASK_ID", hit: false },
+        Case { pattern: "slice|task", rules: i, line: "a TA\u{17f}K", hit: true },
+        Case { pattern: "a+b (c)", rules: f, line: "x = a+b (c)", hit: true },
+        Case { pattern: "a+b (c)", rules: f, line: "x = aab c", hit: false },
+        Case { pattern: "<main>", rules: f, line: "x <main> y", hit: true },
+        Case { pattern: "<main>", rules: f, line: "x main y", hit: false },
+        Case { pattern: r"C:\new[0].{2}^$|*?", rules: f, line: r"at C:\new[0].{2}^$|*? here", hit: true },
+        Case { pattern: "año", rules: fi, line: "el AÑO nuevo", hit: true },
+    ]
+    for c in cases {
+        let q: Query = compile(c.pattern, c.rules)?
+        let hit: bool = find(q, c.line) is .Some(_)
+        assert hit == c.hit
+        assert !hit || index_would_nominate(c.line, required_text(q))
+    }
+}
+
+test "required text is the most a pattern guarantees" {
+    let a: Vec<str> = required_text(compile(r"[[:alpha:]]_handler", Rules {})?)
+    assert a.len() == 1 && a[0] == "_handler"
+    let b: Vec<str> = required_text(compile("foo|barbaz", Rules {})?)
+    assert b.len() == 2 && b[0] == "foo" && b[1] == "barbaz"
+    let c: Vec<str> = required_text(compile("año", Rules {})?)
+    assert c.len() == 1 && c[0] == "año"
+    let d: Vec<str> = required_text(compile("user", Rules { icase: true })?)
+    assert d.len() == 2 && d[0] == "user" && d[1] == "u\u{17f}er"
+    assert required_text(compile("[0-9]{4}", Rules {})?).len() == 0
+}
+
+test "whole word follows Unicode letters, literal or not" {
+    for fixed in [false, true] {
+        let w: Rules = Rules { fixed: fixed, word: true }
+        assert matches("search", w, "the search tool")?
+        assert !matches("search", w, "the searcher")?
+        assert !matches("a", w, "añ")?
+    }
+}
+
+test "find reports the byte range" {
+    let q: Query = compile("b+", Rules { fixed: true })?
+    let at: (u64, u64) = find(q, "a b+ c") ?? (0, 0)
+    assert at.0 == 2 && at.1 == 4
+}
+
+test "a refusal points into the caller's pattern" {
+    for icase in [false, true] {
+        let at: (u64, u64) = try { let _ = compile("ab(?=c)", Rules { icase: icase })?; (0, 0) } catch { Refused { from: f, to: t, .. } => (f, t) }
+        assert at.0 == 2 && at.1 == 5
+    }
+}
+
+test "a regex too costly to run is refused" {
+    let refusal: str = try { let _ = compile("((a{1,100}){1,100}){1,100}Z", Rules {})?; "" } catch { Refused { why: w, .. } => w }
+    assert refusal.contains("budget")
+}
+
+test "a long regex is refused before it is parsed" {
+    let long: str = ""
+    for _i in 0..5000 { long.push("x") }
+    for icase in [false, true] {
+        let at: (u64, u64) = try { let _ = compile(long, Rules { icase: icase })?; (0, 0) } catch { Refused { from: f, to: t, .. } => (f, t) }
+        assert at.0 == 4096 && at.1 == 5000
+    }
+}
+
+test "offsets before the flag stay in the pattern" {
+    assert unflagged(0) == 0 && unflagged(4) == 0 && unflagged(9) == 5
+}
+
+test "long literals are accepted" {
+    let long: str = ""
+    for _i in 0..5000 { long.push("x") }
+    assert matches(long, Rules { fixed: true }, long)?
+}

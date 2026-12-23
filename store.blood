@@ -150,13 +150,13 @@ pub fn postings_put(mut db: bsqlite.Database, tri: u32, ids: Vec<u32>) -> bool n
     db_exec_params(mut db, "INSERT OR REPLACE INTO postings(trigram, file_ids) VALUES (?, ?)", qp.view_of())
 }
 
-/// Candidate file ids for the extracted runs: intersect the posting
-/// lists of each run's trigrams per branch, union across branches.
-pub fn candidates_for(mut db: bsqlite.Database, runs: Vec<str>) -> Vec<u32> needs { std.sys.Fs } {
+/// Candidate file ids for a query's required text: intersect the posting
+/// lists of each text's trigrams, union across texts.
+pub fn candidates_for(mut db: bsqlite.Database, required: Vec<str>) -> Vec<u32> needs { std.sys.Fs } {
     let union_acc: Vec<u32> = []
     let have_branch: bool = false
-    for run in runs {
-        let tris: Vec<u32> = literal_trigrams(std.bytes.of_str(run))
+    for text in required {
+        let tris: Vec<u32> = distinct_trigrams(std.bytes.of_str(text))
         let branch: Vec<u32> = []
         let first: bool = true
         for t in tris {

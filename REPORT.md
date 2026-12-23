@@ -25,6 +25,23 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   prometheus-kit's semantics), restructured: `emit` split into a pure
   `render_search` (returns a string) so the budget layer and the MCP
   server can consume output without touching stdout.
+- **One parser per pattern** (after v0.1). The spike's hand-written
+  literal extraction disagreed with the engine on `[[:alpha:]]`,
+  `\p{Lu}`, `\<`, `(?x)`, `\x{41}`, `\u0041` and Unicode `-i`, and an
+  indexed search could miss files a scan found. query.blood replaces it:
+  the engine's own parse tree now supplies both the matcher and the text
+  every match must contain, `-F` goes through the same engine, and
+  refusals are returned as data. Under `-i`, `s` and `k` also match
+  U+017F and U+212A, so up to three of them per text are looked up in
+  both spellings, except in patterns with a `[...]` class, which use
+  only the text the engine names after folding and otherwise scan.
+  Regexes use the engine's runtime grammar, as the kit does: `a++` and
+  `a**` stack, and `(?x)` ignores spaces inside classes. Unlike the kit,
+  which refuses it, `(?-u)x.$` is accepted and matches raw bytes, so it
+  no longer finds `xé`. Regexes keep the default length and compile
+  budget, which refuses many costly patterns, but search time itself has
+  no limit: `(?:\w??){4000}[~%]` still runs for over 12 s on 44 MB, as
+  it did in v0.1; `-F` text may be up to 1 MiB once escaped.
 - **Index inside the repo** (`<repo>/.bloodgrep/index.db`), auto-excluded
   from walks (`.bloodgrep` is a noise segment). `.gitignore` semantics
   follow ripgrep via pkg/walk: rules apply inside git repositories

@@ -219,7 +219,6 @@ test "trim step cedes matches before files" {
 
 test "present finishes within budget with notice" {
     let cfg: Cfg = Cfg {
-        pattern: "x", fixed: true, icase: false, word: false,
         max_per_file: 5, max_files: 30, max_tokens: 10, max_line_chars: 180,
         include_noise: false, hidden: false, no_ignore: false,
         json: false, files_only: false,
@@ -237,7 +236,6 @@ test "present finishes within budget with notice" {
 
 test "zero matches headline guarantee" {
     let cfg: Cfg = Cfg {
-        pattern: "x", fixed: true, icase: false, word: false,
         max_per_file: 5, max_files: 30, max_tokens: 1, max_line_chars: 180,
         include_noise: false, hidden: false, no_ignore: false,
         json: false, files_only: false,

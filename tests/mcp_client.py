@@ -53,6 +53,14 @@ def main():
     assert r["result"]["isError"] is True, r
     print("ok   missing pattern is a tool error, not a crash")
 
+    send({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+          "params": {"name": "search_code",
+                     "arguments": {"pattern": "ab(?=c)", "ignore_case": True, "path": fixture}}})
+    r = recv()
+    text = r["result"]["content"][0]["text"]
+    assert r["result"]["isError"] is True and "bytes 2..5" in text and "(?=" in text, r
+    print("ok   refused pattern tells the agent where and why")
+
     send({"jsonrpc": "2.0", "id": 5, "method": "no/such"})
     r = recv()
     assert r["error"]["code"] == -32601, r

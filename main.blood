@@ -22,7 +22,6 @@ pub fn index_threshold() -> u64 { 2000 }
 
 pub fn default_cfg() -> Cfg {
     Cfg {
-        pattern: "", fixed: false, icase: false, word: false,
         max_per_file: 5, max_files: 30, max_tokens: 2000, max_line_chars: 180,
         include_noise: false, hidden: false, no_ignore: false,
         json: false, files_only: false,
@@ -32,68 +31,64 @@ pub fn default_cfg() -> Cfg {
 pub struct SearchOutcome {
     pub out: str,
     pub total: u64,
-    pub error: bool,
 }
 
-pub fn scan_rows(rows: Vec<WalkRow>, cfg: Cfg, m: regex.Matcher) -> (Vec<FileRec>, u64, u64) needs { std.sys.Fs } {
+pub fn scan_rows(rows: Vec<WalkRow>, cfg: Cfg, q: query.Query) -> (Vec<FileRec>, u64, u64) needs { std.sys.Fs } {
     let entries: Vec<(str, str)> = []
     for w in rows { entries.push((w.abspath.clone(), w.display.clone())) }
-    let r: (Vec<FileRec>, u64, u64, u64) = scan_entries(entries, cfg, m)
+    let r: (Vec<FileRec>, u64, u64, u64) = scan_entries(entries, cfg, q)
     (r.0, r.2, r.3)
 }
 
-pub fn run_search(root: str, cfg: Cfg, force_scan: bool, force_index: bool) -> SearchOutcome needs { std.sys.Host } {
-    let m0: Option<regex.Matcher> = compile_matcher(cfg)
-    let .Some(m) = m0 else { return SearchOutcome { out: "", total: 0, error: true } }
+pub fn run_search(root: str, q: query.Query, cfg: Cfg, force_scan: bool, force_index: bool) -> SearchOutcome needs { std.sys.Host } {
     let roots: Vec<str> = [root.clone()]
-    // Extraction is pure pattern analysis and happens BEFORE any
-    // index or disk work: a pattern with no guaranteed literal run
-    // must cost a scan, never a scan plus index overhead.
-    let runs: Vec<str> = extract_runs(cfg.pattern, cfg.fixed)
-    let usable: bool = runs_usable(runs)
+    // Decided BEFORE any index or disk work: a query the index cannot
+    // nominate for must cost a scan, never a scan plus index overhead.
+    let required: Vec<str> = query.required_text(q)
+    let usable: bool = can_nominate(required)
     let rows: Vec<WalkRow> = gather_rows(root, cfg)
     let single: bool = rows.len() == 1 && rows[0].abspath == root
     if force_scan || single {
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     }
     if !usable {
         std.sys.Stdio.eprintln("bloodgrep: scanning (pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     }
     if !force_index && rows.len() < index_threshold() {
         std.sys.Stdio.eprintln("bloodgrep: scanning (${rows.len()} examinable files < ${index_threshold()} index threshold; an index would not pay for itself here)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     }
     let path: str = idx_path(root)
     let has_idx: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !has_idx {
         std.sys.Stdio.eprintln("bloodgrep: scanning (no index at $path; run `bloodgrep index` to build one)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     }
     // Indexed path. Any index problem degrades to a scan, declared.
     let db: bsqlite.Database = try { bsqlite.Database.open(path)? } catch { _ => {
         std.sys.Stdio.eprintln("bloodgrep: scanning (index unreadable)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     } }
     defer bsqlite.Database.close(move db)
     let owner: str = meta_get(mut db, "repo")
     if owner != resolve_root(root) {
         std.sys.Stdio.eprintln("bloodgrep: scanning (index belongs to another root)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     }
     let manifest0: Option<Vec<IdxRow>> = load_manifest(mut db)
     let .Some(manifest) = manifest0 else {
         std.sys.Stdio.eprintln("bloodgrep: scanning (index manifest unreadable)")
-        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, m)
-        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1, error: false }
+        let r: (Vec<FileRec>, u64, u64) = scan_rows(rows, cfg, q)
+        return SearchOutcome { out: present(cfg, r.0, r.1, r.2, roots), total: r.1 }
     }
-    let cand: Vec<u32> = candidates_for(mut db, runs)
+    let cand: Vec<u32> = candidates_for(mut db, required)
     let by_path: Map<str, IdxRow> = Map.new()
     let mi: u64 = 0
     while mi < manifest.len() {
@@ -123,12 +118,12 @@ pub fn run_search(root: str, cfg: Cfg, force_scan: bool, force_index: bool) -> S
             scan_it = true
         }
         if scan_it {
-            let r: (u64, u64) = search_file(w.abspath, w.display, cfg, m, mut files)
+            let r: (u64, u64) = search_file(w.abspath, w.display, cfg, q, mut files)
             examined += r.0
             total_matches += r.1
         }
     }
-    SearchOutcome { out: present(cfg, files, total_matches, examined, roots), total: total_matches, error: false }
+    SearchOutcome { out: present(cfg, files, total_matches, examined, roots), total: total_matches }
 }
 
 // ---------------- commands ----------------
@@ -148,6 +143,7 @@ pub fn usage() needs { std.sys.Stdio } {
 
 pub fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let cfg: Cfg = default_cfg()
+    let rules: query.Rules = query.Rules {}
     let pattern: str = ""
     let have_pattern: bool = false
     let root: str = "."
@@ -158,11 +154,11 @@ pub fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-i" || a == "--ignore-case" {
-            cfg.icase = true
+            rules.icase = true
         } else if a == "-F" || a == "--fixed-strings" {
-            cfg.fixed = true
+            rules.fixed = true
         } else if a == "-w" || a == "--word-regexp" {
-            cfg.word = true
+            rules.word = true
         } else if a == "--include-noise" {
             cfg.include_noise = true
         } else if a == "--hidden" {
@@ -192,7 +188,6 @@ pub fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
             std.sys.Stdio.eprintln("bloodgrep search: unknown option $a")
             return 2
         } else if !have_pattern {
-            cfg.pattern = a.clone()
             pattern = a
             have_pattern = true
         } else if !have_root {
@@ -209,9 +204,11 @@ pub fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
         usage()
         return 2
     }
-    let _ = pattern
-    let oc: SearchOutcome = run_search(root, cfg, force_scan, force_index)
-    if oc.error { return 2 }
+    let q: query.Query = try { query.compile(pattern, rules)? } catch { query.Refused { from: f, to: t, why: w } => {
+        std.sys.Stdio.eprintln("bloodgrep: regex refused from=${f} to=${t} why=$w")
+        return 2
+    } }
+    let oc: SearchOutcome = run_search(root, q, cfg, force_scan, force_index)
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(oc.out))? } catch { std.sys.IoError { .. } => () }
     if oc.total > 0 { 0 } else { 1 }
 }

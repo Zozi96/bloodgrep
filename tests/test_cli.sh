@@ -39,6 +39,11 @@ check "no match exit 1" 1 "$RC"
 check "bad flag exit 2" 2 "$RC"
 "$TRI" search >/dev/null 2>&1; RC=$?
 check "missing pattern exit 2" 2 "$RC"
+ERR="$("$TRI" search 'ab(?=c)' "$SMALL" 2>&1 >/dev/null)"; RC=$?
+check "refused pattern exit 2" 2 "$RC"
+contains "refusal names the pattern bytes" "$ERR" "from=2 to=5"
+ERR="$("$TRI" search -i 'ab(?=c)' "$SMALL" 2>&1 >/dev/null)"
+contains "refusal bytes do not move under -i" "$ERR" "from=2 to=5"
 
 JSON="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
 echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=6, d' \
@@ -47,6 +52,16 @@ echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["to
 # ---- indexed path on the big fixture ----
 python3 tests/gen_fixture.py --big "$WORK/big" >/dev/null
 BIG="$WORK/big"
+cat > "$BIG/pkg00/syntax.rs" <<'SRC'
+fn xy_handler() {}
+let Éfoo = 1;
+fn main() {}
+let foobar = 2;
+let ABCD_x = 3;
+// el AÑO nuevo
+let KioskTask = 4;
+let xAbar = 5;
+SRC
 "$TRI" index "$BIG" >/dev/null 2>&1; RC=$?
 check "index exit 0" 0 "$RC"
 [ -f "$BIG/.bloodgrep/index.db" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
@@ -55,6 +70,29 @@ OUT="$("$TRI" search BLOODGREP_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
 check "indexed search exit 0" 0 "$RC"
 contains "indexed finds planted file" "$OUT" "file_1234.rs"
 lacks "indexed respects gitignore" "$OUT" "skipped.rs"
+
+# the index must never hide a match a scan finds, whatever the syntax
+same() { # same <label> <search args...>
+    L="$1"; shift
+    I="$("$TRI" search "$@" "$BIG" --index --json --budget 0 2>"$WORK/err")"; RC=$?
+    check "index finds $L" 0 "$RC"
+    check "index equals scan for $L" "$("$TRI" search "$@" "$BIG" --scan --json --budget 0 2>/dev/null)" "$I"
+}
+same "POSIX class" '[[:alpha:]]_handler'
+same "Unicode property" '\p{Lu}foo'
+same "word edges" '\<main\>'
+same "extended mode" '(?x)foo bar'
+same "hex escape" '\x{41}BCD'
+same "unicode escape" '\u0041BCD'
+same "accented ignore-case" -i 'año'
+same "accented literal ignore-case" -F -i 'año'
+same "ignore-case class intersection" -i '[ak&&[Ak]]bar'
+same "ignore-case class with double negation" -i '[^[^ak][^Ak]]bar'
+same "ignore-case whole word" -i -w 'kiosktask'
+same "literal metacharacters" -F 'xy_handler() {}'
+same "ignore-case word with many s and k" -i 'kiosktask'
+same "ignore-case word with s and k" -i 'kiosk'
+check "ignore-case word with s and k uses the index" "" "$(cat "$WORK/err")"
 
 # freshness: modify, add, delete AFTER indexing; no manual reindex
 printf 'pub const LATE: &str = "BLOODGREP_LATE_NEEDLE";\n' >> "$BIG/pkg07/file_0707.rs"

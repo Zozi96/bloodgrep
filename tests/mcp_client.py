@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""MCP smoke client for `triscope mcp`: real handshake over stdio,
+"""MCP smoke client for `bloodgrep mcp`: real handshake over stdio,
 tools/list, and a tools/call search against the small fixture.
-Usage: mcp_client.py <triscope_bin> <fixture_dir>
+Usage: mcp_client.py <bloodgrep_bin> <fixture_dir>
 """
 import json
 import subprocess
@@ -23,9 +23,9 @@ def main():
 
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
           "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                     "clientInfo": {"name": "triscope-test", "version": "0"}}})
+                     "clientInfo": {"name": "bloodgrep-test", "version": "0"}}})
     r = recv()
-    assert r["id"] == 1 and r["result"]["serverInfo"]["name"] == "triscope", r
+    assert r["id"] == 1 and r["result"]["serverInfo"]["name"] == "bloodgrep", r
     assert r["result"]["protocolVersion"] == "2024-11-05", r
     print("ok   initialize handshake")
 
@@ -39,7 +39,7 @@ def main():
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "TRISCOPE_NEEDLE", "path": fixture}}})
+                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture}}})
     r = recv()
     assert r["id"] == 3, r
     content = r["result"]["content"][0]["text"]

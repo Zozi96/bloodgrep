@@ -1,4 +1,4 @@
-namespace triscope
+namespace bloodgrep
 
 // Index primitives: trigrams over ASCII-lowercased content, delta-varint
 // packed posting lists, sorted-set intersection/union, and safe literal

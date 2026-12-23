@@ -1,12 +1,12 @@
-# triscope
+# bloodgrep
 
 Indexed code search built for agents, written in [Blood](https://github.com/anomalyco/blood).
 
 Agents search code constantly, and they pay for it twice: in wall-clock
 time when every query re-scans the whole tree, and in context window
-when results arrive unbounded. triscope attacks both:
+when results arrive unbounded. bloodgrep attacks both:
 
-- **A persistent trigram index** (SQLite, stored in `<repo>/.triscope/`)
+- **A persistent trigram index** (SQLite, stored in `<repo>/.bloodgrep/`)
   nominates a small candidate set per query; matches are then verified
   exactly over current file content with a linear-time regex engine.
   The index stores facts (paths, mtimes, sizes, trigrams), never
@@ -15,7 +15,7 @@ when results arrive unbounded. triscope attacks both:
   token budget measured over the rendered output (4 bytes per token,
   the formula used by Prometheus' core), so a search result is a
   bounded, predictable chunk of context — in text or stable JSON.
-- **An MCP server** (`triscope mcp`, stdio) exposing one `search_code`
+- **An MCP server** (`bloodgrep mcp`, stdio) exposing one `search_code`
   tool, so any MCP host discovers it with no configuration files,
   hooks, or prompt instructions.
 
@@ -24,8 +24,8 @@ when results arrive unbounded. triscope attacks both:
 Requires Blood **0.0.19** (pinned; see below) and Clang 16+.
 
 ```sh
-git clone <this repo> && cd triscope
-./build.sh            # produces ./triscope
+git clone <this repo> && cd bloodgrep
+./build.sh            # produces ./bloodgrep
 ```
 
 There are no other dependencies: the SQLite store, the regex engine
@@ -34,13 +34,13 @@ and the directory walker are Blood packages pinned in `package.lock`.
 ## Usage
 
 ```sh
-triscope index <repo>          # build or incrementally update the index
-triscope search <pattern> <repo>
-triscope search <pattern> <repo> --json --budget 4000
-triscope search -F 'fn main(' <repo> --scan   # force a plain scan
-triscope status <repo>         # index state + pending changes
-triscope drop <repo>           # delete the index, nothing else
-triscope mcp                   # MCP server on stdio (tool: search_code)
+bloodgrep index <repo>          # build or incrementally update the index
+bloodgrep search <pattern> <repo>
+bloodgrep search <pattern> <repo> --json --budget 4000
+bloodgrep search -F 'fn main(' <repo> --scan   # force a plain scan
+bloodgrep status <repo>         # index state + pending changes
+bloodgrep drop <repo>           # delete the index, nothing else
+bloodgrep mcp                   # MCP server on stdio (tool: search_code)
 ```
 
 `search` uses the index when one exists and the repo is large enough
@@ -49,14 +49,14 @@ forbids it). Below that threshold, or when the pattern has no literal
 run of 3+ bytes guaranteed in every alternative, it scans and says so
 on stderr — degradation is always declared, never silent. Freshness
 needs no manual re-indexing: dirty, changed and brand-new files are
-always verified directly at search time; `triscope index` folds them
+always verified directly at search time; `bloodgrep index` folds them
 into the index incrementally when you run it.
 
 Exit codes: `search` returns 0 when something matched, 1 when nothing
 did, 2 on usage errors or a refused pattern. `status` returns 1 when
 no index exists.
 
-Add `.triscope/` to your project's `.gitignore` — the index is a
+Add `.bloodgrep/` to your project's `.gitignore` — the index is a
 rebuildable cache, not source.
 
 ### MCP
@@ -64,7 +64,7 @@ rebuildable cache, not source.
 Point any MCP host at the binary:
 
 ```json
-{ "mcpServers": { "triscope": { "command": "triscope", "args": ["mcp"] } } }
+{ "mcpServers": { "bloodgrep": { "command": "bloodgrep", "args": ["mcp"] } } }
 ```
 
 The `search_code` tool takes `pattern` (required), `path`, `fixed`,
@@ -74,7 +74,7 @@ The `search_code` tool takes `pattern` (required), `path`, `fixed`,
 
 Measured on the development VM (Linux x86-64), median of 7 runs, JSON
 output with budgets disabled, against a generated 51,006-file corpus
-(255 MB) and triscope's own scan mode:
+(255 MB) and bloodgrep's own scan mode:
 
 | Query | Indexed | Scan | prometheus-kit (Rust) |
 |---|---|---|---|
@@ -97,15 +97,15 @@ repos, 9/9 + 5/5 + 4/4 queries) and the design log are in REPORT.md.
 
 ## Honest limits
 
-- **Blood is pre-alpha.** triscope pins Blood 0.0.19 exactly; a future
-  Blood release may break the build until triscope is updated. Blood's
-  own crypto/TLS warnings do not apply here (triscope uses neither),
+- **Blood is pre-alpha.** bloodgrep pins Blood 0.0.19 exactly; a future
+  Blood release may break the build until bloodgrep is updated. Blood's
+  own crypto/TLS warnings do not apply here (bloodgrep uses neither),
   but the no-back-compat-before-1.0 warning does.
 - **Unix only** for now (Linux x86-64/arm64, macOS arm64): those are
   the platforms Blood 0.0.19 supports natively. Windows is untested.
-- **No `--symbols` mode yet**: triscope matches text lines, it does
+- **No `--symbols` mode yet**: bloodgrep matches text lines, it does
   not annotate matches with enclosing symbols.
-- **Small repos do not benefit** from the index and triscope will not
+- **Small repos do not benefit** from the index and bloodgrep will not
   pretend otherwise: below ~2,000 files it scans.
 - The fingerprint is mtime + size. A content change that preserves
   both is invisible to the index until a rebuild — the same trade-off

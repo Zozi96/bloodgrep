@@ -1,4 +1,4 @@
-namespace triscope
+namespace bloodgrep
 
 // Minimal JSON reader for the MCP stdio server (JSON-RPC payloads).
 // Numbers keep their raw token text so ids echo back byte-exact and

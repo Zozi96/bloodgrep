@@ -1,7 +1,7 @@
-namespace triscope
+namespace bloodgrep
 
 // Output budget, implementing the exact formula of the Prometheus
-// core (budget.rs, ADR-0017 D5/D6), specialised onto triscope's
+// core (budget.rs, ADR-0017 D5/D6), specialised onto bloodgrep's
 // result types (Blood 0.0.19 has no generic trim_structured with
 // render/step closures, so the loop is instantiated here):
 //
@@ -19,7 +19,7 @@ namespace triscope
 //   applied before the token budget, as in the core.
 //
 // Documented divergences from the core: the notice text is
-// triscope's own ("narrow with --max-tokens"; triscope has no
+// bloodgrep's own ("narrow with --max-tokens"; bloodgrep has no
 // --glob/--type), and the JSON trim step omits the core's
 // pathological-scope vector shrinking (same residual the Prometheus
 // PR #143 declared).

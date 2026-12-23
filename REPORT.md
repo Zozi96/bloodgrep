@@ -1,4 +1,4 @@
-# triscope v0.1 — internal report
+# bloodgrep v0.1 — internal report
 
 Date: 2026-12-23 CST · VM Linux x86-64 · Blood 0.0.19 (#5e13f0cd), pinned.
 Status: v0.1 built, tested and measured locally. Local git repo only —
@@ -8,11 +8,11 @@ no GitHub repo, no push, no publication (Zozi's call, as with FastScope).
 
 | Command | State |
 |---|---|
-| `triscope index [path] [--rebuild]` | ✅ full build + incremental update + compaction triggers |
-| `triscope search <pattern> [path]` | ✅ indexed / scan / threshold logic, `--json`, `--budget`, `-F -i -w`, `--scan`, `--index` |
-| `triscope status [path]` | ✅ manifest counts by state, size, age, read-only pending diff |
-| `triscope drop [path]` | ✅ removes db + WAL sidecars + `.triscope/` dir |
-| `triscope mcp` | ✅ stdio MCP: initialize, ping, tools/list, tools/call (`search_code`); tested with a real client (tests/mcp_client.py) |
+| `bloodgrep index [path] [--rebuild]` | ✅ full build + incremental update + compaction triggers |
+| `bloodgrep search <pattern> [path]` | ✅ indexed / scan / threshold logic, `--json`, `--budget`, `-F -i -w`, `--scan`, `--index` |
+| `bloodgrep status [path]` | ✅ manifest counts by state, size, age, read-only pending diff |
+| `bloodgrep drop [path]` | ✅ removes db + WAL sidecars + `.bloodgrep/` dir |
+| `bloodgrep mcp` | ✅ stdio MCP: initialize, ping, tools/list, tools/call (`search_code`); tested with a real client (tests/mcp_client.py) |
 
 LOC: 2,452 lines of Blood total (search 512, store 474, index 440,
 main 375, json 254, budget 247, mcp 144), including inline tests.
@@ -25,8 +25,8 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   prometheus-kit's semantics), restructured: `emit` split into a pure
   `render_search` (returns a string) so the budget layer and the MCP
   server can consume output without touching stdout.
-- **Index inside the repo** (`<repo>/.triscope/index.db`), auto-excluded
-  from walks (`.triscope` is a noise segment). `.gitignore` semantics
+- **Index inside the repo** (`<repo>/.bloodgrep/index.db`), auto-excluded
+  from walks (`.bloodgrep` is a noise segment). `.gitignore` semantics
   follow ripgrep via pkg/walk: rules apply inside git repositories
   (RepoOnly policy). A directory with a `.gitignore` but no `.git`
   gets no ignore handling — same as rg and the kit; the integration
@@ -51,7 +51,7 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   over the rendered output, head step ceding matches then files,
   counters recomputed per step, finish_text for text, no finish for
   JSON) is implemented in budget.blood from the written specification
-  in triscope-ref/budget/BUDGET.md, which was extracted from the
+  in bloodgrep-ref/budget/BUDGET.md, which was extracted from the
   core's Rust sources. Note: the verbatim Blood code of the PR #143
   port could not be extracted — the research agent hit a platform
   execution-risk alert when running git commands against the
@@ -59,16 +59,16 @@ Binary: 6,321,992 bytes. Startup (`--version`): 1.31 ms median of 15.
   the formula completely instead, and this implementation follows
   that document. Empirical check: with budgets disabled the result
   sets are byte-identical to the kit's; under default budgets the
-  cut points follow the same formula (notice text is triscope's own,
+  cut points follow the same formula (notice text is bloodgrep's own,
   a declared divergence that shifts cut points vs the kit).
   The JSON trim omits the core's pathological-scope shrinking (the
   same residual PR #143 declared).
 - **The bsqlite "insert anomaly" is solved — it never existed.**
-  Root cause found by controlled benchmark (triscope-ref/bsqlite/
+  Root cause found by controlled benchmark (bloodgrep-ref/bsqlite/
   RESULT.md): the spike's `insert_files_ms` interval silently
   included sorting 34.86M (trigram, id) pairs (measured 25–28 s
   alone). Real row-by-row inserts run ~45k rows/s; the mitigations
-  triscope actually uses, measured: chunked multi-row INSERTs
+  bloodgrep actually uses, measured: chunked multi-row INSERTs
   (500/chunk, literals escaped) at 202k rows/s in the real build
   (51,006 file rows in 252 ms), and `PRAGMA journal_mode=WAL` +
   `synchronous=NORMAL` (~4.5× on insert loops; the index is a

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Parity battery for triscope: indexed vs scan (own oracle) vs prometheus-kit.
+"""Parity battery for bloodgrep: indexed vs scan (own oracle) vs prometheus-kit.
 
 Compares JSON sets (examined, totals, per-file lines+text) with budgets
 effectively disabled so the comparison isolates WHAT is found, not how
-much is shown. Usage: parity.py <repo> <queryfile> [triscope_bin] [kit_bin]
+much is shown. Usage: parity.py <repo> <queryfile> [bloodgrep_bin] [kit_bin]
 Queryfile lines are TAB-separated: label, then argv (pattern first).
 """
 import json
 import subprocess
 import sys
 
-TRI = sys.argv[3] if len(sys.argv) > 3 else "/home/hatch/workspace/triscope/triscope"
+TRI = sys.argv[3] if len(sys.argv) > 3 else "/home/hatch/workspace/bloodgrep/bloodgrep"
 KIT = sys.argv[4] if len(sys.argv) > 4 else "/home/hatch/workspace/prometheus-blood-poc/poc/rust-baseline/target/release/prometheus-kit"
 UNLIMITED = ["--json", "--max-files", "0", "--max-per-file", "0", "--budget", "0"]
 
@@ -51,7 +51,7 @@ def main():
                 print(f"OK      {label}: examined={ni[0]} matches={ni[1]} files={ni[2]}")
                 ok += 1
             elif ni == ns:
-                print(f"OK-TRI  {label}: triscope idx==scan, kit differs: idx(ex={ni[0]},m={ni[1]},f={ni[2]}) kit(ex={nk[0]},m={nk[1]},f={nk[2]})")
+                print(f"OK-TRI  {label}: bloodgrep idx==scan, kit differs: idx(ex={ni[0]},m={ni[1]},f={ni[2]}) kit(ex={nk[0]},m={nk[1]},f={nk[2]})")
                 ok += 1
             else:
                 bad += 1

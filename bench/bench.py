@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Latency bench for triscope (median of N runs, wall clock).
+"""Latency bench for bloodgrep (median of N runs, wall clock).
 
-Usage: bench.py <triscope_bin> <corpus_big_dir> [kit_bin]
+Usage: bench.py <bloodgrep_bin> <corpus_big_dir> [kit_bin]
 Measures: cold index build, incremental index (no changes / 10 files
 touched), and search latency (indexed vs scan vs kit) on the big corpus.
-The corpus is a generated fixture; this script writes .triscope/ into
+The corpus is a generated fixture; this script writes .bloodgrep/ into
 it and touches files, so never point it at a real repo.
 """
 import os
@@ -35,7 +35,7 @@ def main():
     subprocess.run([TRI, "drop", BIG], capture_output=True)
     ms, p = timed([TRI, "index", BIG])
     print(f"index build (cold)            {ms:9.1f} ms   {p.stdout.strip().splitlines()[0] if p.stdout else ''}")
-    db = os.path.join(BIG, ".triscope", "index.db")
+    db = os.path.join(BIG, ".bloodgrep", "index.db")
     print(f"index size                    {os.path.getsize(db):>9} bytes")
 
     # incremental: no changes

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the triscope integration fixture repos.
+"""Generate the bloodgrep integration fixture repos.
 
 Usage: gen_fixture.py <dir>         small fixture (gitignore, binary, UTF-8)
        gen_fixture.py --big <dir>   2,100-file repo (crosses the index threshold)
@@ -8,7 +8,7 @@ Deterministic content; needles are unique tokens tests can grep for.
 import os
 import sys
 
-NEEDLE = "TRISCOPE_NEEDLE"
+NEEDLE = "BLOODGREP_NEEDLE"
 
 
 def write(path, text):

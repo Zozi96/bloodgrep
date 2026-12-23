@@ -1,4 +1,4 @@
-namespace triscope
+namespace bloodgrep
 
 // Search core reused from the POC-2 blood-search subset (itself a port of
 // prometheus-kit search): regex (default DFA/Pike engine) or -F literal
@@ -73,7 +73,7 @@ pub fn find_bytes_from(d: [u8], needle: [u8], from: u64) -> u64 {
 // ---------- noise: 1:1 port of kit_util::is_noise_path ----------
 
 pub fn is_noise_seg(seg: str) -> bool {
-    seg == ".git" || seg == ".triscope" || seg == "node_modules" || seg == "target" || seg == "obj" || seg == "dist" || seg == "__pycache__" || seg == ".venv" || seg == ".next" || seg == ".nuxt" || seg == ".pytest_cache" || seg == ".mypy_cache" || seg == ".ruff_cache"
+    seg == ".git" || seg == ".bloodgrep" || seg == "node_modules" || seg == "target" || seg == "obj" || seg == "dist" || seg == "__pycache__" || seg == ".venv" || seg == ".next" || seg == ".nuxt" || seg == ".pytest_cache" || seg == ".mypy_cache" || seg == ".ruff_cache"
 }
 
 pub fn is_lock_name(base: str) -> bool {
@@ -291,7 +291,7 @@ pub fn compile_matcher(cfg: Cfg) -> Option<regex.Matcher> needs { std.sys.Stdio 
     if cfg.fixed { return .Some(m) }
     let pat: str = if cfg.icase { "(?i)" } else { "" }
     pat.push(cfg.pattern)
-    let got: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pat, regex.CompileOptions { word: cfg.word })?) } catch { regex.Refused { from: f, to: t, why: w } => { std.sys.Stdio.eprintln("triscope: regex refused from=${f} to=${t} why=$w"); .None } }
+    let got: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(pat, regex.CompileOptions { word: cfg.word })?) } catch { regex.Refused { from: f, to: t, why: w } => { std.sys.Stdio.eprintln("bloodgrep: regex refused from=${f} to=${t} why=$w"); .None } }
     got
 }
 

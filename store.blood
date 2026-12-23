@@ -1,4 +1,4 @@
-namespace triscope
+namespace bloodgrep
 
 // SQLite index store (pkg/bsqlite). The index holds FACTS only: a
 // manifest of (path, mtime, size, state) plus trigram postings over
@@ -37,7 +37,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
 
 pub fn idx_dir(root: str) -> str {
     let out: str = root.clone()
-    out.push("/.triscope")
+    out.push("/.bloodgrep")
     out
 }
 
@@ -240,7 +240,7 @@ pub struct BuildStats {
 /// Build a brand-new index for `root` at `path` (replacing any file).
 /// File rows go in as chunked multi-row INSERTs (measured 232k-276k
 /// rows/s vs ~45k for the row-by-row exec_params loop; see
-/// triscope-ref/bsqlite/RESULT.md, which also showed the spike's
+/// bloodgrep-ref/bsqlite/RESULT.md, which also showed the spike's
 /// "insert anomaly" was an instrumentation artifact: its
 /// insert_files_ms interval silently included sorting 34.9M pairs).
 pub fn build_full(root: str, cfg: Cfg, path: str) -> Option<BuildStats> needs { std.sys.Host } {
@@ -272,7 +272,7 @@ pub fn build_full(root: str, cfg: Cfg, path: str) -> Option<BuildStats> needs { 
     let db: bsqlite.Database = try { bsqlite.Database.open_rw(path)? } catch { _ => return .None }
     defer bsqlite.Database.close(move db)
     // WAL + synchronous=NORMAL: measured ~4.5x on insert loops vs the
-    // default DELETE journal (triscope-ref/bsqlite/RESULT.md). The
+    // default DELETE journal (bloodgrep-ref/bsqlite/RESULT.md). The
     // index is a rebuildable cache, so NORMAL's durability trade-off
     // is acceptable.
     let _ = db_exec(mut db, "PRAGMA journal_mode=WAL")

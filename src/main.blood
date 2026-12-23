@@ -8,8 +8,8 @@ namespace bloodgrep
 // budget with the Prometheus core's rendered-output formula.
 //
 // Exit codes: search 0 = matches found, 1 = no matches, 2 = error.
-// index/status/drop/mcp: 0 = ok, 1 = failed, or no index that can be
-// used (status), 2 = usage error. See README.md.
+// index/status/drop/uninstall/mcp: 0 = ok, 1 = failed, cancelled, or
+// no index that can be used (status), 2 = usage error. See README.md.
 
 priv const VERSION: str = "0.1.0"
 
@@ -30,6 +30,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "index" { return cli.index(rest) }
     if cmd == "status" { return cli.status(rest) }
     if cmd == "drop" { return cli.drop(rest) }
+    if cmd == "uninstall" { return cli.uninstall(rest) }
     if cmd == "mcp" {
         let .Some(limit_s) = cli.parse_mcp_timeout(rest) else { return 2 }
         return mcp.run(limit_s, VERSION)

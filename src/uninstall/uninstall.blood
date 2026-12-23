@@ -1,0 +1,393 @@
+namespace bloodgrep.uninstall
+
+// Removes the running bloodgrep binary and any verified symlinks or
+// hardlinks pointing to it from argv[0], PATH, and $HOME/.local/bin.
+// Kept pure of Stdio, Env, and Process so callers pass the environment
+// in and tests exercise it safely inside a temporary directory.
+
+/// Why planning the uninstall failed.
+pub struct Error { pub why: str }
+
+@derive(Copy, Eq)
+pub enum TargetKind {
+    Symlink,
+    Binary,
+}
+
+/// One filesystem entry verified to belong to the running binary.
+pub struct Target {
+    pub path: str,
+    pub kind: TargetKind,
+    /// Raw link target text for Symlink targets; empty for Binary targets.
+    pub link_target: str,
+    priv parent_dir: str,
+    priv parent_id: std.sys.FileId,
+    priv entry_id: std.sys.FileId,
+}
+
+/// A candidate named `bloodgrep` that will be left untouched.
+pub struct Skipped {
+    pub path: str,
+    pub why: str,
+}
+
+/// Verified removal plan: symlinks first, extra hardlinks next, real binary last.
+pub struct Plan {
+    pub targets: Vec<Target>,
+    pub skipped: Vec<Skipped>,
+    priv self_id: std.sys.FileId,
+}
+
+/// One entry that could not be verified or removed during execution.
+pub struct Failure {
+    pub path: str,
+    pub why: str,
+}
+
+/// Outcome of carrying out a removal plan.
+pub struct Removed {
+    pub removed: Vec<Target>,
+    pub failed: Vec<Failure>,
+    /// True when execution stopped before attempting to delete the running binary.
+    pub stopped_before_binary: bool,
+}
+
+priv struct EntryKey {
+    parent_dir: str,
+    parent_id: std.sys.FileId,
+    name: str,
+    canonical: str,
+    entry_id: Option<std.sys.FileId>,
+}
+
+priv struct Discovery {
+    self_id: std.sys.FileId,
+    self_entry: EntryKey,
+    symlinks: Vec<Target> = [],
+    binaries: Vec<Target> = [],
+    skipped: Vec<Skipped> = [],
+    seen_entries: Vec<EntryKey> = [],
+    seen_unresolved: Vec<str> = [],
+}
+
+priv const BINARY_NAME: str = "bloodgrep"
+
+/// Discover and verify the running binary and any symlinks or hardlinks to it.
+/// `expected_self_id`, when supplied (e.g., from `/proc/self/exe` on Linux),
+/// prevents a post-exec race on `self_path` from poisoning `self_id`.
+pub fn plan(self_path: str, path_env: Option<str>, home_dir: Option<str>, invoked_as: Option<str>, expected_self_id: Option<std.sys.FileId>) -> Plan needs { std.sys.Fs } fails { Error } {
+    if self_path.ends_with(" (deleted)") {
+        fail Error { why: "running binary at $self_path was already deleted" }
+    }
+    let .Some(base_entry) = entry_key_of(self_path, .None) else {
+        fail Error { why: "cannot resolve parent directory of running binary $self_path" }
+    }
+    let real_self: str = base_entry.canonical.clone()
+    let self_st: std.sys.Stat = try { std.sys.Fs.lstat(real_self)? } catch { std.sys.IoError { kind, .. } => {
+        fail Error { why: "cannot inspect running binary $real_self: ${io_reason(kind)}" }
+    } }
+    if !(self_st.kind is .File) {
+        fail Error { why: "running binary path $real_self is not a regular file" }
+    }
+    let .Some(self_id) = self_st.file_id() else {
+        fail Error { why: "cannot verify identity of $real_self" }
+    }
+    if expected_self_id is .Some(eid) && self_id != eid {
+        fail Error { why: "running binary at $real_self does not match the running process" }
+    }
+    let self_parent_dir: str = base_entry.parent_dir.clone()
+    let self_parent_id: std.sys.FileId = base_entry.parent_id
+    let self_entry: EntryKey = EntryKey {
+        parent_dir: self_parent_dir.clone(),
+        parent_id: self_parent_id,
+        name: base_entry.name.clone(),
+        canonical: real_self.clone(),
+        entry_id: .Some(self_id),
+    }
+    let state: Discovery = Discovery {
+        self_id: self_id,
+        self_entry: self_entry,
+    }
+    if invoked_as is .Some(arg0) && arg0.contains("/") {
+        let arg0_opt: Option<str> = try { .Some(std.path.file_name(arg0)?) } catch { std.NotFound { .. } => .None }
+        if arg0_opt is .Some(arg0_name) && std.text.ascii_lower_str(arg0_name) == BINARY_NAME {
+            inspect(arg0, mut state)
+        }
+    }
+    if path_env is .Some(raw) && raw.len() > 0 {
+        for dir in std.path.split_paths(raw) {
+            inspect(std.path.join(dir, BINARY_NAME), mut state)
+        }
+    }
+    if home_dir is .Some(home) && home.len() > 0 {
+        inspect(std.path.join(std.path.join(home, ".local/bin"), BINARY_NAME), mut state)
+    }
+    let targets: Vec<Target> = []
+    for t in state.symlinks { targets.push(t.clone()) }
+    for t in state.binaries { targets.push(t.clone()) }
+    targets.push(Target {
+        path: real_self,
+        kind: .Binary,
+        link_target: "",
+        parent_dir: self_parent_dir,
+        parent_id: self_parent_id,
+        entry_id: self_id,
+    })
+    Plan {
+        targets: targets,
+        skipped: state.skipped,
+        self_id: self_id,
+    }
+}
+
+/// Verify every planned target up front, then remove symlinks before binaries.
+pub fn execute(p: Plan) -> Removed needs { std.sys.Fs } {
+    let out: Removed = Removed { removed: [], failed: [], stopped_before_binary: false }
+    let has_binary: bool = for t in p.targets {
+        if t.kind is .Binary { break true }
+    } else { false }
+
+    // Phase 1: verify every target and its parent directory before unlinking anything.
+    for t in p.targets {
+        if verify_target(t, p.self_id, true) is .Some(why) {
+            out.failed.push(Failure { path: t.path.clone(), why: why })
+            out.stopped_before_binary = has_binary && !(t.kind is .Binary)
+            return out
+        }
+    }
+
+    // Phase 2a: remove symlinks first without re-following targets, so
+    // chained symlinks (link1 -> link2 -> binary) both succeed in order.
+    for t in p.targets {
+        if !(t.kind is .Symlink) { continue }
+        if verify_target(t, p.self_id, false) is .Some(why) {
+            out.failed.push(Failure { path: t.path.clone(), why: why })
+            continue
+        }
+        try {
+            std.sys.Fs.remove(t.path)?
+            out.removed.push(t.clone())
+        } catch { std.sys.IoError { kind, .. } => {
+            out.failed.push(Failure { path: t.path.clone(), why: io_reason(kind) })
+        } }
+    }
+    if out.failed.len() > 0 {
+        out.stopped_before_binary = has_binary
+        return out
+    }
+
+    // Phase 2b: remove extra hardlinks and finally the running binary.
+    for idx in 0..p.targets.len() {
+        let t: Target = p.targets[idx].clone()
+        if !(t.kind is .Binary) { continue }
+        if verify_target(t, p.self_id, false) is .Some(why) {
+            out.failed.push(Failure { path: t.path.clone(), why: why })
+            if idx + 1 < p.targets.len() {
+                out.stopped_before_binary = true
+                return out
+            }
+            continue
+        }
+        try {
+            std.sys.Fs.remove(t.path)?
+            out.removed.push(t)
+        } catch { std.sys.IoError { kind, .. } => {
+            out.failed.push(Failure { path: t.path.clone(), why: io_reason(kind) })
+            if idx + 1 < p.targets.len() {
+                out.stopped_before_binary = true
+                return out
+            }
+        } }
+    }
+    out
+}
+
+// ---------------- inspection helpers ----------------
+
+priv fn inspect(raw_path: str, mut state: Discovery) needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(raw_path)? } catch { std.sys.IoError { .. } => return }
+    let entry_id: Option<std.sys.FileId> = st.file_id()
+    let .Some(entry) = entry_key_of(raw_path, entry_id) else {
+        if !has_str(state.seen_unresolved, raw_path) {
+            state.seen_unresolved.push(raw_path.clone())
+            state.skipped.push(Skipped { path: raw_path.clone(), why: "cannot resolve parent directory (not removed)" })
+        }
+        return
+    }
+    if has_entry_key(state.seen_entries, entry) { return }
+    let is_self_entry: bool = same_entry(entry, state.self_entry)
+    let canonical: str = entry.canonical.clone()
+    let parent_dir: str = entry.parent_dir.clone()
+    let parent_id: std.sys.FileId = entry.parent_id
+    state.seen_entries.push(entry)
+
+    match st.kind {
+        .Symlink => {
+            let os_path: std.path.OsPath = std.path.OsPath.from_str(canonical)
+            let target_st: std.sys.Stat = try { std.sys.Fs.stat_follow_os(os_path)? } catch { std.sys.IoError { kind, .. } => {
+                let why: str = if kind is .NotFound {
+                    "broken symlink (not removed)"
+                } else {
+                    "symlink does not point to this bloodgrep binary"
+                }
+                state.skipped.push(Skipped { path: canonical, why: why })
+                return
+            } }
+            if !(target_st.kind is .File) || target_st.file_id() != .Some(state.self_id) {
+                state.skipped.push(Skipped { path: canonical, why: "symlink does not point to this bloodgrep binary" })
+                return
+            }
+            let link_target: str = try { std.sys.Fs.read_link(canonical)? } catch { std.sys.IoError { kind, .. } => {
+                state.skipped.push(Skipped { path: canonical, why: "cannot read symlink target: ${io_reason(kind)}" })
+                return
+            } }
+            let .Some(link_id) = entry_id else {
+                state.skipped.push(Skipped { path: canonical, why: "cannot verify symlink identity (not removed)" })
+                return
+            }
+            state.symlinks.push(Target {
+                path: canonical,
+                kind: .Symlink,
+                link_target: link_target,
+                parent_dir: parent_dir,
+                parent_id: parent_id,
+                entry_id: link_id,
+            })
+        },
+        .File => {
+            if entry_id == .Some(state.self_id) {
+                if !is_self_entry {
+                    state.binaries.push(Target {
+                        path: canonical,
+                        kind: .Binary,
+                        link_target: "",
+                        parent_dir: parent_dir,
+                        parent_id: parent_id,
+                        entry_id: state.self_id,
+                    })
+                }
+            } else {
+                state.skipped.push(Skipped { path: canonical, why: "different file from the running binary (not removed)" })
+            }
+        },
+        .Dir | .Other => {
+            state.skipped.push(Skipped { path: canonical, why: "not a binary or symlink" })
+        },
+    }
+}
+
+priv fn entry_key_of(raw_path: str, entry_id: Option<std.sys.FileId>) -> Option<EntryKey> needs { std.sys.Fs } {
+    let name: str = try { std.path.file_name(raw_path)? } catch { std.NotFound { .. } => return .None }
+    let raw_parent: str = try { std.path.parent(raw_path)? } catch { std.NotFound { .. } => return .None }
+    let parent: str = if raw_parent.len() == 0 { "." } else { raw_parent }
+    let resolved_parent: str = try { std.sys.Fs.resolve(parent)? } catch { std.sys.IoError { .. } => return .None }
+    let parent_st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_parent))?
+    } catch { std.sys.IoError { .. } => return .None }
+    if !(parent_st.kind is .Dir) { return .None }
+    let .Some(parent_id) = parent_st.file_id() else { return .None }
+    let canonical: str = std.path.join(resolved_parent, name)
+    .Some(EntryKey {
+        parent_dir: resolved_parent,
+        parent_id: parent_id,
+        name: name,
+        canonical: canonical,
+        entry_id: entry_id,
+    })
+}
+
+priv fn same_entry(a: EntryKey, b: EntryKey) -> bool needs { std.sys.Fs } {
+    if a.parent_id != b.parent_id { return false }
+    if a.name == b.name { return true }
+    if std.text.ascii_lower_str(a.name) != std.text.ascii_lower_str(b.name) { return false }
+    if !(a.entry_id is .Some(aid) && b.entry_id is .Some(bid) && aid == bid) { return false }
+    // Same directory, same inode, differing only in ASCII case: check the
+    // directory listing to distinguish two case-sensitive hardlinks from a
+    // case-insensitive APFS alias.
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(a.parent_dir)? } catch { std.sys.IoError { .. } => return true }
+    let has_a: bool = false
+    let has_b: bool = false
+    for d in entries {
+        if d.name == a.name { has_a = true }
+        if d.name == b.name { has_b = true }
+    }
+    !(has_a && has_b)
+}
+
+priv fn has_entry_key(seen: Vec<EntryKey>, key: EntryKey) -> bool needs { std.sys.Fs } {
+    for k in seen {
+        if same_entry(k, key) { return true }
+    }
+    false
+}
+
+priv fn has_str(seen: Vec<str>, s: str) -> bool {
+    for k in seen {
+        if k == s { return true }
+    }
+    false
+}
+
+/// Returns None when `t` and its parent directory still match what `plan` verified, else the reason.
+priv fn verify_target(t: Target, self_id: std.sys.FileId, follow_symlink: bool) -> Option<str> needs { std.sys.Fs } {
+    let resolved_parent: str = try { std.sys.Fs.resolve(t.parent_dir)? } catch { std.sys.IoError { .. } => {
+        return .Some("parent directory changed before removal; left untouched")
+    } }
+    if resolved_parent != t.parent_dir {
+        return .Some("parent directory changed before removal; left untouched")
+    }
+    let parent_st: std.sys.Stat = try { std.sys.Fs.lstat(t.parent_dir)? } catch { std.sys.IoError { .. } => {
+        return .Some("parent directory changed before removal; left untouched")
+    } }
+    if !(parent_st.kind is .Dir) || parent_st.file_id() != .Some(t.parent_id) {
+        return .Some("parent directory changed before removal; left untouched")
+    }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(t.path)? } catch { std.sys.IoError { kind, .. } => {
+        return .Some(if kind is .NotFound { "already missing" } else { "changed before removal; left untouched (${io_reason(kind)})" })
+    } }
+    match t.kind {
+        .Symlink => {
+            if !(st.kind is .Symlink) || st.file_id() != .Some(t.entry_id) {
+                return .Some("changed before removal; left untouched")
+            }
+            let current_target: str = try { std.sys.Fs.read_link(t.path)? } catch { std.sys.IoError { kind, .. } => {
+                return .Some(if kind is .NotFound { "already missing" } else { "changed before removal; left untouched (${io_reason(kind)})" })
+            } }
+            if current_target != t.link_target {
+                return .Some("changed before removal; left untouched")
+            }
+            if follow_symlink {
+                let target_st: std.sys.Stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(t.path))? } catch { std.sys.IoError { kind, .. } => {
+                    return .Some(if kind is .NotFound { "changed before removal; left untouched (broken symlink)" } else { "changed before removal; left untouched (${io_reason(kind)})" })
+                } }
+                if !(target_st.kind is .File) || target_st.file_id() != .Some(self_id) {
+                    return .Some("changed before removal; left untouched")
+                }
+            }
+            .None
+        },
+        .Binary => {
+            if !(st.kind is .File) || st.file_id() != .Some(self_id) {
+                return .Some("changed before removal; left untouched")
+            }
+            .None
+        },
+    }
+}
+
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "already missing",
+        .Denied => "permission denied",
+        .NotDir => "parent is not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "directory is not empty",
+        .Exists => "already exists",
+        .Invalid => "invalid path",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "resource temporarily unavailable",
+        .Other { code } => "I/O error (code $code)",
+    }
+}

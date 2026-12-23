@@ -15,6 +15,7 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  bloodgrep index [path] [--rebuild]")
     std.sys.Stdio.eprintln("  bloodgrep status [path]")
     std.sys.Stdio.eprintln("  bloodgrep drop [path]")
+    std.sys.Stdio.eprintln("  bloodgrep uninstall [--dry-run] [--yes]")
     std.sys.Stdio.eprintln("  bloodgrep mcp [--timeout SECONDS]")
     std.sys.Stdio.eprintln("search options: -i -F -w --budget N --max-per-file N --max-files N")
     std.sys.Stdio.eprintln("                --max-line-chars N --include-noise --hidden --no-ignore")
@@ -180,6 +181,148 @@ pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
     } }
     say(if had { "dropped index for $root" } else { "no index present for $root" })
     0
+}
+
+@derive(Copy)
+priv struct UninstallArgs {
+    dry_run: bool,
+    yes: bool,
+}
+
+priv fn parse_uninstall_args(args: Vec<str>) -> Option<UninstallArgs> needs { std.sys.Stdio } {
+    let opts: UninstallArgs = UninstallArgs { dry_run: false, yes: false }
+    for a in args {
+        if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--yes" || a == "-y" {
+            opts.yes = true
+        } else if a.starts_with("-") && a.len() > 1 {
+            complain("bloodgrep uninstall: unknown option $a")
+            return .None
+        } else {
+            complain("bloodgrep uninstall: unexpected argument $a")
+            return .None
+        }
+    }
+    .Some(opts)
+}
+
+pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let .Some(opts) = parse_uninstall_args(args) else { return 2 }
+    let self_path: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => {
+        complain("bloodgrep uninstall: cannot determine running binary path")
+        return 1
+    } }
+    let expected_self_id: Option<std.sys.FileId> = if std.os.linux() {
+        let exe_id: Option<std.sys.FileId> = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?.file_id()
+        } catch { std.sys.IoError { .. } => .None }
+        let .Some(id) = exe_id else {
+            complain("bloodgrep uninstall: cannot verify running binary via /proc/self/exe")
+            return 1
+        }
+        .Some(id)
+    } else {
+        .None
+    }
+    let path_env: Option<str> = std.sys.Env.var("PATH")
+    let home_dir: Option<str> = std.sys.Env.var("HOME")
+    let invoked_as: Option<str> = match std.sys.Env.arg0_bytes() {
+        .Some(raw) => try { .Some(std.text.from_utf8(raw.view_of().to_vec())?) } catch { std.Malformed { .. } => .None },
+        .None => .None,
+    }
+    uninstall_run(opts.dry_run, opts.yes, self_path, path_env, home_dir, invoked_as, expected_self_id)
+}
+
+priv const CONFIRM_MAX_BYTES: u64 = 256
+
+priv fn uninstall_run(dry_run: bool, yes: bool, self_path: str, path_env: Option<str>, home_dir: Option<str>, invoked_as: Option<str>, expected_self_id: Option<std.sys.FileId>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let p: bloodgrep.uninstall.Plan = try {
+        bloodgrep.uninstall.plan(self_path, path_env, home_dir, invoked_as, expected_self_id)?
+    } catch { bloodgrep.uninstall.Error { why } => {
+        complain("bloodgrep uninstall: $why")
+        return 1
+    } }
+    for s in p.skipped {
+        complain("note: leaving ${s.path} (${s.why})")
+    }
+    if dry_run {
+        for t in p.targets {
+            say("would remove ${describe_target(t)}")
+        }
+        return 0
+    }
+    if !yes {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+            complain("bloodgrep uninstall: refusing to remove without an interactive terminal; pass --yes to proceed or --dry-run to preview")
+            return 1
+        }
+        let prompt: std.bytes.Bytes = std.bytes.Bytes.new()
+        prompt.push_str("will remove:\n")
+        for t in p.targets {
+            prompt.push_str("  ")
+            prompt.push_str(bloodgrep.budget.one_line(describe_target(t)))
+            prompt.push_str("\n")
+        }
+        prompt.push_str("remove bloodgrep? [y/N] ")
+        let wrote: bool = try {
+            std.sys.Stdio.write_err_bytes(prompt.view_of())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            complain("bloodgrep uninstall: cannot prompt for confirmation")
+            return 1
+        }
+        if !read_confirmation() {
+            complain("bloodgrep uninstall: cancelled")
+            return 1
+        }
+    }
+    let res: bloodgrep.uninstall.Removed = bloodgrep.uninstall.execute(p)
+    for t in res.removed {
+        say("removed ${describe_target(t)}")
+    }
+    for f in res.failed {
+        complain("bloodgrep uninstall: cannot remove ${f.path}: ${f.why}")
+    }
+    if res.stopped_before_binary {
+        complain("bloodgrep uninstall: kept binary so you can retry after fixing the failure above")
+    }
+    if res.failed.len() == 0 { 0 } else { 1 }
+}
+
+priv fn describe_target(t: bloodgrep.uninstall.Target) -> str {
+    match t.kind {
+        .Symlink => "symlink: ${t.path} -> ${t.link_target}",
+        .Binary => "binary: ${t.path}",
+    }
+}
+
+priv fn read_confirmation() -> bool needs { std.sys.Stdio } {
+    let line: Vec<u8> = []
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let saw_end: bool = false
+    while line.len() < CONFIRM_MAX_BYTES {
+        chunk.clear()
+        let remain: u64 = CONFIRM_MAX_BYTES - line.len()
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut chunk, remain)? } catch { std.sys.IoError { .. } => return false }
+        if n == 0 {
+            saw_end = true
+            break
+        }
+        for b in chunk.view_of() {
+            if b == '\n' {
+                saw_end = true
+                break
+            }
+            line.push(b)
+        }
+        if saw_end { break }
+    }
+    if !saw_end { return false }
+    let text: str = try { std.text.from_utf8(line)? } catch { std.Malformed { .. } => return false }
+    let answer: str = std.text.ascii_lower_str(text.trim())
+    answer == "y" || answer == "yes"
 }
 
 /// Seconds one MCP search may take, and the most `--timeout` accepts.

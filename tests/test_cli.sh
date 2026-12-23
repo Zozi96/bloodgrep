@@ -287,4 +287,61 @@ check "a file name like a scope line gets ./" "./scope: 9 examined, 0 matched (1
 check "index of a missing folder exit 1" 1 "$RC"
 [ ! -e "$WORK/nowhere" ] && say "ok   missing folder is not created" || { say "FAIL missing folder created"; FAIL=1; }
 
+# ---- uninstall (always against copies inside $WORK, never $TRI) ----
+"$TRI" uninstall --bogus >/dev/null 2>&1; RC=$?
+check "uninstall bad option exit 2" 2 "$RC"
+"$TRI" uninstall extra >/dev/null 2>&1; RC=$?
+check "uninstall extra arg exit 2" 2 "$RC"
+
+mkdir -p "$WORK/un/real" "$WORK/un/path" "$WORK/un/other" "$WORK/un/home"
+cp "$TRI" "$WORK/un/real/bloodgrep"
+chmod +x "$WORK/un/real/bloodgrep"
+ln -s "$WORK/un/real/bloodgrep" "$WORK/un/path/bloodgrep"
+printf 'foreign\n' > "$WORK/un/other/bloodgrep"
+
+OUT="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall --dry-run 2>"$WORK/err")"; RC=$?
+check "uninstall --dry-run exit 0" 0 "$RC"
+contains "uninstall --dry-run lists symlink" "$OUT" "would remove symlink:"
+contains "uninstall --dry-run lists binary" "$OUT" "would remove binary:"
+contains "uninstall --dry-run notes foreign file" "$(cat "$WORK/err")" "different file"
+[ -L "$WORK/un/path/bloodgrep" ] && [ -f "$WORK/un/real/bloodgrep" ] && [ -f "$WORK/un/other/bloodgrep" ] \
+    && say "ok   uninstall --dry-run leaves everything intact" || { say "FAIL uninstall --dry-run deleted files"; FAIL=1; }
+
+ERR="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall </dev/null 2>&1 >/dev/null)"; RC=$?
+check "uninstall non-TTY without --yes exit 1" 1 "$RC"
+contains "uninstall non-TTY hints --yes" "$ERR" "--yes"
+[ -L "$WORK/un/path/bloodgrep" ] && [ -f "$WORK/un/real/bloodgrep" ] \
+    && say "ok   uninstall non-TTY leaves files intact" || { say "FAIL uninstall non-TTY deleted files"; FAIL=1; }
+
+chmod a-w "$WORK/un/path"
+PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall --yes >/dev/null 2>&1; RC=$?
+chmod u+w "$WORK/un/path"
+check "uninstall with read-only symlink dir exit 1" 1 "$RC"
+[ -L "$WORK/un/path/bloodgrep" ] && [ -f "$WORK/un/real/bloodgrep" ] \
+    && say "ok   uninstall keeps binary when symlink removal fails" || { say "FAIL uninstall removed binary after symlink failure"; FAIL=1; }
+
+PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall --yes >/dev/null 2>&1; RC=$?
+check "uninstall --yes via symlink exit 0" 0 "$RC"
+[ ! -e "$WORK/un/path/bloodgrep" ] && [ ! -L "$WORK/un/path/bloodgrep" ] && [ ! -e "$WORK/un/real/bloodgrep" ] \
+    && say "ok   uninstall --yes removes symlink and binary" || { say "FAIL uninstall --yes left files"; FAIL=1; }
+check "uninstall leaves foreign file untouched" "foreign" "$(cat "$WORK/un/other/bloodgrep")"
+
+mkdir -p "$WORK/un_short/real" "$WORK/un_short/path"
+cp "$TRI" "$WORK/un_short/real/bloodgrep"
+chmod +x "$WORK/un_short/real/bloodgrep"
+ln -s "$WORK/un_short/real/bloodgrep" "$WORK/un_short/path/bloodgrep"
+PATH="$WORK/un_short/path:$PATH" HOME="$WORK/un/home" "$WORK/un_short/path/bloodgrep" uninstall -y >/dev/null 2>&1; RC=$?
+check "uninstall -y via symlink exit 0" 0 "$RC"
+[ ! -e "$WORK/un_short/path/bloodgrep" ] && [ ! -L "$WORK/un_short/path/bloodgrep" ] && [ ! -e "$WORK/un_short/real/bloodgrep" ] \
+    && say "ok   uninstall -y removes symlink and binary" || { say "FAIL uninstall -y left files"; FAIL=1; }
+
+ODD_UN="$WORK/un_odd
+forged: line"
+mkdir -p "$ODD_UN/real" "$ODD_UN/path"
+cp "$TRI" "$ODD_UN/real/bloodgrep"
+chmod +x "$ODD_UN/real/bloodgrep"
+ln -s "$ODD_UN/real/bloodgrep" "$ODD_UN/path/bloodgrep"
+OUT="$(PATH="$ODD_UN/path:$PATH" HOME="$WORK/un/home" "$ODD_UN/path/bloodgrep" uninstall --dry-run 2>&1)"
+lacks "uninstall keeps odd dir on one line" "$(printf '%s\n' "$OUT" | grep '^forged: line')" "forged: line"
+
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

@@ -1,0 +1,171 @@
+namespace bloodgrep.cli
+
+// ---------------- tests ----------------
+
+priv struct FakeInstall {
+    bin_dir: str,
+    real_bin: str,
+    link_path: str,
+}
+
+priv fn make_fake_install(root: str) -> FakeInstall needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real_dir: str = "$root/real"
+    let bin_dir: str = "$root/bin"
+    let real_bin: str = "$real_dir/bloodgrep"
+    let link_path: str = "$bin_dir/bloodgrep"
+    std.sys.Fs.make_dir_all(real_dir)?
+    std.sys.Fs.make_dir_all(bin_dir)?
+    std.sys.write_text(real_bin, "fake binary")?
+    std.sys.Fs.symlink(real_bin, link_path)?
+    FakeInstall { bin_dir: bin_dir, real_bin: real_bin, link_path: link_path }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "parse_uninstall_args accepts valid combinations and rejects bad input" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let .Some(a0) = parse_uninstall_args([]) else { assert false; return }
+            assert !a0.dry_run && !a0.yes
+            let .Some(a1) = parse_uninstall_args(["--dry-run"]) else { assert false; return }
+            assert a1.dry_run && !a1.yes
+            let .Some(a2) = parse_uninstall_args(["--yes"]) else { assert false; return }
+            assert !a2.dry_run && a2.yes
+            let .Some(a3) = parse_uninstall_args(["-y"]) else { assert false; return }
+            assert !a3.dry_run && a3.yes
+            let .Some(a4) = parse_uninstall_args(["--dry-run", "--yes"]) else { assert false; return }
+            assert a4.dry_run && a4.yes
+            let .Some(a5) = parse_uninstall_args(["-y", "--dry-run"]) else { assert false; return }
+            assert a5.dry_run && a5.yes
+            assert parse_uninstall_args(["--bogus"]) is .None
+            assert parse_uninstall_args(["extra"]) is .None
+            assert parse_uninstall_args(["-z"]) is .None
+            assert uninstall(["--bogus"]) == 2
+            assert uninstall(["extra"]) == 2
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("unknown option --bogus")
+            assert err.contains("unexpected argument extra")
+            assert err.contains("unknown option -z")
+        }
+    }
+}
+
+test "uninstall --dry-run previews and leaves files intact even with --yes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let f: FakeInstall = make_fake_install(tmp.path())?
+            let rc: u8 = uninstall_run(true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert rc == 0
+            assert out.contains("would remove symlink:")
+            assert out.contains("would remove binary:")
+            assert exists(f.link_path) && exists(f.real_bin)
+        }
+    }
+}
+
+test "uninstall refuses non-TTY removal without --yes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let f: FakeInstall = make_fake_install(tmp.path())?
+            std.sys.Stdio.Capture.set_tty(false)
+            let rc: u8 = uninstall_run(false, false, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert rc == 1
+            assert err.contains("--yes")
+            assert exists(f.link_path) && exists(f.real_bin)
+        }
+    }
+}
+
+test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+
+        for good in ["y\n", "YES\r\n"] {
+            let sub: str = if good.starts_with("y") { "$root/ok1" } else { "$root/ok2" }
+            let f: FakeInstall = make_fake_install(sub)?
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text(good)
+                let rc: u8 = uninstall_run(false, false, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+                let err: str = std.sys.Stdio.Capture.stderr_text()?
+                assert rc == 0
+                assert err.contains("will remove:")
+                assert err.contains("remove bloodgrep? [y/N]")
+            }
+            assert !exists(f.link_path) && !exists(f.real_bin)
+        }
+
+        let overflow: str = "y"
+        for _i in 0..260 { overflow.push(" ") }
+        overflow.push("\n")
+        let bad_replies: Vec<str> = ["n\n", "\n", "", "yes please\n", overflow]
+        for idx in 0..bad_replies.len() {
+            let f: FakeInstall = make_fake_install("$root/bad$idx")?
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                std.sys.Stdio.Capture.feed_text(bad_replies[idx])
+                let rc: u8 = uninstall_run(false, false, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+                let err: str = std.sys.Stdio.Capture.stderr_text()?
+                assert rc == 1
+                assert err.contains("will remove:")
+                assert err.contains("cancelled")
+            }
+            assert exists(f.link_path) && exists(f.real_bin)
+        }
+
+        let bad_utf8: FakeInstall = make_fake_install("$root/bad_utf8")?
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            let raw: Vec<u8> = [0xFFu8, 0xFEu8, '\n']
+            std.sys.Stdio.Capture.feed(raw)
+            let rc: u8 = uninstall_run(false, false, bad_utf8.real_bin, .Some(bad_utf8.bin_dir), .None, .None, .None)
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert rc == 1
+            assert err.contains("cancelled")
+        }
+        assert exists(bad_utf8.link_path) && exists(bad_utf8.real_bin)
+    }
+}
+
+test "uninstall with --yes removes symlink and binary on non-TTY" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let f: FakeInstall = make_fake_install(tmp.path())?
+            std.sys.Stdio.Capture.set_tty(false)
+            let rc: u8 = uninstall_run(false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert rc == 0
+            assert out.contains("removed symlink:")
+            assert out.contains("removed binary:")
+            assert !exists(f.link_path) && !exists(f.real_bin)
+        }
+    }
+}
+
+test "uninstall keeps control characters and newlines on one line" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let odd: str = "${tmp.path()}/odd\nforged line"
+            let f: FakeInstall = make_fake_install(odd)?
+            let rc: u8 = uninstall_run(true, false, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert rc == 0
+            assert !out.contains("\nforged line")
+            assert out.contains("\\u{a}forged line")
+        }
+    }
+}

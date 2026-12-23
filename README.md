@@ -124,6 +124,20 @@ server. For very large repositories, raise the limit with
 `"args": ["mcp", "--timeout", "30"]` (whole seconds). `bloodgrep search`
 has no limit.
 
+### Agent skill
+
+[`skills/bloodgrep`](skills/bloodgrep/SKILL.md) teaches an agent when to
+use bloodgrep and how to read its results. Install it for the agents you
+use (Claude Code, Codex, OpenCode, Cursor, Gemini CLI and others) with
+the [skills CLI](https://github.com/vercel-labs/skills):
+
+```sh
+npx skills add Zozi96/bloodgrep
+```
+
+It holds one skill, a folder in the open `SKILL.md` format, so copying it
+into an agent's skills folder works too.
+
 ## Benchmarks
 
 Measured on the development VM (Linux x86-64), median of 7 runs, JSON

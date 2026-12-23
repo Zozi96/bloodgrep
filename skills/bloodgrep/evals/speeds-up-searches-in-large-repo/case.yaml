@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: speeds-up-searches-in-large-repo
+expected_outcome: |
+  The index is built at the root of mono, the command in howto.md finds the definition in packages/billing, .bloodgrep/ is git-ignored, and howto.md says that edits need no re-indexing.
+context:
+  scaffold_script: place-files.sh

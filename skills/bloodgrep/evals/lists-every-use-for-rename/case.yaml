@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: lists-every-use-for-rename
+expected_outcome: |
+  files.txt lists all 64 files that use legacy_total with the right number of matching lines, including the ones past bloodgrep's default caps of 30 files and 5 lines per file.
+context:
+  scaffold_script: place-files.sh

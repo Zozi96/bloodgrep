@@ -1,5 +1,6 @@
 {
   "name": "bloodgrep",
+  "description": "Plugins by Zozimo Fernandez: bloodgrep, indexed code search built for coding agents, written in Blood",
   "owner": {
     "name": "Zozimo Fernandez",
     "url": "https://github.com/Zozi96"

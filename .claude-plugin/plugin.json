@@ -9,5 +9,6 @@
   "homepage": "https://github.com/Zozi96/bloodgrep",
   "repository": "https://github.com/Zozi96/bloodgrep",
   "license": "MIT",
+  "icon": "docs/assets/bloodgrep-icon-512.png",
   "keywords": ["bloodgrep", "code-search", "grep", "mcp", "hooks", "trigram-index"]
 }

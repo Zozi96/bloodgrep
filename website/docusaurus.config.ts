@@ -1,6 +1,6 @@
-import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import {bloodSheetPrismTheme} from './src/theme/prismBloodTheme';
 
 const config: Config = {
   title: 'spoor',
@@ -32,7 +32,7 @@ const config: Config = {
       tagName: 'meta',
       attributes: {
         name: 'theme-color',
-        content: '#0a090a',
+        content: '#0a0a0a',
       },
     },
     {
@@ -53,7 +53,7 @@ const config: Config = {
   ],
 
   stylesheets: [
-    'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&display=swap',
+    'https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap',
   ],
 
   i18n: {
@@ -138,9 +138,9 @@ const config: Config = {
       copyright: `spoor is MIT licensed. Built with Blood, a pre-alpha language by Anomaly.`,
     },
     prism: {
-      theme: prismThemes.github,
-      darkTheme: prismThemes.dracula,
-      additionalLanguages: ['bash', 'toml'],
+      theme: bloodSheetPrismTheme,
+      darkTheme: bloodSheetPrismTheme,
+      additionalLanguages: ['bash', 'toml', 'json'],
     },
   } satisfies Preset.ThemeConfig,
 };

@@ -108,3 +108,30 @@ spoor degrades transparently, and always says so on stderr, when:
 Results are shaped before they reach an agent: per-file match caps, a file
 cap, line truncation, and a token budget measured over the rendered output
 at 4 bytes per token. Anything omitted is counted in the final line.
+
+## Built in Blood
+
+spoor is written 100% in [Blood](https://github.com/anomalyco/blood)
+(pinned `0.0.22`), with zero custom C or Rust source files. Value structs,
+compile-time derives, typed effects (`needs` / `provide`), and pinned Blood
+packages (`regex`, `walk`, `watch`) keep the binary small and explicit.
+
+```blood
+namespace spoor.index
+
+priv const BASE_MAGIC: [u8] = b"BGIDX001"
+priv const FORMAT_VERSION: u32 = 1u32
+
+@derive(Copy)
+pub struct PostingRef {
+    pub doc_freq: u32,
+    pub is_bitset: bool,
+    pub off: u64,
+    pub byte_len: u64,
+}
+```
+
+Every command in `src/main.blood` declares `needs { std.sys.Host }` and
+wires live OS services (`std.os.Libc`, `daemon.SockTimeoutSys`,
+`std.tasks.PoolTasks`) with `provide`, matching Blood's explicit capability
+model.

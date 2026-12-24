@@ -1,0 +1,473 @@
+namespace spoor.graph
+
+// Unit tests for zero-token < 5 ms Code Graph query primitives (src/graph/query.blood).
+
+priv fn build_csr(n: u64, owners: Vec<u32>, values: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let counts: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n { counts.push(0u32) }
+    for o in owners {
+        let idx: u64 = o.to_u64()
+        if idx < n { counts[idx] += 1u32 }
+    }
+    let off: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let running: u32 = 0u32
+    for i in 0u64..n {
+        off.push(running)
+        running += counts[i]
+    }
+    off.push(running)
+    let cursor: Vec<u32> = off.clone()
+    let data: Vec<u32> = Vec.with_capacity(running.to_u64())
+    for _i in 0u64..running.to_u64() { data.push(0u32) }
+    for i in 0u64..owners.len() {
+        let idx: u64 = owners[i].to_u64()
+        if idx < n {
+            let pos: u64 = cursor[idx].to_u64()
+            data[pos] = values[i]
+            cursor[idx] += 1u32
+        }
+    }
+    (off, data)
+}
+
+priv fn make_test_snapshot(
+    files: Vec<(u32, str, str)>,
+    defs_in: Vec<DefRec>,
+    calls_in: Vec<CallEdge>,
+    fdeps_in: Vec<FileDepEdge>,
+    inherits_in: Vec<InheritEdge>,
+) -> GraphSnapshot {
+    let n_files: u64 = files.len()
+    let n_defs: u64 = defs_in.len()
+
+    let file_ids: Vec<u32> = []
+    let file_paths: Map<u32, str> = Map.new()
+    let path_to_file: Map<str, u32> = Map.new()
+    let file_langs: Map<u32, str> = Map.new()
+    let file_id_to_idx: Map<u32, u32> = Map.new()
+    for i in 0u64..n_files {
+        let (fid, path, lang) = files[i].clone()
+        file_ids.push(fid)
+        file_paths.insert(fid, path.clone())
+        path_to_file.insert(path, fid)
+        file_langs.insert(fid, lang)
+        file_id_to_idx.insert(fid, i.to_u32())
+    }
+
+    let defs_by_name: Map<str, Vec<u32>> = Map.new()
+    let fd_owners: Vec<u32> = []
+    let fd_vals: Vec<u32> = []
+    for d in defs_in {
+        let list: Vec<u32> = defs_by_name.lookup(d.name) ?? []
+        list.push(d.def_id)
+        defs_by_name.insert(d.name.clone(), move list)
+        if file_id_to_idx.lookup(d.file_id) is .Some(fidx) {
+            fd_owners.push(fidx)
+            fd_vals.push(d.def_id)
+        }
+    }
+    let (file_defs_off, file_defs) = build_csr(n_files, fd_owners, fd_vals)
+
+    let co_owners: Vec<u32> = []
+    let co_vals: Vec<u32> = []
+    let ci_owners: Vec<u32> = []
+    let ci_vals: Vec<u32> = []
+    for i in 0u64..calls_in.len() {
+        let e: CallEdge = calls_in[i]
+        co_owners.push(e.from_def)
+        co_vals.push(i.to_u32())
+        ci_owners.push(e.to_def)
+        ci_vals.push(i.to_u32())
+    }
+    let (calls_out_off, calls_out) = build_csr(n_defs, co_owners, co_vals)
+    let (calls_in_off, calls_in_csr) = build_csr(n_defs, ci_owners, ci_vals)
+
+    let fo_owners: Vec<u32> = []
+    let fo_vals: Vec<u32> = []
+    let fi_owners: Vec<u32> = []
+    let fi_vals: Vec<u32> = []
+    for i in 0u64..fdeps_in.len() {
+        let e: FileDepEdge = fdeps_in[i]
+        if file_id_to_idx.lookup(e.from_file) is .Some(fidx) {
+            fo_owners.push(fidx)
+            fo_vals.push(i.to_u32())
+        }
+        if file_id_to_idx.lookup(e.to_file) is .Some(tidx) {
+            fi_owners.push(tidx)
+            fi_vals.push(i.to_u32())
+        }
+    }
+    let (file_deps_out_off, file_deps_out) = build_csr(n_files, fo_owners, fo_vals)
+    let (file_deps_in_off, file_deps_in_csr) = build_csr(n_files, fi_owners, fi_vals)
+
+    let ho_owners: Vec<u32> = []
+    let ho_vals: Vec<u32> = []
+    let hi_owners: Vec<u32> = []
+    let hi_vals: Vec<u32> = []
+    for i in 0u64..inherits_in.len() {
+        let e: InheritEdge = inherits_in[i]
+        ho_owners.push(e.child_def)
+        ho_vals.push(i.to_u32())
+        hi_owners.push(e.parent_def)
+        hi_vals.push(i.to_u32())
+    }
+    let (inherits_out_off, inherits_out) = build_csr(n_defs, ho_owners, ho_vals)
+    let (inherits_in_off, inherits_in_csr) = build_csr(n_defs, hi_owners, hi_vals)
+
+    GraphSnapshot {
+        base_tag: 42u64,
+        valid: true,
+        file_ids: file_ids,
+        file_paths: file_paths,
+        path_to_file: path_to_file,
+        file_langs: file_langs,
+        file_id_to_idx: file_id_to_idx,
+        defs: defs_in.clone(),
+        defs_by_name: defs_by_name,
+        file_defs_off: file_defs_off,
+        file_defs: file_defs,
+        calls: calls_in.clone(),
+        calls_out_off: calls_out_off,
+        calls_out: calls_out,
+        calls_in_off: calls_in_off,
+        calls_in: calls_in_csr,
+        file_deps: fdeps_in.clone(),
+        file_deps_out_off: file_deps_out_off,
+        file_deps_out: file_deps_out,
+        file_deps_in_off: file_deps_in_off,
+        file_deps_in: file_deps_in_csr,
+        inherits: inherits_in.clone(),
+        inherits_out_off: inherits_out_off,
+        inherits_out: inherits_out,
+        inherits_in_off: inherits_in_off,
+        inherits_in: inherits_in_csr,
+    }
+}
+
+priv fn sample_graph() -> GraphSnapshot {
+    // 0: src/core/base.py (Base, core_fn)
+    // 1: src/auth/jwt.py  (JwtAuth extends Base, verify_token -> core_fn)
+    // 2: src/api/views.py (login_view -> verify_token, main)
+    // 3: src/api/routes.py (imports views.py, no defs)
+    // 4: src/dead/unused.py (orphan_helper, test_something, self_rec -> self_rec)
+    let files: Vec<(u32, str, str)> = [
+        (10u32, "src/core/base.py", "python"),
+        (11u32, "src/auth/jwt.py", "python"),
+        (12u32, "src/api/views.py", "python"),
+        (13u32, "src/api/routes.py", "python"),
+        (14u32, "src/dead/unused.py", "python"),
+    ]
+    let defs: Vec<DefRec> = [
+        DefRec { def_id: 0u32, file_id: 10u32, name: "Base", kind: "class", enclosing: "", line: 1u32, end_line: 10u32, sig_hash: 101u64, exported: true },
+        DefRec { def_id: 1u32, file_id: 10u32, name: "core_fn", kind: "function", enclosing: "", line: 12u32, end_line: 20u32, sig_hash: 102u64, exported: true },
+        DefRec { def_id: 2u32, file_id: 11u32, name: "JwtAuth", kind: "class", enclosing: "", line: 3u32, end_line: 25u32, sig_hash: 201u64, exported: true },
+        DefRec { def_id: 3u32, file_id: 11u32, name: "verify_token", kind: "method", enclosing: "JwtAuth", line: 10u32, end_line: 20u32, sig_hash: 202u64, exported: true },
+        DefRec { def_id: 4u32, file_id: 12u32, name: "login_view", kind: "function", enclosing: "", line: 5u32, end_line: 18u32, sig_hash: 301u64, exported: true },
+        DefRec { def_id: 5u32, file_id: 12u32, name: "main", kind: "function", enclosing: "", line: 20u32, end_line: 25u32, sig_hash: 302u64, exported: false },
+        DefRec { def_id: 6u32, file_id: 14u32, name: "orphan_helper", kind: "function", enclosing: "", line: 1u32, end_line: 5u32, sig_hash: 401u64, exported: false },
+        DefRec { def_id: 7u32, file_id: 14u32, name: "test_something", kind: "function", enclosing: "", line: 7u32, end_line: 10u32, sig_hash: 402u64, exported: false },
+        DefRec { def_id: 8u32, file_id: 14u32, name: "self_rec", kind: "function", enclosing: "", line: 12u32, end_line: 16u32, sig_hash: 403u64, exported: false },
+        DefRec { def_id: 9u32, file_id: 14u32, name: "__init__", kind: "method", enclosing: "Unused", line: 20u32, end_line: 22u32, sig_hash: 404u64, exported: false },
+    ]
+    let calls: Vec<CallEdge> = [
+        CallEdge { from_def: 3u32, to_def: 1u32, line: 14u32, confidence: CONF_IMPORT_RESOLVED },
+        CallEdge { from_def: 4u32, to_def: 3u32, line: 9u32, confidence: CONF_IMPORT_RESOLVED },
+        CallEdge { from_def: 5u32, to_def: 4u32, line: 22u32, confidence: CONF_SCOPE_RESOLVED },
+        CallEdge { from_def: 8u32, to_def: 8u32, line: 14u32, confidence: CONF_SCOPE_RESOLVED },
+    ]
+    let fdeps: Vec<FileDepEdge> = [
+        FileDepEdge { from_file: 11u32, to_file: 10u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 12u32, to_file: 11u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 13u32, to_file: 12u32, confidence: CONF_IMPORT_RESOLVED },
+    ]
+    let inherits: Vec<InheritEdge> = [
+        InheritEdge { child_def: 2u32, parent_def: 0u32, line: 3u32, confidence: CONF_IMPORT_RESOLVED },
+    ]
+    make_test_snapshot(files, defs, calls, fdeps, inherits)
+}
+
+test "graph_explore returns defs, callees, callers, inherits, file_deps, confidence, and omitted" {
+    let snap: GraphSnapshot = sample_graph()
+    let j: str = graph_explore(snap, "verify_token", 0u64, true)
+    assert j.contains("\"schema\":\"spoor.graph/v1\"")
+    assert j.contains("\"mode\":\"explore\"")
+    assert j.contains("\"sig_hash\":202")
+    assert j.contains("\"enclosing\":\"JwtAuth\"")
+    assert j.contains("\"exported\":true")
+    assert j.contains("\"name\":\"core_fn\"")
+    assert j.contains("\"name\":\"login_view\"")
+    assert j.contains("\"confidence\":\"import_resolved\"")
+    assert j.contains("\"direction\":\"dependency\"")
+    assert j.contains("\"direction\":\"importer\"")
+    assert j.contains("\"omitted\":0")
+
+    let qual: str = graph_explore(snap, "JwtAuth.verify_token", 0u64, true)
+    assert qual.contains("\"def_id\":3")
+
+    let inh: str = graph_explore(snap, "Base", 0u64, true)
+    assert inh.contains("\"relation\":\"extended_by\"")
+    assert inh.contains("\"name\":\"JwtAuth\"")
+
+    // Tight budget must report omitted > 0.
+    let tight: str = graph_explore(snap, "verify_token", 90u64, true)
+    let doc: std.json.Value = std.json.Value.parse(tight)?
+    assert (doc.get("omitted")?.as_u64() ?? 0u64) > 0u64
+    assert doc.get("truncated")?.as_bool() == .Some(true)
+
+    let txt: str = graph_explore(snap, "verify_token", 0u64, false)
+    assert txt.contains("definitions (1):")
+    assert txt.contains("callees (1):")
+    assert txt.contains("callers (1):")
+    assert txt.contains("[import_resolved]")
+}
+
+test "graph_impact propagates reverse BFS across calls, inherits, file_importers, changed_rels, and weakest confidence" {
+    let snap: GraphSnapshot = sample_graph()
+    let j: str = graph_impact(snap, "core_fn", 6u64, [], 0u64, true)
+    assert j.contains("\"schema\":\"spoor.graph/v1\"")
+    assert j.contains("\"name\":\"verify_token\"")
+    assert j.contains("\"name\":\"login_view\"")
+    assert j.contains("\"name\":\"main\"")
+    assert j.contains("src/api/routes.py")
+    assert j.contains("\"reason\":\"file_importer\"")
+
+    // max_hops > 6 is capped to 6.
+    let doc: std.json.Value = std.json.Value.parse(graph_impact(snap, "core_fn", 99u64, [], 0u64, true))?
+    assert doc.get("max_hops")?.as_u64() == .Some(6u64)
+
+    // changed_rels seeds all defs + file itself (including def-less files).
+    let chg: str = graph_impact(snap, "", 0u64, ["./src/core/base.py"], 0u64, true)
+    assert chg.contains("\"name\":\"JwtAuth\"")
+    assert chg.contains("\"reason\":\"subclass\"")
+    assert chg.contains("\"name\":\"verify_token\"")
+    assert chg.contains("src/api/views.py")
+    let chg_doc: std.json.Value = std.json.Value.parse(chg)?
+    assert chg_doc.get("max_hops")?.as_u64() == .Some(3u64)
+
+    // Weakest confidence propagation: caller A ->(name_match)-> B ->(scope_resolved)-> C => name_match at hop 2.
+    let files: Vec<(u32, str, str)> = [(0u32, "a.rs", "rust"), (1u32, "b.rs", "rust"), (2u32, "c.rs", "rust")]
+    let defs: Vec<DefRec> = [
+        DefRec { def_id: 0u32, file_id: 0u32, name: "a", kind: "function", enclosing: "", line: 1u32, end_line: 2u32, sig_hash: 1u64, exported: false },
+        DefRec { def_id: 1u32, file_id: 1u32, name: "b", kind: "function", enclosing: "", line: 1u32, end_line: 2u32, sig_hash: 2u64, exported: false },
+        DefRec { def_id: 2u32, file_id: 2u32, name: "c", kind: "function", enclosing: "", line: 1u32, end_line: 2u32, sig_hash: 3u64, exported: false },
+    ]
+    let calls: Vec<CallEdge> = [
+        CallEdge { from_def: 0u32, to_def: 1u32, line: 2u32, confidence: CONF_NAME_MATCH },
+        CallEdge { from_def: 1u32, to_def: 2u32, line: 2u32, confidence: CONF_SCOPE_RESOLVED },
+    ]
+    let wsnap: GraphSnapshot = make_test_snapshot(files, defs, calls, [], [])
+    let wdoc: std.json.Value = std.json.Value.parse(graph_impact(wsnap, "c", 3u64, [], 0u64, true))?
+    let idefs: std.json.Value = wdoc.get("impacted_defs")?
+    assert idefs.at(0)?.get("name")?.as_str() == .Some("b")
+    assert idefs.at(0)?.get("confidence")?.as_str() == .Some("scope_resolved")
+    assert idefs.at(1)?.get("name")?.as_str() == .Some("a")
+    assert idefs.at(1)?.get("confidence")?.as_str() == .Some("name_match")
+    assert idefs.at(1)?.get("hop")?.as_u64() == .Some(2u64)
+
+    let txt: str = graph_impact(wsnap, "c", 3u64, [], 0u64, false)
+    assert txt.contains("name_match")
+    assert txt.contains("c -> b -> a")
+}
+
+test "graph_call_path prefers higher confidence on ties and reports disconnected honestly" {
+    let files: Vec<(u32, str, str)> = [(0u32, "a.rs", "rust")]
+    let defs: Vec<DefRec> = [
+        DefRec { def_id: 0u32, file_id: 0u32, name: "start", kind: "function", enclosing: "", line: 1u32, end_line: 5u32, sig_hash: 1u64, exported: true },
+        DefRec { def_id: 1u32, file_id: 0u32, name: "weak_mid", kind: "function", enclosing: "", line: 6u32, end_line: 10u32, sig_hash: 2u64, exported: false },
+        DefRec { def_id: 2u32, file_id: 0u32, name: "strong_mid", kind: "function", enclosing: "", line: 11u32, end_line: 15u32, sig_hash: 3u64, exported: false },
+        DefRec { def_id: 3u32, file_id: 0u32, name: "goal", kind: "function", enclosing: "", line: 16u32, end_line: 20u32, sig_hash: 4u64, exported: true },
+        DefRec { def_id: 4u32, file_id: 0u32, name: "island", kind: "function", enclosing: "", line: 21u32, end_line: 25u32, sig_hash: 5u64, exported: false },
+    ]
+    let calls: Vec<CallEdge> = [
+        CallEdge { from_def: 0u32, to_def: 1u32, line: 2u32, confidence: CONF_NAME_MATCH },
+        CallEdge { from_def: 1u32, to_def: 3u32, line: 7u32, confidence: CONF_NAME_MATCH },
+        CallEdge { from_def: 0u32, to_def: 2u32, line: 3u32, confidence: CONF_IMPORT_RESOLVED },
+        CallEdge { from_def: 2u32, to_def: 3u32, line: 12u32, confidence: CONF_SCOPE_RESOLVED },
+    ]
+    let snap: GraphSnapshot = make_test_snapshot(files, defs, calls, [], [])
+    let j: str = graph_call_path(snap, "start", "goal", 6u64, 0u64, true)
+    assert j.contains("\"found\":true")
+    assert j.contains("\"hops\":2")
+    assert j.contains("strong_mid")
+    assert !j.contains("weak_mid")
+    assert j.contains("\"confidence\":\"import_resolved\"")
+
+    // Disconnected node.
+    let miss: str = graph_call_path(snap, "start", "island", 6u64, 0u64, true)
+    assert miss.contains("\"found\":false")
+    assert miss.contains("\"message\":\"no path found\"")
+    let mdoc: std.json.Value = std.json.Value.parse(miss)?
+    assert (mdoc.get("examined_nodes")?.as_u64() ?? 0u64) >= 4u64
+
+    let mtxt: str = graph_call_path(snap, "start", "island", 6u64, 0u64, false)
+    assert mtxt.contains("no path found")
+
+    // Zero-hop self path.
+    let selfp: str = graph_call_path(snap, "start", "start", 6u64, 0u64, true)
+    assert selfp.contains("\"found\":true")
+    assert selfp.contains("\"hops\":0")
+}
+
+test "graph_file_deps finds importers, dependencies, cycles, and handles deep chains iteratively" {
+    let files: Vec<(u32, str, str)> = [
+        (0u32, "a.py", "python"),
+        (1u32, "b.py", "python"),
+        (2u32, "c.py", "python"),
+        (3u32, "self.py", "python"),
+        (4u32, "dag.py", "python"),
+    ]
+    let fdeps: Vec<FileDepEdge> = [
+        FileDepEdge { from_file: 0u32, to_file: 1u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 1u32, to_file: 2u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 2u32, to_file: 0u32, confidence: CONF_NAME_MATCH },
+        FileDepEdge { from_file: 3u32, to_file: 3u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 4u32, to_file: 0u32, confidence: CONF_IMPORT_RESOLVED },
+    ]
+    let snap: GraphSnapshot = make_test_snapshot(files, [], [], fdeps, [])
+
+    let imp: str = graph_file_deps(snap, "a.py", "importers", 0u64, true)
+    assert imp.contains("c.py") && imp.contains("dag.py")
+
+    let dep: str = graph_file_deps(snap, "a.py", "dependencies", 0u64, true)
+    assert dep.contains("b.py") && !dep.contains("dag.py")
+
+    let cyc: str = graph_file_deps(snap, "", "cycles", 0u64, true)
+    let cdoc: std.json.Value = std.json.Value.parse(cyc)?
+    assert cdoc.get("total_cycles")?.as_u64() == .Some(2u64)
+    assert cyc.contains("self.py")
+    assert cyc.contains("name_match")
+    assert !cyc.contains("dag.py")
+
+    let all_a: str = graph_file_deps(snap, "a.py", "all", 0u64, true)
+    assert all_a.contains("\"importers\"") && all_a.contains("\"dependencies\"") && all_a.contains("\"cycles\"")
+    let adoc: std.json.Value = std.json.Value.parse(all_a)?
+    assert adoc.get("total_cycles")?.as_u64() == .Some(1u64)
+
+    let bad: str = graph_file_deps(snap, "a.py", "bogus", 0u64, true)
+    assert bad.contains("\"error\"")
+
+    // Iterative Tarjan stress check: 2,500-file linear chain (would overflow naive recursion on small stacks).
+    let df: Vec<(u32, str, str)> = []
+    let dd: Vec<FileDepEdge> = []
+    let n: u32 = 2500u32
+    for i in 0u32..n {
+        df.push((i, "pkg/f$i.py", "python"))
+        if i + 1u32 < n {
+            dd.push(FileDepEdge { from_file: i, to_file: i + 1u32, confidence: CONF_IMPORT_RESOLVED })
+        }
+    }
+    let dsnap: GraphSnapshot = make_test_snapshot(df, [], [], dd, [])
+    let ddoc: std.json.Value = std.json.Value.parse(graph_file_deps(dsnap, "", "cycles", 0u64, true))?
+    assert ddoc.get("total_cycles")?.as_u64() == .Some(0u64)
+}
+
+test "graph_dead_code skips entrypoints, ignores self-recursion, honors scope, and always emits caveat" {
+    let snap: GraphSnapshot = sample_graph()
+    let j: str = graph_dead_code(snap, "", 0u64, true)
+    assert j.contains("\"schema\":\"spoor.graph/v1\"")
+    assert j.contains("orphan_helper")
+    assert j.contains("self_rec")
+    assert !j.contains("\"name\":\"core_fn\"")
+    assert !j.contains("\"name\":\"Base\"")
+    assert !j.contains("\"name\":\"main\"")
+    assert !j.contains("\"name\":\"test_something\"")
+    assert !j.contains("\"name\":\"__init__\"")
+    assert j.contains("dynamic dispatch")
+    assert j.contains("reflection")
+    assert j.contains("entrypoint")
+
+    let doc: std.json.Value = std.json.Value.parse(j)?
+    assert doc.get("skipped_entrypoints")?.as_u64() == .Some(3u64)
+
+    let scoped: str = graph_dead_code(snap, "src/core/", 0u64, true)
+    assert !scoped.contains("orphan_helper")
+    assert scoped.contains("dynamic dispatch")
+
+    // Tiny text budget must still preserve the caveat notice.
+    let tiny: str = graph_dead_code(snap, "", 40u64, false)
+    assert tiny.contains("dynamic dispatch")
+    assert tiny.contains("reflection")
+    assert tiny.contains("entrypoint")
+}
+
+test "graph_arch_map computes PageRank hubs and deterministic module communities" {
+    let files: Vec<(u32, str, str)> = [
+        (0u32, "src/core/hub.py", "python"),
+        (1u32, "src/auth/a.py", "python"),
+        (2u32, "src/auth/b.py", "python"),
+        (3u32, "src/auth/c.py", "python"),
+        (4u32, "src/db/x.py", "python"),
+        (5u32, "src/db/y.py", "python"),
+    ]
+    let defs: Vec<DefRec> = [
+        DefRec { def_id: 0u32, file_id: 0u32, name: "god_fn", kind: "function", enclosing: "", line: 1u32, end_line: 20u32, sig_hash: 1u64, exported: true },
+        DefRec { def_id: 1u32, file_id: 1u32, name: "f1", kind: "function", enclosing: "", line: 1u32, end_line: 5u32, sig_hash: 2u64, exported: true },
+        DefRec { def_id: 2u32, file_id: 2u32, name: "f2", kind: "function", enclosing: "", line: 1u32, end_line: 5u32, sig_hash: 3u64, exported: true },
+        DefRec { def_id: 3u32, file_id: 3u32, name: "f3", kind: "function", enclosing: "", line: 1u32, end_line: 5u32, sig_hash: 4u64, exported: true },
+    ]
+    let calls: Vec<CallEdge> = [
+        CallEdge { from_def: 1u32, to_def: 0u32, line: 2u32, confidence: CONF_IMPORT_RESOLVED },
+        CallEdge { from_def: 2u32, to_def: 0u32, line: 2u32, confidence: CONF_IMPORT_RESOLVED },
+        CallEdge { from_def: 3u32, to_def: 0u32, line: 2u32, confidence: CONF_IMPORT_RESOLVED },
+    ]
+    let fdeps: Vec<FileDepEdge> = [
+        FileDepEdge { from_file: 1u32, to_file: 0u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 2u32, to_file: 0u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 3u32, to_file: 0u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 4u32, to_file: 0u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 5u32, to_file: 0u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 1u32, to_file: 2u32, confidence: CONF_IMPORT_RESOLVED },
+        FileDepEdge { from_file: 4u32, to_file: 5u32, confidence: CONF_IMPORT_RESOLVED },
+    ]
+    let snap: GraphSnapshot = make_test_snapshot(files, defs, calls, fdeps, [])
+    let j: str = graph_arch_map(snap, 2u64, 0u64, true)
+    let doc: std.json.Value = std.json.Value.parse(j)?
+    assert doc.get("schema")?.as_str() == .Some("spoor.graph/v1")
+    assert doc.get("pagerank_iterations")?.as_u64() == .Some(15u64)
+    assert doc.get("hubs")?.at(0)?.get("path")?.as_str() == .Some("src/core/hub.py")
+    assert doc.get("symbol_hubs")?.at(0)?.get("name")?.as_str() == .Some("god_fn")
+    assert (doc.get("omitted")?.as_u64() ?? 0u64) > 0u64
+    assert doc.get("truncated")?.as_bool() == .Some(true)
+
+    let empty_snap: GraphSnapshot = GraphSnapshot.empty(1u64)
+    let ej: str = graph_arch_map(empty_snap, 5u64, 0u64, true)
+    assert ej.contains("\"total_files\":0") && ej.contains("\"omitted\":0")
+}
+
+test "graph_symbol_diff classifies added, signature-changed, deleted, and handles overloads" {
+    let paths: Map<u32, str> = Map.new()
+    paths.insert(1u32, "src/svc.rs")
+    let before: Vec<DefRec> = [
+        DefRec { def_id: 0u32, file_id: 1u32, name: "same_fn", kind: "function", enclosing: "", line: 1u32, end_line: 3u32, sig_hash: 10u64, exported: true },
+        DefRec { def_id: 1u32, file_id: 1u32, name: "sig_fn", kind: "function", enclosing: "Svc", line: 5u32, end_line: 9u32, sig_hash: 20u64, exported: true },
+        DefRec { def_id: 2u32, file_id: 1u32, name: "gone_fn", kind: "function", enclosing: "", line: 11u32, end_line: 14u32, sig_hash: 30u64, exported: false },
+        DefRec { def_id: 3u32, file_id: 1u32, name: "ov", kind: "method", enclosing: "Svc", line: 16u32, end_line: 17u32, sig_hash: 100u64, exported: true },
+        DefRec { def_id: 4u32, file_id: 1u32, name: "ov", kind: "method", enclosing: "Svc", line: 18u32, end_line: 19u32, sig_hash: 200u64, exported: true },
+    ]
+    let after: Vec<DefRec> = [
+        DefRec { def_id: 0u32, file_id: 1u32, name: "same_fn", kind: "function", enclosing: "", line: 2u32, end_line: 4u32, sig_hash: 10u64, exported: true },
+        DefRec { def_id: 1u32, file_id: 1u32, name: "sig_fn", kind: "function", enclosing: "Svc", line: 6u32, end_line: 10u32, sig_hash: 99u64, exported: true },
+        DefRec { def_id: 2u32, file_id: 1u32, name: "new_fn", kind: "function", enclosing: "", line: 25u32, end_line: 29u32, sig_hash: 40u64, exported: true },
+        // Reordered overloads with identical sig_hash values must NOT diff.
+        DefRec { def_id: 3u32, file_id: 1u32, name: "ov", kind: "method", enclosing: "Svc", line: 16u32, end_line: 17u32, sig_hash: 200u64, exported: true },
+        DefRec { def_id: 4u32, file_id: 1u32, name: "ov", kind: "method", enclosing: "Svc", line: 18u32, end_line: 19u32, sig_hash: 100u64, exported: true },
+    ]
+    let j: str = graph_symbol_diff(before, after, paths, 0u64, true)
+    let doc: std.json.Value = std.json.Value.parse(j)?
+    assert doc.get("schema")?.as_str() == .Some("spoor.graph/v1")
+    assert doc.get("total_added")?.as_u64() == .Some(1u64)
+    assert doc.get("total_signature_changed")?.as_u64() == .Some(1u64)
+    assert doc.get("total_deleted")?.as_u64() == .Some(1u64)
+    assert doc.get("added")?.at(0)?.get("name")?.as_str() == .Some("new_fn")
+    assert doc.get("signature_changed")?.at(0)?.get("name")?.as_str() == .Some("sig_fn")
+    assert doc.get("signature_changed")?.at(0)?.get("before_sig_hash")?.as_u64() == .Some(20u64)
+    assert doc.get("signature_changed")?.at(0)?.get("after_sig_hash")?.as_u64() == .Some(99u64)
+    assert doc.get("deleted")?.at(0)?.get("name")?.as_str() == .Some("gone_fn")
+    assert !j.contains("\"same_fn\"")
+    assert !j.contains("\"ov\"")
+
+    let txt: str = graph_symbol_diff(before, after, paths, 0u64, false)
+    assert txt.contains("+ src/svc.rs:25 function new_fn")
+    assert txt.contains("~ src/svc.rs:6 function Svc.sig_fn")
+    assert txt.contains("- src/svc.rs:11 function gone_fn")
+}

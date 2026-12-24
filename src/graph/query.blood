@@ -1,0 +1,2577 @@
+namespace spoor.graph
+
+// Zero-LLM-token, < 5 ms deterministic structural queries over `GraphSnapshot`
+// (ADR-0006 §4). All algorithms are pure Blood with zero external dependencies,
+// explicit Edge Confidence tags, honest omitted counts under token Budgets, and
+// no recursion (iterative Tarjan SCC, level-by-level BFS, power-iteration
+// PageRank in fixed-point u64 arithmetic).
+
+pub const GRAPH_SCHEMA: str = "spoor.graph/v1"
+
+priv const UNVISITED: u32 = 0xffffffffu32
+priv const PAGERANK_ITERS: u64 = 15u64
+priv const PAGERANK_MASS: u64 = 1_000_000_000_000u64 // 1e12 fixed-point total mass
+priv const PAGERANK_PPM_DIV: u64 = 1_000_000u64      // converts mass -> parts per million
+priv const DEFAULT_IMPACT_HOPS: u64 = 3u64
+priv const MAX_IMPACT_HOPS: u64 = 6u64
+priv const DEFAULT_CALL_DEPTH: u64 = 8u64
+priv const MAX_CALL_DEPTH: u64 = 16u64
+priv const DEFAULT_TOP_K: u64 = 10u64
+priv const MAX_TOP_K: u64 = 100u64
+priv const LABEL_PROP_ITERS: u64 = 8u64
+
+priv const DEAD_CODE_CAVEAT: str = "static call/inherit graph only; may report false positives for dynamic dispatch, reflection, callbacks, FFI, plugin hooks, framework handlers, or external/public entrypoints"
+
+/// Compact snapshot of one Definition for semantic `symbols` diffs.
+pub struct DiffDefSnap {
+    pub file: str,
+    pub enclosing: str,
+    pub name: str,
+    pub kind: str,
+    pub line: u32,
+    pub sig_hash: u64,
+    pub exported: bool,
+}
+
+// ---------------- shared helpers ----------------
+
+priv fn budget_limit(budget_tokens: u64) -> u64 {
+    spoor.budget.budget_bytes(budget_tokens)
+}
+
+priv fn norm_rel(raw: str) -> str {
+    let s: str = spoor.files.normalize_sep(raw)
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.len() > 1u64 && s.ends_with("/") {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    s
+}
+
+priv fn qual_name(d: DefRec) -> str {
+    if d.enclosing.len() > 0u64 {
+        "${d.enclosing}.${d.name}"
+    } else {
+        d.name.clone()
+    }
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_str("0x")
+    b.push_hex(v, 16u64, .Lower)
+    b.to_str() ?? "0x0"
+}
+
+priv fn format_ppm(ppm: u64) -> str {
+    let whole: u64 = ppm / 1_000_000u64
+    let frac: u64 = ppm % 1_000_000u64
+    let fs: str = "$frac"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    out.push_u64(whole)
+    out.push_byte('.')
+    if fs.len() < 6u64 {
+        let pad: u64 = 6u64 - fs.len()
+        for _i in 0u64..pad { out.push_byte('0') }
+    }
+    out.push_str(fs)
+    out.to_str() ?? "0.000000"
+}
+
+priv fn weaker_conf(a: u8, b: u8) -> u8 {
+    if a == 0u8 { return b }
+    if b == 0u8 { return a }
+    conf_weakest(a, b)
+}
+
+priv fn conf_sort_key(c: u8) -> u64 {
+    confidence_rank(c).to_u64()
+}
+
+priv fn write_def_obj(mut w: std.json.Writer, snap: GraphSnapshot, d: DefRec) {
+    let path: str = snap.file_path(d.file_id)
+    w.begin_object()
+    w.field_u64("def_id", d.def_id.to_u64())
+    w.field_u64("file_id", d.file_id.to_u64())
+    w.field_str("path", path)
+    w.field_str("name", d.name)
+    w.field_str("kind", d.kind)
+    if d.enclosing.len() > 0u64 { w.field_str("enclosing", d.enclosing) }
+    w.field_u64("line", d.line.to_u64())
+    w.field_u64("end_line", d.end_line.to_u64())
+    w.field_u64("sig_hash", d.sig_hash)
+    w.field_bool("exported", d.exported)
+    w.end_object()
+}
+
+priv fn make_bool_vec(n: u64, val: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(val) }
+    out
+}
+
+priv fn make_u32_vec(n: u64, val: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(val) }
+    out
+}
+
+priv fn make_u64_vec(n: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(val) }
+    out
+}
+
+priv fn make_u8_vec(n: u64, val: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(val) }
+    out
+}
+
+/// Split `"Type.method"` or `"Type::method"` into `(enclosing, name)`.
+priv fn split_qualified(raw: str) -> (str, str) {
+    let b: [u8] = std.bytes.of_str(raw)
+    let len: u64 = b.len
+    if len == 0u64 { return ("", "") }
+    let i: u64 = len
+    while i > 0u64 {
+        let ch: u8 = b[i - 1u64]
+        if ch == '.' {
+            let enc: str = raw[0u64..i - 1u64].clone()
+            let nm: str = raw[i..len].clone()
+            return (enc, nm)
+        }
+        if ch == ':' && i >= 2u64 && b[i - 2u64] == ':' {
+            let enc: str = raw[0u64..i - 2u64].clone()
+            let nm: str = raw[i..len].clone()
+            return (enc, nm)
+        }
+        i -= 1u64
+    }
+    ("", raw.clone())
+}
+
+/// Match Definitions by exact name or qualified `Type.method` / `Type::method`.
+priv fn find_matching_defs(snap: GraphSnapshot, name: str) -> Vec<u32> {
+    let trimmed: str = name.trim().clone()
+    if trimmed.len() == 0u64 { return [] }
+    let (enc, sym) = split_qualified(trimmed)
+    let out: Vec<u32> = []
+    if enc.len() > 0u64 {
+        let cands: Vec<u32> = snap.defs_named(sym)
+        for did in cands {
+            if did.to_u64() < snap.defs.len() {
+                let d: DefRec = snap.defs[did.to_u64()].clone()
+                if d.enclosing == enc || d.enclosing.ends_with(".$enc") || d.enclosing.ends_with("::$enc") {
+                    out.push(did)
+                }
+            }
+        }
+        if out.len() > 0u64 { return out }
+    }
+    let exact: Vec<u32> = snap.defs_named(trimmed)
+    for did in exact {
+        if did.to_u64() < snap.defs.len() { out.push(did) }
+    }
+    out
+}
+
+/// Safe CSR slice bounds `(start, end)` for vertex `idx`.
+priv fn csr_range(off: Vec<u32>, edges_len: u64, idx: u64) -> (u64, u64) {
+    if idx + 1u64 >= off.len() { return (0u64, 0u64) }
+    let start: u64 = off[idx].to_u64()
+    let end: u64 = off[idx + 1u64].to_u64()
+    if start >= end || end > edges_len { return (0u64, 0u64) }
+    (start, end)
+}
+
+/// Return dense `file_idx` entries sorted deterministically by `(path, file_id)`.
+priv fn sorted_file_indices(snap: GraphSnapshot) -> Vec<u32> {
+    let n: u64 = snap.file_ids.len()
+    let pairs: Vec<(str, u32)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let fid: u32 = snap.file_ids[i]
+        pairs.push((snap.file_path(fid), i.to_u32()))
+    }
+    pairs.sort_by_key({ (p: (str, u32)) -> (str, u32) => (p.0.clone(), p.1) })
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for p in pairs { out.push(p.1) }
+    out
+}
+
+priv fn push_unique_u32(mut seen: Vec<bool>, mut out: Vec<u32>, id: u32) {
+    let idx: u64 = id.to_u64()
+    if idx < seen.len() && !seen[idx] {
+        seen[idx] = true
+        out.push(id)
+    }
+}
+
+/// Deterministic single-source reverse or forward path string from parent links.
+priv fn build_def_chain(snap: GraphSnapshot, start: u32, parents: Vec<u32>, is_def_parent: Vec<bool>, file_parents: Vec<u32>) -> str {
+    let parts: Vec<str> = []
+    let cur_is_def: bool = true
+    let cur: u32 = start
+    let guard: u64 = 0u64
+    while cur != UNVISITED && guard <= MAX_CALL_DEPTH + 2u64 {
+        guard += 1u64
+        if cur_is_def {
+            let idx: u64 = cur.to_u64()
+            if idx >= snap.defs.len() { break }
+            parts.push(qual_name(snap.defs[idx].clone()))
+            let p: u32 = parents[idx]
+            if p == UNVISITED { break }
+            cur_is_def = is_def_parent[idx]
+            cur = p
+        } else {
+            let fidx: u64 = cur.to_u64()
+            if fidx >= snap.file_ids.len() { break }
+            parts.push(snap.file_path(snap.file_ids[fidx]))
+            let p: u32 = file_parents[fidx]
+            if p == UNVISITED { break }
+            cur_is_def = false
+            cur = p
+        }
+    }
+    let rev: Vec<str> = Vec.with_capacity(parts.len())
+    let k: u64 = parts.len()
+    while k > 0u64 {
+        k -= 1u64
+        rev.push(parts[k].clone())
+    }
+    std.text.join(rev, " -> ")
+}
+
+priv fn build_file_chain(snap: GraphSnapshot, start_idx: u32, file_parents: Vec<u32>, file_parent_is_def: Vec<bool>, def_parents: Vec<u32>, def_parent_is_def: Vec<bool>) -> str {
+    let parts: Vec<str> = []
+    let cur_is_file: bool = true
+    let cur: u32 = start_idx
+    let guard: u64 = 0u64
+    while cur != UNVISITED && guard <= MAX_IMPACT_HOPS + 2u64 {
+        guard += 1u64
+        if cur_is_file {
+            let fidx: u64 = cur.to_u64()
+            if fidx >= snap.file_ids.len() { break }
+            parts.push(snap.file_path(snap.file_ids[fidx]))
+            let p: u32 = file_parents[fidx]
+            if p == UNVISITED { break }
+            cur_is_file = !file_parent_is_def[fidx]
+            cur = p
+        } else {
+            let didx: u64 = cur.to_u64()
+            if didx >= snap.defs.len() { break }
+            parts.push(qual_name(snap.defs[didx].clone()))
+            let p: u32 = def_parents[didx]
+            if p == UNVISITED { break }
+            cur_is_file = !def_parent_is_def[didx]
+            cur = p
+        }
+    }
+    let rev: Vec<str> = Vec.with_capacity(parts.len())
+    let k: u64 = parts.len()
+    while k > 0u64 {
+        k -= 1u64
+        rev.push(parts[k].clone())
+    }
+    std.text.join(rev, " -> ")
+}
+
+// =====================================================================
+// 1. graph_explore
+// =====================================================================
+
+priv struct ExploreCallItem {
+    def_id: u32,
+    other_def: u32,
+    path: str,
+    name: str,
+    enclosing: str,
+    kind: str,
+    def_line: u32,
+    call_line: u32,
+    confidence: u8,
+}
+
+priv struct ExploreInheritItem {
+    relation: str, // "extends" | "extended_by"
+    def_id: u32,
+    other_def: u32,
+    path: str,
+    name: str,
+    enclosing: str,
+    kind: str,
+    line: u32,
+    confidence: u8,
+}
+
+priv struct ExploreDepItem {
+    direction: str, // "dependency" | "importer"
+    file_id: u32,
+    path: str,
+    source_path: str,
+    confidence: u8,
+}
+
+/// Single-call budgeted overview backed by `GraphSnapshot`.
+pub fn graph_explore(snap: GraphSnapshot, name: str, budget_tokens: u64, json: bool) -> str {
+    let budget: u64 = budget_limit(budget_tokens)
+    let matched_ids: Vec<u32> = find_matching_defs(snap, name)
+    let defs: Vec<DefRec> = Vec.with_capacity(matched_ids.len())
+    let def_file_seen: Map<u32, bool> = Map.new()
+    let def_file_ids: Vec<u32> = []
+    for did in matched_ids {
+        let d: DefRec = snap.defs[did.to_u64()].clone()
+        let fid: u32 = d.file_id
+        if !(def_file_seen.lookup(fid) ?? false) {
+            def_file_seen.insert(fid, true)
+            def_file_ids.push(fid)
+        }
+        defs.push(move d)
+    }
+    defs.sort_by_key({ (d: DefRec) -> ((u64, str), (u32, str, str)) =>
+        ((if d.exported { 0u64 } else { 1u64 }, snap.file_path(d.file_id)), (d.line, d.name.clone(), d.kind.clone()))
+    })
+
+    let callees: Vec<ExploreCallItem> = []
+    let callers: Vec<ExploreCallItem> = []
+    let inherits: Vec<ExploreInheritItem> = []
+    let file_deps: Vec<ExploreDepItem> = []
+
+    let seen_callee: Map<str, bool> = Map.new()
+    let seen_caller: Map<str, bool> = Map.new()
+    let seen_inherit: Map<str, bool> = Map.new()
+    let seen_fdep: Map<str, bool> = Map.new()
+
+    for d in defs {
+        let didx: u64 = d.def_id.to_u64()
+        let (cs, ce) = csr_range(snap.calls_out_off, snap.calls_out.len(), didx)
+        for pos in cs..ce {
+            let ei: u64 = snap.calls_out[pos].to_u64()
+            if ei >= snap.calls.len() { continue }
+            let e: CallEdge = snap.calls[ei]
+            if e.to_def.to_u64() >= snap.defs.len() { continue }
+            let key: str = "${e.from_def}:${e.to_def}:${e.line}:${e.confidence}"
+            if seen_callee.lookup(key) ?? false { continue }
+            seen_callee.insert(key, true)
+            let td: DefRec = snap.defs[e.to_def.to_u64()].clone()
+            callees.push(ExploreCallItem {
+                def_id: e.from_def,
+                other_def: e.to_def,
+                path: snap.file_path(td.file_id),
+                name: td.name,
+                enclosing: td.enclosing,
+                kind: td.kind,
+                def_line: td.line,
+                call_line: e.line,
+                confidence: e.confidence,
+            })
+        }
+        let (rs, re) = csr_range(snap.calls_in_off, snap.calls_in.len(), didx)
+        for pos in rs..re {
+            let ei: u64 = snap.calls_in[pos].to_u64()
+            if ei >= snap.calls.len() { continue }
+            let e: CallEdge = snap.calls[ei]
+            if e.from_def.to_u64() >= snap.defs.len() { continue }
+            let key: str = "${e.from_def}:${e.to_def}:${e.line}:${e.confidence}"
+            if seen_caller.lookup(key) ?? false { continue }
+            seen_caller.insert(key, true)
+            let fd: DefRec = snap.defs[e.from_def.to_u64()].clone()
+            callers.push(ExploreCallItem {
+                def_id: e.to_def,
+                other_def: e.from_def,
+                path: snap.file_path(fd.file_id),
+                name: fd.name,
+                enclosing: fd.enclosing,
+                kind: fd.kind,
+                def_line: fd.line,
+                call_line: e.line,
+                confidence: e.confidence,
+            })
+        }
+        let (ps, pe) = csr_range(snap.inherits_out_off, snap.inherits_out.len(), didx)
+        for pos in ps..pe {
+            let ei: u64 = snap.inherits_out[pos].to_u64()
+            if ei >= snap.inherits.len() { continue }
+            let e: InheritEdge = snap.inherits[ei]
+            if e.parent_def.to_u64() >= snap.defs.len() { continue }
+            let key: str = "ext:${e.child_def}:${e.parent_def}:${e.line}"
+            if seen_inherit.lookup(key) ?? false { continue }
+            seen_inherit.insert(key, true)
+            let pd: DefRec = snap.defs[e.parent_def.to_u64()].clone()
+            inherits.push(ExploreInheritItem {
+                relation: "extends",
+                def_id: e.child_def,
+                other_def: e.parent_def,
+                path: snap.file_path(pd.file_id),
+                name: pd.name,
+                enclosing: pd.enclosing,
+                kind: pd.kind,
+                line: e.line,
+                confidence: e.confidence,
+            })
+        }
+        let (hs, he) = csr_range(snap.inherits_in_off, snap.inherits_in.len(), didx)
+        for pos in hs..he {
+            let ei: u64 = snap.inherits_in[pos].to_u64()
+            if ei >= snap.inherits.len() { continue }
+            let e: InheritEdge = snap.inherits[ei]
+            if e.child_def.to_u64() >= snap.defs.len() { continue }
+            let key: str = "sub:${e.child_def}:${e.parent_def}:${e.line}"
+            if seen_inherit.lookup(key) ?? false { continue }
+            seen_inherit.insert(key, true)
+            let cd: DefRec = snap.defs[e.child_def.to_u64()].clone()
+            inherits.push(ExploreInheritItem {
+                relation: "extended_by",
+                def_id: e.parent_def,
+                other_def: e.child_def,
+                path: snap.file_path(cd.file_id),
+                name: cd.name,
+                enclosing: cd.enclosing,
+                kind: cd.kind,
+                line: e.line,
+                confidence: e.confidence,
+            })
+        }
+    }
+
+    for fid in def_file_ids {
+        let src_path: str = snap.file_path(fid)
+        let fidx_opt: Option<u32> = snap.file_idx_of(fid)
+        if fidx_opt is .Some(fidx_u32) {
+            let fidx: u64 = fidx_u32.to_u64()
+            let (ds, de) = csr_range(snap.file_deps_out_off, snap.file_deps_out.len(), fidx)
+            for pos in ds..de {
+                let ei: u64 = snap.file_deps_out[pos].to_u64()
+                if ei >= snap.file_deps.len() { continue }
+                let e: FileDepEdge = snap.file_deps[ei]
+                let key: str = "dep:${e.from_file}:${e.to_file}"
+                if seen_fdep.lookup(key) ?? false { continue }
+                seen_fdep.insert(key, true)
+                file_deps.push(ExploreDepItem {
+                    direction: "dependency",
+                    file_id: e.to_file,
+                    path: snap.file_path(e.to_file),
+                    source_path: src_path.clone(),
+                    confidence: e.confidence,
+                })
+            }
+            let (is_, ie) = csr_range(snap.file_deps_in_off, snap.file_deps_in.len(), fidx)
+            for pos in is_..ie {
+                let ei: u64 = snap.file_deps_in[pos].to_u64()
+                if ei >= snap.file_deps.len() { continue }
+                let e: FileDepEdge = snap.file_deps[ei]
+                let key: str = "imp:${e.from_file}:${e.to_file}"
+                if seen_fdep.lookup(key) ?? false { continue }
+                seen_fdep.insert(key, true)
+                file_deps.push(ExploreDepItem {
+                    direction: "importer",
+                    file_id: e.from_file,
+                    path: snap.file_path(e.from_file),
+                    source_path: src_path.clone(),
+                    confidence: e.confidence,
+                })
+            }
+        }
+    }
+
+    callees.sort_by_key({ (c: ExploreCallItem) -> (u64, str, u32, str) => (conf_sort_key(c.confidence), c.path.clone(), c.call_line, c.name.clone()) })
+    callers.sort_by_key({ (c: ExploreCallItem) -> (u64, str, u32, str) => (conf_sort_key(c.confidence), c.path.clone(), c.call_line, c.name.clone()) })
+    inherits.sort_by_key({ (x: ExploreInheritItem) -> ((str, u64), (str, u32, str)) => ((x.relation.clone(), conf_sort_key(x.confidence)), (x.path.clone(), x.line, x.name.clone())) })
+    file_deps.sort_by_key({ (f: ExploreDepItem) -> (str, u64, str, str) => (f.direction.clone(), conf_sort_key(f.confidence), f.source_path.clone(), f.path.clone()) })
+
+    let kept_defs: Vec<DefRec> = []
+    let kept_callees: Vec<ExploreCallItem> = []
+    let kept_callers: Vec<ExploreCallItem> = []
+    let kept_inherits: Vec<ExploreInheritItem> = []
+    let kept_fdeps: Vec<ExploreDepItem> = []
+    let used: u64 = 240u64
+
+    for d in defs {
+        let est: u64 = snap.file_path(d.file_id).len() + d.name.len() + d.enclosing.len() + d.kind.len() + 130u64
+        if budget_tokens > 0u64 && kept_defs.len() > 0u64 && used + est > budget { break }
+        used += est
+        kept_defs.push(d.clone())
+    }
+    for c in callees {
+        let est: u64 = c.path.len() + c.name.len() + c.enclosing.len() + 110u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_callees.push(c.clone())
+    }
+    for c in callers {
+        let est: u64 = c.path.len() + c.name.len() + c.enclosing.len() + 110u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_callers.push(c.clone())
+    }
+    for x in inherits {
+        let est: u64 = x.path.len() + x.name.len() + x.enclosing.len() + 110u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_inherits.push(x.clone())
+    }
+    for f in file_deps {
+        let est: u64 = f.path.len() + f.source_path.len() + 90u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_fdeps.push(f.clone())
+    }
+
+    let od: u64 = defs.len() - kept_defs.len()
+    let oce: u64 = callees.len() - kept_callees.len()
+    let ocr: u64 = callers.len() - kept_callers.len()
+    let oi: u64 = inherits.len() - kept_inherits.len()
+    let ofd: u64 = file_deps.len() - kept_fdeps.len()
+    let omitted: u64 = od + oce + ocr + oi + ofd
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "explore")
+        w.field_str("name", name)
+        w.key("definitions")
+        w.begin_array()
+        for d in kept_defs { write_def_obj(mut w, snap, d) }
+        w.end_array()
+        w.key("callees")
+        w.begin_array()
+        for c in kept_callees {
+            w.begin_object()
+            w.field_u64("from_def", c.def_id.to_u64())
+            w.field_u64("to_def", c.other_def.to_u64())
+            w.field_str("path", c.path)
+            w.field_str("name", c.name)
+            if c.enclosing.len() > 0u64 { w.field_str("enclosing", c.enclosing) }
+            w.field_str("kind", c.kind)
+            w.field_u64("line", c.call_line.to_u64())
+            w.field_u64("def_line", c.def_line.to_u64())
+            w.field_str("confidence", confidence_name(c.confidence))
+            w.end_object()
+        }
+        w.end_array()
+        w.key("callers")
+        w.begin_array()
+        for c in kept_callers {
+            w.begin_object()
+            w.field_u64("from_def", c.other_def.to_u64())
+            w.field_u64("to_def", c.def_id.to_u64())
+            w.field_str("path", c.path)
+            w.field_str("name", c.name)
+            if c.enclosing.len() > 0u64 { w.field_str("enclosing", c.enclosing) }
+            w.field_str("kind", c.kind)
+            w.field_u64("line", c.call_line.to_u64())
+            w.field_u64("def_line", c.def_line.to_u64())
+            w.field_str("confidence", confidence_name(c.confidence))
+            w.end_object()
+        }
+        w.end_array()
+        w.key("inherits")
+        w.begin_array()
+        for x in kept_inherits {
+            w.begin_object()
+            w.field_str("relation", x.relation)
+            w.field_u64("def_id", x.def_id.to_u64())
+            w.field_u64("other_def", x.other_def.to_u64())
+            w.field_str("path", x.path)
+            w.field_str("name", x.name)
+            if x.enclosing.len() > 0u64 { w.field_str("enclosing", x.enclosing) }
+            w.field_str("kind", x.kind)
+            w.field_u64("line", x.line.to_u64())
+            w.field_str("confidence", confidence_name(x.confidence))
+            w.end_object()
+        }
+        w.end_array()
+        w.key("file_deps")
+        w.begin_array()
+        for f in kept_fdeps {
+            w.begin_object()
+            w.field_str("direction", f.direction)
+            w.field_str("file", f.source_path)
+            w.field_str("path", f.path)
+            w.field_u64("file_id", f.file_id.to_u64())
+            w.field_str("confidence", confidence_name(f.confidence))
+            w.end_object()
+        }
+        w.end_array()
+        w.key("omitted_by_section")
+        w.begin_object()
+        w.field_u64("definitions", od)
+        w.field_u64("callees", oce)
+        w.field_u64("callers", ocr)
+        w.field_u64("inherits", oi)
+        w.field_u64("file_deps", ofd)
+        w.end_object()
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("graph explore ${spoor.budget.one_line(name)}\n")
+    if defs.len() == 0u64 {
+        out.push_str("no definitions matched\n")
+        return spoor.budget.finish_text(out.to_str() ?? "", budget, "")
+    }
+    out.push_str("definitions (${defs.len()}):\n")
+    for d in kept_defs {
+        let exp: str = if d.exported { " exported" } else { "" }
+        let enc: str = if d.enclosing.len() > 0u64 { " in ${spoor.budget.one_line(d.enclosing)}" } else { "" }
+        out.push_str("  ${spoor.budget.one_line(snap.file_path(d.file_id))}:${d.line} ${d.kind} ${spoor.budget.one_line(d.name)}$enc$exp sig=${hex_u64(d.sig_hash)}\n")
+    }
+    if kept_callees.len() > 0u64 {
+        out.push_str("callees (${callees.len()}):\n")
+        for c in kept_callees {
+            let lbl: str = if c.enclosing.len() > 0u64 { "${c.enclosing}.${c.name}" } else { c.name.clone() }
+            out.push_str("  -> ${spoor.budget.one_line(c.path)}:${c.call_line} ${spoor.budget.one_line(lbl)} [${confidence_name(c.confidence)}]\n")
+        }
+    }
+    if kept_callers.len() > 0u64 {
+        out.push_str("callers (${callers.len()}):\n")
+        for c in kept_callers {
+            let lbl: str = if c.enclosing.len() > 0u64 { "${c.enclosing}.${c.name}" } else { c.name.clone() }
+            out.push_str("  <- ${spoor.budget.one_line(c.path)}:${c.call_line} ${spoor.budget.one_line(lbl)} [${confidence_name(c.confidence)}]\n")
+        }
+    }
+    if kept_inherits.len() > 0u64 {
+        out.push_str("inherits (${inherits.len()}):\n")
+        for x in kept_inherits {
+            out.push_str("  ${x.relation} ${spoor.budget.one_line(x.path)}:${x.line} ${spoor.budget.one_line(x.name)} [${confidence_name(x.confidence)}]\n")
+        }
+    }
+    if kept_fdeps.len() > 0u64 {
+        out.push_str("file_deps (${file_deps.len()}):\n")
+        for f in kept_fdeps {
+            out.push_str("  ${f.direction} ${spoor.budget.one_line(f.path)} [${confidence_name(f.confidence)}]\n")
+        }
+    }
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget)" } else { "" }
+    if notice.len() > 0u64 { out.push_str("$notice\n") }
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+// =====================================================================
+// 2. graph_impact
+// =====================================================================
+
+priv struct ImpactDefItem {
+    def_id: u32,
+    file_id: u32,
+    path: str,
+    name: str,
+    enclosing: str,
+    kind: str,
+    line: u32,
+    hop: u32,
+    reason: str,
+    confidence: u8,
+    via: str,
+}
+
+priv struct ImpactFileItem {
+    file_id: u32,
+    path: str,
+    hop: u32,
+    reason: str,
+    confidence: u8,
+    via: str,
+}
+
+/// Reverse BFS blast radius over call + inherit + file-importer edges.
+pub fn graph_impact(snap: GraphSnapshot, target: str, max_hops: u64, changed_rels: Vec<str>, budget_tokens: u64, json: bool) -> str {
+    let eff_hops: u64 = if max_hops == 0u64 { DEFAULT_IMPACT_HOPS } else if max_hops > MAX_IMPACT_HOPS { MAX_IMPACT_HOPS } else { max_hops }
+    let budget: u64 = budget_limit(budget_tokens)
+    let n_defs: u64 = snap.defs.len()
+    let n_files: u64 = snap.file_ids.len()
+
+    let def_dist: Vec<u32> = make_u32_vec(n_defs, UNVISITED)
+    let def_worst: Vec<u8> = make_u8_vec(n_defs, 0u8)
+    let def_parent: Vec<u32> = make_u32_vec(n_defs, UNVISITED)
+    let def_parent_is_def: Vec<bool> = make_bool_vec(n_defs, true)
+    let def_reason_code: Vec<u8> = make_u8_vec(n_defs, 0u8) // 1=caller, 2=subclass
+
+    let file_dist: Vec<u32> = make_u32_vec(n_files, UNVISITED)
+    let file_worst: Vec<u8> = make_u8_vec(n_files, 0u8)
+    let file_parent: Vec<u32> = make_u32_vec(n_files, UNVISITED)
+    let file_parent_is_def: Vec<bool> = make_bool_vec(n_files, false)
+    let file_reason_code: Vec<u8> = make_u8_vec(n_files, 0u8) // 1=caller_file, 2=subclass_file, 3=file_importer
+
+    let def_frontier: Vec<u32> = []
+    let file_frontier: Vec<u32> = []
+    let seed_defs: Vec<u32> = []
+    let seed_files: Vec<u32> = []
+    let unresolved_seeds: Vec<str> = []
+
+    if changed_rels.len() > 0u64 {
+        for raw_rel in changed_rels {
+            let rel: str = norm_rel(raw_rel)
+            if rel.len() == 0u64 { continue }
+            match snap.file_id_of_path(rel) {
+                .Some(fid) => {
+                    match snap.file_idx_of(fid) {
+                        .Some(fidx_u32) => {
+                            let fidx: u64 = fidx_u32.to_u64()
+                            if file_dist[fidx] == UNVISITED {
+                                file_dist[fidx] = 0u32
+                                file_frontier.push(fidx_u32)
+                                seed_files.push(fid)
+                            }
+                            let (fs, fe) = csr_range(snap.file_defs_off, snap.file_defs.len(), fidx)
+                            for pos in fs..fe {
+                                let did: u32 = snap.file_defs[pos]
+                                let didx: u64 = did.to_u64()
+                                if didx < n_defs && def_dist[didx] == UNVISITED {
+                                    def_dist[didx] = 0u32
+                                    def_frontier.push(did)
+                                    seed_defs.push(did)
+                                }
+                            }
+                        },
+                        .None => { unresolved_seeds.push(rel) },
+                    }
+                },
+                .None => { unresolved_seeds.push(rel) },
+            }
+        }
+    } else if target.trim().len() > 0u64 {
+        let norm_t: str = norm_rel(target.trim().clone())
+        let matched_file: bool = false
+        if snap.file_id_of_path(norm_t) is .Some(fid) {
+            if snap.file_idx_of(fid) is .Some(fidx_u32) {
+                matched_file = true
+                let fidx: u64 = fidx_u32.to_u64()
+                if file_dist[fidx] == UNVISITED {
+                    file_dist[fidx] = 0u32
+                    file_frontier.push(fidx_u32)
+                    seed_files.push(fid)
+                }
+                let (fs, fe) = csr_range(snap.file_defs_off, snap.file_defs.len(), fidx)
+                for pos in fs..fe {
+                    let did: u32 = snap.file_defs[pos]
+                    let didx: u64 = did.to_u64()
+                    if didx < n_defs && def_dist[didx] == UNVISITED {
+                        def_dist[didx] = 0u32
+                        def_frontier.push(did)
+                        seed_defs.push(did)
+                    }
+                }
+            }
+        }
+        let mdefs: Vec<u32> = find_matching_defs(snap, target)
+        for did in mdefs {
+            let didx: u64 = did.to_u64()
+            if didx < n_defs && def_dist[didx] == UNVISITED {
+                def_dist[didx] = 0u32
+                def_frontier.push(did)
+                seed_defs.push(did)
+            }
+            if didx < n_defs {
+                let fid: u32 = snap.defs[didx].file_id
+                if snap.file_idx_of(fid) is .Some(fidx_u32) {
+                    let fidx: u64 = fidx_u32.to_u64()
+                    if file_dist[fidx] == UNVISITED {
+                        file_dist[fidx] = 0u32
+                        file_frontier.push(fidx_u32)
+                        seed_files.push(fid)
+                    }
+                }
+            }
+        }
+        if !matched_file && mdefs.len() == 0u64 {
+            unresolved_seeds.push(target.trim().clone())
+        }
+    }
+
+    let hop: u32 = 0u32
+    while hop.to_u64() < eff_hops && (def_frontier.len() > 0u64 || file_frontier.len() > 0u64) {
+        let next_hop: u32 = hop + 1u32
+        let next_defs: Vec<u32> = []
+        let next_files: Vec<u32> = []
+
+        for did in def_frontier {
+            let didx: u64 = did.to_u64()
+            let cur_w: u8 = def_worst[didx]
+
+            // Reverse call edges: callers of `did`.
+            let (cs, ce) = csr_range(snap.calls_in_off, snap.calls_in.len(), didx)
+            for pos in cs..ce {
+                let ei: u64 = snap.calls_in[pos].to_u64()
+                if ei >= snap.calls.len() { continue }
+                let e: CallEdge = snap.calls[ei]
+                let v: u32 = e.from_def
+                let vidx: u64 = v.to_u64()
+                if vidx >= n_defs { continue }
+                let nw: u8 = weaker_conf(cur_w, e.confidence)
+                if def_dist[vidx] == UNVISITED {
+                    def_dist[vidx] = next_hop
+                    def_worst[vidx] = nw
+                    def_parent[vidx] = did
+                    def_parent_is_def[vidx] = true
+                    def_reason_code[vidx] = 1u8
+                    next_defs.push(v)
+                } else if def_dist[vidx] == next_hop && confidence_rank(nw) < confidence_rank(def_worst[vidx]) {
+                    def_worst[vidx] = nw
+                    def_parent[vidx] = did
+                    def_parent_is_def[vidx] = true
+                    def_reason_code[vidx] = 1u8
+                }
+                let vf: u32 = snap.defs[vidx].file_id
+                if snap.file_idx_of(vf) is .Some(vfidx_u32) {
+                    let vfidx: u64 = vfidx_u32.to_u64()
+                    if file_dist[vfidx] == UNVISITED {
+                        file_dist[vfidx] = next_hop
+                        file_worst[vfidx] = nw
+                        file_parent[vfidx] = v
+                        file_parent_is_def[vfidx] = true
+                        file_reason_code[vfidx] = 1u8
+                        next_files.push(vfidx_u32)
+                    } else if file_dist[vfidx] == next_hop && confidence_rank(nw) < confidence_rank(file_worst[vfidx]) {
+                        file_worst[vfidx] = nw
+                        file_parent[vfidx] = v
+                        file_parent_is_def[vfidx] = true
+                        file_reason_code[vfidx] = 1u8
+                    }
+                }
+            }
+
+            // Reverse inherit edges: subclasses / implementors of `did`.
+            let (hs, he) = csr_range(snap.inherits_in_off, snap.inherits_in.len(), didx)
+            for pos in hs..he {
+                let ei: u64 = snap.inherits_in[pos].to_u64()
+                if ei >= snap.inherits.len() { continue }
+                let e: InheritEdge = snap.inherits[ei]
+                let v: u32 = e.child_def
+                let vidx: u64 = v.to_u64()
+                if vidx >= n_defs { continue }
+                let nw: u8 = weaker_conf(cur_w, e.confidence)
+                if def_dist[vidx] == UNVISITED {
+                    def_dist[vidx] = next_hop
+                    def_worst[vidx] = nw
+                    def_parent[vidx] = did
+                    def_parent_is_def[vidx] = true
+                    def_reason_code[vidx] = 2u8
+                    next_defs.push(v)
+                } else if def_dist[vidx] == next_hop && confidence_rank(nw) < confidence_rank(def_worst[vidx]) {
+                    def_worst[vidx] = nw
+                    def_parent[vidx] = did
+                    def_parent_is_def[vidx] = true
+                    def_reason_code[vidx] = 2u8
+                }
+                let vf: u32 = snap.defs[vidx].file_id
+                if snap.file_idx_of(vf) is .Some(vfidx_u32) {
+                    let vfidx: u64 = vfidx_u32.to_u64()
+                    if file_dist[vfidx] == UNVISITED {
+                        file_dist[vfidx] = next_hop
+                        file_worst[vfidx] = nw
+                        file_parent[vfidx] = v
+                        file_parent_is_def[vfidx] = true
+                        file_reason_code[vfidx] = 2u8
+                        next_files.push(vfidx_u32)
+                    } else if file_dist[vfidx] == next_hop && confidence_rank(nw) < confidence_rank(file_worst[vfidx]) {
+                        file_worst[vfidx] = nw
+                        file_parent[vfidx] = v
+                        file_parent_is_def[vfidx] = true
+                        file_reason_code[vfidx] = 2u8
+                    }
+                }
+            }
+        }
+
+        // Reverse file dependency edges: files importing `fidx`.
+        for fidx_u32 in file_frontier {
+            let fidx: u64 = fidx_u32.to_u64()
+            let cur_w: u8 = file_worst[fidx]
+            let (is_, ie) = csr_range(snap.file_deps_in_off, snap.file_deps_in.len(), fidx)
+            for pos in is_..ie {
+                let ei: u64 = snap.file_deps_in[pos].to_u64()
+                if ei >= snap.file_deps.len() { continue }
+                let e: FileDepEdge = snap.file_deps[ei]
+                if snap.file_idx_of(e.from_file) is .Some(imp_idx_u32) {
+                    let imp_idx: u64 = imp_idx_u32.to_u64()
+                    let nw: u8 = weaker_conf(cur_w, e.confidence)
+                    if file_dist[imp_idx] == UNVISITED {
+                        file_dist[imp_idx] = next_hop
+                        file_worst[imp_idx] = nw
+                        file_parent[imp_idx] = fidx_u32
+                        file_parent_is_def[imp_idx] = false
+                        file_reason_code[imp_idx] = 3u8
+                        next_files.push(imp_idx_u32)
+                    } else if file_dist[imp_idx] == next_hop && confidence_rank(nw) < confidence_rank(file_worst[imp_idx]) {
+                        file_worst[imp_idx] = nw
+                        file_parent[imp_idx] = fidx_u32
+                        file_parent_is_def[imp_idx] = false
+                        file_reason_code[imp_idx] = 3u8
+                    }
+                }
+            }
+        }
+
+        def_frontier = move next_defs
+        file_frontier = move next_files
+        hop = next_hop
+    }
+
+    let imp_defs: Vec<ImpactDefItem> = []
+    for i in 0u64..n_defs {
+        let d: u32 = def_dist[i]
+        if d == UNVISITED || d == 0u32 { continue }
+        let dr: DefRec = snap.defs[i].clone()
+        let reason: str = if def_reason_code[i] == 2u8 { "subclass" } else { "caller" }
+        imp_defs.push(ImpactDefItem {
+            def_id: dr.def_id,
+            file_id: dr.file_id,
+            path: snap.file_path(dr.file_id),
+            name: dr.name,
+            enclosing: dr.enclosing,
+            kind: dr.kind,
+            line: dr.line,
+            hop: d,
+            reason: reason,
+            confidence: def_worst[i],
+            via: build_def_chain(snap, dr.def_id, def_parent, def_parent_is_def, file_parent),
+        })
+    }
+
+    let imp_files: Vec<ImpactFileItem> = []
+    for i in 0u64..n_files {
+        let d: u32 = file_dist[i]
+        if d == UNVISITED || d == 0u32 { continue }
+        let fid: u32 = snap.file_ids[i]
+        let rc: u8 = file_reason_code[i]
+        let reason: str = if rc == 1u8 { "caller_file" } else if rc == 2u8 { "subclass_file" } else { "file_importer" }
+        imp_files.push(ImpactFileItem {
+            file_id: fid,
+            path: snap.file_path(fid),
+            hop: d,
+            reason: reason,
+            confidence: file_worst[i],
+            via: build_file_chain(snap, i.to_u32(), file_parent, file_parent_is_def, def_parent, def_parent_is_def),
+        })
+    }
+
+    imp_defs.sort_by_key({ (x: ImpactDefItem) -> ((u32, u64), (str, u32, str)) => ((x.hop, conf_sort_key(x.confidence)), (x.path.clone(), x.line, x.name.clone())) })
+    imp_files.sort_by_key({ (x: ImpactFileItem) -> (u32, u64, str) => (x.hop, conf_sort_key(x.confidence), x.path.clone()) })
+
+    let kept_defs: Vec<ImpactDefItem> = []
+    let kept_files: Vec<ImpactFileItem> = []
+    let used: u64 = 260u64
+    for x in imp_defs {
+        let est: u64 = x.path.len() + x.name.len() + x.via.len() + 120u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_defs.push(x.clone())
+    }
+    for x in imp_files {
+        let est: u64 = x.path.len() + x.via.len() + 90u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_files.push(x.clone())
+    }
+    let od: u64 = imp_defs.len() - kept_defs.len()
+    let of: u64 = imp_files.len() - kept_files.len()
+    let omitted: u64 = od + of
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "impact")
+        if changed_rels.len() == 0u64 { w.field_str("target", target) }
+        w.field_u64("max_hops", eff_hops)
+        w.key("seeds")
+        w.begin_object()
+        w.field_u64("definitions", seed_defs.len())
+        w.field_u64("files", seed_files.len())
+        w.key("file_paths")
+        w.begin_array()
+        for fid in seed_files { w.str(snap.file_path(fid)) }
+        w.end_array()
+        if unresolved_seeds.len() > 0u64 {
+            w.key("unresolved")
+            w.begin_array()
+            for u in unresolved_seeds { w.str(u) }
+            w.end_array()
+        }
+        w.end_object()
+        w.key("impacted_defs")
+        w.begin_array()
+        for x in kept_defs {
+            w.begin_object()
+            w.field_u64("def_id", x.def_id.to_u64())
+            w.field_u64("file_id", x.file_id.to_u64())
+            w.field_str("path", x.path)
+            w.field_str("name", x.name)
+            if x.enclosing.len() > 0u64 { w.field_str("enclosing", x.enclosing) }
+            w.field_str("kind", x.kind)
+            w.field_u64("line", x.line.to_u64())
+            w.field_u64("hop", x.hop.to_u64())
+            w.field_str("reason", x.reason)
+            w.field_str("confidence", confidence_name(x.confidence))
+            w.field_str("via", x.via)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("impacted_files")
+        w.begin_array()
+        for x in kept_files {
+            w.begin_object()
+            w.field_u64("file_id", x.file_id.to_u64())
+            w.field_str("path", x.path)
+            w.field_u64("hop", x.hop.to_u64())
+            w.field_str("reason", x.reason)
+            w.field_str("confidence", confidence_name(x.confidence))
+            w.field_str("via", x.via)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_u64("total_impacted_defs", imp_defs.len())
+        w.field_u64("total_impacted_files", imp_files.len())
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let label: str = if changed_rels.len() > 0u64 { "--changed (${changed_rels.len()} files)" } else { spoor.budget.one_line(target) }
+    out.push_str("graph impact $label (max_hops=$eff_hops, seeds=${seed_defs.len()} defs/${seed_files.len()} files)\n")
+    if unresolved_seeds.len() > 0u64 && seed_defs.len() == 0u64 && seed_files.len() == 0u64 {
+        out.push_str("no matching target or changed files in graph\n")
+        return spoor.budget.finish_text(out.to_str() ?? "", budget, "")
+    }
+    if imp_defs.len() == 0u64 && imp_files.len() == 0u64 {
+        out.push_str("no impacted definitions or files found within $eff_hops hops\n")
+        return spoor.budget.finish_text(out.to_str() ?? "", budget, "")
+    }
+    if kept_defs.len() > 0u64 {
+        out.push_str("impacted definitions (${imp_defs.len()}):\n")
+        for x in kept_defs {
+            let lbl: str = if x.enclosing.len() > 0u64 { "${x.enclosing}.${x.name}" } else { x.name.clone() }
+            out.push_str("  [hop ${x.hop}] ${spoor.budget.one_line(x.path)}:${x.line} ${spoor.budget.one_line(lbl)} (${x.reason}, ${confidence_name(x.confidence)}) via ${spoor.budget.one_line(x.via)}\n")
+        }
+    }
+    if kept_files.len() > 0u64 {
+        out.push_str("impacted files (${imp_files.len()}):\n")
+        for x in kept_files {
+            out.push_str("  [hop ${x.hop}] ${spoor.budget.one_line(x.path)} (${x.reason}, ${confidence_name(x.confidence)}) via ${spoor.budget.one_line(x.via)}\n")
+        }
+    }
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget)" } else { "" }
+    if notice.len() > 0u64 { out.push_str("$notice\n") }
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+// =====================================================================
+// 3. graph_call_path
+// =====================================================================
+
+priv struct PathStep {
+    from_def: u32,
+    to_def: u32,
+    edge_kind: str, // "call" | "inherit"
+    line: u32,
+    confidence: u8,
+}
+
+/// Shortest-path BFS over call + inherit edges, breaking ties by strongest Edge Confidence.
+pub fn graph_call_path(snap: GraphSnapshot, from_name: str, to_name: str, max_depth: u64, budget_tokens: u64, json: bool) -> str {
+    let eff_depth: u64 = if max_depth == 0u64 { DEFAULT_CALL_DEPTH } else if max_depth > MAX_CALL_DEPTH { MAX_CALL_DEPTH } else { max_depth }
+    let budget: u64 = budget_limit(budget_tokens)
+    let n_defs: u64 = snap.defs.len()
+
+    let sources: Vec<u32> = find_matching_defs(snap, from_name)
+    let targets: Vec<u32> = find_matching_defs(snap, to_name)
+    let is_target: Vec<bool> = make_bool_vec(n_defs, false)
+    for t in targets {
+        if t.to_u64() < n_defs { is_target[t.to_u64()] = true }
+    }
+
+    let dist: Vec<u32> = make_u32_vec(n_defs, UNVISITED)
+    let best_worst: Vec<u8> = make_u8_vec(n_defs, 0u8)
+    let best_pen: Vec<u64> = make_u64_vec(n_defs, 0u64)
+    let parent: Vec<u32> = make_u32_vec(n_defs, UNVISITED)
+    let parent_line: Vec<u32> = make_u32_vec(n_defs, 0u32)
+    let parent_conf: Vec<u8> = make_u8_vec(n_defs, 0u8)
+    let parent_is_inherit: Vec<bool> = make_bool_vec(n_defs, false)
+
+    let frontier: Vec<u32> = []
+    let found_target: u32 = UNVISITED
+    let examined: u64 = 0u64
+
+    for s in sources {
+        let sidx: u64 = s.to_u64()
+        if sidx >= n_defs || dist[sidx] != UNVISITED { continue }
+        dist[sidx] = 0u32
+        frontier.push(s)
+        examined += 1u64
+        if is_target[sidx] && (found_target == UNVISITED || s < found_target) {
+            found_target = s
+        }
+    }
+
+    let depth: u64 = 0u64
+    while found_target == UNVISITED && depth < eff_depth && frontier.len() > 0u64 && targets.len() > 0u64 {
+        let next_d: u32 = (depth + 1u64).to_u32()
+        let next_frontier: Vec<u32> = []
+
+        for u in frontier {
+            let uidx: u64 = u.to_u64()
+            let cur_w: u8 = best_worst[uidx]
+            let cur_p: u64 = best_pen[uidx]
+
+            // Forward call edges.
+            let (cs, ce) = csr_range(snap.calls_out_off, snap.calls_out.len(), uidx)
+            for pos in cs..ce {
+                let ei: u64 = snap.calls_out[pos].to_u64()
+                if ei >= snap.calls.len() { continue }
+                let e: CallEdge = snap.calls[ei]
+                let v: u32 = e.to_def
+                let vidx: u64 = v.to_u64()
+                if vidx >= n_defs { continue }
+                let nw: u8 = weaker_conf(cur_w, e.confidence)
+                let np: u64 = cur_p + confidence_rank(e.confidence).to_u64()
+                if dist[vidx] == UNVISITED {
+                    dist[vidx] = next_d
+                    best_worst[vidx] = nw
+                    best_pen[vidx] = np
+                    parent[vidx] = u
+                    parent_line[vidx] = e.line
+                    parent_conf[vidx] = e.confidence
+                    parent_is_inherit[vidx] = false
+                    next_frontier.push(v)
+                    examined += 1u64
+                } else if dist[vidx] == next_d {
+                    let nr: u8 = confidence_rank(nw)
+                    let br: u8 = confidence_rank(best_worst[vidx])
+                    if nr < br || (nr == br && np < best_pen[vidx]) {
+                        best_worst[vidx] = nw
+                        best_pen[vidx] = np
+                        parent[vidx] = u
+                        parent_line[vidx] = e.line
+                        parent_conf[vidx] = e.confidence
+                        parent_is_inherit[vidx] = false
+                    }
+                }
+            }
+
+            // Forward inherit edges (`child_def -> parent_def`).
+            let (hs, he) = csr_range(snap.inherits_out_off, snap.inherits_out.len(), uidx)
+            for pos in hs..he {
+                let ei: u64 = snap.inherits_out[pos].to_u64()
+                if ei >= snap.inherits.len() { continue }
+                let e: InheritEdge = snap.inherits[ei]
+                let v: u32 = e.parent_def
+                let vidx: u64 = v.to_u64()
+                if vidx >= n_defs { continue }
+                let nw: u8 = weaker_conf(cur_w, e.confidence)
+                let np: u64 = cur_p + confidence_rank(e.confidence).to_u64()
+                if dist[vidx] == UNVISITED {
+                    dist[vidx] = next_d
+                    best_worst[vidx] = nw
+                    best_pen[vidx] = np
+                    parent[vidx] = u
+                    parent_line[vidx] = e.line
+                    parent_conf[vidx] = e.confidence
+                    parent_is_inherit[vidx] = true
+                    next_frontier.push(v)
+                    examined += 1u64
+                } else if dist[vidx] == next_d {
+                    let nr: u8 = confidence_rank(nw)
+                    let br: u8 = confidence_rank(best_worst[vidx])
+                    if nr < br || (nr == br && np < best_pen[vidx]) {
+                        best_worst[vidx] = nw
+                        best_pen[vidx] = np
+                        parent[vidx] = u
+                        parent_line[vidx] = e.line
+                        parent_conf[vidx] = e.confidence
+                        parent_is_inherit[vidx] = true
+                    }
+                }
+            }
+        }
+
+        // Select the optimal target reached at this shortest depth.
+        for v in next_frontier {
+            let vidx: u64 = v.to_u64()
+            if !is_target[vidx] { continue }
+            if found_target == UNVISITED {
+                found_target = v
+            } else {
+                let fidx: u64 = found_target.to_u64()
+                let vr: u8 = confidence_rank(best_worst[vidx])
+                let fr: u8 = confidence_rank(best_worst[fidx])
+                if vr < fr || (vr == fr && best_pen[vidx] < best_pen[fidx]) || (vr == fr && best_pen[vidx] == best_pen[fidx] && v < found_target) {
+                    found_target = v
+                }
+            }
+        }
+
+        frontier = move next_frontier
+        depth += 1u64
+    }
+
+    let nodes: Vec<u32> = []
+    let steps: Vec<PathStep> = []
+    let weakest: u8 = 0u8
+    if found_target != UNVISITED {
+        let rev_nodes: Vec<u32> = []
+        let rev_steps: Vec<PathStep> = []
+        weakest = best_worst[found_target.to_u64()]
+        let cur: u32 = found_target
+        loop {
+            rev_nodes.push(cur)
+            let cidx: u64 = cur.to_u64()
+            let p: u32 = parent[cidx]
+            if p == UNVISITED { break }
+            rev_steps.push(PathStep {
+                from_def: p,
+                to_def: cur,
+                edge_kind: if parent_is_inherit[cidx] { "inherit" } else { "call" },
+                line: parent_line[cidx],
+                confidence: parent_conf[cidx],
+            })
+            cur = p
+        }
+        let ni: u64 = rev_nodes.len()
+        while ni > 0u64 {
+            ni -= 1u64
+            nodes.push(rev_nodes[ni])
+        }
+        let si: u64 = rev_steps.len()
+        while si > 0u64 {
+            si -= 1u64
+            steps.push(rev_steps[si].clone())
+        }
+    }
+
+    let kept_steps: Vec<PathStep> = []
+    let used: u64 = 220u64
+    for st in steps {
+        let est: u64 = 120u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_steps.push(st.clone())
+    }
+    let omitted: u64 = steps.len() - kept_steps.len()
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "call_path")
+        w.field_str("from", from_name)
+        w.field_str("to", to_name)
+        w.field_u64("max_depth", eff_depth)
+        w.field_bool("found", found_target != UNVISITED)
+        w.field_u64("examined_nodes", examined)
+        if found_target == UNVISITED {
+            w.field_str("message", "no path found")
+        } else {
+            w.field_u64("hops", steps.len())
+            if weakest != 0u8 { w.field_str("confidence", confidence_name(weakest)) }
+            w.key("nodes")
+            w.begin_array()
+            for nid in nodes {
+                write_def_obj(mut w, snap, snap.defs[nid.to_u64()].clone())
+            }
+            w.end_array()
+            w.key("steps")
+            w.begin_array()
+            for st in kept_steps {
+                let fd: DefRec = snap.defs[st.from_def.to_u64()].clone()
+                let td: DefRec = snap.defs[st.to_def.to_u64()].clone()
+                w.begin_object()
+                w.field_str("from", qual_name(fd))
+                w.field_str("from_path", snap.file_path(fd.file_id))
+                w.field_str("to", qual_name(td))
+                w.field_str("to_path", snap.file_path(td.file_id))
+                w.field_str("edge", st.edge_kind)
+                w.field_u64("line", st.line.to_u64())
+                w.field_str("confidence", confidence_name(st.confidence))
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("graph call_path ${spoor.budget.one_line(from_name)} -> ${spoor.budget.one_line(to_name)} (max_depth=$eff_depth, examined=$examined)\n")
+    if found_target == UNVISITED {
+        out.push_str("no path found\n")
+        return spoor.budget.finish_text(out.to_str() ?? "", budget, "")
+    }
+    if steps.len() == 0u64 && nodes.len() > 0u64 {
+        let d0: DefRec = snap.defs[nodes[0u64].to_u64()].clone()
+        out.push_str("0 hops: ${spoor.budget.one_line(snap.file_path(d0.file_id))}:${d0.line} ${spoor.budget.one_line(qual_name(d0))}\n")
+        return spoor.budget.finish_text(out.to_str() ?? "", budget, "")
+    }
+    out.push_str("found ${steps.len()} hops (weakest=${confidence_name(weakest)}):\n")
+    for st in kept_steps {
+        let fd: DefRec = snap.defs[st.from_def.to_u64()].clone()
+        let td: DefRec = snap.defs[st.to_def.to_u64()].clone()
+        out.push_str("  ${spoor.budget.one_line(snap.file_path(fd.file_id))}:${st.line} ${spoor.budget.one_line(qual_name(fd))} --${st.edge_kind}[${confidence_name(st.confidence)}]--> ${spoor.budget.one_line(snap.file_path(td.file_id))}:${td.line} ${spoor.budget.one_line(qual_name(td))}\n")
+    }
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget)" } else { "" }
+    if notice.len() > 0u64 { out.push_str("$notice\n") }
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+// =====================================================================
+// 4. graph_file_deps (with iterative Tarjan SCC)
+// =====================================================================
+
+priv struct DepEntry {
+    file_id: u32,
+    path: str,
+    confidence: u8,
+}
+
+priv struct CycleEntry {
+    files: Vec<str>,
+    confidence: u8,
+}
+
+/// Iterative Tarjan's strongly connected components algorithm over file imports.
+/// Zero recursion: safe on arbitrarily deep graphs.
+priv fn tarjan_cycles(snap: GraphSnapshot, filter_path: str) -> Vec<CycleEntry> {
+    let n: u64 = snap.file_ids.len()
+    if n == 0u64 { return [] }
+    let order: Vec<u32> = sorted_file_indices(snap)
+    let fpaths: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        fpaths.push(snap.file_path(snap.file_ids[i]))
+    }
+    let file_rank: Vec<u32> = make_u32_vec(n, 0u32)
+    for r in 0u64..order.len() {
+        file_rank[order[r].to_u64()] = r.to_u32()
+    }
+
+    // Pre-extract neighbor file_idx lists sorted by deterministic file rank.
+    let adj: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let adj_conf: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let (ds, de) = csr_range(snap.file_deps_out_off, snap.file_deps_out.len(), i)
+        let cnt: u64 = de - ds
+        if cnt == 0u64 {
+            adj.push([])
+            adj_conf.push([])
+            continue
+        }
+        let nbrs: Vec<(u32, u32, u8)> = Vec.with_capacity(cnt)
+        for pos in ds..de {
+            let ei: u64 = snap.file_deps_out[pos].to_u64()
+            if ei >= snap.file_deps.len() { continue }
+            let e: FileDepEdge = snap.file_deps[ei]
+            if snap.file_idx_of(e.to_file) is .Some(to_idx) {
+                nbrs.push((file_rank[to_idx.to_u64()], to_idx, e.confidence))
+            }
+        }
+        if nbrs.len() > 1u64 {
+            nbrs.sort_by_key({ (t: (u32, u32, u8)) -> (u32, u32) => (t.0, t.1) })
+        }
+        let ns: Vec<u32> = Vec.with_capacity(nbrs.len())
+        let cs: Vec<u8> = Vec.with_capacity(nbrs.len())
+        for t in nbrs {
+            ns.push(t.1)
+            cs.push(t.2)
+        }
+        adj.push(move ns)
+        adj_conf.push(move cs)
+    }
+
+    let index: Vec<u32> = make_u32_vec(n, UNVISITED)
+    let lowlink: Vec<u32> = make_u32_vec(n, 0u32)
+    let on_stack: Vec<bool> = make_bool_vec(n, false)
+    let scc_stamp: Vec<u32> = make_u32_vec(n, 0u32)
+    let cur_stamp: u32 = 0u32
+    let tarjan_stack: Vec<u32> = []
+    let call_node: Vec<u32> = []
+    let call_ei: Vec<u64> = []
+    let cur_idx: u32 = 0u32
+    let cycles: Vec<CycleEntry> = []
+
+    for start in order {
+        let sidx: u64 = start.to_u64()
+        if index[sidx] != UNVISITED { continue }
+        index[sidx] = cur_idx
+        lowlink[sidx] = cur_idx
+        cur_idx += 1u32
+        tarjan_stack.push(start)
+        on_stack[sidx] = true
+        call_node.push(start)
+        call_ei.push(0u64)
+
+        while call_node.len() > 0u64 {
+            let top: u64 = call_node.len() - 1u64
+            let v: u32 = call_node[top]
+            let vidx: u64 = v.to_u64()
+            let ei: u64 = call_ei[top]
+            if ei < adj[vidx].len() {
+                call_ei[top] = ei + 1u64
+                let w: u32 = adj[vidx][ei]
+                let widx: u64 = w.to_u64()
+                if index[widx] == UNVISITED {
+                    index[widx] = cur_idx
+                    lowlink[widx] = cur_idx
+                    cur_idx += 1u32
+                    tarjan_stack.push(w)
+                    on_stack[widx] = true
+                    call_node.push(w)
+                    call_ei.push(0u64)
+                } else if on_stack[widx] {
+                    if index[widx] < lowlink[vidx] {
+                        lowlink[vidx] = index[widx]
+                    }
+                }
+            } else {
+                let _ = try call_node.pop()
+                let _ = try call_ei.pop()
+                if lowlink[vidx] == index[vidx] {
+                    let scc: Vec<u32> = []
+                    loop {
+                        let x: u32 = try { tarjan_stack.pop()? } catch { std.NotFound { .. } => break }
+                        on_stack[x.to_u64()] = false
+                        scc.push(x)
+                        if x == v { break }
+                    }
+                    let has_self: bool = false
+                    if scc.len() == 1u64 {
+                        let only: u64 = scc[0u64].to_u64()
+                        for w in adj[only] {
+                            if w == scc[0u64] { has_self = true; break }
+                        }
+                    }
+                    if scc.len() >= 2u64 || has_self {
+                        cur_stamp += 1u32
+                        let includes_filter: bool = filter_path.len() == 0u64
+                        let paths: Vec<str> = Vec.with_capacity(scc.len())
+                        for x in scc {
+                            let xidx: u64 = x.to_u64()
+                            scc_stamp[xidx] = cur_stamp
+                            let p: str = fpaths[xidx].clone()
+                            if p == filter_path { includes_filter = true }
+                            paths.push(move p)
+                        }
+                        if includes_filter {
+                            let weakest: u8 = 0u8
+                            for x in scc {
+                                let xidx: u64 = x.to_u64()
+                                for k in 0u64..adj[xidx].len() {
+                                    let w: u32 = adj[xidx][k]
+                                    if scc_stamp[w.to_u64()] == cur_stamp {
+                                        weakest = weaker_conf(weakest, adj_conf[xidx][k])
+                                    }
+                                }
+                            }
+                            paths.sort_by_key({ (p: str) -> str => p.clone() })
+                            cycles.push(CycleEntry { files: move paths, confidence: weakest })
+                        }
+                    }
+                }
+                if call_node.len() > 0u64 {
+                    let p_top: u64 = call_node.len() - 1u64
+                    let p: u32 = call_node[p_top]
+                    let pidx: u64 = p.to_u64()
+                    if lowlink[vidx] < lowlink[pidx] {
+                        lowlink[pidx] = lowlink[vidx]
+                    }
+                }
+            }
+        }
+    }
+
+    cycles.sort_by_key({ (c: CycleEntry) -> (str, u64) => (if c.files.len() > 0u64 { c.files[0u64].clone() } else { "" }, c.files.len()) })
+    cycles
+}
+
+/// File dependency queries: `"importers"`, `"dependencies"`, `"cycles"`, or `"all"`.
+pub fn graph_file_deps(snap: GraphSnapshot, target_file: str, mode: str, budget_tokens: u64, json: bool) -> str {
+    let budget: u64 = budget_limit(budget_tokens)
+    let m: str = std.text.ascii_lower_str(mode.trim().clone())
+    if m != "importers" && m != "dependencies" && m != "cycles" && m != "all" {
+        if json {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("schema", GRAPH_SCHEMA)
+            w.field_str("mode", "file_deps")
+            w.field_str("error", "invalid mode '$mode'; expected importers, dependencies, cycles, or all")
+            w.field_u64("omitted", 0u64)
+            w.end_object()
+            w.newline()
+            return std.json.Writer.finish(move w)
+        }
+        return "error: invalid mode '$mode'; expected importers, dependencies, cycles, or all\n"
+    }
+
+    let norm_target: str = norm_rel(target_file.trim().clone())
+    let target_fidx: Option<u32> = if norm_target.len() > 0u64 {
+        match snap.file_id_of_path(norm_target) {
+            .Some(fid) => snap.file_idx_of(fid),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let importers: Vec<DepEntry> = []
+    let dependencies: Vec<DepEntry> = []
+    let cycles: Vec<CycleEntry> = []
+
+    if (m == "importers" || m == "all") && target_fidx is .Some(fidx_u32) {
+        let (is_, ie) = csr_range(snap.file_deps_in_off, snap.file_deps_in.len(), fidx_u32.to_u64())
+        for pos in is_..ie {
+            let ei: u64 = snap.file_deps_in[pos].to_u64()
+            if ei >= snap.file_deps.len() { continue }
+            let e: FileDepEdge = snap.file_deps[ei]
+            importers.push(DepEntry { file_id: e.from_file, path: snap.file_path(e.from_file), confidence: e.confidence })
+        }
+        importers.sort_by_key({ (d: DepEntry) -> (u64, str) => (conf_sort_key(d.confidence), d.path.clone()) })
+    }
+
+    if (m == "dependencies" || m == "all") && target_fidx is .Some(fidx_u32) {
+        let (ds, de) = csr_range(snap.file_deps_out_off, snap.file_deps_out.len(), fidx_u32.to_u64())
+        for pos in ds..de {
+            let ei: u64 = snap.file_deps_out[pos].to_u64()
+            if ei >= snap.file_deps.len() { continue }
+            let e: FileDepEdge = snap.file_deps[ei]
+            dependencies.push(DepEntry { file_id: e.to_file, path: snap.file_path(e.to_file), confidence: e.confidence })
+        }
+        dependencies.sort_by_key({ (d: DepEntry) -> (u64, str) => (conf_sort_key(d.confidence), d.path.clone()) })
+    }
+
+    if m == "cycles" || m == "all" {
+        cycles = tarjan_cycles(snap, if m == "cycles" || norm_target.len() > 0u64 { norm_target.clone() } else { "" })
+    }
+
+    let kept_imp: Vec<DepEntry> = []
+    let kept_dep: Vec<DepEntry> = []
+    let kept_cyc: Vec<CycleEntry> = []
+    let used: u64 = 220u64
+    for d in importers {
+        let est: u64 = d.path.len() + 70u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_imp.push(d.clone())
+    }
+    for d in dependencies {
+        let est: u64 = d.path.len() + 70u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_dep.push(d.clone())
+    }
+    for c in cycles {
+        let est: u64 = 60u64
+        for p in c.files { est += p.len() + 6u64 }
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_cyc.push(c.clone())
+    }
+    let oi: u64 = importers.len() - kept_imp.len()
+    let od: u64 = dependencies.len() - kept_dep.len()
+    let oc: u64 = cycles.len() - kept_cyc.len()
+    let omitted: u64 = oi + od + oc
+    let missing_file: bool = norm_target.len() > 0u64 && target_fidx is .None && m != "cycles"
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "file_deps")
+        w.field_str("submode", m)
+        if norm_target.len() > 0u64 { w.field_str("file", norm_target) }
+        if missing_file { w.field_bool("file_found", false) }
+        if m == "importers" || m == "all" {
+            w.key("importers")
+            w.begin_array()
+            for d in kept_imp {
+                w.begin_object()
+                w.field_u64("file_id", d.file_id.to_u64())
+                w.field_str("path", d.path)
+                w.field_str("confidence", confidence_name(d.confidence))
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if m == "dependencies" || m == "all" {
+            w.key("dependencies")
+            w.begin_array()
+            for d in kept_dep {
+                w.begin_object()
+                w.field_u64("file_id", d.file_id.to_u64())
+                w.field_str("path", d.path)
+                w.field_str("confidence", confidence_name(d.confidence))
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if m == "cycles" || m == "all" {
+            w.key("cycles")
+            w.begin_array()
+            for c in kept_cyc {
+                w.begin_object()
+                w.field_u64("size", c.files.len())
+                if c.confidence != 0u8 { w.field_str("confidence", confidence_name(c.confidence)) }
+                w.key("files")
+                w.begin_array()
+                for p in c.files { w.str(p) }
+                w.end_array()
+                w.end_object()
+            }
+            w.end_array()
+            w.field_u64("total_cycles", cycles.len())
+        }
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tgt: str = if norm_target.len() > 0u64 { " ${spoor.budget.one_line(norm_target)}" } else { "" }
+    out.push_str("graph file_deps ($m)$tgt\n")
+    if missing_file {
+        out.push_str("file not found in code graph\n")
+    }
+    if m == "importers" || m == "all" {
+        out.push_str("importers (${importers.len()}):\n")
+        for d in kept_imp {
+            out.push_str("  <- ${spoor.budget.one_line(d.path)} [${confidence_name(d.confidence)}]\n")
+        }
+    }
+    if m == "dependencies" || m == "all" {
+        out.push_str("dependencies (${dependencies.len()}):\n")
+        for d in kept_dep {
+            out.push_str("  -> ${spoor.budget.one_line(d.path)} [${confidence_name(d.confidence)}]\n")
+        }
+    }
+    if m == "cycles" || m == "all" {
+        out.push_str("cycles (${cycles.len()}):\n")
+        for c in kept_cyc {
+            out.push_str("  [${confidence_name(c.confidence)}] ${spoor.budget.one_line(std.text.join(c.files, " <-> "))}\n")
+        }
+    }
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget)" } else { "" }
+    if notice.len() > 0u64 { out.push_str("$notice\n") }
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+// =====================================================================
+// 5. graph_dead_code
+// =====================================================================
+
+priv fn is_entrypoint(d: DefRec) -> bool {
+    let nm: str = d.name
+    if nm == "main" || nm == "init" || nm == "__init__" || nm == "__new__" || nm == "__main__" {
+        return true
+    }
+    if nm == "constructor" || nm == "ctor" || nm == "destructor" || nm == "finalize" {
+        return true
+    }
+    if d.kind == "constructor" {
+        return true
+    }
+    if d.enclosing.len() > 0u64 && nm == d.enclosing {
+        return true
+    }
+    if nm.starts_with("test_") || nm.starts_with("Test") || nm.starts_with("bench_") || nm.starts_with("Benchmark") {
+        return true
+    }
+    if nm.len() >= 5u64 && nm.starts_with("__") && nm.ends_with("__") {
+        return true
+    }
+    // Clearly marked framework / test lifecycle hooks.
+    nm == "ServeHTTP"
+        || nm == "setUp" || nm == "tearDown" || nm == "setUpClass" || nm == "tearDownClass"
+        || nm == "BeforeEach" || nm == "AfterEach"
+        || nm == "componentDidMount" || nm == "componentWillUnmount"
+        || nm == "ngOnInit" || nm == "ngOnDestroy"
+        || nm == "connectedCallback" || nm == "disconnectedCallback"
+        || nm == "doGet" || nm == "doPost" || nm == "doPut" || nm == "doDelete"
+        || nm == "onCreate" || nm == "onStart" || nm == "onDestroy"
+}
+
+priv fn has_non_self_incoming(snap: GraphSnapshot, did: u32) -> bool {
+    let didx: u64 = did.to_u64()
+    let (cs, ce) = csr_range(snap.calls_in_off, snap.calls_in.len(), didx)
+    for pos in cs..ce {
+        let ei: u64 = snap.calls_in[pos].to_u64()
+        if ei < snap.calls.len() && snap.calls[ei].from_def != did {
+            return true
+        }
+    }
+    let (hs, he) = csr_range(snap.inherits_in_off, snap.inherits_in.len(), didx)
+    for pos in hs..he {
+        let ei: u64 = snap.inherits_in[pos].to_u64()
+        if ei < snap.inherits.len() && snap.inherits[ei].child_def != did {
+            return true
+        }
+    }
+    false
+}
+
+/// Unreferenced Definitions with zero non-self incoming call/inherit edges.
+/// Always emits the dynamic-dispatch / reflection / entrypoint caveat.
+pub fn graph_dead_code(snap: GraphSnapshot, scope_prefix: str, budget_tokens: u64, json: bool) -> str {
+    let budget: u64 = budget_limit(budget_tokens)
+    let prefix: str = norm_rel(scope_prefix.trim().clone())
+    let has_prefix: bool = prefix.len() > 0u64
+    let n_files: u64 = snap.file_ids.len()
+    let order: Vec<u32> = sorted_file_indices(snap)
+    let file_rank: Vec<u32> = make_u32_vec(n_files, 0u32)
+    let file_in_scope: Vec<bool> = make_bool_vec(n_files, true)
+    for r in 0u64..order.len() {
+        let fidx: u64 = order[r].to_u64()
+        file_rank[fidx] = r.to_u32()
+        if has_prefix {
+            let p: str = snap.file_path(snap.file_ids[fidx])
+            file_in_scope[fidx] = p.starts_with(prefix)
+        }
+    }
+
+    // Store compact integer sort keys: ((exported_rank, file_rank), (line, def_id)).
+    let cand_keys: Vec<(u64, u32, u32, u32)> = []
+    let skipped_entrypoints: u64 = 0u64
+    let examined_defs: u64 = 0u64
+
+    for i in 0u64..snap.defs.len() {
+        let fid: u32 = snap.defs[i].file_id
+        let frank: u32 = 0xffffffffu32
+        if snap.file_idx_of(fid) is .Some(fidx_u32) {
+            let fidx: u64 = fidx_u32.to_u64()
+            if fidx < n_files {
+                if has_prefix && !file_in_scope[fidx] { continue }
+                frank = file_rank[fidx]
+            }
+        } else if has_prefix {
+            if !snap.file_path(fid).starts_with(prefix) { continue }
+        }
+        examined_defs += 1u64
+        let did: u32 = snap.defs[i].def_id
+        if has_non_self_incoming(snap, did) { continue }
+        if is_entrypoint(snap.defs[i]) {
+            skipped_entrypoints += 1u64
+            continue
+        }
+        let exp_rank: u64 = if snap.defs[i].exported { 1u64 } else { 0u64 }
+        cand_keys.push((exp_rank, frank, snap.defs[i].line, did))
+    }
+
+    cand_keys.sort_by_key({ (k: (u64, u32, u32, u32)) -> (u64, u32, u32, u32) => k })
+
+    let kept: Vec<DefRec> = []
+    let used: u64 = 320u64
+    for k in cand_keys {
+        let didx: u64 = k.3.to_u64()
+        let path_len: u64 = snap.file_path(snap.defs[didx].file_id).len()
+        let est: u64 = path_len + snap.defs[didx].name.len() + snap.defs[didx].enclosing.len() + snap.defs[didx].kind.len() + 110u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept.push(snap.defs[didx].clone())
+    }
+    let total_unreferenced: u64 = cand_keys.len()
+    let omitted: u64 = total_unreferenced - kept.len()
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "dead_code")
+        if prefix.len() > 0u64 { w.field_str("scope", prefix) }
+        w.field_u64("examined_defs", examined_defs)
+        w.field_u64("skipped_entrypoints", skipped_entrypoints)
+        w.field_u64("total_unreferenced", total_unreferenced)
+        w.field_str("caveat", DEAD_CODE_CAVEAT)
+        w.key("definitions")
+        w.begin_array()
+        for d in kept { write_def_obj(mut w, snap, d) }
+        w.end_array()
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sc: str = if prefix.len() > 0u64 { " scope=${spoor.budget.one_line(prefix)}" } else { "" }
+    out.push_str("graph dead_code$sc ($total_unreferenced unreferenced of $examined_defs defs, $skipped_entrypoints entrypoints skipped)\n")
+    for d in kept {
+        let exp: str = if d.exported { " exported" } else { "" }
+        let lbl: str = qual_name(d)
+        out.push_str("  ${spoor.budget.one_line(snap.file_path(d.file_id))}:${d.line} ${d.kind} ${spoor.budget.one_line(lbl)}$exp\n")
+    }
+    let caveat_line: str = "caveat: $DEAD_CODE_CAVEAT"
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget) | $caveat_line" } else { caveat_line }
+    out.push_str("$notice\n")
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+// =====================================================================
+// 6. graph_arch_map (PageRank + deterministic module communities)
+// =====================================================================
+
+priv fn module_of_path(raw: str) -> str {
+    let p: str = norm_rel(raw)
+    let segs: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.len() > 0u64 { segs.push(seg.clone()) }
+    }
+    if segs.len() <= 1u64 { return "<root>" }
+    let first: str = segs[0u64].clone()
+    let generic_root: bool = first == "src" || first == "lib" || first == "pkg" || first == "app"
+        || first == "internal" || first == "cmd" || first == "packages" || first == "crates"
+        || first == "modules" || first == "tests" || first == "test"
+    if generic_root && segs.len() >= 3u64 {
+        "${first}/${segs[1u64]}"
+    } else {
+        first
+    }
+}
+
+priv fn compute_pagerank(n: u64, out_off: Vec<u32>, out_targets: Vec<u32>) -> Vec<u64> {
+    if n == 0u64 { return [] }
+    let init: u64 = PAGERANK_MASS / n
+    let rank: Vec<u64> = make_u64_vec(n, init)
+    let out_deg: Vec<u64> = make_u64_vec(n, 0u64)
+    for i in 0u64..n {
+        let (s, e) = csr_range(out_off, out_targets.len(), i)
+        out_deg[i] = e - s
+    }
+
+    for _iter in 0u64..PAGERANK_ITERS {
+        let dangling: u64 = 0u64
+        for i in 0u64..n {
+            if out_deg[i] == 0u64 { dangling += rank[i] }
+        }
+        let base: u64 = ((15u64 * PAGERANK_MASS) / (100u64 * n)) + ((85u64 * dangling) / (100u64 * n))
+        let next: Vec<u64> = make_u64_vec(n, base)
+        for i in 0u64..n {
+            let deg: u64 = out_deg[i]
+            if deg == 0u64 { continue }
+            let share: u64 = (85u64 * rank[i]) / (100u64 * deg)
+            let (s, e) = csr_range(out_off, out_targets.len(), i)
+            for pos in s..e {
+                let to: u64 = out_targets[pos].to_u64()
+                if to < n { next[to] += share }
+            }
+        }
+        rank = move next
+    }
+    rank
+}
+
+priv struct FileHubItem {
+    file_id: u32,
+    path: str,
+    pagerank_ppm: u64,
+    in_degree: u64,
+    out_degree: u64,
+    total_degree: u64,
+    community: str,
+}
+
+priv struct DefHubItem {
+    def_id: u32,
+    file_id: u32,
+    path: str,
+    name: str,
+    enclosing: str,
+    kind: str,
+    line: u32,
+    pagerank_ppm: u64,
+    in_degree: u64,
+    out_degree: u64,
+    total_degree: u64,
+}
+
+priv struct CommunityItem {
+    label: str,
+    files: u64,
+    intra_edges: u64,
+    cross_edges: u64,
+    top_hub: str,
+    top_hub_ppm: u64,
+}
+
+priv fn def_hub_better(ppm_a: u64, deg_a: u64, rank_a: u32, line_a: u32, idx_a: u32, ppm_b: u64, deg_b: u64, rank_b: u32, line_b: u32, idx_b: u32) -> bool {
+    ppm_a > ppm_b
+        || (ppm_a == ppm_b && deg_a > deg_b)
+        || (ppm_a == ppm_b && deg_a == deg_b && rank_a < rank_b)
+        || (ppm_a == ppm_b && deg_a == deg_b && rank_a == rank_b && line_a < line_b)
+        || (ppm_a == ppm_b && deg_a == deg_b && rank_a == rank_b && line_a == line_b && idx_a < idx_b)
+}
+
+/// Deterministic Architecture Map: PageRank hubs and module communities.
+pub fn graph_arch_map(snap: GraphSnapshot, top_k: u64, budget_tokens: u64, json: bool) -> str {
+    let eff_k: u64 = if top_k == 0u64 { DEFAULT_TOP_K } else if top_k > MAX_TOP_K { MAX_TOP_K } else { top_k }
+    let budget: u64 = budget_limit(budget_tokens)
+    let n_files: u64 = snap.file_ids.len()
+    let n_defs: u64 = snap.defs.len()
+
+    // Cache dense file paths and deterministic sorted ranks once.
+    let fpaths: Vec<str> = Vec.with_capacity(n_files)
+    for i in 0u64..n_files {
+        fpaths.push(snap.file_path(snap.file_ids[i]))
+    }
+    let file_order: Vec<u32> = sorted_file_indices(snap)
+    let file_rank: Vec<u32> = make_u32_vec(n_files, 0u32)
+    for r in 0u64..file_order.len() {
+        file_rank[file_order[r].to_u64()] = r.to_u32()
+    }
+
+    // Build flat file CSR targets for PageRank and undirected neighbors for community refinement.
+    let f_out_off: Vec<u32> = make_u32_vec(n_files + 1u64, 0u32)
+    let f_out_targets: Vec<u32> = []
+    let f_in_deg: Vec<u64> = make_u64_vec(n_files, 0u64)
+    let f_out_deg: Vec<u64> = make_u64_vec(n_files, 0u64)
+    let f_undir: Vec<Vec<u32>> = Vec.with_capacity(n_files)
+
+    for i in 0u64..n_files {
+        f_out_off[i] = f_out_targets.len().to_u32()
+        let (ds, de) = csr_range(snap.file_deps_out_off, snap.file_deps_out.len(), i)
+        let und: Vec<u32> = []
+        for pos in ds..de {
+            let ei: u64 = snap.file_deps_out[pos].to_u64()
+            if ei >= snap.file_deps.len() { continue }
+            let e: FileDepEdge = snap.file_deps[ei]
+            if snap.file_idx_of(e.to_file) is .Some(tidx_u32) {
+                f_out_targets.push(tidx_u32)
+                f_out_deg[i] += 1u64
+                let tidx: u64 = tidx_u32.to_u64()
+                if tidx < n_files {
+                    f_in_deg[tidx] += 1u64
+                    if tidx != i { und.push(tidx_u32) }
+                }
+            }
+        }
+        let (is_, ie) = csr_range(snap.file_deps_in_off, snap.file_deps_in.len(), i)
+        for pos in is_..ie {
+            let ei: u64 = snap.file_deps_in[pos].to_u64()
+            if ei >= snap.file_deps.len() { continue }
+            let e: FileDepEdge = snap.file_deps[ei]
+            if snap.file_idx_of(e.from_file) is .Some(sidx_u32) {
+                if sidx_u32.to_u64() != i { und.push(sidx_u32) }
+            }
+        }
+        f_undir.push(move und)
+    }
+    f_out_off[n_files] = f_out_targets.len().to_u32()
+
+    let file_pr: Vec<u64> = compute_pagerank(n_files, f_out_off, f_out_targets)
+
+    // Assign sorted integer community IDs so `cid_a < cid_b` iff `label_a < label_b`.
+    let raw_labels: Vec<str> = Vec.with_capacity(n_files)
+    let seen_lbl: Map<str, bool> = Map.new()
+    let comm_labels: Vec<str> = []
+    for i in 0u64..n_files {
+        let lbl: str = module_of_path(fpaths[i])
+        if !(seen_lbl.lookup(lbl) ?? false) {
+            seen_lbl.insert(lbl.clone(), true)
+            comm_labels.push(lbl.clone())
+        }
+        raw_labels.push(move lbl)
+    }
+    comm_labels.sort_by_key({ (s: str) -> str => s.clone() })
+    let n_comms: u64 = comm_labels.len()
+    let lbl_to_cid: Map<str, u32> = Map.with_capacity(n_comms)
+    for ci in 0u64..n_comms {
+        lbl_to_cid.insert(comm_labels[ci].clone(), ci.to_u32())
+    }
+    let comm_id: Vec<u32> = make_u32_vec(n_files, 0u32)
+    for i in 0u64..n_files {
+        comm_id[i] = lbl_to_cid.lookup(raw_labels[i]) ?? 0u32
+    }
+
+    // Zero-allocation deterministic label propagation over dense integer IDs.
+    if n_comms > 1u64 {
+        let votes: Vec<u32> = make_u32_vec(n_comms, 0u32)
+        let touched: Vec<u32> = []
+        for _iter in 0u64..LABEL_PROP_ITERS {
+            let changed: bool = false
+            for fi_u32 in file_order {
+                let fi: u64 = fi_u32.to_u64()
+                if f_undir[fi].len() == 0u64 { continue }
+                for nb in f_undir[fi] {
+                    let cid: u32 = comm_id[nb.to_u64()]
+                    let cidx: u64 = cid.to_u64()
+                    if votes[cidx] == 0u32 { touched.push(cid) }
+                    votes[cidx] += 1u32
+                }
+                let cur_cid: u32 = comm_id[fi]
+                let best_cid: u32 = cur_cid
+                let best_cnt: u32 = votes[cur_cid.to_u64()]
+                for cid in touched {
+                    let cnt: u32 = votes[cid.to_u64()]
+                    if cnt > best_cnt || (cnt == best_cnt && cid != cur_cid && cid < best_cid && best_cid != cur_cid) {
+                        best_cnt = cnt
+                        best_cid = cid
+                    }
+                    votes[cid.to_u64()] = 0u32
+                }
+                touched.clear()
+                if best_cid != cur_cid {
+                    comm_id[fi] = best_cid
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+    }
+
+    // Aggregate community stats in dense Vecs indexed by `comm_id`.
+    let comm_files: Vec<u64> = make_u64_vec(n_comms, 0u64)
+    let comm_intra: Vec<u64> = make_u64_vec(n_comms, 0u64)
+    let comm_cross: Vec<u64> = make_u64_vec(n_comms, 0u64)
+    let comm_top_idx: Vec<u32> = make_u32_vec(n_comms, UNVISITED)
+    let comm_top_ppm: Vec<u64> = make_u64_vec(n_comms, 0u64)
+    let comm_top_deg: Vec<u64> = make_u64_vec(n_comms, 0u64)
+    let total_intra: u64 = 0u64
+    let total_cross: u64 = 0u64
+
+    for i in 0u64..n_files {
+        let cidx: u64 = comm_id[i].to_u64()
+        let ppm: u64 = file_pr[i] / PAGERANK_PPM_DIV
+        let deg: u64 = f_in_deg[i] + f_out_deg[i]
+        comm_files[cidx] += 1u64
+        let prev_top: u32 = comm_top_idx[cidx]
+        if prev_top == UNVISITED
+            || ppm > comm_top_ppm[cidx]
+            || (ppm == comm_top_ppm[cidx] && deg > comm_top_deg[cidx])
+            || (ppm == comm_top_ppm[cidx] && deg == comm_top_deg[cidx] && file_rank[i] < file_rank[prev_top.to_u64()])
+        {
+            comm_top_idx[cidx] = i.to_u32()
+            comm_top_ppm[cidx] = ppm
+            comm_top_deg[cidx] = deg
+        }
+    }
+
+    for e in snap.file_deps {
+        if snap.file_idx_of(e.from_file) is .Some(fi_u32) {
+            if snap.file_idx_of(e.to_file) is .Some(ti_u32) {
+                let c_from: u64 = comm_id[fi_u32.to_u64()].to_u64()
+                let c_to: u64 = comm_id[ti_u32.to_u64()].to_u64()
+                if c_from == c_to {
+                    total_intra += 1u64
+                    comm_intra[c_from] += 1u64
+                } else {
+                    total_cross += 1u64
+                    comm_cross[c_from] += 1u64
+                    comm_cross[c_to] += 1u64
+                }
+            }
+        }
+    }
+
+    // Select top-K file hubs using pure integer keys (zero string clones for non-hubs).
+    let fh_keys: Vec<(u64, u64, u32, u32)> = Vec.with_capacity(n_files)
+    for i in 0u64..n_files {
+        let ppm: u64 = file_pr[i] / PAGERANK_PPM_DIV
+        let deg: u64 = f_in_deg[i] + f_out_deg[i]
+        fh_keys.push((std.u64.MAX - ppm, std.u64.MAX - deg, file_rank[i], i.to_u32()))
+    }
+    fh_keys.sort_by_key({ (k: (u64, u64, u32, u32)) -> (u64, u64, u32, u32) => k })
+    let fh_cap: u64 = std.num.min(eff_k, fh_keys.len())
+
+    // Build flat def call+inherit CSR for symbol hub PageRank.
+    let d_out_off: Vec<u32> = make_u32_vec(n_defs + 1u64, 0u32)
+    let d_out_targets: Vec<u32> = []
+    let d_in_deg: Vec<u64> = make_u64_vec(n_defs, 0u64)
+    let d_out_deg: Vec<u64> = make_u64_vec(n_defs, 0u64)
+    for i in 0u64..n_defs {
+        d_out_off[i] = d_out_targets.len().to_u32()
+        let (cs, ce) = csr_range(snap.calls_out_off, snap.calls_out.len(), i)
+        for pos in cs..ce {
+            let ei: u64 = snap.calls_out[pos].to_u64()
+            if ei >= snap.calls.len() { continue }
+            let to: u32 = snap.calls[ei].to_def
+            if to.to_u64() < n_defs {
+                d_out_targets.push(to)
+                d_out_deg[i] += 1u64
+                d_in_deg[to.to_u64()] += 1u64
+            }
+        }
+        let (hs, he) = csr_range(snap.inherits_out_off, snap.inherits_out.len(), i)
+        for pos in hs..he {
+            let ei: u64 = snap.inherits_out[pos].to_u64()
+            if ei >= snap.inherits.len() { continue }
+            let to: u32 = snap.inherits[ei].parent_def
+            if to.to_u64() < n_defs {
+                d_out_targets.push(to)
+                d_out_deg[i] += 1u64
+                d_in_deg[to.to_u64()] += 1u64
+            }
+        }
+    }
+    d_out_off[n_defs] = d_out_targets.len().to_u32()
+
+    let def_pr: Vec<u64> = compute_pagerank(n_defs, d_out_off, d_out_targets)
+    // Maintain bounded top-K symbol hubs in a single linear pass (no O(D log D) string sort).
+    let top_d_idx: Vec<u32> = []
+    let top_d_ppm: Vec<u64> = []
+    let top_d_deg: Vec<u64> = []
+    let top_d_rank: Vec<u32> = []
+    let top_d_line: Vec<u32> = []
+    for i in 0u64..n_defs {
+        let ppm: u64 = def_pr[i] / PAGERANK_PPM_DIV
+        let deg: u64 = d_in_deg[i] + d_out_deg[i]
+        let fid: u32 = snap.defs[i].file_id
+        let frank: u32 = match snap.file_idx_of(fid) {
+            .Some(fi_u32) => if fi_u32.to_u64() < n_files { file_rank[fi_u32.to_u64()] } else { 0xffffffffu32 },
+            .None => 0xffffffffu32,
+        }
+        let line: u32 = snap.defs[i].line
+        let len: u64 = top_d_idx.len()
+        if len == eff_k {
+            let last: u64 = len - 1u64
+            if !def_hub_better(ppm, deg, frank, line, i.to_u32(), top_d_ppm[last], top_d_deg[last], top_d_rank[last], top_d_line[last], top_d_idx[last]) {
+                continue
+            }
+        }
+        let pos: u64 = len
+        while pos > 0u64 && def_hub_better(ppm, deg, frank, line, i.to_u32(), top_d_ppm[pos - 1u64], top_d_deg[pos - 1u64], top_d_rank[pos - 1u64], top_d_line[pos - 1u64], top_d_idx[pos - 1u64]) {
+            pos -= 1u64
+        }
+        if len < eff_k {
+            top_d_idx.push(0u32)
+            top_d_ppm.push(0u64)
+            top_d_deg.push(0u64)
+            top_d_rank.push(0u32)
+            top_d_line.push(0u32)
+        }
+        let shift: u64 = top_d_idx.len() - 1u64
+        while shift > pos {
+            top_d_idx[shift] = top_d_idx[shift - 1u64]
+            top_d_ppm[shift] = top_d_ppm[shift - 1u64]
+            top_d_deg[shift] = top_d_deg[shift - 1u64]
+            top_d_rank[shift] = top_d_rank[shift - 1u64]
+            top_d_line[shift] = top_d_line[shift - 1u64]
+            shift -= 1u64
+        }
+        top_d_idx[pos] = i.to_u32()
+        top_d_ppm[pos] = ppm
+        top_d_deg[pos] = deg
+        top_d_rank[pos] = frank
+        top_d_line[pos] = line
+    }
+
+    let comm_items: Vec<CommunityItem> = []
+    for ci in 0u64..n_comms {
+        if comm_files[ci] == 0u64 { continue }
+        let top_i: u32 = comm_top_idx[ci]
+        let top_path: str = if top_i != UNVISITED { fpaths[top_i.to_u64()].clone() } else { "" }
+        comm_items.push(CommunityItem {
+            label: comm_labels[ci].clone(),
+            files: comm_files[ci],
+            intra_edges: comm_intra[ci],
+            cross_edges: comm_cross[ci],
+            top_hub: top_path,
+            top_hub_ppm: comm_top_ppm[ci],
+        })
+    }
+    comm_items.sort_by_key({ (c: CommunityItem) -> (u64, u64, str) =>
+        (std.u64.MAX - c.files, std.u64.MAX - c.intra_edges, c.label.clone())
+    })
+
+    let kept_fh: Vec<FileHubItem> = []
+    let kept_dh: Vec<DefHubItem> = []
+    let kept_cm: Vec<CommunityItem> = []
+    let used: u64 = 280u64
+
+    for k in 0u64..fh_cap {
+        let idx: u64 = fh_keys[k].3.to_u64()
+        let path: str = fpaths[idx].clone()
+        let cname: str = comm_labels[comm_id[idx].to_u64()].clone()
+        let est: u64 = path.len() + cname.len() + 110u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_fh.push(FileHubItem {
+            file_id: snap.file_ids[idx],
+            path: path,
+            pagerank_ppm: file_pr[idx] / PAGERANK_PPM_DIV,
+            in_degree: f_in_deg[idx],
+            out_degree: f_out_deg[idx],
+            total_degree: f_in_deg[idx] + f_out_deg[idx],
+            community: cname,
+        })
+    }
+    for k in 0u64..top_d_idx.len() {
+        let idx: u64 = top_d_idx[k].to_u64()
+        let d: DefRec = snap.defs[idx].clone()
+        let path: str = snap.file_path(d.file_id)
+        let est: u64 = path.len() + d.name.len() + d.enclosing.len() + 130u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_dh.push(DefHubItem {
+            def_id: d.def_id,
+            file_id: d.file_id,
+            path: path,
+            name: d.name,
+            enclosing: d.enclosing,
+            kind: d.kind,
+            line: d.line,
+            pagerank_ppm: top_d_ppm[k],
+            in_degree: d_in_deg[idx],
+            out_degree: d_out_deg[idx],
+            total_degree: top_d_deg[k],
+        })
+    }
+    for c in comm_items {
+        let est: u64 = c.label.len() + c.top_hub.len() + 110u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_cm.push(c.clone())
+    }
+    let omitted: u64 = (n_files - kept_fh.len()) + (n_defs - kept_dh.len()) + (comm_items.len() - kept_cm.len())
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "arch_map")
+        w.field_u64("total_files", n_files)
+        w.field_u64("total_defs", n_defs)
+        w.field_u64("total_file_edges", snap.file_deps.len())
+        w.field_u64("total_call_edges", snap.calls.len())
+        w.field_u64("total_inherit_edges", snap.inherits.len())
+        w.field_u64("intra_community_edges", total_intra)
+        w.field_u64("cross_community_edges", total_cross)
+        w.field_u64("pagerank_iterations", PAGERANK_ITERS)
+        w.field_str("damping", "0.85")
+        w.key("hubs")
+        w.begin_array()
+        for h in kept_fh {
+            w.begin_object()
+            w.field_u64("file_id", h.file_id.to_u64())
+            w.field_str("path", h.path)
+            w.field_u64("pagerank_ppm", h.pagerank_ppm)
+            w.field_str("pagerank", format_ppm(h.pagerank_ppm))
+            w.field_u64("in_degree", h.in_degree)
+            w.field_u64("out_degree", h.out_degree)
+            w.field_u64("total_degree", h.total_degree)
+            w.field_str("community", h.community)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("symbol_hubs")
+        w.begin_array()
+        for h in kept_dh {
+            w.begin_object()
+            w.field_u64("def_id", h.def_id.to_u64())
+            w.field_u64("file_id", h.file_id.to_u64())
+            w.field_str("path", h.path)
+            w.field_str("name", h.name)
+            if h.enclosing.len() > 0u64 { w.field_str("enclosing", h.enclosing) }
+            w.field_str("kind", h.kind)
+            w.field_u64("line", h.line.to_u64())
+            w.field_u64("pagerank_ppm", h.pagerank_ppm)
+            w.field_str("pagerank", format_ppm(h.pagerank_ppm))
+            w.field_u64("in_degree", h.in_degree)
+            w.field_u64("out_degree", h.out_degree)
+            w.field_u64("total_degree", h.total_degree)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("communities")
+        w.begin_array()
+        for c in kept_cm {
+            w.begin_object()
+            w.field_str("label", c.label)
+            w.field_u64("files", c.files)
+            w.field_u64("intra_edges", c.intra_edges)
+            w.field_u64("cross_edges", c.cross_edges)
+            w.field_str("top_hub", c.top_hub)
+            w.field_u64("top_hub_ppm", c.top_hub_ppm)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("graph arch_map ($n_files files, $n_defs defs, intra=$total_intra, cross=$total_cross, pagerank_iters=$PAGERANK_ITERS damping=0.85)\n")
+    if kept_fh.len() > 0u64 {
+        out.push_str("hubs (files):\n")
+        for h in kept_fh {
+            out.push_str("  ${spoor.budget.one_line(h.path)} pr=${format_ppm(h.pagerank_ppm)} deg=${h.total_degree} (in=${h.in_degree}, out=${h.out_degree}) comm=${spoor.budget.one_line(h.community)}\n")
+        }
+    }
+    if kept_dh.len() > 0u64 {
+        out.push_str("hubs (symbols):\n")
+        for h in kept_dh {
+            let lbl: str = if h.enclosing.len() > 0u64 { "${h.enclosing}.${h.name}" } else { h.name.clone() }
+            out.push_str("  ${spoor.budget.one_line(h.path)}:${h.line} ${spoor.budget.one_line(lbl)} pr=${format_ppm(h.pagerank_ppm)} deg=${h.total_degree} (in=${h.in_degree}, out=${h.out_degree})\n")
+        }
+    }
+    if kept_cm.len() > 0u64 {
+        out.push_str("communities (${comm_items.len()}):\n")
+        for c in kept_cm {
+            out.push_str("  ${spoor.budget.one_line(c.label)}: ${c.files} files, intra=${c.intra_edges}, cross=${c.cross_edges}, hub=${spoor.budget.one_line(c.top_hub)}\n")
+        }
+    }
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget/top_k)" } else { "" }
+    if notice.len() > 0u64 { out.push_str("$notice\n") }
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+// =====================================================================
+// 7. graph_symbol_diff (+ DiffDefSnap helper)
+// =====================================================================
+
+priv struct SigChangedItem {
+    file: str,
+    enclosing: str,
+    name: str,
+    kind: str,
+    before_line: u32,
+    after_line: u32,
+    before_sig_hash: u64,
+    after_sig_hash: u64,
+    exported: bool,
+}
+
+priv fn diff_key(d: DiffDefSnap) -> str {
+    "${d.file}\x00${d.enclosing}\x00${d.name}\x00${d.kind}"
+}
+
+/// Semantic Definition diff from `DiffDefSnap` lists (for `workspace_changes(mode="symbols")`).
+pub fn graph_symbol_diff_snaps(old_defs: Vec<DiffDefSnap>, new_defs: Vec<DiffDefSnap>, budget_tokens: u64, json: bool) -> str {
+    let budget: u64 = budget_limit(budget_tokens)
+    let before_map: Map<str, Vec<DiffDefSnap>> = Map.new()
+    let after_map: Map<str, Vec<DiffDefSnap>> = Map.new()
+    let key_seen: Map<str, bool> = Map.new()
+    let all_keys: Vec<str> = []
+
+    for d in old_defs {
+        let k: str = diff_key(d)
+        if !(key_seen.lookup(k) ?? false) {
+            key_seen.insert(k.clone(), true)
+            all_keys.push(k.clone())
+        }
+        let bucket: Vec<DiffDefSnap> = before_map.lookup(k) ?? []
+        bucket.push(d.clone())
+        before_map.insert(k, move bucket)
+    }
+    for d in new_defs {
+        let k: str = diff_key(d)
+        if !(key_seen.lookup(k) ?? false) {
+            key_seen.insert(k.clone(), true)
+            all_keys.push(k.clone())
+        }
+        let bucket: Vec<DiffDefSnap> = after_map.lookup(k) ?? []
+        bucket.push(d.clone())
+        after_map.insert(k, move bucket)
+    }
+    all_keys.sort_by_key({ (s: str) -> str => s.clone() })
+
+    let added: Vec<DiffDefSnap> = []
+    let changed: Vec<SigChangedItem> = []
+    let deleted: Vec<DiffDefSnap> = []
+
+    for k in all_keys {
+        let b_list: Vec<DiffDefSnap> = before_map.lookup(k) ?? []
+        let a_list: Vec<DiffDefSnap> = after_map.lookup(k) ?? []
+        b_list.sort_by_key({ (d: DiffDefSnap) -> (u32, u64) => (d.line, d.sig_hash) })
+        a_list.sort_by_key({ (d: DiffDefSnap) -> (u32, u64) => (d.line, d.sig_hash) })
+
+        let b_used: Vec<bool> = make_bool_vec(b_list.len(), false)
+        let a_used: Vec<bool> = make_bool_vec(a_list.len(), false)
+
+        // Match unchanged Definitions first (identical sig_hash) to handle overloads cleanly.
+        for bi in 0u64..b_list.len() {
+            for ai in 0u64..a_list.len() {
+                if !a_used[ai] && b_list[bi].sig_hash == a_list[ai].sig_hash {
+                    b_used[bi] = true
+                    a_used[ai] = true
+                    break
+                }
+            }
+        }
+        // Pair remaining before/after entries as signature-changed.
+        let b_rem: Vec<DiffDefSnap> = []
+        let a_rem: Vec<DiffDefSnap> = []
+        for bi in 0u64..b_list.len() {
+            if !b_used[bi] { b_rem.push(b_list[bi].clone()) }
+        }
+        for ai in 0u64..a_list.len() {
+            if !a_used[ai] { a_rem.push(a_list[ai].clone()) }
+        }
+        let pairs: u64 = std.num.min(b_rem.len(), a_rem.len())
+        for i in 0u64..pairs {
+            let bd: DiffDefSnap = b_rem[i].clone()
+            let ad: DiffDefSnap = a_rem[i].clone()
+            changed.push(SigChangedItem {
+                file: ad.file,
+                enclosing: ad.enclosing,
+                name: ad.name,
+                kind: ad.kind,
+                before_line: bd.line,
+                after_line: ad.line,
+                before_sig_hash: bd.sig_hash,
+                after_sig_hash: ad.sig_hash,
+                exported: ad.exported,
+            })
+        }
+        for i in pairs..b_rem.len() {
+            deleted.push(b_rem[i].clone())
+        }
+        for i in pairs..a_rem.len() {
+            added.push(a_rem[i].clone())
+        }
+    }
+
+    added.sort_by_key({ (d: DiffDefSnap) -> (str, u32, str, str) => (d.file.clone(), d.line, d.enclosing.clone(), d.name.clone()) })
+    changed.sort_by_key({ (c: SigChangedItem) -> (str, u32, str, str) => (c.file.clone(), c.after_line, c.enclosing.clone(), c.name.clone()) })
+    deleted.sort_by_key({ (d: DiffDefSnap) -> (str, u32, str, str) => (d.file.clone(), d.line, d.enclosing.clone(), d.name.clone()) })
+
+    let kept_add: Vec<DiffDefSnap> = []
+    let kept_chg: Vec<SigChangedItem> = []
+    let kept_del: Vec<DiffDefSnap> = []
+    let used: u64 = 220u64
+
+    for d in added {
+        let est: u64 = d.file.len() + d.name.len() + d.enclosing.len() + 100u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_add.push(d.clone())
+    }
+    for c in changed {
+        let est: u64 = c.file.len() + c.name.len() + c.enclosing.len() + 140u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_chg.push(c.clone())
+    }
+    for d in deleted {
+        let est: u64 = d.file.len() + d.name.len() + d.enclosing.len() + 100u64
+        if budget_tokens > 0u64 && used + est > budget { break }
+        used += est
+        kept_del.push(d.clone())
+    }
+    let omitted: u64 = (added.len() - kept_add.len()) + (changed.len() - kept_chg.len()) + (deleted.len() - kept_del.len())
+
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", GRAPH_SCHEMA)
+        w.field_str("mode", "symbol_diff")
+        w.key("added")
+        w.begin_array()
+        for d in kept_add {
+            w.begin_object()
+            w.field_str("file", d.file)
+            if d.enclosing.len() > 0u64 { w.field_str("enclosing", d.enclosing) }
+            w.field_str("name", d.name)
+            w.field_str("kind", d.kind)
+            w.field_u64("line", d.line.to_u64())
+            w.field_u64("sig_hash", d.sig_hash)
+            w.field_bool("exported", d.exported)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("signature_changed")
+        w.begin_array()
+        for c in kept_chg {
+            w.begin_object()
+            w.field_str("file", c.file)
+            if c.enclosing.len() > 0u64 { w.field_str("enclosing", c.enclosing) }
+            w.field_str("name", c.name)
+            w.field_str("kind", c.kind)
+            w.field_u64("before_line", c.before_line.to_u64())
+            w.field_u64("after_line", c.after_line.to_u64())
+            w.field_u64("before_sig_hash", c.before_sig_hash)
+            w.field_u64("after_sig_hash", c.after_sig_hash)
+            w.field_bool("exported", c.exported)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("deleted")
+        w.begin_array()
+        for d in kept_del {
+            w.begin_object()
+            w.field_str("file", d.file)
+            if d.enclosing.len() > 0u64 { w.field_str("enclosing", d.enclosing) }
+            w.field_str("name", d.name)
+            w.field_str("kind", d.kind)
+            w.field_u64("line", d.line.to_u64())
+            w.field_u64("sig_hash", d.sig_hash)
+            w.field_bool("exported", d.exported)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_u64("total_added", added.len())
+        w.field_u64("total_signature_changed", changed.len())
+        w.field_u64("total_deleted", deleted.len())
+        w.field_u64("omitted", omitted)
+        w.field_bool("truncated", omitted > 0u64)
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("graph symbol_diff (added=${added.len()}, signature_changed=${changed.len()}, deleted=${deleted.len()})\n")
+    if added.len() == 0u64 && changed.len() == 0u64 && deleted.len() == 0u64 {
+        out.push_str("no symbol changes\n")
+        return spoor.budget.finish_text(out.to_str() ?? "", budget, "")
+    }
+    for d in kept_add {
+        let lbl: str = if d.enclosing.len() > 0u64 { "${d.enclosing}.${d.name}" } else { d.name.clone() }
+        out.push_str("  + ${spoor.budget.one_line(d.file)}:${d.line} ${d.kind} ${spoor.budget.one_line(lbl)} sig=${hex_u64(d.sig_hash)}\n")
+    }
+    for c in kept_chg {
+        let lbl: str = if c.enclosing.len() > 0u64 { "${c.enclosing}.${c.name}" } else { c.name.clone() }
+        out.push_str("  ~ ${spoor.budget.one_line(c.file)}:${c.after_line} ${c.kind} ${spoor.budget.one_line(lbl)} sig=${hex_u64(c.before_sig_hash)}->${hex_u64(c.after_sig_hash)}\n")
+    }
+    for d in kept_del {
+        let lbl: str = if d.enclosing.len() > 0u64 { "${d.enclosing}.${d.name}" } else { d.name.clone() }
+        out.push_str("  - ${spoor.budget.one_line(d.file)}:${d.line} ${d.kind} ${spoor.budget.one_line(lbl)} sig=${hex_u64(d.sig_hash)}\n")
+    }
+    let notice: str = if omitted > 0u64 { "... (+$omitted omitted by budget)" } else { "" }
+    if notice.len() > 0u64 { out.push_str("$notice\n") }
+    spoor.budget.finish_text(out.to_str() ?? "", budget, notice)
+}
+
+/// Deterministic Definition diff over `DefRec` vectors and a `file_id -> path` map.
+pub fn graph_symbol_diff(before_defs: Vec<DefRec>, after_defs: Vec<DefRec>, file_paths: Map<u32, str>, budget_tokens: u64, json: bool) -> str {
+    let old_snaps: Vec<DiffDefSnap> = Vec.with_capacity(before_defs.len())
+    for d in before_defs {
+        let fpath: str = file_paths.lookup(d.file_id) ?? "file#${d.file_id}"
+        old_snaps.push(DiffDefSnap {
+            file: fpath,
+            enclosing: d.enclosing.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            line: d.line,
+            sig_hash: d.sig_hash,
+            exported: d.exported,
+        })
+    }
+    let new_snaps: Vec<DiffDefSnap> = Vec.with_capacity(after_defs.len())
+    for d in after_defs {
+        let fpath: str = file_paths.lookup(d.file_id) ?? "file#${d.file_id}"
+        new_snaps.push(DiffDefSnap {
+            file: fpath,
+            enclosing: d.enclosing.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            line: d.line,
+            sig_hash: d.sig_hash,
+            exported: d.exported,
+        })
+    }
+    graph_symbol_diff_snaps(old_snaps, new_snaps, budget_tokens, json)
+}

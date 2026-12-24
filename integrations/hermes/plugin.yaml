@@ -1,5 +1,5 @@
 name: bloodgrep
-version: 0.1.2
+version: 0.2.0
 description: Indexed code search integration for Hermes Agent (pre_tool_call redirection and session-start daemon warm-up)
 provides_hooks:
   - pre_tool_call

@@ -12,7 +12,7 @@ namespace bloodgrep
 // index/status/drop/uninstall/daemon/mcp: 0 = ok, 1 = failed, cancelled,
 // or no index/daemon running, 2 = usage error. See README.md.
 
-priv const VERSION: str = "0.1.2"
+priv const VERSION: str = "0.2.0"
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()

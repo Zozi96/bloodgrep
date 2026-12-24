@@ -1,0 +1,123 @@
+namespace spoor.explain
+
+// ---------- tests ----------
+
+/// A repo with one file for every reason to skip one.
+priv fn make_repo(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for dir in [".git", "src", "lib", "out", ".conf", "node_modules"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    std.sys.write_text("$root/.gitignore", "out/\n*.log\n")?
+    std.sys.write_text("$root/src/a.rs", "fn getUserName() {}\nlet x = getUserName();\n")?
+    std.sys.write_text("$root/lib/b.rs", "getUserName(parse_config);\n")?
+    std.sys.write_text("$root/lib/raw.dat", "a\0b")?
+    // `makeUserName` is only where nobody searches.
+    std.sys.write_text("$root/out/gen.rs", "makeUserName")?
+    std.sys.write_text("$root/run.log", "makeUserName")?
+    std.sys.write_text("$root/.conf/c.txt", "makeUserName")?
+    std.sys.write_text("$root/node_modules/m.js", "makeUserName")?
+}
+
+priv fn ask(root: str, pattern: str, rules: spoor.query.Rules, options: spoor.search.Options, budget_ms: u64) -> Explained needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { spoor.query.Refused } {
+    let found: spoor.search.Found = spoor.search.run(root, spoor.query.compile(pattern, rules)?, options)
+    explain(found, Asked { version: "test", pattern: pattern.clone(), rules: rules, root: root.clone(), options: options.clone(), took_ms: 0 }, budget_ms)
+}
+
+priv fn said(e: Explained) -> str {
+    let out: Vec<str> = []
+    for s in e.suggestions { out.push("${s.kind.name()} ${s.pattern} ${s.matches}/${s.files}") }
+    std.text.join(out, ", ")
+}
+
+test "an empty search is explained with counts of its own" {
+    provide { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-explain")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            make_repo(root)?
+            let plain: spoor.query.Rules = spoor.query.Rules {}
+            let scan: spoor.search.Options = spoor.search.Options { use_index: .Never }
+            for indexed in [false, true] {
+                let options: spoor.search.Options = if indexed { spoor.search.Options { use_index: .Always } } else { scan.clone() }
+                if indexed { let _ = spoor.index.refresh(root, spoor.files.walked(root, spoor.files.Filters {}), false)? }
+                let e: Explained = ask(root, "get_user_name", plain, options, BUDGET_MS)?
+                let .Some(d) = e.diagnostics.clone() else { assert false; return }
+                assert d.by_index == indexed && d.index == (if indexed { IndexState.Current } else { IndexState.Missing })
+                assert d.examined == 2 && d.binary == 1 && d.unreadable == 0 && d.outside == 0 && !d.partial
+                assert d.left_out.ignored == 2 && d.left_out.hidden == 2 && d.left_out.noise == 1 && d.left_out.files == 5
+                assert said(e) == "style getUserName 3/2"
+                // A name that is only in skipped files is never suggested, nor is one for a name that is there.
+                assert said(ask(root, "make_user_name", plain, options, BUDGET_MS)?) == ""
+                assert said(ask(root, "nothing_like_it", plain, options, BUDGET_MS)?) == ""
+                assert said(ask(root, "class getUserName", plain, options, BUDGET_MS)?) == ""
+                // In its place in the pattern if that is found, else by itself.
+                assert said(ask(root, "fn getUsrName\\(", plain, options, BUDGET_MS)?) == "similar fn getUserName\\( 1/1"
+                assert said(ask(root, "class getUsrName", plain, options, BUDGET_MS)?) == "similar getUserName 3/2"
+                assert said(ask(root, "getusername", plain, options, BUDGET_MS)?) == "case getUserName 3/2"
+                assert said(ask("$root/lib", "getusername", plain, options, BUDGET_MS)?) == "case getUserName 1/1"
+                assert ask("$root/lib", "getusername", plain, options, BUDGET_MS)?.diagnostics is .Some(sub) && sub.outside == 1 && sub.left_out.files == 0 && sub.binary == 1
+            }
+            // What a filter lets in is no longer skipped.
+            let wide: spoor.search.Options = spoor.search.Options { filters: spoor.files.Filters { include_noise: true, hidden: true, no_ignore: true } }
+            let e: Explained = ask(root, "make_user_name", plain, wide, BUDGET_MS)?
+            assert e.diagnostics is .Some(all) && all.left_out.files == 0 && all.index == .Unused
+            assert said(e) == "style makeUserName 4/4"
+            // A search that found something is left alone.
+            assert ask(root, "getUserName", plain, scan, BUDGET_MS)?.diagnostics is .None
+        }
+    }
+}
+
+test "an index that is behind the files says so" {
+    provide { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-behind")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            make_repo(root)?
+            let _ = spoor.index.refresh(root, spoor.files.walked(root, spoor.files.Filters {}), false)?
+            std.sys.write_text("$root/src/new.rs", "late_arrival")?
+            std.sys.write_text("$root/src/a.rs", "late_arrival, and longer")?
+            std.sys.Fs.remove("$root/lib/b.rs")?
+            let options: spoor.search.Options = spoor.search.Options { use_index: .Always }
+            let e: Explained = ask(root, "late_arrival", spoor.query.Rules {}, options, BUDGET_MS)?
+            assert e.diagnostics is .Some(d) && d.index == .Stale && d.behind.added == 1 && d.behind.changed == 1 && d.behind.gone == 1
+            let lines: Vec<str> = notes(e, true)
+            assert lines[1] == "the index is behind the files (+1 new, ~1 changed, -1 gone); search again with --fresh"
+            // A file the index names but that is gone was not searched.
+            assert ask(root, "parse_config", spoor.query.Rules {}, options, BUDGET_MS)?.diagnostics is .Some(gone) && gone.unreadable == 1
+        }
+    }
+}
+
+test "a name that is hardly found gets its other spellings" {
+    provide { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-few")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.write_text("$root/a.rs", "max_size\n")?
+            std.sys.write_text("$root/b.rs", "MAX_SIZE\nMAX_SIZE\nmaxSize max_sizes\n")?
+            let scan: spoor.search.Options = spoor.search.Options { use_index: .Never }
+            assert said(ask(root, "maxSize", spoor.query.Rules {}, scan, BUDGET_MS)?) == "style max_size 2/2, style MAX_SIZE 2/1"
+            assert said(ask(root, "max_size", spoor.query.Rules { word: true }, scan, BUDGET_MS)?) == "style maxSize 1/1, case MAX_SIZE 2/1"
+            assert said(ask(root, "max.size", spoor.query.Rules {}, scan, BUDGET_MS)?) == ""
+            assert said(ask(root, "maxSize", spoor.query.Rules {}, scan, 0)?) == ""
+        }
+    }
+}
+
+test "without time nothing is made up" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-late")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        for i in 0..200 { std.sys.write_text("$root/f$i.txt", "x")? }
+        let s: spoor.files.Scope = spoor.files.scope_until(root, spoor.files.Filters {}, 0)
+        assert !s.complete && s.files.len() < 200
+        assert spoor.files.left_out_until(root, spoor.files.Filters {}, s.files, 0) is .None
+        let all: spoor.files.Filters = spoor.files.Filters { no_ignore: true, hidden: true, include_noise: true }
+        assert spoor.files.left_out_until(root, all, s.files, 0) is .Some(l) && !l.complete && l.files == 0
+    }
+    let d: Diagnostics = Diagnostics { by_index: false, index: .Missing, examined: 7, partial: true }
+    assert notes(Explained { diagnostics: .Some(d) }, true)[0] == "nothing in 7 text files (time ran out before counting what was skipped)"
+}

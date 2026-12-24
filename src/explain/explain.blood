@@ -1,0 +1,474 @@
+namespace spoor.explain
+
+// Why a search found nothing, and what it may have meant (ADR-0005 §5).
+// Runs only after a search that came back empty or almost so. Everything
+// said here was counted or looked up for that search; what there was no
+// time to find out is left out, and `partial` says so.
+
+pub struct Suggestion {
+    /// Searched like the original pattern, it gives the counts below.
+    pub pattern: str,
+    pub kind: Kind,
+    pub matches: u64,
+    pub files: u64,
+}
+
+/// What the index had to do with the search.
+@derive(Copy, Eq)
+pub enum IndexState {
+    /// There is none.
+    Missing
+    /// There is one, but every file was read without it.
+    Unused
+    /// It agrees with the files on disk.
+    Current
+    /// Files changed since it was written, so the search can have missed some.
+    Stale
+    /// The daemon keeps it up to date.
+    Live
+    /// There was no time to compare it with the disk.
+    Unchecked
+}
+
+pub fn IndexState.name(s: IndexState) -> str {
+    match s {
+        .Missing => "none",
+        .Unused => "unused",
+        .Current => "current",
+        .Stale => "stale",
+        .Live => "live",
+        .Unchecked => "unchecked",
+    }
+}
+
+/// Why a search came back empty.
+pub struct Diagnostics {
+    /// The index ruled files out; otherwise every file in scope was read.
+    pub by_index: bool,
+    /// Why the index was of no help, if it was not.
+    pub why: str = "",
+    pub index: IndexState,
+    pub behind: spoor.index.Behind = spoor.index.Behind {},
+    /// Text files searched.
+    pub examined: u64,
+    pub left_out: spoor.files.LeftOut = spoor.files.LeftOut {},
+    pub binary: u64 = 0,
+    pub unreadable: u64 = 0,
+    /// Files of the same repo that are not under the searched path.
+    pub outside: u64 = 0,
+    /// Time ran out: a count can be too low, or missing.
+    pub partial: bool = false,
+}
+
+pub struct Explained {
+    /// Only for a search that found nothing.
+    pub diagnostics: Option<Diagnostics> = .None,
+    pub suggestions: Vec<Suggestion> = [],
+}
+
+/// The search that is explained.
+pub struct Asked {
+    pub version: str,
+    pub pattern: str,
+    pub rules: spoor.query.Rules,
+    pub root: str,
+    pub options: spoor.search.Options,
+    /// How long it took.
+    pub took_ms: u64,
+}
+
+/// The most time an explanation takes.
+pub const BUDGET_MS: u64 = 2000
+
+/// Results this small can mean that the name is mostly spelled otherwise.
+priv const FEW: u64 = 2
+/// Unasked-for work on a search that did find something stays below this.
+priv const FEW_BUDGET_MS: u64 = 200
+priv const MAX_SUGGESTIONS: u64 = 5
+/// Files read for similar names when the index can tell the likely ones.
+priv const MAX_NAME_FILES: u64 = 2000
+
+pub fn explain(found: spoor.search.Found, a: Asked, budget_ms: u64) -> Explained needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let start: u64 = spoor.index.now_ms()
+    if found.total > FEW || budget_ms == 0 { return Explained {} }
+    if found.total > 0 { return Explained { suggestions: other_spellings(found, a, start + std.num.min(budget_ms, FEW_BUDGET_MS)) } }
+    let half: u64 = start + budget_ms / 2
+    let scope: spoor.files.Scope = spoor.files.scope_until(a.root, a.options.filters, half)
+    let d: Diagnostics = diagnose(found, a, scope, half)
+    let suggestions: Vec<Suggestion> = near_misses(found, a, scope.files, start + budget_ms, mut d.partial)
+    Explained { diagnostics: .Some(d), suggestions: move suggestions }
+}
+
+// ---------------- why nothing was found ----------------
+
+priv fn diagnose(found: spoor.search.Found, a: Asked, scope: spoor.files.Scope, deadline: u64) -> Diagnostics needs { std.sys.Fs, std.sys.Clock } {
+    let home: Option<(str, str)> = spoor.index.find_index_root(a.root)
+    let d: Diagnostics = Diagnostics {
+        by_index: found.route is .Index,
+        index: match found.listing {
+            .Daemon => .Live,
+            .Index => .Unchecked,
+            .Disk => if found.route is .Index { .Current } else if home is .Some(_) { .Unused } else { .Missing },
+        },
+        examined: found.examined,
+        binary: found.binary,
+        unreadable: found.unreadable + scope.unreadable,
+        partial: !scope.complete,
+    }
+    match found.route {
+        .FewFiles(w) | .NoIndex(w) => { d.why = w.clone() },
+        .Index | .Scan => (),
+    }
+    if !scope.complete { return d }
+    if found.listing == .Index && home is .Some((repo, prefix)) {
+        if stats_until(scope.files, deadline) is .Some(rows) {
+            if (try spoor.index.behind(repo, prefix, rows)) is .Ok(b) {
+                d.behind = b
+                d.index = if b.added + b.changed + b.gone > 0 { .Stale } else { .Current }
+            }
+        } else {
+            d.partial = true
+        }
+    }
+    let seen: u64 = found.examined + found.binary + found.unreadable
+    if found.listing == .Daemon && scope.files.len() > seen {
+        d.behind.added = scope.files.len() - seen
+        d.index = .Stale
+    }
+    match spoor.files.left_out_until(a.root, a.options.filters, scope.files, deadline) {
+        .Some(l) => {
+            d.left_out = l
+            if !l.complete { d.partial = true }
+        },
+        .None => { d.partial = true },
+    }
+    if repo_of(a.root) is .Some((repo, prefix)) && prefix.len() > 0 {
+        let all: spoor.files.Scope = spoor.files.scope_until(repo, a.options.filters, deadline)
+        if !all.complete { d.partial = true }
+        for f in all.files { if !spoor.index.matches_rel_prefix(std.bytes.of_str(f.rel), std.bytes.of_str(prefix)) { d.outside += 1 } }
+    }
+    d
+}
+
+priv fn stats_until(files: Vec<spoor.files.ScanRow>, deadline: u64) -> Option<Vec<spoor.files.WalkRow>> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<spoor.files.WalkRow> = Vec.with_capacity(files.len())
+    for f in files {
+        if out.len() % 64 == 63 && spoor.index.now_ms() >= deadline { return .None }
+        if (try std.sys.Fs.stat(f.abspath)) is .Ok(s) {
+            out.push(spoor.files.WalkRow { abspath: f.abspath.clone(), rel: f.rel.clone(), display: f.display.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        }
+    }
+    .Some(out)
+}
+
+/// The repo that `root` is in, and where in it: the nearest folder above
+/// with an index or a `.git`.
+priv fn repo_of(root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if spoor.index.find_index_root(root) is .Some(home) { return .Some(home) }
+    let .Some(full) = spoor.index.resolved(root) else { return .None }
+    let end: u64 = full.len()
+    while end > 0 {
+        let dir: str = full[0..end].clone()
+        if (try std.sys.Fs.stat("$dir/.git")) is .Ok(_) {
+            return .Some((dir, if end < full.len() { full[end + 1..full.len()].clone() } else { "" }))
+        }
+        end -= 1
+        while end > 0 && full.byte(end) != '/' { end -= 1 }
+    }
+    .None
+}
+
+// ---------------- what was meant ----------------
+
+/// How often `pattern` matches where the original search looked: the same
+/// path, rules, filters and way of picking files. None when it cannot be
+/// told.
+priv fn look_up(a: Asked, listing: spoor.search.Listing, files: Vec<spoor.files.ScanRow>, pattern: str) -> Option<(u64, u64)> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let q: spoor.query.Query = try { spoor.query.compile(pattern, a.rules)? } catch { spoor.query.Refused { .. } => return .None }
+    // One of these can run for as long as it likes.
+    if spoor.query.uses_pike(q) { return .None }
+    let options: spoor.search.Options = a.options.clone()
+    options.for_ranking = false
+    options.files_with_matches = false
+    options.fresh = false
+    options.max_per_file = 1
+    let found: spoor.search.Found = match listing {
+        .Daemon => {
+            let .Some((repo, prefix)) = spoor.index.find_index_root(a.root) else { return .None }
+            match spoor.daemon.try_search(a.version, repo, prefix, a.root, pattern, a.rules, options) {
+                .Ok(f) => move f,
+                .Err(_) => return .None,
+            }
+        },
+        .Index => spoor.search.run(a.root, q, options),
+        .Disk => {
+            let targets: Vec<(str, str)> = Vec.with_capacity(files.len())
+            for f in files { targets.push((f.abspath.clone(), f.display.clone())) }
+            spoor.search.carry_out(spoor.search.plan_from_targets(a.root, targets, 0, 0, .Scan, .Disk, options), q)
+        },
+    }
+    .Some((found.total, found.files.len()))
+}
+
+/// For a name that was found, but hardly: is it spelled otherwise elsewhere?
+priv fn other_spellings(found: spoor.search.Found, a: Asked, deadline: u64) -> Vec<Suggestion> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let out: Vec<Suggestion> = []
+    let terms: Vec<spoor.query.Term> = spoor.query.terms(a.pattern, a.rules)
+    if terms.len() != 1 || terms[0].text != a.pattern { return out }
+    let names: Vec<str> = []
+    for s in spellings(a.pattern) {
+        if likeness(a.pattern, s) is .Some((k, _)) && !(a.rules.icase && k == .Case) { names.push(s.clone()) }
+    }
+    let files: Vec<spoor.files.ScanRow> = []
+    let each_ms: u64 = a.took_ms
+    if found.listing == .Disk {
+        if spoor.index.now_ms() + a.took_ms * (names.len() + 1) > deadline { return out }
+        let scope: spoor.files.Scope = spoor.files.scope_until(a.root, a.options.filters, deadline)
+        if !scope.complete { return out }
+        files = move scope.files
+    }
+    for s in names {
+        let before: u64 = spoor.index.now_ms()
+        if before + each_ms > deadline { break }
+        if look_up(a, found.listing, files, s) is .Some((matches, in_files)) && matches > 0 && likeness(a.pattern, s) is .Some((kind, _)) {
+            out.push(Suggestion { pattern: s.clone(), kind: kind, matches: matches, files: in_files })
+        }
+        each_ms = spoor.index.now_ms() - before
+    }
+    out
+}
+
+/// A name in the searched files that resembles one in the pattern.
+priv struct Candidate {
+    term: u64,
+    name: str,
+    kind: Kind,
+    share: u64,
+    files: u64,
+    last_file: u64,
+}
+
+priv struct Harvest {
+    terms: Vec<spoor.query.Term>,
+    bare: Vec<str>,
+    /// `letters` of each term.
+    letters: Vec<u64>,
+    icase: bool,
+    /// Which terms are in the files just as they are: nobody misspelled those.
+    present: Vec<bool>,
+    found: Vec<Candidate>,
+    /// Names already compared, with 1 + their place in `found`, or 0.
+    known: Map<str, u64>,
+}
+
+priv fn near_misses(found: spoor.search.Found, a: Asked, files: Vec<spoor.files.ScanRow>, deadline: u64, mut partial: bool) -> Vec<Suggestion> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let out: Vec<Suggestion> = []
+    let h: Harvest = Harvest { terms: spoor.query.terms(a.pattern, a.rules), bare: [], letters: [], icase: a.rules.icase, present: [], found: [], known: Map.new() }
+    if h.terms.len() == 0 { return out }
+    for t in h.terms {
+        h.bare.push(bare(t.text))
+        h.letters.push(letters(std.bytes.of_str(t.text)))
+        h.present.push(false)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for path in likely_files(found, a, h, files) {
+        if spoor.index.now_ms() >= deadline {
+            partial = true
+            break
+        }
+        buf.clear()
+        if (try std.sys.Fs.read_into(path, mut buf)) is .Err(_) { continue }
+        if !spoor.files.is_binary(buf.view_of()) { h.names_in(buf.view_of(), n) }
+        n += 1
+    }
+    let each_ms: u64 = a.took_ms
+    let tried: Set<str> = Set.new()
+    for c in best_first(h) {
+        if out.len() == MAX_SUGGESTIONS || tried.len() >= 2 * MAX_SUGGESTIONS { break }
+        let t: spoor.query.Term = h.terms[c.term].clone()
+        // In its place in the pattern if that is found, else by itself.
+        for p in ["${a.pattern[0..t.from]}${c.name}${a.pattern[t.to..a.pattern.len()]}", c.name.clone()] {
+            if !tried.insert(p.clone()) { continue }
+            let before: u64 = spoor.index.now_ms()
+            if before + each_ms > deadline {
+                partial = true
+                return out
+            }
+            let got: Option<(u64, u64)> = look_up(a, found.listing, files, p)
+            each_ms = spoor.index.now_ms() - before
+            if got is .Some((matches, in_files)) && matches > 0 {
+                out.push(Suggestion { pattern: p.clone(), kind: c.kind, matches: matches, files: in_files })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Paths of `files`, those most likely to hold a similar name first. When
+/// the index was used, files without a single trigram of any term are left
+/// out; ones it does not know come first.
+priv fn likely_files(found: spoor.search.Found, a: Asked, h: Harvest, files: Vec<spoor.files.ScanRow>) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = Vec.with_capacity(files.len())
+    if found.listing != .Disk && spoor.index.find_index_root(a.root) is .Some((repo, prefix)) {
+        let forms: Vec<str> = []
+        for i in 0..h.terms.len() {
+            forms.push(h.terms[i].text.clone())
+            forms.push(h.bare[i].clone())
+            for s in spellings(h.terms[i].text) { if s.contains("_") || s.contains("-") { forms.push(s.clone()) } }
+        }
+        if (try spoor.index.overlap(repo, forms)) is .Ok(shares) {
+            let ranked: Vec<(u64, u64)> = []
+            for i in 0..files.len() {
+                let key: str = if prefix.len() > 0 { "$prefix/${files[i].rel}" } else { files[i].rel.clone() }
+                let share: u64 = shares.lookup(key) ?? 1000
+                if share > 0 { ranked.push((1000 - share, i)) }
+            }
+            ranked.sort_by_key({ (r: (u64, u64)) -> u64 => r.0 * 100000000 + r.1 })
+            for r in ranked {
+                if all.len() == MAX_NAME_FILES { break }
+                all.push(files[r.1].abspath.clone())
+            }
+            return all
+        }
+    }
+    for f in files { all.push(f.abspath.clone()) }
+    all
+}
+
+/// Which letters and digits a name has, one bit each.
+priv fn letters(d: [u8]) -> u64 {
+    let out: u64 = 0
+    for c in d { out = out | letter(c) }
+    out
+}
+
+@inline
+priv fn letter(c: u8) -> u64 {
+    if c >= 'a' && c <= 'z' { return 1u64 << (c - 'a').to_u64() }
+    if c >= 'A' && c <= 'Z' { return 1u64 << (c - 'A').to_u64() }
+    if c >= '0' && c <= '9' { return 1u64 << (c - '0' + 26).to_u64() }
+    0
+}
+
+/// Compare every name in one file. `user-name` is tried as one name too,
+/// but only as another spelling: elsewhere the dash is a minus.
+priv fn Harvest.names_in(mut h: Harvest, d: [u8], file: u64) {
+    let i: u64 = 0
+    let dashed_from: u64 = 0
+    let dashes: u64 = 0
+    while i < d.len {
+        let from: u64 = i
+        let mask: u64 = 0
+        let plain: bool = true
+        while i < d.len && is_name_byte(d[i]) {
+            mask = mask | letter(d[i])
+            if d[i] >= 128 { plain = false }
+            i += 1
+        }
+        if i > from {
+            if plain && !(d[from] >= '0' && d[from] <= '9') { h.compare(d[from..i], mask, file, false) }
+            if i + 1 < d.len && d[i] == '-' && is_name_byte(d[i + 1]) && plain {
+                if dashes == 0 { dashed_from = from }
+                dashes += 1
+            } else {
+                if dashes > 0 && plain { h.compare(d[dashed_from..i], letters(d[dashed_from..i]), file, true) }
+                dashes = 0
+            }
+        }
+        i += 1
+    }
+}
+
+@inline
+priv fn is_name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9') || c >= 128 }
+
+priv fn Harvest.compare(mut h: Harvest, name: [u8], mask: u64, file: u64, dashed: bool) {
+    // Most names are ruled out here, without making a string of them.
+    let close: bool = false
+    for i in 0..h.terms.len() {
+        let n: u64 = h.bare[i].len()
+        if name.len * 2 < n || name.len > n * 2 + 4 { continue }
+        let both: u64 = (mask & h.letters[i]).popcount()
+        if both * 2 >= (mask | h.letters[i]).popcount() { close = true }
+    }
+    if !close { return }
+    let text: str = std.text.from_utf8_slice(name) ?? return
+    if h.known.lookup(text) is .Some(at) {
+        if at > 0 && h.found[at - 1].last_file != file {
+            h.found[at - 1].last_file = file
+            h.found[at - 1].files += 1
+        }
+        return
+    }
+    let best: Option<(u64, Kind, u64)> = .None
+    for i in 0..h.terms.len() {
+        if text == h.terms[i].text { h.present[i] = true }
+        let .Some((kind, share)) = likeness(h.terms[i].text, text) else { continue }
+        if kind == .Case && h.icase { h.present[i] = true }
+        if dashed && kind != .Style { continue }
+        if best is .Some((_, _, s)) && s >= share { continue }
+        best = .Some((i, kind, share))
+    }
+    if best is .Some((term, kind, share)) {
+        h.found.push(Candidate { term: term, name: text.clone(), kind: kind, share: share, files: 1, last_file: file })
+        h.known.insert(text, h.found.len())
+    } else {
+        h.known.insert(text, 0)
+    }
+}
+
+/// The candidates for terms that are nowhere in the files, best first.
+/// Merely similar names are not worth a mention next to another spelling.
+priv fn best_first(h: Harvest) -> Vec<Candidate> {
+    let spelled: Vec<bool> = []
+    for _t in h.terms { spelled.push(false) }
+    for c in h.found { if c.kind != .Similar { spelled[c.term] = true } }
+    let out: Vec<Candidate> = []
+    for c in h.found {
+        if !h.present[c.term] && (c.kind != .Similar || !spelled[c.term]) { out.push(c.clone()) }
+    }
+    out.sort_by_key({ (c: Candidate) -> str => c.name.clone() })
+    let keyed: Vec<(u64, u64)> = []
+    for i in 0..out.len() {
+        let kind: u64 = match out[i].kind { .Case => 0, .Style => 1, .Similar => 2 }
+        keyed.push((((kind * 1001 + 1000 - out[i].share) * 1000000 + 999999 - std.num.min(out[i].files, 999999)), i))
+    }
+    keyed.sort_by_key({ (k: (u64, u64)) -> u64 => k.0 * 10000000 + k.1 })
+    let sorted: Vec<Candidate> = []
+    for k in keyed { sorted.push(out[k.1].clone()) }
+    sorted
+}
+
+// ---------------- in words ----------------
+
+/// The explanation as lines for a reader, naming the options of the CLI
+/// or of MCP. No line breaks inside, but names from files can be.
+pub fn notes(e: Explained, cli: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.diagnostics is .Some(d) {
+        let line: str = "nothing in ${d.examined} text files"
+        let left: Vec<str> = []
+        if d.left_out.ignored > 0 { left.push("${d.left_out.ignored} by ignore rules (${option("no-ignore", cli)})") }
+        if d.left_out.hidden > 0 { left.push("${d.left_out.hidden} hidden (${option("hidden", cli)})") }
+        if d.left_out.noise > 0 { left.push("${d.left_out.noise} as noise (${option("include-noise", cli)})") }
+        if d.binary > 0 { left.push("${d.binary} binary") }
+        if d.unreadable > 0 { left.push("${d.unreadable} unreadable") }
+        if d.outside > 0 { left.push("${d.outside} outside this path") }
+        if left.len() > 0 { line.push("; not searched: ${std.text.join(left, ", ")}") }
+        if d.partial { line.push(if left.len() > 0 { " (at least: time ran out)" } else { " (time ran out before counting what was skipped)" }) }
+        out.push(line)
+        if d.index == .Stale {
+            out.push("the index is behind the files (+${d.behind.added} new, ~${d.behind.changed} changed, -${d.behind.gone} gone); search again with ${option("fresh", cli)}")
+        }
+    }
+    if e.suggestions.len() > 0 {
+        let names: Vec<str> = []
+        for s in e.suggestions { names.push("${s.pattern} (${s.matches} matches in ${s.files} files)") }
+        out.push("did you mean: ${std.text.join(names, ", ")}")
+    }
+    out
+}
+
+priv fn option(name: str, cli: bool) -> str { if cli { "--$name" } else { name.replace("-", "_") } }

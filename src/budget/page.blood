@@ -25,6 +25,9 @@ pub struct Request {
     pub cursor: Option<spoor.contract.Cursor> = .None,
     /// The query's **Required Text**, to tell rare lines from common ones.
     pub required: Vec<str> = [],
+    /// Goes into the JSON, as far as there is room. Text readers get
+    /// `spoor.explain.notes` next to the result.
+    pub explained: spoor.explain.Explained = spoor.explain.Explained {},
 }
 
 /// What to tell a reader when `Paged.drifted`.
@@ -73,7 +76,8 @@ priv const ROLLUP_FILES: u64 = 20
 /// Groups of each kind in a rollup; the second when the first is too long.
 priv const ROLLUP_GROUPS: [u64; 2] = [8, 4]
 
-pub fn present_page(move found: spoor.search.Found, r: Request) -> Paged {
+pub fn present_page(move found: spoor.search.Found, asked: Request) -> Paged {
+    let r: Request = asked.clone()
     let c: spoor.contract.Cursor = r.cursor.clone() ?? spoor.contract.Cursor { search: r.search }
     spoor.search.narrow(mut found, c.under, c.ext)
     let by_file: bool = r.shape.files_only || r.shape.files_with_matches
@@ -100,6 +104,18 @@ pub fn present_page(move found: spoor.search.Found, r: Request) -> Paged {
     let most: u64 = page_limit(b, r)
     let none: spoor.rank.Rollup = spoor.rank.Rollup { dirs: [], exts: [], files: [] }
     let best: Fitted = fit_page(b, r, earlier, seen, most, none, true)
+    // Where the budget is short, suggestions go first, then diagnostics:
+    // no match is left out to make room for them.
+    while r.shape.json && (best.n < most || best.text.len() > budget_bytes(r.shape.max_tokens)) {
+        if r.explained.suggestions.len() > 0 {
+            r.explained.suggestions = r.explained.suggestions.slice(0, r.explained.suggestions.len() - 1)
+        } else if r.explained.diagnostics is .Some(_) {
+            r.explained.diagnostics = .None
+        } else {
+            break
+        }
+        best = fit_page(b, r, earlier, seen, most, none, true)
+    }
     if best.n == 0 && !r.shape.json { best = fit_page(b, r, earlier, seen, most, none, false) }
     let crowded: bool = from == 0 && b.found.files.len() >= ROLLUP_FILES && best.files * 2 < b.found.files.len()
     let plain_list: bool = r.shape.files_with_matches && !r.shape.json
@@ -216,7 +232,7 @@ priv fn render_page(b: Book, r: Request, earlier: Vec<u64>, seen: Vec<bool>, n: 
     }
     let x: Extras = Extras {
         handles: true, earlier_matches: b.earlier_matches, uncollected_matches: b.uncollected, drifted: b.drifted,
-        rollup: rollup.clone(), search: b.cursor.search, under: b.cursor.under.clone(), ext: b.cursor.ext.clone(), next: next.clone(),
+        rollup: rollup.clone(), search: b.cursor.search, under: b.cursor.under.clone(), ext: b.cursor.ext.clone(), next: next.clone(), explained: r.explained.clone(),
     }
     if r.shape.json { return Fitted { text: json_document(b.found, work, c, x), notice: "", n: n, files: work.len() } }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()

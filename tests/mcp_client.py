@@ -203,6 +203,21 @@ def main():
         assert failed and text.startswith("search_code: "), text
     print("ok   ranked pages continue with a cursor, rollups on request")
 
+    send({"jsonrpc": "2.0", "id": 40, "method": "tools/call",
+          "params": {"name": "search_code", "arguments": {"pattern": "spoorNeedle", "path": fixture}}})
+    r = recv()["result"]
+    notes = [c["text"] for c in r["content"][1:]]
+    assert r["isError"] is False and "0 matched" in r["content"][0]["text"], r
+    assert any("2 by ignore rules (no_ignore)" in n for n in notes), notes
+    assert any(n.startswith("note: did you mean: ") and "SPOOR_NEEDLE (" in n for n in notes), notes
+    failed, doc = search(40, pattern="spoorNeedle", json=True)
+    doc = json.loads(doc)
+    assert not failed and doc["diagnostics"]["skipped"]["ignored"] == 2, doc
+    said = {s["pattern"]: (s["matches"], s["files"]) for s in doc["suggestions"]}
+    again = json.loads(search(40, json=True)[1])
+    assert said["SPOOR_NEEDLE"] == (again["total_matches"], again["total_files"]), (said, again)
+    print("ok   an empty search says what was skipped and which names do match")
+
     # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",
           "params": {"name": "index_status", "arguments": {"path": fixture}}})

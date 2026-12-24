@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return mcp.run(limit_s, VERSION)
     }
     // Not in usage: only the MCP server starts it.
-    if cmd == "mcp-worker" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION) } } }
+    if cmd == "mcp-worker" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION, if rest.len() > 0 { std.num.parse_u64(rest[0]) ?? 10 } else { 10 }) } } }
     if cmd == "--version" || cmd == "version" {
         cli.say("spoor $VERSION")
         return 0

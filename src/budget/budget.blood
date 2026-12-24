@@ -221,6 +221,7 @@ priv struct Extras {
     ext: str = "",
     under: str = "",
     next: str = "",
+    explained: spoor.explain.Explained = spoor.explain.Explained {},
 }
 
 /// The JSON output contract (ADR-0005): `spoor.contract.SCHEMA` says which.
@@ -281,10 +282,49 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
         json_groups(mut w, "top_files", "path", x.rollup.files, x)
         w.end_object()
     }
+    if x.explained.diagnostics is .Some(d) { json_diagnostics(mut w, d) }
+    if x.explained.suggestions.len() > 0 {
+        w.key("suggestions")
+        w.begin_array()
+        for s in x.explained.suggestions {
+            w.begin_object()
+            w.field_str("pattern", s.pattern)
+            w.field_str("kind", s.kind.name())
+            w.field_u64("matches", s.matches)
+            w.field_u64("files", s.files)
+            w.end_object()
+        }
+        w.end_array()
+    }
     if x.next.len() > 0 { w.field_str("next", x.next) }
     w.end_object()
     w.newline()
     std.json.Writer.finish(move w)
+}
+
+/// A count that is not there is zero, unless `partial` is.
+priv fn json_diagnostics(mut w: std.json.Writer, d: spoor.explain.Diagnostics) {
+    w.key("diagnostics")
+    w.begin_object()
+    w.field_str("route", if d.by_index { "index" } else { "scan" })
+    if d.why.len() > 0 { w.field_str("why", d.why) }
+    w.field_str("index", d.index.name())
+    if d.index == .Stale {
+        w.key("behind")
+        w.begin_object()
+        w.field_u64("added", d.behind.added)
+        w.field_u64("changed", d.behind.changed)
+        w.field_u64("gone", d.behind.gone)
+        w.end_object()
+    }
+    w.key("skipped")
+    w.begin_object()
+    for (reason, n) in [("ignored", d.left_out.ignored), ("hidden", d.left_out.hidden), ("noise", d.left_out.noise), ("binary", d.binary), ("unreadable", d.unreadable), ("outside_path", d.outside)] {
+        if n > 0 { w.field_u64(reason, n) }
+    }
+    w.end_object()
+    if d.partial { w.field_bool("partial", true) }
+    w.end_object()
 }
 
 priv fn json_groups(mut w: std.json.Writer, key: str, label: str, groups: Vec<spoor.rank.Group>, x: Extras) {

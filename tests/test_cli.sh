@@ -630,4 +630,75 @@ p=run("--json","--cursor",cur,"--scan"); assert json.loads(p.stdout)["cursor_dri
 PYEOF
 "$TRI" daemon stop >/dev/null 2>&1 || true
 
+# ---- why a search found nothing, and what it may have meant (ADR-0005 5) ----
+python3 - "$TRI" "$WORK/why" <<'PYEOF' && say "ok   empty searches are explained with real counts" || { say "FAIL empty searches are explained with real counts"; FAIL=1; }
+import json,os,subprocess,sys
+tri,repo=sys.argv[1],sys.argv[2]
+def write(path,data):
+    path=os.path.join(repo,path); os.makedirs(os.path.dirname(path),exist_ok=True)
+    with open(path,"wb") as f: f.write(data.encode())
+os.makedirs(repo+"/.git")
+write(".gitignore","gen/\n*.log\n.spoor/\n")
+for i in range(3): write(f"gen/g{i}.rs","fetch_only_ignored\n")
+write("trace.log","fetch_only_ignored\n")
+write(".github/ci.yml","on: push\n")
+write("node_modules/m/i.js","x\n"); write("Cargo.lock","x\n")
+write("src/blob.dat","a\0b"); write("src/deep/pic.dat","\0\1\2")
+write("src/user.rs","pub fn getUserName() {}\nlet a = getUserName();\n"); write("lib/use.rs","getUserName();\nMAX_RETRY_COUNT\n")
+write("lib/conf.rs","fn parse_configuration() {}\n")
+def run(*a): return subprocess.run([tri,"search",*a],capture_output=True,text=True)
+def doc(pat,*a,path=repo):
+    p=run(pat,path,"--json",*a); return p.returncode,json.loads(p.stdout)
+# counted here without spoor: every file by the reasons that skip it
+want={"ignored":0,"hidden":0,"noise":0,"binary":0}; text=0
+for base,dirs,names in os.walk(repo):
+    if ".git" in dirs: dirs.remove(".git")
+    for n in names:
+        rel=os.path.relpath(os.path.join(base,n),repo); why=set()
+        if rel.startswith("gen/") or rel.endswith(".log"): why.add("ignored")
+        if rel.startswith("."): why.add("hidden")
+        if rel.startswith("node_modules/") or n=="Cargo.lock": why.add("noise")
+        if not why and b"\0" in open(os.path.join(base,n),"rb").read(): why.add("binary")
+        for w in why: want[w]+=1
+        text+=not why
+assert want=={"ignored":4,"hidden":2,"noise":2,"binary":2} and text==3,want
+def check(routes,index,by_index):
+    for r in routes:
+        for pat,name,kind in (("get_user_name","getUserName","style"),("getusername","getUserName","case"),("GetUserName","getUserName","case"),("getUsrName","getUserName","similar"),
+                              ("maxRetryCount","MAX_RETRY_COUNT","style"),("parse_configuraton","parse_configuration","similar")):
+            rc,d=doc(pat,*r); g=d["diagnostics"]
+            assert rc==1 and d["total_matches"]==0 and d["examined_files"]==text,(r,d)
+            assert g["skipped"]==want and g["index"]==index and g["route"]==("index" if by_index else "scan") and "partial" not in g,(r,g)
+            assert [(s["pattern"],s["kind"]) for s in d["suggestions"]]==[(name,kind)],(r,pat,d)
+            # a suggestion gives exactly the counts that it promises
+            s=d["suggestions"][0]; rc,hit=doc(s["pattern"],*r)
+            assert rc==0 and (hit["total_matches"],hit["total_files"])==(s["matches"],s["files"]),(r,s,hit)
+        # nothing is suggested from files that were not searched, or for no reason
+        for pat in ("fetchOnlyIgnored","zzz_absent_token","get\\w+Nope"): assert "suggestions" not in doc(pat,*r)[1],(r,pat)
+check(([],["--scan"]),"none",False)
+subprocess.run([tri,"index",repo],capture_output=True,check=True)
+check(([],),"live",True); check((["--no-daemon"],["--no-daemon","--fresh"]),"current",True); check((["--scan"],),"unused",False)
+# a filter that is on skips nothing (the third binary file is the index itself)
+assert doc("get_user_name","--no-ignore","--hidden","--include-noise")[1]["diagnostics"]["skipped"]=={"binary":3}
+assert doc("fetchOnlyIgnored","--no-ignore")[1]["suggestions"]==[{"pattern":"fetch_only_ignored","kind":"style","matches":4,"files":4}]
+# a path counts what it leaves out of the repo
+g=doc("get_user_name",path=repo+"/lib")[1]["diagnostics"]; assert g["skipped"]=={"outside_path":3},g
+# text: the result on stdout as ever, the notes on stderr
+p=run("get_user_name",repo)
+assert p.stdout.startswith("scope: 3 examined, 0 matched") and p.stdout.count("\n")==1,p
+assert "nothing in 3 text files; not searched: 4 by ignore rules (--no-ignore), 2 hidden (--hidden), 2 as noise (--include-noise), 2 binary" in p.stderr and "did you mean: getUserName (3 matches in 2 files)" in p.stderr,p
+# an index the daemon does not keep up is told apart from an empty repo; the daemon sees the file
+write("src/late.rs","brand_new_token\n")
+rc,d=doc("brand_new_token","--no-daemon"); assert rc==1 and d["diagnostics"]["index"]=="stale" and d["diagnostics"]["behind"]=={"added":1,"changed":0,"gone":0},d
+assert "search again with --fresh" in run("brand_new_token",repo,"--no-daemon").stderr
+assert doc("brand_new_token","--no-daemon","--fresh")[0]==0 and doc("brand_new_token")[0]==0
+# found, but mostly spelled otherwise
+d=doc("MaxRetryCount")[1]; assert d["total_matches"]==0
+write("lib/two.rs","get_user_name\n"); d=doc("get_user_name")[1]
+assert d["total_matches"]==1 and "diagnostics" not in d and d["suggestions"]==[{"pattern":"getUserName","kind":"style","matches":3,"files":2}],d
+# plain matches say nothing more
+assert set(doc("getUserName")[1])&{"diagnostics","suggestions"}==set()
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

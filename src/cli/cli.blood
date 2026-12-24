@@ -176,6 +176,8 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         return 2
     } }
     if paged { options = spoor.budget.collecting(options) }
+    let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: pattern.clone(), rules: rules, root: root.clone(), options: options.clone(), took_ms: 0 }
+    let started_ms: u64 = now_ms()
     if root_is_dir && !force_scan && !no_daemon && !options.filters.hidden && !options.filters.no_ignore && !options.filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             if spoor.daemon.try_search(version, repo_root, rel_prefix, root, pattern, rules, options) is .Ok(found) {
@@ -183,7 +185,8 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
                     .FewFiles(why) | .NoIndex(why) => complain("spoor: scanning ($why)"),
                     .Index | .Scan => (),
                 }
-                return show(move found, shape, page, paged)
+                asked.took_ms = now_ms() - started_ms
+                return show(move found, shape, page, paged, asked)
             }
         }
     }
@@ -193,11 +196,16 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         .Index | .Scan => (),
     }
     let found: spoor.search.Found = spoor.search.carry_out(move plan, q)
-    show(move found, shape, page, paged)
+    asked.took_ms = now_ms() - started_ms
+    show(move found, shape, page, paged, asked)
 }
 
 /// Print a result and return the exit code of the search.
-priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, page: spoor.budget.Request, paged: bool) -> u8 needs { std.sys.Stdio } {
+priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, asked_page: spoor.budget.Request, paged: bool, asked: spoor.explain.Asked) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let page: spoor.budget.Request = asked_page.clone()
+    // A page past the first belongs to a result that was explained before.
+    if page.cursor is .None { page.explained = spoor.explain.explain(found, asked, spoor.explain.BUDGET_MS) }
+    if !shape.json { for line in spoor.explain.notes(page.explained, true) { complain("spoor: $line") } }
     let total: u64 = found.total
     let text: str = ""
     if paged {

@@ -21,7 +21,7 @@ priv fn supervised_call(mut searcher: Searcher, request: str, id: std.json.Value
     let running: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .None)
     let ready: std.Result<std.sys.IoChild, std.sys.IoError> = match move running {
         .Some(c) => .Ok(move c),
-        .None => try start_worker(),
+        .None => try start_worker(searcher.limit_s),
     }
     match move ready {
         .Err(e) => tool_error(id, tool_name, "cannot start the search process: ${e.kind}"),
@@ -46,9 +46,10 @@ priv fn supervised_call(mut searcher: Searcher, request: str, id: std.json.Value
     }
 }
 
-priv fn start_worker() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+/// It is told the time limit of a search so that it can finish in time.
+priv fn start_worker(limit_s: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
-    cmd.args = ["mcp-worker"]
+    cmd.args = ["mcp-worker", "$limit_s"]
     let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
     options.stderr = std.sys.Stream.Inherit
     std.sys.spawn_io(cmd, options)?
@@ -84,13 +85,13 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
 /// Dispatch one tools/call request inside the worker process.
-priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn dispatch_tool_call(request: str, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
     let id: std.json.Value = id_of(v)
     let params: std.json.Value = member(v, "params")
     let name: str = member(params, "name").as_str() ?? ""
     let args: std.json.Value = member(params, "arguments")
-    if name == "search_code" { return search_reply(id, args, version) }
+    if name == "search_code" { return search_reply(id, args, version, limit_s) }
     if name == "index_repo" { return index_reply(id, args, version) }
     if name == "index_status" { return status_reply(id, args) }
     if name == "drop_index" { return drop_reply(id, args) }
@@ -98,7 +99,8 @@ priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Ho
 }
 
 /// Run one tools/call search_code request, in the worker.
-priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let started_ms: u64 = spoor.index.now_ms()
     let pattern: str = member(args, "pattern").as_str() ?? ""
     if pattern.len() == 0 { return tool_error(id, "search_code", "argument 'pattern' is required") }
     let force_scan: bool = member(args, "scan").as_bool() ?? false
@@ -193,9 +195,18 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
         spoor.search.run(search_root, q, opts)
     }
     let route: spoor.search.Route = found.route.clone()
+    if page.cursor is .None {
+        let took_ms: u64 = spoor.index.now_ms() - started_ms
+        // At the limit this process is killed and its result is lost, so an
+        // explanation gets at most half of the time that is left.
+        let left_ms: u64 = if limit_s * 1000 > took_ms { limit_s * 1000 - took_ms } else { 0 }
+        let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: pattern, rules: rules, root: search_root, options: opts.clone(), took_ms: took_ms }
+        page.explained = spoor.explain.explain(found, asked, std.num.min(spoor.explain.BUDGET_MS, left_ms / 2))
+    }
     let shown: spoor.budget.Paged = spoor.budget.present_page(move found, page)
     let texts: Vec<str> = [shown.text]
     if shown.drifted { texts.push("note: ${spoor.budget.DRIFTED}") }
+    if !shape.json { for line in spoor.explain.notes(page.explained, false) { texts.push(spoor.budget.one_line("note: $line")) } }
     // A repo too small for an index is no news; the rest can be acted on.
     if route is .NoIndex(w) { texts.push(spoor.budget.one_line("note: read every file, without the index ($w)")) }
     tool_result(id, texts, false)
@@ -276,7 +287,7 @@ priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.
 /// The worker's side: a reply line for every request line. Input is read
 /// by a second thread so that the end of input, which is also how the
 /// worker learns that the server died, stops it in the middle of a search.
-pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+pub fn run_worker(version: str, limit_s: u64) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let requests: std.sync.Channel<str> = std.sync.Channel.new(0)
     scope {
         let reader: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -288,7 +299,7 @@ pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.d
         }
         while true {
             let request: str = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            write_line(dispatch_tool_call(request, version))
+            write_line(dispatch_tool_call(request, version, limit_s))
         }
         std.tasks.Task.join_ok(move reader)
     }

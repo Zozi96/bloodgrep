@@ -135,3 +135,24 @@ test "files instead of lines are ranked and paged as well" {
         assert string(json_of(present_page(many(8, 2), r))?, "next").len() > 0
     }
 }
+
+test "an explanation gives way to the budget, suggestions first" {
+    let empty: spoor.search.Found = many(0, 0)
+    let s: spoor.explain.Suggestion = spoor.explain.Suggestion { pattern: "getUserName", kind: .Style, matches: 3, files: 2 }
+    let d: spoor.explain.Diagnostics = spoor.explain.Diagnostics { by_index: false, index: .Missing, examined: 500, binary: 4 }
+    let r: Request = Request { shape: Shape { json: true }, explained: spoor.explain.Explained { diagnostics: .Some(d), suggestions: [s.clone(), s.clone()] } }
+    let whole: str = present_page(empty.clone(), r).text
+    assert whole.contains("\"diagnostics\":{\"route\":\"scan\",\"index\":\"none\",\"skipped\":{\"binary\":4}},\"suggestions\":[{\"pattern\":\"getUserName\",\"kind\":\"style\",\"matches\":3,\"files\":2},{")
+    r.shape.max_tokens = whole.len() / 4 - 1
+    let less: str = present_page(empty.clone(), r).text
+    assert less.len() <= whole.len() - 4 && less.contains("\"diagnostics\"") && less.contains("\"suggestions\":[{") && !less.contains("},{\"pattern\"")
+    r.shape.max_tokens = 1
+    let least: str = present_page(empty, r).text
+    assert !least.contains("diagnostics") && !least.contains("suggestions") && least.contains("\"total_matches\":0")
+    // No match is left out to make room for a suggestion.
+    let few: Request = Request { shape: Shape { json: true, max_tokens: 0 } }
+    let bare: str = present_page(many(1, 2), few).text
+    few.shape.max_tokens = bare.len() / 4 + 1
+    few.explained.suggestions = [s]
+    assert present_page(many(1, 2), few).text == bare
+}

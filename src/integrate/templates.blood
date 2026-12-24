@@ -45,7 +45,7 @@ Patterns are close to ripgrep's, with these differences from what you may expect
 - Alternation is `a|b`. The grep spelling `a\|b` looks for a literal `|` and quietly finds nothing.
 - A match stays within one line.
 - Lookbehind, backreferences and nearly all lookahead are refused. Search for the simpler pattern and filter the results yourself.
-- A pattern that starts with `-` is taken for an option; put `--` before the pattern to stop option parsing, with any options (such as `-F` or `--files-only`) before the `--`: `bloodgrep search -- --dry-run <path>`. There is no `-e` option. In regex mode (not `-F`), the bracket form also works: `'[-]-dry-run'`. (The `search_code` MCP tool does not parse CLI options, so it needs neither.)
+- A pattern that starts with `-` is taken for an option; put `--` before the pattern to stop option parsing, with any options (such as `-F` or `--files-only`) before the `--`: `spoor search -- --dry-run <path>`. There is no `-e` option. In regex mode (not `-F`), the bracket form also works: `'[-]-dry-run'`. (The `search_code` MCP tool does not parse CLI options, so it needs neither.)
 - Options take their value after a space. `--budget=4000` is refused.
 
 ## Read the result before you conclude

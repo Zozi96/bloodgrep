@@ -41,6 +41,7 @@ pub struct ReadResult {
     pub outline: Vec<OutlineEntry>,
     pub note: str,
     pub ok: bool,
+    pub deleted_since_sent: Vec<str> = [],
 }
 
 priv struct LineSpan {
@@ -273,6 +274,12 @@ priv fn render_read_json(res: ReadResult) -> str {
     if res.content_hash.len() > 0u64 { w.field_str("content_hash", res.content_hash) }
     if res.file_hash.len() > 0u64 { w.field_str("file_hash", res.file_hash) }
     if res.omitted_lines > 0u64 { w.field_u64("omitted_lines", res.omitted_lines) }
+    if res.deleted_since_sent.len() > 0u64 {
+        w.key("deleted_since_sent")
+        w.begin_array()
+        for dp in res.deleted_since_sent { w.str(dp) }
+        w.end_array()
+    }
     if res.note.len() > 0u64 { w.field_str("note", res.note) }
     if res.mode == "outline" {
         w.key("outline")

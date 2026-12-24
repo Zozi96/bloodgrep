@@ -124,7 +124,7 @@ def main():
     r = recv()
     tools = r["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert set(by_name.keys()) == {"search_code", "find_files", "read_code", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
+    assert set(by_name.keys()) == {"search_code", "find_files", "read_code", "workspace_changes", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
     assert by_name["search_code"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["search_code"]
@@ -134,6 +134,9 @@ def main():
     assert by_name["read_code"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["read_code"]
+    assert by_name["workspace_changes"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["workspace_changes"]
     assert by_name["find_symbol"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["find_symbol"]
@@ -172,7 +175,7 @@ def main():
     for p in ("name", "path", "budget", "max_files", "max_line_chars",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json", "session"):
         assert p in ex_props, p
-    print("ok   tools/list exposes all 9 annotated tools with full search_code parity")
+    print("ok   tools/list exposes all 10 annotated tools with full search_code parity")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",

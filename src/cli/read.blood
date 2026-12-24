@@ -134,10 +134,19 @@ pub fn read(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Lib
     let res: spoor.read.ReadResult = spoor.read.slice_bytes(target, file_path, data.view_of(), budget, max_line_chars, source)
     let served: Vec<spoor.search.Served> = []
     if res.ok && session.len() > 0u64 && source == "daemon" && version_id != 0u64 {
-        if spoor.daemon.recall_file_raw(repo_root_found, session, version_id, watched) is .Some((mem, state, known_lines)) {
+        if spoor.daemon.recall_file_raw_full(repo_root_found, session, version_id, watched) is .Some(fr) {
+            let mem: spoor.search.Memory = fr.memory
+            let state: spoor.search.Sent = fr.state
+            let known_lines: Vec<(u64, u64)> = fr.lines
+            let deleted_paths: Vec<str> = fr.deleted_paths
             if state == .Changed {
                 let extra: str = if res.note.len() > 0u64 { "${res.note}; changed since it was sent" } else { "changed since it was sent" }
                 res.note = extra
+            }
+            if deleted_paths.len() > 0u64 {
+                res.deleted_since_sent = deleted_paths.clone()
+                let dmsg: str = "deleted since it was sent: ${std.text.join(deleted_paths, ", ")}"
+                res.note = if res.note.len() > 0u64 { "${res.note}; $dmsg" } else { dmsg }
             }
             let fps: Vec<(u64, u64)> = spoor.read.body_line_fingerprints(res.body)
             let all_known: bool = state == .Same && fps.len() > 0u64 && seen != .Full
@@ -153,6 +162,9 @@ pub fn read(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Lib
             }
             if all_known {
                 let note: str = "[in context: ${file_path}:L${res.start_line}-${res.end_line}, unchanged (hash=${res.content_hash})]"
+                if deleted_paths.len() > 0u64 {
+                    note.push("\nnote: deleted since it was sent: ${std.text.join(deleted_paths, ", ")}")
+                }
                 let out: str = if json {
                     let w: std.json.Writer = std.json.Writer.new()
                     w.begin_object()
@@ -166,6 +178,12 @@ pub fn read(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Lib
                     w.field_str("content_hash", res.content_hash)
                     w.field_str("file_hash", res.file_hash)
                     w.field_bool("in_context", true)
+                    if deleted_paths.len() > 0u64 {
+                        w.key("deleted_since_sent")
+                        w.begin_array()
+                        for dp in deleted_paths { w.str(dp) }
+                        w.end_array()
+                    }
                     w.field_str("note", note)
                     w.end_object()
                     w.newline()

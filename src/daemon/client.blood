@@ -359,14 +359,21 @@ pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, optio
     if (try decode_recalled(mut cur)) is .Ok(reply) { mark(mut found, session, repo_root, reply) }
 }
 
-/// Recall a single file's remembered `(line, fingerprint)` pairs from the daemon
-/// using the existing `OP_RECALL` RPC with honest `watch` + `Ident` proof.
-pub fn recall_file_raw(
+pub struct FileRecall {
+    pub memory: spoor.search.Memory,
+    pub state: spoor.search.Sent,
+    pub lines: Vec<(u64, u64)>,
+    pub deleted_paths: Vec<str>,
+}
+
+/// Recall a single file's remembered `(line, fingerprint)` pairs plus any
+/// previously sent paths that were deleted since last seen.
+pub fn recall_file_raw_full(
     repo_root: str,
     session: str,
     version: u64,
     watched: spoor.search.Watched,
-) -> Option<(spoor.search.Memory, spoor.search.Sent, Vec<(u64, u64)>)> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+) -> Option<FileRecall> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
     if session.len() == 0u64 || version == 0u64 { return .None }
     let .Some(info) = read_info(runtime_dir()) else { return .None }
     let req: RecallRequest = RecallRequest { repo_root: repo_root.clone(), session: session.clone(), versions: [version] }
@@ -376,14 +383,27 @@ pub fn recall_file_raw(
     let straddled: bool = reply.watch != watched.watch
     let eff_watch: u64 = if straddled { 0u64 } else { reply.watch }
     let mem: spoor.search.Memory = spoor.search.Memory { session: session.clone(), repo: repo_root.clone(), era: reply.era, watch: eff_watch }
+    let deleted: Vec<str> = reply.deleted_paths.clone()
     for f in reply.files {
         if f.version == version {
             let st: spoor.search.Sent = if straddled && f.state == .Same { .Unproven } else { f.state }
             let lines: Vec<(u64, u64)> = if st == .Same { f.lines.clone() } else { [] }
-            return .Some((move mem, st, move lines))
+            return .Some(FileRecall { memory: move mem, state: st, lines: move lines, deleted_paths: move deleted })
         }
     }
-    .Some((move mem, .Never, []))
+    .Some(FileRecall { memory: move mem, state: .Never, lines: [], deleted_paths: move deleted })
+}
+
+/// Recall a single file's remembered `(line, fingerprint)` pairs from the daemon
+/// using the existing `OP_RECALL` RPC with honest `watch` + `Ident` proof.
+pub fn recall_file_raw(
+    repo_root: str,
+    session: str,
+    version: u64,
+    watched: spoor.search.Watched,
+) -> Option<(spoor.search.Memory, spoor.search.Sent, Vec<(u64, u64)>)> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let fr: FileRecall = recall_file_raw_full(repo_root, session, version, watched)?
+    .Some((move fr.memory, fr.state, move fr.lines))
 }
 
 /// Tell the daemon what a page sent. If that fails, it is sent again.

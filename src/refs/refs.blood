@@ -415,9 +415,9 @@ priv fn best_rank(fe: FileEntry) -> u64 {
 /// Query daemon `Memory` for gathered daemon files and build a `Served` record
 /// so `refs` and `explore` share session awareness (`changed_since_sent` and
 /// remembered lines) with `search_code` and `read_code`.
-pub fn recall_and_build_served(g: Gathered, session: str) -> (Vec<str>, Vec<spoor.search.Served>) needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+pub fn recall_and_build_served(g: Gathered, session: str) -> (Vec<str>, Vec<str>, Vec<spoor.search.Served>) needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     if session.len() == 0u64 || g.listing != .Daemon || g.repo_root.len() == 0u64 || g.files.len() == 0u64 {
-        return ([], [])
+        return ([], [], [])
     }
     let recs: Vec<spoor.search.FileRec> = []
     for fe in g.files {
@@ -431,13 +431,14 @@ pub fn recall_and_build_served(g: Gathered, session: str) -> (Vec<str>, Vec<spoo
         }
         recs.push(spoor.search.FileRec { path: fe.path.clone(), total: lines.len(), shown: move lines, version: fe.version })
     }
-    if recs.len() == 0u64 { return ([], []) }
+    if recs.len() == 0u64 { return ([], [], []) }
     let dummy: spoor.search.Found = spoor.search.Found {
         root: g.root.clone(), filters: g.filters.clone(), files: move recs, total: 0u64,
         examined: g.examined, route: g.route.clone(), listing: .Daemon, watched: g.watched,
     }
     spoor.daemon.recall(g.repo_root, session, mut dummy, spoor.search.Options {})
     let changed_paths: Vec<str> = []
+    let deleted_paths: Vec<str> = dummy.deleted_since_sent.clone()
     let served_files: Vec<(u64, Vec<(u64, u64)>)> = []
     for f in dummy.files {
         if f.sent == .Changed { changed_paths.push(f.path.clone()) }
@@ -452,7 +453,7 @@ pub fn recall_and_build_served(g: Gathered, session: str) -> (Vec<str>, Vec<spoo
     if dummy.memory is .Some(mem) && mem.watch != 0u64 && served_files.len() > 0u64 {
         served.push(spoor.search.Served { memory: mem, asked_ms: g.watched.asked_ms, files: move served_files })
     }
-    (move changed_paths, move served)
+    (move changed_paths, move deleted_paths, move served)
 }
 
 pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
@@ -460,9 +461,14 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     let notes: Vec<str> = []
     let mark: str = if w.mcp { "note: " } else { "spoor: " }
     let beside: u64 = 0
-    let (changed_paths, served) = recall_and_build_served(g, w.session)
+    let (changed_paths, deleted_paths, served) = recall_and_build_served(g, w.session)
     if changed_paths.len() > 0u64 {
         let msg: str = spoor.budget.one_line("${mark}${changed_paths.len()} files changed since it was sent (${std.text.join(changed_paths, ", ")})")
+        beside += msg.len()
+        notes.push(msg)
+    }
+    if deleted_paths.len() > 0u64 {
+        let msg: str = spoor.budget.one_line("${mark}${deleted_paths.len()} files deleted since it was sent (${std.text.join(deleted_paths, ", ")})")
         beside += msg.len()
         notes.push(msg)
     }

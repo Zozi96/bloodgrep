@@ -120,6 +120,7 @@ priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms:
     if name == "search_code" { return search_reply(id, args, version, limit_s, session_ms, session, mut sent) }
     if name == "find_files" { return files_reply(id, args, version) }
     if name == "read_code" { return read_reply(id, args, version, session, mut sent) }
+    if name == "workspace_changes" { return changes_reply(id, args, version) }
     if name == "find_symbol" { return symbol_reply(id, args, version, limit_s, session, mut sent) }
     if name == "find_references" { return refs_reply(id, args, version, limit_s, session, mut sent) }
     if name == "explore" { return explore_reply(id, args, version, limit_s, session, mut sent) }
@@ -436,10 +437,19 @@ priv fn read_reply(id: std.json.Value, args: std.json.Value, version: str, own_s
     }
     let res: spoor.read.ReadResult = spoor.read.slice_bytes(target, file_path, data.view_of(), budget, max_line_chars, source)
     if res.ok && session.len() > 0u64 && source == "daemon" && version_id != 0u64 {
-        if spoor.daemon.recall_file_raw(repo_root_found, session, version_id, watched) is .Some((mem, state, known_lines)) {
+        if spoor.daemon.recall_file_raw_full(repo_root_found, session, version_id, watched) is .Some(fr) {
+            let mem: spoor.search.Memory = fr.memory
+            let state: spoor.search.Sent = fr.state
+            let known_lines: Vec<(u64, u64)> = fr.lines
+            let deleted_paths: Vec<str> = fr.deleted_paths
             if state == .Changed {
                 let extra: str = if res.note.len() > 0u64 { "${res.note}; changed since it was sent" } else { "changed since it was sent" }
                 res.note = extra
+            }
+            if deleted_paths.len() > 0u64 {
+                res.deleted_since_sent = deleted_paths.clone()
+                let dmsg: str = "deleted since it was sent: ${std.text.join(deleted_paths, ", ")}"
+                res.note = if res.note.len() > 0u64 { "${res.note}; $dmsg" } else { dmsg }
             }
             let fps: Vec<(u64, u64)> = spoor.read.body_line_fingerprints(res.body)
             let all_known: bool = state == .Same && fps.len() > 0u64 && seen != .Full
@@ -455,6 +465,9 @@ priv fn read_reply(id: std.json.Value, args: std.json.Value, version: str, own_s
             }
             if all_known {
                 let note: str = "[in context: ${file_path}:L${res.start_line}-${res.end_line}, unchanged (hash=${res.content_hash})]"
+                if deleted_paths.len() > 0u64 {
+                    note.push("\nnote: deleted since it was sent: ${std.text.join(deleted_paths, ", ")}")
+                }
                 let out: str = if json {
                     let w: std.json.Writer = std.json.Writer.new()
                     w.begin_object()
@@ -468,6 +481,12 @@ priv fn read_reply(id: std.json.Value, args: std.json.Value, version: str, own_s
                     w.field_str("content_hash", res.content_hash)
                     w.field_str("file_hash", res.file_hash)
                     w.field_bool("in_context", true)
+                    if deleted_paths.len() > 0u64 {
+                        w.key("deleted_since_sent")
+                        w.begin_array()
+                        for dp in deleted_paths { w.str(dp) }
+                        w.end_array()
+                    }
                     w.field_str("note", note)
                     w.end_object()
                     w.newline()
@@ -488,6 +507,131 @@ priv fn read_reply(id: std.json.Value, args: std.json.Value, version: str, own_s
     }
     let out: str = spoor.read.render_read(res, json)
     tool_result(id, [out], !res.ok)
+}
+
+/// Run one tools/call workspace_changes request (`files` or `dangling`), in the worker.
+priv fn changes_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let mode: str = member(args, "mode").as_str() ?? "files"
+    if mode != "files" && mode != "dangling" {
+        return tool_error(id, "workspace_changes", spoor.budget.one_line("'mode' is files or dangling, not $mode"))
+    }
+    let path: str = member(args, "path").as_str() ?? ""
+    let root: str = if path.len() > 0u64 { path } else { "." }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if !(st is .Some(s) && s.kind == std.sys.FileKind.Dir) {
+        return tool_error(id, "workspace_changes", spoor.budget.one_line("no folder at $root"))
+    }
+    let since_ms: u64 = member(args, "since_ms").as_u64() ?? 0u64
+    let budget: u64 = member(args, "budget").as_u64() ?? 2000u64
+    let json: bool = member(args, "json").as_bool() ?? false
+    let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    if mode == "files" {
+        if !no_daemon {
+            if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+                let _ = spoor.daemon.ensure_running(version, .None)
+                if move spoor.daemon.try_changes(version, repo_root, since_ms) is .Ok(resp) {
+                    let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
+                    let entries: Vec<spoor.changes.FileChange> = []
+                    for e in resp.entries {
+                        let rel: str = if prefix_slash.len() > 0u64 {
+                            if !e.rel.starts_with(prefix_slash) { continue }
+                            spoor.index.strip_rel_prefix(e.rel, rel_prefix)
+                        } else {
+                            e.rel.clone()
+                        }
+                        entries.push(spoor.changes.FileChange { rel: rel, kind: e.kind.name(), at_ms: e.at_ms })
+                    }
+                    let complete: bool = !resp.truncated && resp.watched.watch != 0u64
+                    let res: spoor.changes.ChangesResult = spoor.changes.build_file_changes(entries, resp.began_ms, resp.since_ms, complete, "daemon", budget)
+                    return tool_result(id, [spoor.changes.render_changes(res, json)], false)
+                }
+            }
+        }
+        let res: spoor.changes.ChangesResult = spoor.changes.ChangesResult {
+            mode: "files",
+            source: "scan",
+            began_ms: 0u64,
+            since_ms: since_ms,
+            complete: false,
+            note: "no running daemon/index for $root; run `spoor index` to track workspace changes",
+        }
+        return tool_result(id, [spoor.changes.render_changes(res, json)], false)
+    }
+    let deleted_rels: Vec<str> = str_array(args, "deleted")
+    let removed_defs: Vec<str> = str_array(args, "removed_defs")
+    let source: str = "scan"
+    let daemon_info: Option<(spoor.daemon.DaemonInfo, str, str)> = .None
+    if !no_daemon {
+        if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+            let _ = spoor.daemon.ensure_running(version, .None)
+            if deleted_rels.len() == 0u64 {
+                if move spoor.daemon.try_changes(version, repo_root, since_ms) is .Ok(resp) {
+                    let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
+                    for e in resp.entries {
+                        if e.kind != .Deleted { continue }
+                        let rel: str = if prefix_slash.len() > 0u64 {
+                            if !e.rel.starts_with(prefix_slash) { continue }
+                            spoor.index.strip_rel_prefix(e.rel, rel_prefix)
+                        } else {
+                            e.rel.clone()
+                        }
+                        deleted_rels.push(rel)
+                    }
+                    source = "daemon"
+                }
+            }
+            if spoor.daemon.read_info(spoor.daemon.runtime_dir()) is .Some(info) && info.version == version {
+                daemon_info = .Some((info, repo_root, rel_prefix))
+            }
+        }
+    }
+    if deleted_rels.len() == 0u64 && removed_defs.len() == 0u64 {
+        let res: spoor.changes.ChangesResult = spoor.changes.ChangesResult {
+            mode: "dangling",
+            source: source.clone(),
+            began_ms: 0u64,
+            since_ms: since_ms,
+            complete: source == "daemon",
+            note: "no deleted files or removed definitions supplied or recorded",
+        }
+        return tool_result(id, [spoor.changes.render_changes(res, json)], false)
+    }
+    let candidates: Vec<(str, Vec<u8>)> = []
+    let loaded_via_daemon: bool = false
+    if daemon_info is .Some((info, repo_root, rel_prefix)) {
+        if move spoor.daemon.try_list_files(version, repo_root, false) is .Ok(resp) {
+            let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
+            for lf in resp.files {
+                let rel: str = if prefix_slash.len() > 0u64 {
+                    if !lf.rel.starts_with(prefix_slash) { continue }
+                    spoor.index.strip_rel_prefix(lf.rel, rel_prefix)
+                } else {
+                    lf.rel.clone()
+                }
+                if move spoor.daemon.try_read_file_with(info, repo_root, lf.rel) is .Ok(rf) {
+                    if rf.exists && !spoor.files.is_binary(rf.bytes.view_of()) {
+                        candidates.push((rel, move rf.bytes))
+                    }
+                }
+            }
+            loaded_via_daemon = true
+            source = "daemon"
+        }
+    }
+    if !loaded_via_daemon {
+        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, spoor.files.Filters {})
+        for w in walked {
+            if (try std.sys.Fs.read(w.abspath)) is .Ok(bytes) {
+                if !spoor.files.is_binary(bytes.view_of()) {
+                    candidates.push((w.rel.clone(), move bytes))
+                }
+            }
+        }
+    }
+    let res: spoor.changes.ChangesResult = spoor.changes.find_dangling_refs(root, deleted_rels, removed_defs, candidates, budget)
+    res.source = source
+    res.since_ms = since_ms
+    tool_result(id, [spoor.changes.render_changes(res, json)], false)
 }
 
 /// Run one tools/call find_symbol request, in the worker.

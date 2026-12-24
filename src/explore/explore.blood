@@ -288,9 +288,12 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     } else {
         stats_line = spoor.budget.stats_of(t, body)
     }
-    let (changed_paths, served) = spoor.refs.recall_and_build_served(g, w.session)
+    let (changed_paths, deleted_paths, served) = spoor.refs.recall_and_build_served(g, w.session)
     if changed_paths.len() > 0u64 {
         notes.push(spoor.budget.one_line("${mark}${changed_paths.len()} files changed since it was sent (${std.text.join(changed_paths, ", ")})"))
+    }
+    if deleted_paths.len() > 0u64 {
+        notes.push(spoor.budget.one_line("${mark}${deleted_paths.len()} files deleted since it was sent (${std.text.join(deleted_paths, ", ")})"))
     }
     Answer { text: final_text, total: total_any, stats: stats_line, notes: move notes, served: move served }
 }

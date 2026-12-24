@@ -57,6 +57,10 @@ together with `--index` is a usage error (exit 2), and so is a missing
 search path: a nonexistent root is never silently treated as an empty
 result.
 
+When nothing matches, notes on stderr (with `--json`, the keys `diagnostics`
+and `suggestions`) say how many files were skipped and why, and which
+similar names do match.
+
 Exit codes: search `0` = matches found, `1` = no matches, `2` = error.
 Other commands: `0` = ok, `1` = failed / nothing to report, `2` = usage error.
 

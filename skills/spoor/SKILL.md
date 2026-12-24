@@ -49,7 +49,9 @@ Patterns are close to ripgrep's, with these differences from what you may expect
 | `rollup: ...`, or `"rollup"` | Most matching files are left out; these are counts by folder, extension and top files | Open the group you want with its cursor |
 | `(+N identical)`, or `"repeats":N` | N other lines read the same; they come later | Nothing |
 | `0 examined` | No file was searched, usually because the path is wrong | Fix the path, then search again |
-| Files examined, `0 matched` | Nothing in the files searched, and some files are skipped | See "Before you say it does not exist" |
+| Files examined, `0 matched` | Nothing in the files searched. A note, or `"diagnostics"`, counts the files that were skipped and why | See "Before you say it does not exist" |
+| `did you mean: ...`, or `"suggestions"` | These spellings do match, as often as it says, in the files searched | Search again with the one you meant |
+| `the index is behind the files ...`, or `"index":"stale"` | The search can have missed new or changed files | Repeat it with `--fresh` |
 | `scanning (...)`, or `note: read every file, ...` | Slower, but just as complete | Nothing, or see "Index" if you will search a lot |
 | Exit code 2, or `pattern refused` | The search did not run. This is not "no matches", which is exit code 1 | Fix the pattern or option |
 
@@ -82,7 +84,9 @@ These are skipped by default (in normal text output, the `scope:` line shows whi
 - noise: lockfiles, minified and generated code, `node_modules/`, `target/`, `dist/`, `bin/` and similar (`--include-noise`)
 - binary files, always
 
-Repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). You can also pass a hidden or noise folder directly as `path`, such as `/repo/.github` or `/repo/bin` (a folder matched by a parent `.gitignore` can still be skipped). Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
+A search that finds nothing counts what it skipped for each of these reasons (`"skipped"` in JSON; a file can count for several), files of the repo outside `<path>` (`outside_path`), and files it could not read. No count for a reason means that nothing was skipped for it, so there is no need to search again with that option. The exception is `"partial":true` (in text, `time ran out`): then counts can be too low or missing.
+
+Otherwise, repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). You can also pass a hidden or noise folder directly as `path`, such as `/repo/.github` or `/repo/bin` (a folder matched by a parent `.gitignore` can still be skipped). Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
 
 ## Index
 

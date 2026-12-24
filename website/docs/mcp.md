@@ -39,6 +39,11 @@ the cursor to the next one; repeat the call with it as `cursor`. When most
 of many files are left out, a rollup counts the matches by folder,
 extension and top files, each with a cursor of its own.
 
+A search that finds nothing says how many files it skipped and why
+(ignore rules, hidden, noise, binary, outside the path), whether the index
+is behind the files, and which similar names do match and how often. With
+`json`, these are `diagnostics` and `suggestions`.
+
 ## Timeout protection
 
 The server supervises a killable `mcp-worker` subprocess. Cheap linear

@@ -39,3 +39,11 @@ _Avoid_: Token, page number
 **Rollup**:
 Counts of a result by folder, by extension and for the files with the most matches, shown when a page leaves most files out.
 _Avoid_: Facets, summary
+
+**Diagnostics**:
+Why a search found nothing: what it searched, how many files it skipped for which reason, and whether the **Index** was behind. Only counts from that search.
+_Avoid_: Stats, debug info
+
+**Near Miss**:
+A name in the searched files that is likely the one meant by a **Query** that found nothing. It is suggested only after a search for it found matches.
+_Avoid_: Fuzzy match, typo

@@ -229,7 +229,7 @@ The server sets `initialize.instructions` and exposes four annotated tools:
 
 | Tool | Annotations | Description |
 |---|---|---|
-| **`search_code`** | `read-only` | Full CLI parity (`pattern`, `path`, `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`, `max_line_chars`, `files_only`, `files_with_matches`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`), plus `cursor`, `order` and `overview`. Results are ranked. Linear-time DFA queries run through the global daemon for low-latency RAM execution; potentially expensive PikeVM queries only nominate candidate paths from the daemon and verify inside the killable `mcp-worker` subprocess so `--timeout` aborts cleanly. When a search cannot use the index, a second text block explains why. |
+| **`search_code`** | `read-only` | Full CLI parity (`pattern`, `path`, `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`, `max_line_chars`, `files_only`, `files_with_matches`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`), plus `cursor`, `order` and `overview`. Results are ranked, and an empty one is explained (see [Empty results](#empty-results)). Linear-time DFA queries run through the global daemon for low-latency RAM execution; potentially expensive PikeVM queries only nominate candidate paths from the daemon and verify inside the killable `mcp-worker` subprocess so `--timeout` aborts cleanly. When a search cannot use the index, a second text block explains why. |
 | **`index_repo`** | `idempotent` | Builds or updates `<repo>/.spoor/` and notifies the daemon (minimum `60 s` timeout). |
 | **`index_status`** | `read-only` | Inspects **Index** state, pending changes, and daemon status. |
 | **`drop_index`** | `destructive`, `idempotent` | Detaches from the daemon and deletes `<repo>/.spoor/`. |
@@ -271,6 +271,20 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 `--json`, MCP `search_code`, and text with `--order ranked` spend the **Budget** on the most useful matches: definitions, then other code, then docs, tests, and vendored or generated files; within each, rare terms, short paths and recently changed files first. Repeated identical lines come after everything new. The order is the same with the daemon, `--no-daemon` and `--scan`. What does not fit is counted, and `next` (in text, `next cursor: …`) continues right after it. Cursors hold no state on either side; if files changed in between, the page says so (`cursor_drift`).
 
 In JSON, each match has an `id` (`<path>#L<line>`). Optional keys appear only when they say something: `next`, `rollup` (`by_dir`, `by_ext`, `top_files`, each group with its own `cursor`), `repeats`, `earlier_matches`, `uncollected_matches` (counted, but past the lines kept per file; raise `--max-per-file`), and `cursor_drift`. Within `v1`, keys are only ever added. Details: [ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md).
+
+#### Empty results
+
+A search that finds nothing says why, with counts from that search:
+
+```
+$ spoor search get_user_name .
+spoor: nothing in 3 text files; not searched: 4 by ignore rules (--no-ignore), 2 hidden (--hidden), 2 as noise (--include-noise), 2 binary
+spoor: did you mean: getUserName (3 matches in 2 files)
+```
+
+- **In JSON**, `diagnostics` has the `route` (`index` or `scan`, with `why`), the state of the `index` (`none`, `unused`, `current`, `live` with the daemon, `unchecked`, or `stale` with the numbers in `behind`), and `skipped` with `ignored`, `hidden`, `noise`, `binary`, `unreadable` and `outside_path`. Only counts above zero appear, and a file can count for several reasons. MCP text has the same as notes; the CLI prints them to stderr, so stdout is unchanged.
+- **`suggestions`** are names from the searched files that differ in case (`case`) or in how the words are joined (`style`: `get_user_name`, `getUserName`), or that resemble the one you typed (`similar`). Each was looked up the same way as your pattern, and its `matches` and `files` are what searching for it gives. At most 5; none if nothing is close enough. A name found only once or twice gets its other spellings too.
+- **Time:** an explanation takes at most about 2 seconds. What there was no time for is left out, and `partial` says so.
 
 #### Output safety & Unicode
 

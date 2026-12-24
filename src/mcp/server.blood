@@ -73,7 +73,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
@@ -121,7 +121,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 1. search_code
     w.begin_object()
     w.field_str("name", "search_code")
-    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, best matches first within a token budget, with a cursor to the rest. When the index cannot be used, every file is read instead and a second text says why.")
+    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, best matches first within a token budget, with a cursor to the rest. When nothing matches, it says what was skipped and suggests similar names that do match. When the index cannot be used, every file is read instead and a second text says why.")
     write_annotations(mut w, true, false, true)
     let search_props: Vec<(str, str, str)> = [
         ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),

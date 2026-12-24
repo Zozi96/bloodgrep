@@ -63,3 +63,38 @@ _Avoid_: Symbol table, AST node
 **Reference**:
 A whole-word occurrence of a plain symbol name classified at query time (`definition`, `call`, `reference`, `import`, `comment`, `string`, or `text`) and grouped by enclosing scope, always matched by name without type resolution.
 _Avoid_: Call graph edge, semantic usage
+
+### v0.3 terms (planned, [ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md))
+
+**Code Graph**:
+The persistent, zero-LLM-token sidecar (`graph.bgi` + `graph_delta.bgi`) built in a single pass with `base.bgi` and updated live by the daemon watcher. It stores **Definitions**, resolved imports, inheritance edges, and call edges for `<5 ms` structural queries without embeddings or external AST dependencies.
+_Avoid_: Knowledge graph, AST database, GraphRAG
+
+**Edge Confidence**:
+The explicit certainty tag carried by every **Code Graph** edge (`import_resolved`, `scope_resolved`, or `name_match`), distinguishing resolved relationships from name-only matches.
+_Avoid_: Accuracy score, certainty
+
+**Journal**:
+The daemon's bounded in-memory record of files added, modified, and deleted while watching a repository, paired with symbol signature snapshots to answer `workspace_changes` and `impact --changed` queries.
+_Avoid_: Audit log, git history, diff cache
+
+**Dangling Reference**:
+An import, call, or symbol mention that points to a deleted file or a removed/renamed **Definition**, surfaced by `workspace_changes`, hooks, or post-edit verification.
+_Avoid_: Compile error, lint error
+
+**Surgical Read**:
+A **Budget**-bounded read (`read_code` / `spoor read`) that fetches only a **Definition** body, a ±N line window around `<path>#L<line>`, or a file outline instead of reading the whole file, tracked in **Session** memory.
+_Avoid_: File dump, cat
+
+**Structured Edit**:
+An **Index**- and **Code Graph**-aware write operation (`rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol`) guarded by optimistic file checks, rollback, synchronous daemon/graph refresh, and post-edit **Dangling Reference** checks.
+_Avoid_: Refactoring engine, general editor
+
+**Edit Plan**:
+The unified-diff preview produced when a multi-file **Structured Edit** runs with `dry_run=true` (the default), carrying the precondition identity required before applying writes to disk.
+_Avoid_: Patch file, transaction log
+
+**Architecture Map**:
+The deterministic, zero-LLM-token summary (`arch_map` / `spoor arch`) of a repository's hubs (ranked by degree/PageRank) and module communities computed directly from the **Code Graph**.
+_Avoid_: AI wiki, LLM summary
+

@@ -15,6 +15,7 @@ pub struct Wanted {
     pub no_daemon: bool = false,
     pub mcp: bool = false,
     pub limit_ms: u64 = 0,
+    pub session: str = "",
 }
 
 pub struct Answer {
@@ -22,6 +23,7 @@ pub struct Answer {
     pub total: u64,
     pub stats: str,
     pub notes: Vec<str>,
+    pub served: Vec<spoor.search.Served> = [],
 }
 
 pub struct Refused {
@@ -110,6 +112,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
         no_daemon: w.no_daemon,
         mcp: w.mcp,
         limit_ms: w.limit_ms,
+        session: w.session.clone(),
     }
     let g: spoor.refs.Gathered = try { spoor.refs.gather(rw, true)? } catch { spoor.refs.Refused { why } => fail Refused { why: why } }
 
@@ -236,7 +239,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
         .Index | .Scan => (),
     }
     let dummy: spoor.search.Found = spoor.search.Found {
-        root: g.root.clone(), filters: g.filters, files: [], total: 0, examined: g.examined,
+        root: g.root.clone(), filters: g.filters.clone(), files: [], total: 0, examined: g.examined,
         route: g.route.clone(), listing: g.listing, watched: g.watched,
     }
     let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
@@ -285,7 +288,11 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     } else {
         stats_line = spoor.budget.stats_of(t, body)
     }
-    Answer { text: final_text, total: total_any, stats: stats_line, notes: move notes }
+    let (changed_paths, served) = spoor.refs.recall_and_build_served(g, w.session)
+    if changed_paths.len() > 0u64 {
+        notes.push(spoor.budget.one_line("${mark}${changed_paths.len()} files changed since it was sent (${std.text.join(changed_paths, ", ")})"))
+    }
+    Answer { text: final_text, total: total_any, stats: stats_line, notes: move notes, served: move served }
 }
 
 priv fn trim_caps(mut c: Caps) -> bool {

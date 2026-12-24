@@ -21,6 +21,8 @@ pub struct Wanted {
     pub mcp: bool = false,
     /// This process is killed after this time (0 = never).
     pub limit_ms: u64 = 0,
+    /// Optional session ID for unified `Memory` recall/remember.
+    pub session: str = "",
 }
 
 pub struct Answer {
@@ -58,8 +60,13 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     options = spoor.budget.collecting(options)
     let found: spoor.search.Found = try_daemon_define(w, outline, is_dir, pattern, rules, options) ?? spoor.ask.find(spoor.ask.Wanted {
         version: w.version.clone(), pattern: pattern.clone(), rules: rules, root: w.root.clone(), root_is_dir: is_dir,
-        options: options.clone(), no_daemon: w.no_daemon, killable: w.mcp,
+        options: options.clone(), no_daemon: w.no_daemon, killable: w.mcp, session: w.session.clone(),
     }, q)
+    if w.session.len() > 0u64 && found.listing == .Daemon && found.memory is .None {
+        if spoor.index.find_index_root(w.root) is .Some((repo_root, _prefix)) {
+            spoor.daemon.recall(repo_root, w.session, mut found, options)
+        }
+    }
     let took_ms: u64 = spoor.index.now_ms() - started_ms
     let explained: bool = found.total == 0 && page.cursor is .None && !outline
     if explained {
@@ -147,7 +154,7 @@ priv fn try_daemon_define(
         }
         let found: spoor.search.Found = spoor.search.Found {
             root: w.root.clone(),
-            filters: options.filters,
+            filters: options.filters.clone(),
             files: move files,
             total: total,
             examined: examined,
@@ -229,7 +236,7 @@ priv fn try_daemon_define(
     }
     let found: spoor.search.Found = spoor.search.Found {
         root: w.root.clone(),
-        filters: options.filters,
+        filters: options.filters.clone(),
         files: move files,
         total: total,
         examined: examined,

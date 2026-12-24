@@ -224,7 +224,7 @@ test "scan_pipelined agrees with sorted walk and apply_mtime skips stat when kno
             let q: spoor.query.Query = spoor.query.compile("NEEDLE|bravo", spoor.query.Rules {})?
             for hidden in [false, true] {
                 let f: spoor.files.Filters = spoor.files.Filters { hidden: hidden }
-                let opts: Options = Options { filters: f, use_index: .Never, max_per_file: 0u64 }
+                let opts: Options = Options { filters: f.clone(), use_index: .Never, max_per_file: 0u64 }
                 let got: Found = run(root, q, opts)
                 let rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths(root, f)
                 let sc: regex.Scratch = regex.Scratch.new()

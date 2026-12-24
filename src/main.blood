@@ -33,6 +33,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "callers" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.refs(rest, .Callers, VERSION) } } }
     if cmd == "callees" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.refs(rest, .Callees, VERSION) } } }
     if cmd == "explore" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.explore(rest, VERSION) } } }
+    if cmd == "files" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.files(rest, VERSION) } } }
+    if cmd == "read" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.read(rest, VERSION) } }
     if cmd == "index" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
     if cmd == "status" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.status(rest) } } }
     if cmd == "drop" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.drop(rest) } }

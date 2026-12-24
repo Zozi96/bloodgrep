@@ -215,6 +215,15 @@ pub fn try_search(
         mtime: spoor.search.wants_mtime(options),
         limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
         hidden: options.filters.hidden,
+        globs: options.filters.globs.clone(),
+        types: options.filters.types.clone(),
+        types_not: options.filters.types_not.clone(),
+        before_ctx: options.before_ctx,
+        after_ctx: options.after_ctx,
+        expr: options.expr.clone(),
+        must: options.must.clone(),
+        must_not: options.must_not.clone(),
+        near_lines: options.near_lines,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_SEARCH_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
@@ -248,6 +257,15 @@ pub fn try_nominate(
         mtime: spoor.search.wants_mtime(options),
         limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
         hidden: options.filters.hidden,
+        globs: options.filters.globs.clone(),
+        types: options.filters.types.clone(),
+        types_not: options.filters.types_not.clone(),
+        before_ctx: options.before_ctx,
+        after_ctx: options.after_ctx,
+        expr: options.expr.clone(),
+        must: options.must.clone(),
+        must_not: options.must_not.clone(),
+        near_lines: options.near_lines,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_NOMINATE_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
@@ -313,6 +331,33 @@ pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, optio
     let .Ok(resp) = move send_rpc_timeout(info, encode_recall_req(info.token, req), ms) else { return }
     let .Ok(cur) = move check_status(move resp) else { return }
     if (try decode_recalled(mut cur)) is .Ok(reply) { mark(mut found, session, repo_root, reply) }
+}
+
+/// Recall a single file's remembered `(line, fingerprint)` pairs from the daemon
+/// using the existing `OP_RECALL` RPC with honest `watch` + `Ident` proof.
+pub fn recall_file_raw(
+    repo_root: str,
+    session: str,
+    version: u64,
+    watched: spoor.search.Watched,
+) -> Option<(spoor.search.Memory, spoor.search.Sent, Vec<(u64, u64)>)> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    if session.len() == 0u64 || version == 0u64 { return .None }
+    let .Some(info) = read_info(runtime_dir()) else { return .None }
+    let req: RecallRequest = RecallRequest { repo_root: repo_root.clone(), session: session.clone(), versions: [version] }
+    let .Ok(resp) = move send_rpc_timeout(info, encode_recall_req(info.token, req), CLIENT_MEMORY_TIMEOUT_MS) else { return .None }
+    let .Ok(cur) = move check_status(move resp) else { return .None }
+    let .Ok(reply) = move (try decode_recalled(mut cur)) else { return .None }
+    let straddled: bool = reply.watch != watched.watch
+    let eff_watch: u64 = if straddled { 0u64 } else { reply.watch }
+    let mem: spoor.search.Memory = spoor.search.Memory { session: session.clone(), repo: repo_root.clone(), era: reply.era, watch: eff_watch }
+    for f in reply.files {
+        if f.version == version {
+            let st: spoor.search.Sent = if straddled && f.state == .Same { .Unproven } else { f.state }
+            let lines: Vec<(u64, u64)> = if st == .Same { f.lines.clone() } else { [] }
+            return .Some((move mem, st, move lines))
+        }
+    }
+    .Some((move mem, .Never, []))
 }
 
 /// Tell the daemon what a page sent. If that fails, it is sent again.

@@ -74,7 +74,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use explore to understand a symbol before editing it: its definitions, approximate callers, callees, and key references in one budgeted call (default 1,000 tokens). Use find_symbol for definitions or file outlines (outline=true), find_references (mode refs, callers, or callees) for fuller reference lists, and search_code for arbitrary text or regex. Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use find_files to locate files by name/glob/type without walking indexed repos. Use read_code to read a targeted line range, anchor window, enclosing function, named symbol, or file outline with content hashes. Use explore to understand a symbol before editing it: its definitions, approximate callers, callees, and key references in one budgeted call (default 1,000 tokens). Use find_symbol for definitions or file outlines (outline=true), find_references (mode refs, callers, or callees) for fuller reference lists, and search_code for arbitrary text, regex, or boolean/proximity queries (json defaults to compact spoor.search/v2; pass schema='v1' for legacy). Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
@@ -100,6 +100,12 @@ priv fn write_props(mut w: std.json.Writer, properties: Vec<(str, str, str)>, re
         w.begin_object()
         w.field_str("type", kind)
         if name == "also" { write_also(mut w) }
+        if name == "globs" || name == "types" || name == "types_not" || name == "must" || name == "must_not" {
+            w.key("items")
+            w.begin_object()
+            w.field_str("type", "string")
+            w.end_object()
+        }
         if description.len() > 0 { w.field_str("description", description) }
         w.end_object()
     }
@@ -144,28 +150,40 @@ priv fn tools(id: std.json.Value) -> str {
     // 1. search_code
     w.begin_object()
     w.field_str("name", "search_code")
-    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, best matches first within a token budget, with a cursor to the rest. Several searches can go in one call (also). When nothing matches, it says what was skipped and suggests similar names that do match. When the index cannot be used, every file is read instead and a second text says why.")
+    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, glob/type filtering, context lines, multiline matching, boolean/proximity expressions, and best matches first within a token budget. json=true defaults to compact spoor.search/v2 (pass schema='v1' for legacy).")
     write_annotations(mut w, true, false, true)
     let search_props: Vec<(str, str, str)> = [
-        ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
+        ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true (optional if expr is given)"),
         ("path", "string", "Repository root or file to search (absolute path recommended; default: current directory)"),
         ("fixed", "boolean", "Treat pattern as a literal string"),
         ("ignore_case", "boolean", "Match without regard to case (Unicode-aware)"),
         ("word", "boolean", "Match whole words only"),
+        ("multiline", "boolean", "Enable multiline matching (-U): ^/$ match line boundaries and patterns may span newlines"),
+        ("globs", "array", "Include/exclude glob patterns (e.g. ['src/**/*.rs', '!*_test.rs'])"),
+        ("types", "array", "Include language/file types (e.g. ['rust', 'py'])"),
+        ("types_not", "array", "Exclude language/file types"),
+        ("before_context", "integer", "Lines of context before each match (-B)"),
+        ("after_context", "integer", "Lines of context after each match (-A)"),
+        ("context", "integer", "Lines of context before and after each match (-C)"),
+        ("must", "array", "Required co-occurring terms (--and)"),
+        ("must_not", "array", "Excluded terms (--not)"),
+        ("near_lines", "integer", "Maximum line distance between pattern and must terms (--near)"),
+        ("expr", "string", "Boolean/proximity query expression (e.g. 'alpha AND beta NOT gamma', 'foo NEAR/3 bar')"),
         ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
         ("max_per_file", "integer", "Matching lines kept per file (default 5, 0 = all)"),
         ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
         ("max_line_chars", "integer", "Clip lines longer than this around the match (default 180, 0 = never)"),
         ("files_only", "boolean", "Emit matching file paths with match counts only"),
         ("files_with_matches", "boolean", "Emit plain matching file paths only (early exit per file)"),
-        ("hidden", "boolean", "Include hidden files and directories (forces scan when indexing scope is exceeded)"),
+        ("hidden", "boolean", "Include hidden files and directories"),
         ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
         ("include_noise", "boolean", "Include noise files such as lockfiles, node_modules, target, dist, bin (forces scan)"),
         ("scan", "boolean", "Force a parallel scan without using the index"),
         ("index", "boolean", "Use the index even below the 2,000-file threshold"),
         ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
         ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
-        ("json", "boolean", "Emit the versioned JSON result (spoor.search/v1, with an id for every match) instead of text"),
+        ("json", "boolean", "Emit versioned JSON (defaults to compact spoor.search/v2; pass schema='v1' for legacy spoor.search/v1)"),
+        ("schema", "string", "JSON schema version: v2 (default) or v1 (legacy)"),
         ("cursor", "string", "Continue a result, or open one group of its rollup: pass the cursor from the output and repeat every other argument except budget, max_files and json"),
         ("order", "string", "ranked (default): definitions, then code, tests, vendored files; walk: by path; recent: files modified lately first"),
         ("overview", "string", "Count matches by folder, extension and top files: auto (default, when most files are left out), on, off"),
@@ -175,10 +193,54 @@ priv fn tools(id: std.json.Value) -> str {
         ("seen", "string", "Lines that this session was sent before and that are proven unchanged: refs (default) names them without their text, delta only counts them and shows what is new or changed, full sends them again"),
         ("session", "string", "Name of the context that reads the results, if several share this server, such as one per subagent (default: this server)"),
     ]
-    write_props(mut w, search_props, ["pattern"])
+    write_props(mut w, search_props, [])
     w.end_object()
 
-    // 2. find_symbol
+    // 2. find_files
+    w.begin_object()
+    w.field_str("name", "find_files")
+    w.field_str("description", "Find files by name, path substring/fuzzy query, glob, or language type. Zero-walk straight from daemon RAM on indexed repos, with parallel walk fallback.")
+    write_annotations(mut w, true, false, true)
+    let files_props: Vec<(str, str, str)> = [
+        ("query", "string", "Filename or path query (smart-case exact > prefix > substring > fuzzy; omit to list all)"),
+        ("path", "string", "Repository root or subdirectory to search (absolute path recommended; default: current directory)"),
+        ("globs", "array", "Include/exclude glob patterns"),
+        ("types", "array", "Include language/file types"),
+        ("types_not", "array", "Exclude language/file types"),
+        ("hidden", "boolean", "Include hidden files and directories"),
+        ("no_ignore", "boolean", "Do not apply .gitignore rules (forces walk)"),
+        ("include_noise", "boolean", "Include noise files (forces walk)"),
+        ("scan", "boolean", "Force a parallel walk instead of daemon RAM listing"),
+        ("no_daemon", "boolean", "Bypass the global daemon"),
+        ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
+        ("max_files", "integer", "Maximum files returned (default 50, 0 = unlimited)"),
+        ("json", "boolean", "Emit versioned JSON (spoor.files/v1) instead of text"),
+    ]
+    write_props(mut w, files_props, [])
+    w.end_object()
+
+    // 3. read_code
+    w.begin_object()
+    w.field_str("name", "read_code")
+    w.field_str("description", "Surgically read a targeted line range, anchor window, enclosing function, named symbol body, or file outline from daemon RAM cache (with disk fallback) and return 64-bit FNV-1a content hashes. Shares session Memory with search_code.")
+    write_annotations(mut w, true, false, true)
+    let read_props: Vec<(str, str, str)> = [
+        ("path", "string", "Target spec: <file>, <file>#L42, <file>#L10-L25, <file>:10-25, or <file>:42"),
+        ("context", "integer", "Lines of context around an anchor line (default 5)"),
+        ("enclosing", "boolean", "Expand single-line anchor to its enclosing definition body"),
+        ("symbol", "string", "Read the body of the named symbol (or Class.method)"),
+        ("outline", "boolean", "List all definitions in the file with line ranges"),
+        ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
+        ("max_line_chars", "integer", "Clip lines longer than this (default 200, 0 = never)"),
+        ("no_daemon", "boolean", "Bypass the global daemon RAM cache"),
+        ("json", "boolean", "Emit versioned JSON (spoor.read/v1) instead of text"),
+        ("session", "string", "Session identifier for Memory deduplication (default: this server)"),
+        ("seen", "string", "Handling of unchanged lines already in context: refs (default), delta, or full"),
+    ]
+    write_props(mut w, read_props, ["path"])
+    w.end_object()
+
+    // 4. find_symbol
     w.begin_object()
     w.field_str("name", "find_symbol")
     w.field_str("description", "Find where a name is defined: classes, functions, methods, types, modules, and constants or variables outside of functions. Pass outline=true with a file path to list all definitions in that file in order. Definitions are recognized in the files as they are now, in Python, Go, Rust, Ruby, PHP, JavaScript, TypeScript, Kotlin, Swift, Blood, PowerShell, C#, C, C++ and shell scripts; in other languages they are marked as low confidence. When a name has several, it says how many of each kind, and which type each is in. Use search_code to find uses.")
@@ -191,7 +253,7 @@ priv fn tools(id: std.json.Value) -> str {
         ("max_per_file", "integer", "Definitions shown per file and page (default 5, 0 = all)"),
         ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
         ("max_line_chars", "integer", "Clip lines longer than this around the name (default 180, 0 = never)"),
-        ("hidden", "boolean", "Include hidden files and directories (forces scan)"),
+        ("hidden", "boolean", "Include hidden files and directories"),
         ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
         ("include_noise", "boolean", "Include noise files such as node_modules, target, dist (forces scan)"),
         ("scan", "boolean", "Read every file without using the index"),
@@ -201,11 +263,13 @@ priv fn tools(id: std.json.Value) -> str {
         ("json", "boolean", "Emit the versioned JSON result (spoor.symbols/v1) instead of text"),
         ("cursor", "string", "Continue a result, or open one group of its rollup: pass the cursor from the output and repeat every other argument except budget, max_files and json"),
         ("overview", "string", "Count definitions by folder, extension and top files: auto (default, when most files are left out), on, off"),
+        ("session", "string", "Session identifier for unified Memory tracking (default: this server)"),
+        ("seen", "string", "Handling of unchanged definitions already in context: refs (default), delta, or full"),
     ]
     write_props(mut w, symbol_props, [])
     w.end_object()
 
-    // 3. find_references
+    // 5. find_references
     w.begin_object()
     w.field_str("name", "find_references")
     w.field_str("description", "Find classified references (definition, call, reference, import, comment, string, text), approximate callers grouped by enclosing function, or approximate callees inside a symbol's definitions. Always computed at query time (0 index bytes) and always reports name ambiguity without type resolution.")
@@ -218,7 +282,7 @@ priv fn tools(id: std.json.Value) -> str {
         ("max_per_file", "integer", "References, callers, or definitions shown per file (default 5, 0 = all)"),
         ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
         ("max_line_chars", "integer", "Clip lines longer than this around the match (default 180, 0 = never)"),
-        ("hidden", "boolean", "Include hidden files and directories (forces scan)"),
+        ("hidden", "boolean", "Include hidden files and directories"),
         ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
         ("include_noise", "boolean", "Include noise files such as node_modules, target, dist (forces scan)"),
         ("scan", "boolean", "Read every file without using the index"),
@@ -226,11 +290,12 @@ priv fn tools(id: std.json.Value) -> str {
         ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
         ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
         ("json", "boolean", "Emit the versioned JSON result (spoor.refs/v1) instead of text"),
+        ("session", "string", "Session identifier for unified Memory tracking (default: this server)"),
     ]
     write_props(mut w, refs_props, ["name"])
     w.end_object()
 
-    // 4. explore
+    // 6. explore
     w.begin_object()
     w.field_str("name", "explore")
     w.field_str("description", "Understand a symbol before editing it in one budgeted call (default 1,000 tokens / 4,000 bytes): combines definitions, callable callees, approximate callers, and key references (imports, subclasses, docs) in a single pass with 0 index bytes and explicit ambiguity/omission counts.")
@@ -241,7 +306,7 @@ priv fn tools(id: std.json.Value) -> str {
         ("budget", "integer", "Token budget for rendered output (default 1000, 0 = unlimited)"),
         ("max_files", "integer", "Maximum callers/references shown per section (default 30, 0 = unlimited)"),
         ("max_line_chars", "integer", "Clip lines longer than this around the match (default 180, 0 = never)"),
-        ("hidden", "boolean", "Include hidden files and directories (forces scan)"),
+        ("hidden", "boolean", "Include hidden files and directories"),
         ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
         ("include_noise", "boolean", "Include noise files such as node_modules, target, dist (forces scan)"),
         ("scan", "boolean", "Read every file without using the index"),
@@ -249,11 +314,12 @@ priv fn tools(id: std.json.Value) -> str {
         ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
         ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
         ("json", "boolean", "Emit the versioned JSON result (spoor.explore/v1) instead of text"),
+        ("session", "string", "Session identifier for unified Memory tracking (default: this server)"),
     ]
     write_props(mut w, explore_props, ["name"])
     w.end_object()
 
-    // 5. index_repo
+    // 7. index_repo
     w.begin_object()
     w.field_str("name", "index_repo")
     w.field_str("description", "Build or incrementally update the spoor trigram index (stored in user cache by default, or <repo>/.spoor/ with local=true) and notify the global daemon.")
@@ -267,7 +333,7 @@ priv fn tools(id: std.json.Value) -> str {
     write_props(mut w, index_props, [])
     w.end_object()
 
-    // 4. index_status
+    // 8. index_status
     w.begin_object()
     w.field_str("name", "index_status")
     w.field_str("description", "Inspect the spoor index state, pending changes, and daemon attachment status for a repository.")
@@ -278,7 +344,7 @@ priv fn tools(id: std.json.Value) -> str {
     write_props(mut w, status_props, [])
     w.end_object()
 
-    // 5. drop_index
+    // 9. drop_index
     w.begin_object()
     w.field_str("name", "drop_index")
     w.field_str("description", "Detach a repository from the global daemon and delete its active spoor index directory (idempotent).")
@@ -336,7 +402,7 @@ priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<st
     if method == "tools/list" { return .Some(tools(id)) }
     if method == "tools/call" {
         let name: str = member(params, "name").as_str() ?? ""
-        if name == "search_code" || name == "find_symbol" || name == "find_references" || name == "explore" || name == "index_status" || name == "drop_index" {
+        if name == "search_code" || name == "find_files" || name == "read_code" || name == "find_symbol" || name == "find_references" || name == "explore" || name == "index_status" || name == "drop_index" {
             return .Some(supervised_call(mut searcher, line, id, name, searcher.limit_s))
         }
         if name == "index_repo" {

@@ -124,11 +124,16 @@ def main():
     r = recv()
     tools = r["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert set(by_name.keys()) == {"search_code", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
-    assert "pattern" in by_name["search_code"]["inputSchema"]["required"], tools
+    assert set(by_name.keys()) == {"search_code", "find_files", "read_code", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
     assert by_name["search_code"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["search_code"]
+    assert by_name["find_files"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["find_files"]
+    assert by_name["read_code"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["read_code"]
     assert by_name["find_symbol"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["find_symbol"]
@@ -148,24 +153,26 @@ def main():
         "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False
     }, by_name["drop_index"]
     sc_props = by_name["search_code"]["inputSchema"]["properties"]
-    for p in ("pattern", "path", "fixed", "ignore_case", "word", "budget", "max_per_file",
-              "max_files", "max_line_chars", "files_only", "files_with_matches",
+    for p in ("pattern", "path", "fixed", "ignore_case", "word", "multiline",
+              "globs", "types", "types_not", "before_context", "after_context", "context",
+              "must", "must_not", "near_lines", "expr", "schema",
+              "budget", "max_per_file", "max_files", "max_line_chars", "files_only", "files_with_matches",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
         assert p in sc_props, p
     fs_props = by_name["find_symbol"]["inputSchema"]["properties"]
     for p in ("name", "path", "outline", "budget", "max_per_file", "max_files", "max_line_chars",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh",
-              "json", "cursor", "overview"):
+              "json", "cursor", "overview", "session", "seen"):
         assert p in fs_props, p
     fr_props = by_name["find_references"]["inputSchema"]["properties"]
     for p in ("name", "path", "mode", "budget", "max_per_file", "max_files", "max_line_chars",
-              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json", "session"):
         assert p in fr_props, p
     ex_props = by_name["explore"]["inputSchema"]["properties"]
     for p in ("name", "path", "budget", "max_files", "max_line_chars",
-              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json", "session"):
         assert p in ex_props, p
-    print("ok   tools/list exposes all 7 annotated tools with full search_code parity")
+    print("ok   tools/list exposes all 9 annotated tools with full search_code parity")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
@@ -218,7 +225,9 @@ def main():
     failed, more = search(36, max_files=1, cursor=cursor)
     assert not failed and more.split("\n")[0] != text.split("\n")[0], more
     failed, doc = search(37, cursor=cursor, json=True)
-    assert not failed and json.loads(doc)["schema"] == "spoor.search/v1" and json.loads(doc)["earlier_matches"] > 0, doc
+    assert not failed and json.loads(doc)["schema"] == "spoor.search/v2" and json.loads(doc)["earlier_matches"] > 0, doc
+    failed, doc_v1 = search(37, json=True, schema="v1", max_files=1)
+    assert not failed and json.loads(doc_v1)["schema"] == "spoor.search/v1", doc_v1
     assert "rollup: " in search(38, overview="on")[1]
     for bad in ({"cursor": cursor, "word": True}, {"cursor": "junk"}, {"order": "best"}, {"overview": "yes"}):
         failed, text = search(39, **bad)

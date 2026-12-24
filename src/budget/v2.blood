@@ -60,11 +60,12 @@ priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileR
     let changed_files: u64 = 0
     for f in work {
         if f.sent == .Changed { changed_files += 1 }
-        // Count emitted matching lines (once `MatchRec.context` lands, exclude `m.context`).
+        // Count emitted matching lines (excluding context lines).
         let emitted: u64 = 0
         let elsewhere: bool = false
         let known: Vec<u64> = []
         for m in f.shown {
+            if m.context { continue }
             if m.in_context {
                 known.push(m.line)
                 continue
@@ -87,7 +88,7 @@ priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileR
         w.begin_array()
         for m in f.shown {
             if m.in_context || m.same_as > 0 { continue }
-            json_match_v2(mut w, m.line, m.text, m.clipped, m.repeats, false)
+            json_match_v2(mut w, m.line, m.text, m.clipped, m.repeats, m.context)
         }
         w.end_array()
         if known.len() > 0 {
@@ -124,6 +125,7 @@ priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileR
     }
     if c.omitted_matches > 0 { w.field_u64("omitted_matches", c.omitted_matches) }
     if c.omitted_files > 0 { w.field_u64("omitted_files", c.omitted_files) }
+    if c.omitted_ctx > 0 { w.field_u64("omitted_ctx", c.omitted_ctx) }
     if truncated { w.field_bool("truncated", true) }
     if found.cut_short { w.field_bool("cut_short", true) }
     if !x.bare { json_scope_v2(mut w, found.root, found.filters) }
@@ -163,12 +165,30 @@ pub fn json_scope_v2(mut w: std.json.Writer, root: str, filters: spoor.files.Fil
         w.str(root)
         w.end_array()
     }
-    if filters.hidden || filters.no_ignore || filters.include_noise {
+    if filters.hidden || filters.no_ignore || filters.include_noise || filters.has_path_filters() {
         w.key("filters")
         w.begin_object()
         if filters.hidden { w.field_bool("hidden", true) }
         if filters.no_ignore { w.field_bool("no_ignore", true) }
         if filters.include_noise { w.field_bool("include_noise", true) }
+        if filters.globs.len() > 0 {
+            w.key("globs")
+            w.begin_array()
+            for g in filters.globs { w.str(g) }
+            w.end_array()
+        }
+        if filters.types.len() > 0 {
+            w.key("types")
+            w.begin_array()
+            for t in filters.types { w.str(t) }
+            w.end_array()
+        }
+        if filters.types_not.len() > 0 {
+            w.key("types_not")
+            w.begin_array()
+            for t in filters.types_not { w.str(t) }
+            w.end_array()
+        }
         w.end_object()
     }
 }

@@ -12,6 +12,9 @@ pub struct Rules {
     pub fixed: bool = false,
     pub icase: bool = false,
     pub word: bool = false,
+    /// Enable multiline matching (`-U`): `^`/`$` match line boundaries and
+    /// patterns may match across `\n`.
+    pub multiline: bool = false,
 }
 
 /// The engine's refusal; `from..to` are byte offsets into the pattern
@@ -26,6 +29,7 @@ pub struct Query {
     priv matcher: regex.Matcher,
     priv required: Vec<str>,
     priv word: bool,
+    priv multiline: bool,
     priv can_whole_buf: bool,
     priv fast_lit: Vec<u8>,
     priv fast_lit_pair: regex.FastLitPair,
@@ -53,12 +57,20 @@ pub fn compile(pattern: str, rules: Rules) -> Query fails { Refused } {
     let info: regex.PatternInfo = plain.info()
     let parsed: regex.Parsed = move plain
     let required: Vec<str> = []
-    if rules.icase {
-        let flagged: str = "(?i)"
+    if rules.icase || rules.multiline {
+        let prefix: str = if rules.icase && rules.multiline { "(?im)" } else if rules.icase { "(?i)" } else { "(?m)" }
+        let plen: u64 = prefix.len()
+        let flagged: str = prefix
         flagged.push(source)
-        parsed = try { regex.parse_runtime(flagged)? } catch { regex.Refused { from: f, to: t, why: w } => fail refused(pattern, rules, unflagged(f), unflagged(t), w) }
-        let whole: Option<Vec<str>> = if rules.fixed || !source.contains("[") { respelled(info.required_literals) } else { .None }
-        required = whole ?? texts(parsed.info().required_literals)
+        parsed = try { regex.parse_runtime(flagged)? } catch { regex.Refused { from: f, to: t, why: w } => fail refused(pattern, rules, unflagged_len(f, plen), unflagged_len(t, plen), w) }
+        if rules.icase {
+            let whole: Option<Vec<str>> = if rules.fixed || !source.contains("[") { respelled(info.required_literals) } else { .None }
+            required = whole ?? texts(parsed.info().required_literals)
+        } else if info.literal_alts.len() > 0 {
+            required = info.literal_alts.clone()
+        } else {
+            required = texts(info.required_literals)
+        }
     } else if info.literal_alts.len() > 0 {
         required = info.literal_alts.clone()
     } else {
@@ -77,19 +89,21 @@ pub fn compile(pattern: str, rules: Rules) -> Query fails { Refused } {
     let fast_icase: Vec<u8> = []
     let fast_icase_pair: regex.FastIcasePair = regex.FastIcasePair {}
     let fast_icase_has_sk: bool = false
-    if is_lit && !rules.icase {
+    if is_lit && !rules.icase && !rules.multiline {
         fast_lit = pbytes.to_vec()
         fast_lit_pair = regex.fast_lit_pair_new(fast_lit.view_of())
-    } else if is_lit && rules.icase && std.bytes.find_non_ascii(pbytes, 0, pbytes.len) == pbytes.len {
+    } else if is_lit && rules.icase && !rules.multiline && std.bytes.find_non_ascii(pbytes, 0, pbytes.len) == pbytes.len {
         fast_icase = pbytes.to_vec()
         fast_icase_pair = regex.fast_icase_pair_new(fast_icase.view_of())
         fast_icase_has_sk = has_sk_bytes(pbytes)
     }
-    let can_whole_buf: bool = is_lit || (!info.can_match_newline && !info.anchored_start && !has_line_anchor_or_crlf(std.bytes.of_str(source)))
+    let eff_multiline: bool = rules.multiline
+    let can_whole_buf: bool = !eff_multiline && (is_lit || (!info.can_match_newline && !info.anchored_start && !has_line_anchor_or_crlf(std.bytes.of_str(source))))
     Query {
         matcher: move matcher,
         required: without_replacement(required),
         word: rules.word,
+        multiline: eff_multiline,
         can_whole_buf: can_whole_buf,
         fast_lit: move fast_lit,
         fast_lit_pair: fast_lit_pair,
@@ -103,6 +117,12 @@ pub fn compile(pattern: str, rules: Rules) -> Query fails { Refused } {
 @inline
 pub fn uses_pike(q: Query) -> bool {
     q.matcher.uses_pike()
+}
+
+/// True when multiline matching (`-U` or newline-matching pattern) is enabled.
+@inline
+pub fn is_multiline(q: Query) -> bool {
+    q.multiline
 }
 
 /// True when matches can be located directly across the whole file buffer without
@@ -375,9 +395,11 @@ priv fn refused(pattern: str, rules: Rules, from: u64, to: u64, why: str) -> Ref
     Refused { from: from, to: to, why: why.clone() }
 }
 
-/// An offset into `(?i)` + pattern, moved back into the pattern. The
-/// engine reports some whole-pattern refusals at 0, before the flag ends.
-priv fn unflagged(at: u64) -> u64 { if at >= 4 { at - 4 } else { 0 } }
+/// An offset into `(?i)` + pattern, moved back into the pattern.
+priv fn unflagged(at: u64) -> u64 { unflagged_len(at, 4) }
+
+/// An offset into `(?i)` / `(?m)` / `(?im)` + pattern, moved back into the pattern.
+priv fn unflagged_len(at: u64, plen: u64) -> u64 { if at >= plen { at - plen } else { 0 } }
 
 /// `\<` and `\>` are word edges to the engine, so only the characters
 /// that mean something unescaped are escaped.

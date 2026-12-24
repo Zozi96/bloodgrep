@@ -235,9 +235,28 @@ pub fn render_read(res: ReadResult, json: bool) -> str {
         out.push_str(res.body)
     }
     if res.omitted_lines > 0u64 {
-        out.push_str("... (+${res.omitted_lines} omitted lines)\n")
+        let unit: str = if res.mode == "outline" { "defs" } else { "lines" }
+        out.push_str("... (+${res.omitted_lines} omitted $unit)\n")
     }
     out.to_str() ?? ""
+}
+
+/// Extract `(line_no, fingerprint)` pairs from a rendered `ReadResult.body`
+/// (`L<n>: <text>\n`) using `spoor.contract.hash_text` so `read_code` shares
+/// identical line fingerprints with `search_code` inside daemon `Memory`.
+pub fn body_line_fingerprints(body: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for raw in body.split("\n") {
+        if !raw.starts_with("L") { continue }
+        let b: [u8] = std.bytes.of_str(raw)
+        let colon: u64 = std.bytes.find_byte(b, 1u64, b.len, ':')
+        if colon >= b.len || colon + 1u64 >= b.len || b[colon + 1u64] != ' ' { continue }
+        let num_s: str = std.text.from_utf8_slice(b[1u64..colon]) ?? continue
+        let lno: u64 = std.num.parse_u64(num_s) ?? continue
+        let text: str = std.text.from_utf8_slice(b[colon + 2u64..b.len]) ?? continue
+        out.push((lno, spoor.contract.hash_text(spoor.contract.HASH_START, text)))
+    }
+    out
 }
 
 priv fn render_read_json(res: ReadResult) -> str {

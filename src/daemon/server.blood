@@ -25,7 +25,7 @@ priv linear enum RepoCmd {
     Attach { repo_root: str, skip_reconcile: bool, reply: std.sync.Sink<std.Result<(), str>> },
     Reload { repo_root: str, reply: std.sync.Sink<std.Result<(), str>> },
     Detach { repo_root: str, flush: bool, reply: std.sync.Sink<()> },
-    PlanSearch { req: SearchRequest, q: spoor.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
+    PlanSearch { req: SearchRequest, q: spoor.query.Query, expr: Option<spoor.query.QueryExpr>, reply: std.sync.Sink<std.Result<PlanResult, str>> },
     PlanReadFile { req: ReadFileRequest, reply: std.sync.Sink<std.Result<ReadFilePlan, str>> },
     ListFiles { req: FindFilesRequest, reply: std.sync.Sink<std.Result<FindFilesResponse, str>> },
     Recall { req: RecallRequest, reply: std.sync.Sink<RecallReply> },
@@ -42,7 +42,7 @@ priv fn drop_repo_cmd(move cmd: RepoCmd) {
         .Attach { repo_root: _, skip_reconcile: _, reply } => std.sync.Sink.release(move reply),
         .Reload { repo_root: _, reply } => std.sync.Sink.release(move reply),
         .Detach { repo_root: _, flush: _, reply } => std.sync.Sink.release(move reply),
-        .PlanSearch { req: _, q: _, reply } => std.sync.Sink.release(move reply),
+        .PlanSearch { req: _, q: _, expr: _, reply } => std.sync.Sink.release(move reply),
         .PlanReadFile { req: _, reply } => std.sync.Sink.release(move reply),
         .ListFiles { req: _, reply } => std.sync.Sink.release(move reply),
         .Recall { req: _, reply } => std.sync.Sink.release(move reply),
@@ -441,12 +441,24 @@ priv fn dispatch_op(
             .Ok(v) => v,
             .Err(e) => return encode_err(STATUS_ERR, e.why),
         }
-        let q: spoor.query.Query = match (try spoor.query.compile(req.pattern, req.rules)) {
+        let maybe_expr: Option<spoor.query.QueryExpr> = match spoor.query.compile_opt_expr(req.pattern, req.expr, req.must, req.must_not, req.near_lines, req.rules) {
+            .Ok(me) => move me,
+            .Err(why) => return encode_err(STATUS_ERR, why),
+        }
+        let qpat: str = if req.pattern.len() > 0u64 {
+            req.pattern.clone()
+        } else if maybe_expr is .Some(qe) {
+            let p: str = spoor.query.expr_primary_pattern(qe)
+            if p.len() > 0u64 { p } else { "." }
+        } else {
+            return encode_err(STATUS_ERR, "empty pattern")
+        }
+        let q: spoor.query.Query = match (try spoor.query.compile(qpat, req.rules)) {
             .Ok(compiled) => compiled,
             .Err(refused) => return encode_err(STATUS_ERR, refused.why),
         }
         let rch: std.sync.Channel<std.Result<PlanResult, str>> = std.sync.Channel.new(1u64)
-        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: req.clone(), q: q.clone(), reply: rch.sink() })
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: req.clone(), q: q.clone(), expr: maybe_expr.clone(), reply: rch.sink() })
         let plan_res: std.Result<PlanResult, str> = match (try rch.recv()) {
             .Ok(r) => move r,
             .Err(_) => .Err("daemon shutting down"),
@@ -467,7 +479,7 @@ priv fn dispatch_op(
             }
             return encode_nominate(NominateResponse { targets: move targets, versions: move versions, ruled_out: plan.ruled_out, binary: plan.binary, route: move plan.route, changed: move changed, watched: plan.watched })
         }
-        let found: spoor.search.Found = execute_plan(move plan, req, q, cache)
+        let found: spoor.search.Found = execute_plan_expr(move plan, req, q, maybe_expr, cache)
         return encode_found(found)
     }
     if op == OP_READ_FILE {
@@ -640,9 +652,9 @@ priv fn repo_actor(
                 let _ = std.sync.Sink.send(reply, ())
                 std.sync.Sink.release(move reply)
             },
-            .PlanSearch { req, q, reply } => {
+            .PlanSearch { req, q, expr, reply } => {
                 let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
-                let res: std.Result<PlanResult, str> = actor_plan_search(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req, q, cache)
+                let res: std.Result<PlanResult, str> = actor_plan_search_expr(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req, q, expr, cache)
                 let _ = std.sync.Sink.send(reply, move res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
@@ -786,7 +798,7 @@ priv fn actor_get_or_attach_repo_idx(
     }
 }
 
-priv fn actor_plan_search(
+priv fn actor_plan_search_expr(
     mut repos: Vec<RepoState>,
     mut kept: Map<str, Journal>,
     mut next_repo_id: u64,
@@ -795,6 +807,7 @@ priv fn actor_plan_search(
     canon: str,
     req: SearchRequest,
     q: spoor.query.Query,
+    maybe_expr: Option<spoor.query.QueryExpr>,
     cache: GlobalCache,
 ) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
@@ -802,7 +815,7 @@ priv fn actor_plan_search(
     let .Some(target) = take_repo_at(mut repos, idx) else {
         return .Err("failed to attach repository")
     }
-    let plan_res: std.Result<PlanResult, spoor.index.Unusable> = try target.plan_query(req, q, cache)
+    let plan_res: std.Result<PlanResult, spoor.index.Unusable> = try target.plan_query_expr(req, q, maybe_expr, cache)
     std.Vec.push_linear(mut repos, move target)
     match move plan_res {
         .Ok(plan) => .Ok(move plan),

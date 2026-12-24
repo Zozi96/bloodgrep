@@ -142,6 +142,16 @@ pub fn nominate_mmap(
     nominate_mmap_opts(repo_root, rel_prefix, display_root, required, false)?
 }
 
+pub fn strip_rel_prefix(rel: str, rel_prefix: str) -> str {
+    if rel_prefix.len() == 0u64 { return rel.clone() }
+    let prefix: str = "$rel_prefix/"
+    if rel.starts_with(prefix) {
+        let rb: [u8] = std.bytes.of_str(rel)
+        return std.text.from_utf8_slice(rb[prefix.len()..rb.len]) ?? rel.clone()
+    }
+    rel.clone()
+}
+
 pub fn nominate_mmap_opts(
     repo_root: str,
     rel_prefix: str,
@@ -149,9 +159,21 @@ pub fn nominate_mmap_opts(
     required: Vec<str>,
     include_hidden: bool,
 ) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
-    if !can_nominate(required) {
+    nominate_mmap_filters(repo_root, rel_prefix, display_root, [required.clone()], spoor.files.Filters { hidden: include_hidden })?
+}
+
+pub fn nominate_mmap_filters(
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    groups: Vec<Vec<str>>,
+    filters: spoor.files.Filters,
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    if !can_nominate_groups(groups.clone()) {
         fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
+    let include_hidden: bool = filters.hidden
+    let has_pf: bool = filters.has_path_filters()
     let idx_dir: str = dir_of(repo_root)
     let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
@@ -163,7 +185,7 @@ pub fn nominate_mmap_opts(
     let prefix_bytes: [u8] = std.bytes.of_str(rel_prefix)
     let prefix_empty: bool = prefix_bytes.len == 0u64
 
-    let base_hits: Vec<u32> = try { base_hits_for(base_bytes, base_hdr, required.clone())? } catch { f => {
+    let base_hits: Vec<u32> = try { base_hits_for_groups(base_bytes, base_hdr, groups.clone())? } catch { f => {
         if move maybe_delta is .Some((dm, _)) { let _ = try std.ReadMap.close(move dm) }
         fail Unusable { why: advice(f, repo_root) }
     } }
@@ -187,12 +209,13 @@ pub fn nominate_mmap_opts(
                 }
             }
         }
-        let dhits: Vec<u32> = try { delta_hits_for(db, dh, required)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        let dhits: Vec<u32> = try { delta_hits_for_groups(db, dh, groups)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
             if !tomb_set.contains(fe.id) {
                 if !include_hidden && fe.hidden { continue }
                 if prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes) {
+                    if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
                     if fe.binary {
                         delta_binary += 1u64
                         continue
@@ -217,6 +240,7 @@ pub fn nominate_mmap_opts(
         let rel_b: [u8] = base_file_path_bytes(base_bytes, base_hdr, id)
         if !prefix_empty && !matches_rel_prefix(rel_b, prefix_bytes) { continue }
         let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, id)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
         base_text_matched += 1u64
         read.push(make_row(repo_root, rel_prefix, display_root, fe.path, fe.mtime_ns, fe.size))
     }
@@ -231,7 +255,7 @@ pub fn nominate_mmap_opts(
         read.sort_by_key({ (r: spoor.files.WalkRow) -> str => r.rel.clone() })
     }
     let binary: u64 = delta_binary
-    let ruled_out: u64 = if prefix_empty {
+    let ruled_out: u64 = if prefix_empty && !has_pf {
         let base_binary: u64 = if include_hidden {
             base_hdr.binary_count.to_u64()
         } else {
@@ -253,7 +277,11 @@ pub fn nominate_mmap_opts(
             if tomb_set.contains(i) { continue }
             let flags: u16 = base_file_flags(base_bytes, base_hdr, i)
             if !include_hidden && (flags & FILE_FLAG_HIDDEN) != 0u16 { continue }
-            if !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
+            if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
+            if has_pf {
+                let bp: str = std.text.from_utf8_slice(base_file_path_bytes(base_bytes, base_hdr, i)) ?? continue
+                if !filters.matches_rel(strip_rel_prefix(bp, rel_prefix)) { continue }
+            }
             if (flags & FILE_FLAG_BINARY) != 0u16 { binary += 1u64 } else { base_live_prefix += 1u64 }
         }
         let live_total: u64 = base_live_prefix + delta_live_text
@@ -278,6 +306,17 @@ pub fn all_live_mmap_opts(
     display_root: str,
     include_hidden: bool,
 ) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    all_live_mmap_filters(repo_root, rel_prefix, display_root, spoor.files.Filters { hidden: include_hidden })?
+}
+
+pub fn all_live_mmap_filters(
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    filters: spoor.files.Filters,
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    let include_hidden: bool = filters.hidden
+    let has_pf: bool = filters.has_path_filters()
     let idx_dir: str = dir_of(repo_root)
     let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
@@ -300,6 +339,7 @@ pub fn all_live_mmap_opts(
             if !tomb_set.contains(fe.id) {
                 if !include_hidden && fe.hidden { continue }
                 if prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes) {
+                    if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
                     if fe.binary {
                         binary += 1u64
                         continue
@@ -315,11 +355,12 @@ pub fn all_live_mmap_opts(
         let flags: u16 = base_file_flags(base_bytes, base_hdr, i)
         if !include_hidden && (flags & FILE_FLAG_HIDDEN) != 0u16 { continue }
         if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
+        let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
         if (flags & FILE_FLAG_BINARY) != 0u16 {
             binary += 1u64
             continue
         }
-        let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
         read.push(make_row(repo_root, rel_prefix, display_root, fe.path, fe.mtime_ns, fe.size))
     }
     let had_delta: bool = delta_read.len() > 0u64
@@ -369,7 +410,18 @@ pub fn nominate_fresh_scoped_opts(
     required: Vec<str>,
     include_hidden: bool,
 ) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
-    if !can_nominate(required) {
+    nominate_fresh_scoped_groups(repo_root, rel_prefix, files, [required.clone()], include_hidden)?
+}
+
+/// Full walk+stat freshness nomination supporting conjunction groups (`QueryExpr`).
+pub fn nominate_fresh_scoped_groups(
+    repo_root: str,
+    rel_prefix: str,
+    files: Vec<spoor.files.WalkRow>,
+    groups: Vec<Vec<str>>,
+    include_hidden: bool,
+) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    if !can_nominate_groups(groups.clone()) {
         fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
     let idx_dir: str = dir_of(repo_root)
@@ -380,11 +432,11 @@ pub fn nominate_fresh_scoped_opts(
     }
     let base_bytes: [u8] = base_map.view_of()
     let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
-    let base_hits: Vec<u32> = try { base_hits_for(base_bytes, base_hdr, required.clone())? } catch { f => {
+    let base_hits: Vec<u32> = try { base_hits_for_groups(base_bytes, base_hdr, groups.clone())? } catch { f => {
         if move maybe_delta is .Some((dm, _)) { let _ = try std.ReadMap.close(move dm) }
         fail Unusable { why: advice(f, repo_root) }
     } }
-    let (rows, delta_hits) = load_all_live_rows_opts(base_bytes, base_hdr, move maybe_delta, required, idx_dir, rel_prefix, include_hidden)?
+    let (rows, delta_hits) = load_all_live_rows_groups(base_bytes, base_hdr, move maybe_delta, groups, idx_dir, rel_prefix, include_hidden)?
     let hits: Vec<u32> = union_sorted(base_hits, delta_hits)
     let known: Map<str, Row> = by_path(rows)
     let n: Nomination = Nomination { read: [], ruled_out: 0u64 }
@@ -428,6 +480,18 @@ priv fn load_all_live_rows_opts(
     rel_prefix: str,
     include_hidden: bool,
 ) -> (Vec<Row>, Vec<u32>) needs { std.sys.Fs } fails { Unusable } {
+    load_all_live_rows_groups(base_bytes, base_hdr, move maybe_delta, [required.clone()], idx_dir, rel_prefix, include_hidden)?
+}
+
+priv fn load_all_live_rows_groups(
+    base_bytes: [u8],
+    base_hdr: BaseHeader,
+    move maybe_delta: Option<(std.ReadMap, DeltaHeader)>,
+    groups: Vec<Vec<str>>,
+    idx_dir: str,
+    rel_prefix: str,
+    include_hidden: bool,
+) -> (Vec<Row>, Vec<u32>) needs { std.sys.Fs } fails { Unusable } {
     let tombs: Set<u32> = Set.new()
     let delta_rows: Vec<Row> = []
     let delta_hits: Vec<u32> = []
@@ -437,8 +501,8 @@ priv fn load_all_live_rows_opts(
         defer { let _ = try std.ReadMap.close(move dm) }
         let db: [u8] = dm.view_of()
         for tid in delta_tombstones(db, dh) { let _ = tombs.insert(tid) }
-        if required.len() > 0u64 {
-            delta_hits = try { delta_hits_for(db, dh, required)? } catch { f => fail Unusable { why: advice_in(f, idx_dir) } }
+        if can_nominate_groups(groups.clone()) {
+            delta_hits = try { delta_hits_for_groups(db, dh, groups)? } catch { f => fail Unusable { why: advice_in(f, idx_dir) } }
         }
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice_in(f, idx_dir) } }

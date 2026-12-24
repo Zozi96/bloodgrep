@@ -96,6 +96,19 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
 
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
+priv fn str_array(args: std.json.Value, key: str) -> Vec<str> {
+    let v: std.json.Value = member(args, key)
+    if !v.is_array() { return [] }
+    let out: Vec<str> = []
+    for i in 0u64..v.len() {
+        let item: std.json.Value = try { v.at(i)? } catch { std.NotFound { .. } => continue }
+        if item.as_str() is .Some(s) && s.len() > 0u64 {
+            out.push(s)
+        }
+    }
+    out
+}
+
 /// Dispatch one tools/call request inside the worker process. What the reply
 /// sends of files goes into `sent`.
 priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms: u64, session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
@@ -105,9 +118,11 @@ priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms:
     let name: str = member(params, "name").as_str() ?? ""
     let args: std.json.Value = member(params, "arguments")
     if name == "search_code" { return search_reply(id, args, version, limit_s, session_ms, session, mut sent) }
-    if name == "find_symbol" { return symbol_reply(id, args, version, limit_s) }
-    if name == "find_references" { return refs_reply(id, args, version, limit_s) }
-    if name == "explore" { return explore_reply(id, args, version, limit_s) }
+    if name == "find_files" { return files_reply(id, args, version) }
+    if name == "read_code" { return read_reply(id, args, version, session, mut sent) }
+    if name == "find_symbol" { return symbol_reply(id, args, version, limit_s, session, mut sent) }
+    if name == "find_references" { return refs_reply(id, args, version, limit_s, session, mut sent) }
+    if name == "explore" { return explore_reply(id, args, version, limit_s, session, mut sent) }
     if name == "index_repo" { return index_reply(id, args, version) }
     if name == "index_status" { return status_reply(id, args) }
     if name == "drop_index" { return drop_reply(id, args) }
@@ -118,7 +133,13 @@ priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms:
 priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, session_ms: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let started_ms: u64 = spoor.index.now_ms()
     let pattern: str = member(args, "pattern").as_str() ?? ""
-    if pattern.len() == 0 { return tool_error(id, "search_code", "argument 'pattern' is required") }
+    let expr: str = member(args, "expr").as_str() ?? ""
+    if pattern.len() == 0 && expr.len() == 0 {
+        return tool_error(id, "search_code", "argument 'pattern' or 'expr' is required")
+    }
+    if pattern.len() > 0 && expr.len() > 0 {
+        return tool_error(id, "search_code", "pass either 'pattern' or 'expr', not both")
+    }
     let force_scan: bool = member(args, "scan").as_bool() ?? false
     let want_index: bool = member(args, "index").as_bool() ?? false
     if force_scan && want_index {
@@ -129,11 +150,22 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
         fixed: member(args, "fixed").as_bool() ?? false,
         icase: member(args, "ignore_case").as_bool() ?? false,
         word: member(args, "word").as_bool() ?? false,
+        multiline: member(args, "multiline").as_bool() ?? false,
+    }
+    let schema_raw: str = member(args, "schema").as_str() ?? ""
+    let schema: spoor.budget.SchemaVersion = if schema_raw.len() == 0u64 {
+        .V2
+    } else {
+        let .Some(sv) = spoor.budget.parse_schema(schema_raw) else {
+            return tool_error(id, "search_code", spoor.budget.one_line("'schema' is v1 or v2, not $schema_raw"))
+        }
+        sv
     }
     let shape: spoor.budget.Shape = spoor.budget.Shape {
         json: member(args, "json").as_bool() ?? false,
         files_only: member(args, "files_only").as_bool() ?? false,
         files_with_matches: member(args, "files_with_matches").as_bool() ?? false,
+        schema: schema,
     }
     shape.max_tokens = member(args, "budget").as_u64() ?? shape.max_tokens
     shape.max_files = member(args, "max_files").as_u64() ?? shape.max_files
@@ -149,15 +181,27 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     }
     let path: str = member(args, "path").as_str() ?? ""
     let search_root: str = if path.len() > 0 { path } else { "." }
+    let ctx_both: u64 = member(args, "context").as_u64() ?? 0u64
+    let before_ctx: u64 = member(args, "before_context").as_u64() ?? ctx_both
+    let after_ctx: u64 = member(args, "after_context").as_u64() ?? ctx_both
     let opts: spoor.search.Options = spoor.search.Options {
         filters: spoor.files.Filters {
             include_noise: member(args, "include_noise").as_bool() ?? false,
             hidden: member(args, "hidden").as_bool() ?? false,
             no_ignore: member(args, "no_ignore").as_bool() ?? false,
+            globs: str_array(args, "globs"),
+            types: str_array(args, "types"),
+            types_not: str_array(args, "types_not"),
         },
         files_with_matches: shape.files_with_matches,
         fresh: member(args, "fresh").as_bool() ?? false,
         window: spoor.search.Window { session: member(args, "changed_this_session").as_bool() ?? false, session_ms: session_ms },
+        before_ctx: before_ctx,
+        after_ctx: after_ctx,
+        expr: expr,
+        must: str_array(args, "must"),
+        must_not: str_array(args, "must_not"),
+        near_lines: member(args, "near_lines").as_u64() ?? 0u64,
     }
     let since: str = member(args, "modified_since").as_str() ?? ""
     if since.len() > 0 {
@@ -188,11 +232,26 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     let token: str = member(args, "cursor").as_str() ?? ""
     let also: std.json.Value = member(args, "also")
     if !also.is_null() {
+        if opts.expr.len() > 0 || opts.must.len() > 0 || opts.must_not.len() > 0 || opts.near_lines > 0 {
+            return tool_error(id, "search_code", "'also' cannot be combined with 'expr'/'must'/'must_not'/'near_lines'")
+        }
         if token.len() > 0 { return tool_error(id, "search_code", "a cursor belongs to one search; repeat it without 'also'") }
         let first: spoor.batch.Query = spoor.batch.Query { pattern: pattern, rules: rules, root: search_root, options: opts.clone() }
         return batch_reply(id, first, also, shape, order, since, overview, no_daemon, version, limit_s, started_ms, session, mut sent)
     }
-    let q: spoor.query.Query = try { spoor.query.compile(pattern, rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => {
+    let maybe_expr: Option<spoor.query.QueryExpr> = match spoor.query.compile_opt_expr(pattern, opts.expr, opts.must, opts.must_not, opts.near_lines, rules) {
+        .Ok(me) => move me,
+        .Err(why) => return tool_error(id, "search_code", spoor.budget.one_line(why)),
+    }
+    let qpat: str = if pattern.len() > 0u64 {
+        pattern.clone()
+    } else if maybe_expr is .Some(qe) {
+        let p: str = spoor.query.expr_primary_pattern(qe)
+        if p.len() > 0u64 { p } else { "." }
+    } else {
+        "."
+    }
+    let q: spoor.query.Query = try { spoor.query.compile(qpat, rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => {
         return tool_error(id, "search_code", "pattern refused at bytes $f..$t: $w")
     } }
     let page: spoor.budget.Request = try {
@@ -212,14 +271,14 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
         return tool_error(id, "search_code", spoor.budget.one_line("no folder at $search_root"))
     }
     let wanted: spoor.ask.Wanted = spoor.ask.Wanted { version: version.clone(), pattern: pattern.clone(), rules: rules, root: search_root.clone(), root_is_dir: root_is_dir, options: opts.clone(), no_daemon: no_daemon, killable: true, session: session }
-    let found: spoor.search.Found = spoor.ask.find(wanted, q)
+    let found: spoor.search.Found = spoor.ask.find_expr(wanted, q, maybe_expr)
     let took_ms: u64 = spoor.index.now_ms() - started_ms
-    let explained: bool = page.cursor is .None && found.total <= spoor.explain.FEW
+    let explained: bool = page.cursor is .None && found.total <= spoor.explain.FEW && opts.expr.len() == 0 && opts.must.len() == 0 && opts.must_not.len() == 0
     if explained {
         // At the limit this process is killed and its result is lost, so an
         // explanation gets at most half of the time that is left.
         let left_ms: u64 = if limit_s * 1000 > took_ms { limit_s * 1000 - took_ms } else { 0 }
-        let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: pattern, rules: rules, root: search_root.clone(), options: opts.clone(), took_ms: took_ms }
+        let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: qpat, rules: rules, root: search_root.clone(), options: opts.clone(), took_ms: took_ms }
         page.explained = spoor.explain.explain(found, asked, std.num.min(spoor.explain.BUDGET_MS, left_ms / 2))
     }
     let explain_ms: Option<u64> = if explained { .Some(spoor.index.now_ms() - started_ms - took_ms) } else { .None }
@@ -240,9 +299,199 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     tool_result(id, texts, false)
 }
 
-/// Run one tools/call find_symbol request, in the worker. It neither asks
-/// nor tells what the session has in context: what it sends is short.
-priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+/// Run one tools/call find_files request, in the worker.
+priv fn files_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let path: str = member(args, "path").as_str() ?? ""
+    let root: str = if path.len() > 0u64 { path } else { "." }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if !(st is .Some(s) && s.kind == std.sys.FileKind.Dir) {
+        return tool_error(id, "find_files", spoor.budget.one_line("no folder at $root"))
+    }
+    let opts: spoor.files.FindOptions = spoor.files.FindOptions {
+        query: member(args, "query").as_str() ?? "",
+        globs: str_array(args, "globs"),
+        types: str_array(args, "types"),
+        types_not: str_array(args, "types_not"),
+        hidden: member(args, "hidden").as_bool() ?? false,
+        budget_tokens: member(args, "budget").as_u64() ?? 2000u64,
+        max_files: member(args, "max_files").as_u64() ?? 50u64,
+        json: member(args, "json").as_bool() ?? false,
+    }
+    let no_ignore: bool = member(args, "no_ignore").as_bool() ?? false
+    let include_noise: bool = member(args, "include_noise").as_bool() ?? false
+    let force_scan: bool = member(args, "scan").as_bool() ?? false
+    let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    let rows: Vec<spoor.files.FileEntryRow> = []
+    let source: str = "walk"
+    let used_daemon: bool = false
+    if !force_scan && !no_daemon && !no_ignore && !include_noise {
+        if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+            let _ = spoor.daemon.ensure_running(version, .None)
+            if move spoor.daemon.try_list_files(version, repo_root, opts.hidden) is .Ok(resp) {
+                let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
+                for lf in resp.files {
+                    if prefix_slash.len() > 0u64 {
+                        if !lf.rel.starts_with(prefix_slash) { continue }
+                        rows.push(spoor.files.FileEntryRow {
+                            rel: spoor.index.strip_rel_prefix(lf.rel, rel_prefix),
+                            mtime_ns: lf.mtime_ns,
+                            size: lf.size,
+                            hidden: lf.hidden,
+                        })
+                    } else {
+                        rows.push(spoor.files.FileEntryRow {
+                            rel: lf.rel.clone(),
+                            mtime_ns: lf.mtime_ns,
+                            size: lf.size,
+                            hidden: lf.hidden,
+                        })
+                    }
+                }
+                source = "daemon"
+                used_daemon = true
+            }
+        }
+    }
+    if !used_daemon {
+        let wf: spoor.files.Filters = spoor.files.Filters {
+            hidden: opts.hidden,
+            no_ignore: no_ignore,
+            include_noise: include_noise,
+        }
+        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, wf)
+        for r in walked {
+            rows.push(spoor.files.FileEntryRow {
+                rel: r.rel.clone(),
+                mtime_ns: r.mtime_ns,
+                size: r.size,
+                hidden: spoor.files.is_hidden_rel(r.rel),
+            })
+        }
+    }
+    let res: spoor.files.FindResult = spoor.files.find_in_rows(rows, opts.clone(), source)
+    let out: str = spoor.files.render_find(res, opts)
+    tool_result(id, [out], false)
+}
+
+/// Run one tools/call read_code request, in the worker, sharing daemon Memory.
+priv fn read_reply(id: std.json.Value, args: std.json.Value, version: str, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let spec: str = member(args, "path").as_str() ?? ""
+    if spec.len() == 0u64 { return tool_error(id, "read_code", "argument 'path' is required") }
+    let context: u64 = member(args, "context").as_u64() ?? 5u64
+    let enclosing: bool = member(args, "enclosing").as_bool() ?? false
+    let symbol: str = member(args, "symbol").as_str() ?? ""
+    let outline: bool = member(args, "outline").as_bool() ?? false
+    let budget: u64 = member(args, "budget").as_u64() ?? 2000u64
+    let max_line_chars: u64 = member(args, "max_line_chars").as_u64() ?? 200u64
+    let json: bool = member(args, "json").as_bool() ?? false
+    let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    let named: str = member(args, "session").as_str() ?? ""
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "read_code", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    let session: str = if named.len() > 0u64 { named } else { own_session.clone() }
+    let seen_raw: str = member(args, "seen").as_str() ?? ""
+    let seen: spoor.budget.Seen = if seen_raw.len() == 0u64 {
+        .Refs
+    } else {
+        let .Some(s) = spoor.budget.parse_seen(seen_raw) else { return tool_error(id, "read_code", spoor.budget.one_line("'seen' is refs, delta or full, not $seen_raw")) }
+        s
+    }
+    let target: spoor.read.ReadTarget = match spoor.read.parse_read_spec(spec, context, enclosing, symbol, outline) {
+        .Ok(t) => t,
+        .Err(why) => return tool_error(id, "read_code", spoor.budget.one_line(why)),
+    }
+    let file_path: str = match target {
+        .Lines { path, .. } | .Anchor { path, .. } | .Symbol { path, .. } | .Outline { path } => path.clone(),
+    }
+    let data: Vec<u8> = []
+    let source: str = "disk"
+    let repo_root_found: str = ""
+    let version_id: u64 = 0u64
+    let watched: spoor.search.Watched = spoor.search.Watched {}
+    let loaded: bool = false
+    if !no_daemon {
+        if spoor.index.find_index_root(file_path) is .Some((repo_root, rel_prefix)) {
+            if rel_prefix.len() > 0u64 {
+                if session.len() > 0u64 {
+                    let _ = spoor.daemon.ensure_running(version, .None)
+                }
+                if move spoor.daemon.try_read_file(version, repo_root, rel_prefix) is .Ok(resp) {
+                    if !resp.exists {
+                        return tool_error(id, "read_code", spoor.budget.one_line("no file at $file_path"))
+                    }
+                    data = move resp.bytes
+                    source = "daemon"
+                    repo_root_found = repo_root
+                    version_id = resp.version
+                    watched = resp.watched
+                    loaded = true
+                }
+            }
+        }
+    }
+    if !loaded {
+        data = match (try std.sys.Fs.read(file_path)) {
+            .Ok(b) => move b,
+            .Err(_) => return tool_error(id, "read_code", spoor.budget.one_line("cannot read $file_path")),
+        }
+    }
+    let res: spoor.read.ReadResult = spoor.read.slice_bytes(target, file_path, data.view_of(), budget, max_line_chars, source)
+    if res.ok && session.len() > 0u64 && source == "daemon" && version_id != 0u64 {
+        if spoor.daemon.recall_file_raw(repo_root_found, session, version_id, watched) is .Some((mem, state, known_lines)) {
+            if state == .Changed {
+                let extra: str = if res.note.len() > 0u64 { "${res.note}; changed since it was sent" } else { "changed since it was sent" }
+                res.note = extra
+            }
+            let fps: Vec<(u64, u64)> = spoor.read.body_line_fingerprints(res.body)
+            let all_known: bool = state == .Same && fps.len() > 0u64 && seen != .Full
+            if all_known {
+                let known_set: Set<(u64, u64)> = Set.new()
+                for kl in known_lines { let _ = known_set.insert(kl) }
+                for fp in fps {
+                    if !known_set.contains(fp) {
+                        all_known = false
+                        break
+                    }
+                }
+            }
+            if all_known {
+                let note: str = "[in context: ${file_path}:L${res.start_line}-${res.end_line}, unchanged (hash=${res.content_hash})]"
+                let out: str = if json {
+                    let w: std.json.Writer = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("schema", spoor.read.READ_SCHEMA)
+                    w.field_bool("ok", true)
+                    w.field_str("path", res.path)
+                    w.field_str("mode", res.mode)
+                    w.field_str("source", res.source)
+                    w.field_u64("start_line", res.start_line)
+                    w.field_u64("end_line", res.end_line)
+                    w.field_str("content_hash", res.content_hash)
+                    w.field_str("file_hash", res.file_hash)
+                    w.field_bool("in_context", true)
+                    w.field_str("note", note)
+                    w.end_object()
+                    w.newline()
+                    std.json.Writer.finish(move w)
+                } else {
+                    "$note\n"
+                }
+                return tool_result(id, [out], false)
+            }
+            if mem.watch != 0u64 && fps.len() > 0u64 {
+                sent.push(spoor.search.Served {
+                    memory: mem,
+                    asked_ms: watched.asked_ms,
+                    files: [(version_id, move fps)],
+                })
+            }
+        }
+    }
+    let out: str = spoor.read.render_read(res, json)
+    tool_result(id, [out], !res.ok)
+}
+
+/// Run one tools/call find_symbol request, in the worker.
+priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let outline: bool = member(args, "outline").as_bool() ?? false
     let name: str = member(args, "name").as_str() ?? ""
     let path: str = member(args, "path").as_str() ?? ""
@@ -255,6 +504,16 @@ priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
     if scan && index { return tool_error(id, "find_symbol", "'scan' and 'index' conflict; pass only one") }
+    let named: str = member(args, "session").as_str() ?? ""
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "find_symbol", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    let session: str = if named.len() > 0 { named } else { own_session.clone() }
+    let seen_raw: str = member(args, "seen").as_str() ?? ""
+    let seen_val: spoor.budget.Seen = if seen_raw.len() == 0u64 {
+        .Refs
+    } else {
+        let .Some(s) = spoor.budget.parse_seen(seen_raw) else { return tool_error(id, "find_symbol", spoor.budget.one_line("'seen' is refs, delta or full, not $seen_raw")) }
+        s
+    }
     let w: spoor.define.Wanted = spoor.define.Wanted {
         version: version.clone(), name: if outline { "" } else { name }, root: if path.len() > 0 { path } else { "." },
         options: spoor.search.Options {
@@ -266,8 +525,9 @@ priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, lim
             fresh: member(args, "fresh").as_bool() ?? false,
             use_index: if scan { .Never } else if index { .Always } else { .WhenWorthIt },
         },
-        shape: spoor.budget.Shape { json: member(args, "json").as_bool() ?? false },
+        shape: spoor.budget.Shape { json: member(args, "json").as_bool() ?? false, seen: seen_val, session: named.len() > 0 || seen_raw.len() > 0 },
         no_daemon: member(args, "no_daemon").as_bool() ?? false, mcp: true, limit_ms: limit_s * 1000,
+        session: session,
     }
     w.shape.max_tokens = member(args, "budget").as_u64() ?? w.shape.max_tokens
     w.shape.max_files = member(args, "max_files").as_u64() ?? w.shape.max_files
@@ -282,6 +542,7 @@ priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     let token: str = member(args, "cursor").as_str() ?? ""
     if token.len() > 0 { w.cursor = .Some(token) }
     let a: spoor.define.Answer = try { spoor.define.run(w)? } catch { spoor.define.Refused { why } => return tool_error(id, "find_symbol", spoor.budget.one_line(why)) }
+    for s in a.page.served { sent.push(s.clone()) }
     let texts: Vec<str> = [a.page.text.clone()]
     for n in a.notes { texts.push(n.clone()) }
     if a.page.stats.len() > 0 { texts.push("note: ${a.page.stats}") }
@@ -289,7 +550,7 @@ priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, lim
 }
 
 /// Run one tools/call find_references request, in the worker.
-priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let name: str = member(args, "name").as_str() ?? ""
     if name.len() == 0 { return tool_error(id, "find_references", "argument 'name' is required") }
     let mode: spoor.refs.Mode = match member(args, "mode").as_str() ?? "refs" {
@@ -301,6 +562,9 @@ priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
     if scan && index { return tool_error(id, "find_references", "'scan' and 'index' conflict; pass only one") }
+    let named: str = member(args, "session").as_str() ?? ""
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "find_references", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    let session: str = if named.len() > 0 { named } else { own_session.clone() }
     let path: str = member(args, "path").as_str() ?? ""
     let w: spoor.refs.Wanted = spoor.refs.Wanted {
         version: version.clone(),
@@ -320,12 +584,14 @@ priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit
         no_daemon: member(args, "no_daemon").as_bool() ?? false,
         mcp: true,
         limit_ms: limit_s * 1000,
+        session: session,
     }
     w.shape.max_tokens = member(args, "budget").as_u64() ?? w.shape.max_tokens
     w.shape.max_files = member(args, "max_files").as_u64() ?? w.shape.max_files
     w.options.max_per_file = member(args, "max_per_file").as_u64() ?? w.options.max_per_file
     w.options.max_line_chars = member(args, "max_line_chars").as_u64() ?? w.options.max_line_chars
     let a: spoor.refs.Answer = try { spoor.refs.run(w)? } catch { spoor.refs.Refused { why } => return tool_error(id, "find_references", spoor.budget.one_line(why)) }
+    for s in a.served { sent.push(s.clone()) }
     let texts: Vec<str> = [a.text.clone()]
     for n in a.notes { texts.push(n.clone()) }
     if a.stats.len() > 0 { texts.push("note: ${a.stats}") }
@@ -333,12 +599,15 @@ priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit
 }
 
 /// Run one tools/call explore request, in the worker.
-priv fn explore_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn explore_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let name: str = member(args, "name").as_str() ?? ""
     if name.len() == 0 { return tool_error(id, "explore", "argument 'name' is required") }
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
     if scan && index { return tool_error(id, "explore", "'scan' and 'index' conflict; pass only one") }
+    let named: str = member(args, "session").as_str() ?? ""
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "explore", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    let session: str = if named.len() > 0 { named } else { own_session.clone() }
     let path: str = member(args, "path").as_str() ?? ""
     let shape: spoor.budget.Shape = spoor.budget.Shape { json: member(args, "json").as_bool() ?? false }
     shape.max_tokens = member(args, "budget").as_u64() ?? spoor.explore.DEFAULT_BUDGET
@@ -360,9 +629,11 @@ priv fn explore_reply(id: std.json.Value, args: std.json.Value, version: str, li
         no_daemon: member(args, "no_daemon").as_bool() ?? false,
         mcp: true,
         limit_ms: limit_s * 1000,
+        session: session,
     }
     w.options.max_line_chars = member(args, "max_line_chars").as_u64() ?? w.options.max_line_chars
     let a: spoor.explore.Answer = try { spoor.explore.run(w)? } catch { spoor.explore.Refused { why } => return tool_error(id, "explore", spoor.budget.one_line(why)) }
+    for s in a.served { sent.push(s.clone()) }
     let texts: Vec<str> = [a.text.clone()]
     for n in a.notes { texts.push(n.clone()) }
     if a.stats.len() > 0 { texts.push("note: ${a.stats}") }
@@ -399,6 +670,7 @@ priv fn also_query(item: std.json.Value, first: spoor.batch.Query) -> Option<spo
             fixed: member(item, "fixed").as_bool() ?? first.rules.fixed,
             icase: member(item, "ignore_case").as_bool() ?? first.rules.icase,
             word: member(item, "word").as_bool() ?? first.rules.word,
+            multiline: member(item, "multiline").as_bool() ?? first.rules.multiline,
         },
         root: if path.len() > 0 { path } else { first.root.clone() },
         options: first.options.clone(),
@@ -465,11 +737,11 @@ priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     tool_result(id, texts, false)
 }
 
-priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
     let d: spoor.index.Described = try {
-        spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters { hidden: true }))?
+        spoor.index.describe(root, spoor.files.walked_parallel(root, spoor.files.Filters { hidden: true }))?
     } catch { spoor.index.Unusable { why: w } => {
         return tool_result(id, [spoor.budget.one_line(w)], false)
     } }

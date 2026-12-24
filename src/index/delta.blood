@@ -156,6 +156,25 @@ pub fn LiveOverlay.hits_for(ov: LiveOverlay, required: Vec<str>) -> Vec<u32> {
     out
 }
 
+/// Evaluate conjunction of disjunction groups against live overlay postings.
+pub fn LiveOverlay.hits_for_groups(ov: LiveOverlay, groups: Vec<Vec<str>>) -> Vec<u32> {
+    let have: bool = false
+    let acc: Vec<u32> = []
+    for g in groups {
+        if !can_nominate(g.clone()) { continue }
+        let gh: Vec<u32> = ov.hits_for(g)
+        if gh.len() == 0u64 { return [] }
+        if !have {
+            acc = move gh
+            have = true
+        } else {
+            acc = intersect_sorted(acc, gh)
+            if acc.len() == 0u64 { return [] }
+        }
+    }
+    acc
+}
+
 /// Serialize `ov` into `delta.bgi` binary bytes and write atomically into `root`'s active index dir.
 pub fn LiveOverlay.persist(ov: LiveOverlay, root: str, pid: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     ov.persist_in(dir_of(root), pid)?

@@ -40,6 +40,8 @@ pub struct Request {
     pub bare: bool = false,
     /// The result has definitions, of this name or, if it is empty, all.
     pub symbols: Option<str> = .None,
+    pub before_ctx: u64 = 0,
+    pub after_ctx: u64 = 0,
 }
 
 /// What to tell a reader when `Paged.drifted`.
@@ -51,7 +53,7 @@ pub fn request(pattern: str, rules: spoor.query.Rules, q: spoor.query.Query, roo
     let search: u64 = spoor.contract.fingerprint(spoor.contract.Search {
         pattern: pattern.clone(),
         rules: rules,
-        filters: options.filters,
+        filters: options.filters.clone(),
         root: root.clone(),
         ranked: order != .Walk,
         recent: order == .Recent,
@@ -61,6 +63,13 @@ pub fn request(pattern: str, rules: spoor.query.Rules, q: spoor.query.Query, roo
         max_per_file: options.max_per_file,
         max_line_chars: options.max_line_chars,
         symbols: if options.definitions is .Some(name) { if name.len() > 0 { "name" } else { "outline" } } else { "" },
+        globs: spoor.files.canon_filter_list(options.filters.globs),
+        types: spoor.files.canon_filter_list(options.filters.types),
+        types_not: spoor.files.canon_filter_list(options.filters.types_not),
+        before_ctx: options.before_ctx,
+        after_ctx: options.after_ctx,
+        multiline: rules.multiline,
+        expr: spoor.query.expr_canon(options.expr, options.must, options.must_not, options.near_lines),
         schema: if shape.schema == .V2 { "v2" } else { "" },
     })
     let cursor: Option<spoor.contract.Cursor> = .None
@@ -69,6 +78,7 @@ pub fn request(pattern: str, rules: spoor.query.Rules, q: spoor.query.Query, roo
         shape: shape.clone(), order: order, max_per_file: options.max_per_file, overview: overview,
         search: search, cursor: move cursor, required: spoor.query.required_text(q),
         window: options.window, symbols: options.definitions.clone(),
+        before_ctx: options.before_ctx, after_ctx: options.after_ctx,
     }
 }
 
@@ -146,7 +156,10 @@ priv fn open_book(move found: spoor.search.Found, r: Request) -> Book {
     for f in b.found.files {
         b.earlier.push(0)
         b.seen.push(false)
-        if !by_file { b.uncollected += f.total - f.shown.len() }
+        if !by_file {
+            let mc: u64 = match_count(f.shown)
+            if f.total > mc { b.uncollected += f.total - mc }
+        }
     }
     for i in 0..from {
         let f: u64 = b.pieces[i].file
@@ -325,6 +338,38 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
             work[at].shown.push(move m)
         }
     }
+    let total_ctx: u64 = 0u64
+    let shown_ctx: u64 = 0u64
+    let want_ctx: bool = !b.by_file && (r.before_ctx > 0u64 || r.after_ctx > 0u64)
+    if want_ctx {
+        for f in b.found.files { total_ctx += ctx_count(f.shown) }
+        for i in 0..work.len() {
+            let orig: u64 = origin[i]
+            let match_lines: Set<u64> = Set.new()
+            let ranges: Vec<(u64, u64)> = []
+            for m in work[i].shown {
+                let _ = match_lines.insert(m.line)
+                if !m.in_context {
+                    let lo: u64 = if m.line > r.before_ctx { m.line - r.before_ctx } else { 1u64 }
+                    ranges.push((lo, m.line + r.after_ctx))
+                }
+            }
+            if ranges.len() > 0u64 {
+                for cm in b.found.files[orig].shown {
+                    if !cm.context || match_lines.contains(cm.line) { continue }
+                    let in_win: bool = false
+                    for rg in ranges {
+                        if cm.line >= rg.0 && cm.line <= rg.1 { in_win = true; break }
+                    }
+                    if in_win {
+                        work[i].shown.push(cm.clone())
+                        shown_ctx += 1u64
+                    }
+                }
+            }
+        }
+    }
+    let omitted_ctx: u64 = if want_ctx && total_ctx > shown_ctx { total_ctx - shown_ctx } else { 0u64 }
     for f in mut work { f.shown.sort_by_key({ (m: spoor.search.MatchRec) -> u64 => m.line }) }
     let end: u64 = b.from + n
     // A page that shows nothing has no next one: it takes a larger budget.
@@ -337,6 +382,7 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
         shown_matches: shown_matches,
         omitted_matches: b.found.total - b.earlier_matches - shown_matches,
         omitted_files: b.found.files.len() - b.earlier_files - new_files,
+        omitted_ctx: omitted_ctx,
     }
     let x: Extras = Extras {
         handles: true, earlier_matches: b.earlier_matches, uncollected_matches: b.uncollected, drifted: b.drifted,
@@ -358,10 +404,11 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
     let what: str = if r.symbols is .Some(_) { "definitions" } else { "matches" }
     if r.symbols is .Some(name) && scoped { out.push_str(symbols_head(b.found, name)) }
     for i in 0..work.len() {
-        let left: u64 = if b.by_file { 0 } else { work[i].total - b.earlier[origin[i]] - work[i].shown.len() - (held.lookup(origin[i]) ?? 0) }
+        let mc: u64 = match_count(work[i].shown)
+        let left: u64 = if b.by_file { 0 } else { work[i].total - b.earlier[origin[i]] - mc - (held.lookup(origin[i]) ?? 0) }
         let has: Vec<u64> = []
-        for m in work[i].shown { if m.in_context { has.push(m.line) } }
-        if has.len() > 0 && has.len() == work[i].shown.len() {
+        for m in work[i].shown { if !m.context && m.in_context { has.push(m.line) } }
+        if has.len() > 0 && has.len() == mc {
             out.push_str("[in context: ${one_line(work[i].path)}:${std.text.join(spans(has), ",")}, unchanged]")
             out.push_str(if left > 0 { " (+$left omitted)\n" } else { "\n" })
             continue
@@ -376,6 +423,10 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
         out.push_str(if left > 0 { ", +$left omitted)\n" } else { ")\n" })
         for m in work[i].shown {
             if m.in_context { continue }
+            if m.context {
+                out.push_str("  ${render_text_line(m.line, m.text, true)}\n")
+                continue
+            }
             out.push_str("  L${m.line}")
             if m.same_as > 0 {
                 out.push_str(" (shown for query ${m.same_as})\n")
@@ -396,10 +447,17 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
         text_groups(mut out, rollup.exts, x, what)
         text_groups(mut out, rollup.files, x, what)
     }
+    let ctx_note: str = render_ctx_note(omitted_ctx)
+    if ctx_note.len() > 0 && !r.shape.files_with_matches {
+        out.push_str("$ctx_note\n")
+    }
     if scoped && !r.shape.files_with_matches {
         out.push_str("scope: ${b.found.examined} examined, ${b.found.files.len()} matched")
         if !r.shape.files_only {
             out.push_str(", roots=${one_line(b.found.root)}, hidden=${b.found.filters.hidden}, no_ignore=${b.found.filters.no_ignore}, include_noise=${b.found.filters.include_noise}")
+            if b.found.filters.globs.len() > 0 { out.push_str(", globs=${one_line(std.text.join(b.found.filters.globs, ","))}") }
+            if b.found.filters.types.len() > 0 { out.push_str(", types=${one_line(std.text.join(b.found.filters.types, ","))}") }
+            if b.found.filters.types_not.len() > 0 { out.push_str(", types_not=${one_line(std.text.join(b.found.filters.types_not, ","))}") }
         }
         out.push_str("\n")
     }

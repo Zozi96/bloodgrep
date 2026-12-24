@@ -386,6 +386,16 @@ pub fn RepoState.plan_query(
     q: spoor.query.Query,
     cache: GlobalCache,
 ) -> PlanResult needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { spoor.index.Unusable } {
+    r.plan_query_expr(req, q, .None, cache)?
+}
+
+pub fn RepoState.plan_query_expr(
+    mut r: RepoState,
+    req: SearchRequest,
+    q: spoor.query.Query,
+    maybe_expr: Option<spoor.query.QueryExpr>,
+    cache: GlobalCache,
+) -> PlanResult needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { spoor.index.Unusable } {
     if req.hidden && !r.base_hdr.has_hidden() {
         fail spoor.index.Unusable { why: "index does not cover hidden files; rebuild with `spoor index`" }
     }
@@ -397,12 +407,22 @@ pub fn RepoState.plan_query(
     let base_bytes: [u8] = r.base_map.view_of()
     let prefix_bytes: [u8] = std.bytes.of_str(req.rel_prefix)
     let prefix_empty: bool = prefix_bytes.len == 0u64
-    let required: Vec<str> = spoor.query.required_text(q)
+    let groups: Vec<Vec<str>> = match maybe_expr {
+        .Some(qe) => spoor.query.expr_required_groups(qe),
+        .None => [spoor.query.required_text(q)],
+    }
     let include_hidden: bool = req.hidden
+    let path_filters: spoor.files.Filters = spoor.files.Filters {
+        hidden: include_hidden,
+        globs: req.globs.clone(),
+        types: req.types.clone(),
+        types_not: req.types_not.clone(),
+    }
+    let has_pf: bool = path_filters.has_path_filters()
 
-    if spoor.index.can_nominate(required) {
-        let base_hits: Vec<u32> = try { spoor.index.base_hits_for(base_bytes, r.base_hdr, required.clone())? } catch { _ => [] }
-        let ov_hits: Vec<u32> = r.overlay.hits_for(required)
+    if spoor.index.can_nominate_groups(groups.clone()) {
+        let base_hits: Vec<u32> = try { spoor.index.base_hits_for_groups(base_bytes, r.base_hdr, groups.clone())? } catch { _ => [] }
+        let ov_hits: Vec<u32> = r.overlay.hits_for_groups(groups)
         let targets: Vec<TargetFile> = Vec.with_capacity(base_hits.len() + ov_hits.len())
         let base_text_matched: u64 = 0u64
         for id in base_hits {
@@ -414,6 +434,7 @@ pub fn RepoState.plan_query(
                 continue
             }
             if (try spoor.index.base_file_at(base_bytes, r.base_hdr, id)) is .Ok(fe) {
+                if has_pf && !path_filters.matches_rel(spoor.index.strip_rel_prefix(fe.path, req.rel_prefix)) { continue }
                 base_text_matched += 1u64
                 targets.push(make_target(r.root, req.rel_prefix, req.display_root, id, fe.path, fe.mtime_ns))
             }
@@ -425,6 +446,7 @@ pub fn RepoState.plan_query(
             if r.overlay.is_tombstoned(f.id) { continue }
             if !include_hidden && f.hidden { continue }
             if !prefix_empty && !spoor.index.matches_rel_prefix(std.bytes.of_str(f.path), prefix_bytes) { continue }
+            if has_pf && !path_filters.matches_rel(spoor.index.strip_rel_prefix(f.path, req.rel_prefix)) { continue }
             if f.binary {
                 binary += 1u64
                 continue
@@ -435,7 +457,7 @@ pub fn RepoState.plan_query(
                 targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone(), f.mtime_ns))
             }
         }
-        let ruled_out: u64 = if prefix_empty {
+        let ruled_out: u64 = if prefix_empty && !has_pf {
             let base_text_tombs: u64 = 0u64
             let base_binary_tombs: u64 = 0u64
             r.overlay.tombstones.for_each({ tid: u32 =>
@@ -467,7 +489,11 @@ pub fn RepoState.plan_query(
                 if r.overlay.is_tombstoned(i) { continue }
                 let flags: u16 = spoor.index.base_file_flags(base_bytes, r.base_hdr, i)
                 if !include_hidden && (flags & spoor.index.FILE_FLAG_HIDDEN) != 0u16 { continue }
-                if !spoor.index.matches_rel_prefix(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) { continue }
+                if !prefix_empty && !spoor.index.matches_rel_prefix(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) { continue }
+                if has_pf {
+                    let bp: str = std.text.from_utf8_slice(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i)) ?? continue
+                    if !path_filters.matches_rel(spoor.index.strip_rel_prefix(bp, req.rel_prefix)) { continue }
+                }
                 if (flags & spoor.index.FILE_FLAG_BINARY) != 0u16 { binary += 1u64 } else { base_live_prefix += 1u64 }
             }
             let live_total: u64 = base_live_prefix + delta_live_text
@@ -491,11 +517,12 @@ pub fn RepoState.plan_query(
         if !prefix_empty && !spoor.index.matches_rel_prefix(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) {
             continue
         }
-        if (flags & spoor.index.FILE_FLAG_BINARY) != 0u16 {
-            binary += 1u64
-            continue
-        }
         if (try spoor.index.base_file_at(base_bytes, r.base_hdr, i)) is .Ok(fe) {
+            if has_pf && !path_filters.matches_rel(spoor.index.strip_rel_prefix(fe.path, req.rel_prefix)) { continue }
+            if (flags & spoor.index.FILE_FLAG_BINARY) != 0u16 {
+                binary += 1u64
+                continue
+            }
             targets.push(make_target(r.root, req.rel_prefix, req.display_root, i, fe.path, fe.mtime_ns))
         }
     }
@@ -504,6 +531,7 @@ pub fn RepoState.plan_query(
         if r.overlay.is_tombstoned(f.id) { continue }
         if !include_hidden && f.hidden { continue }
         if !prefix_empty && !spoor.index.matches_rel_prefix(std.bytes.of_str(f.path), prefix_bytes) { continue }
+        if has_pf && !path_filters.matches_rel(spoor.index.strip_rel_prefix(f.path, req.rel_prefix)) { continue }
         if f.binary {
             binary += 1u64
             continue
@@ -674,8 +702,24 @@ pub fn execute_plan(
     q: spoor.query.Query,
     cache: GlobalCache,
 ) -> spoor.search.Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    execute_plan_expr(move plan, req, q, .None, cache)
+}
+
+pub fn execute_plan_expr(
+    move plan: PlanResult,
+    req: SearchRequest,
+    q: spoor.query.Query,
+    maybe_expr: Option<spoor.query.QueryExpr>,
+    cache: GlobalCache,
+) -> spoor.search.Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let filters: spoor.files.Filters = spoor.files.Filters {
+        hidden: req.hidden,
+        globs: req.globs.clone(),
+        types: req.types.clone(),
+        types_not: req.types_not.clone(),
+    }
     let options: spoor.search.Options = spoor.search.Options {
-        filters: spoor.files.Filters { hidden: req.hidden },
+        filters: filters.clone(),
         max_per_file: req.max_per_file,
         max_line_chars: req.max_line_chars,
         use_index: .Always,
@@ -685,6 +729,12 @@ pub fn execute_plan(
         // Only to have the times noted; the client applies the window.
         window: spoor.search.Window { session: req.mtime },
         deadline_ms: if req.limit_ms > 0 { spoor.index.now_ms() + req.limit_ms } else { 0 },
+        before_ctx: req.before_ctx,
+        after_ctx: req.after_ctx,
+        expr: req.expr.clone(),
+        must: req.must.clone(),
+        must_not: req.must_not.clone(),
+        near_lines: req.near_lines,
     }
     let n: u64 = plan.targets.len()
     let repo_id: u64 = plan.repo_id
@@ -695,7 +745,7 @@ pub fn execute_plan(
     if n == 0u64 {
         return spoor.search.Found {
             root: req.display_root.clone(),
-            filters: spoor.files.Filters { hidden: req.hidden },
+            filters: filters,
             files: [],
             total: 0u64,
             examined: tally.text,
@@ -716,7 +766,7 @@ pub fn execute_plan(
                 tally.cut_short = true
                 break
             }
-            let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, t.mtime_ns, options, q, cache, mut sc, mut buf)
+            let (seen, maybe_rec) = search_one_cached_expr(repo_id, t.file_id, t.abspath, t.display, t.mtime_ns, options, q, maybe_expr, cache, mut sc, mut buf)
             tally.add(seen)
             if move maybe_rec is .Some(rec) {
                 rec.changed_ms = t.changed_ms
@@ -727,7 +777,7 @@ pub fn execute_plan(
         }
         return spoor.search.Found {
             root: req.display_root.clone(),
-            filters: spoor.files.Filters {},
+            filters: filters,
             files: move found,
             total: total,
             examined: tally.text,
@@ -740,7 +790,7 @@ pub fn execute_plan(
         }
     }
     let shared_targets: std.sync.Shared<Vec<TargetFile>> = std.sync.Shared.new(move plan.targets)
-    let shared_q: std.sync.Shared<spoor.query.Query> = std.sync.Shared.new(q.clone())
+    let shared_q: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)> = std.sync.Shared.new((q.clone(), maybe_expr.clone()))
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
     let results: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>> = std.sync.Shared.new_mutex((spoor.search.Tally {}, 0u64, []))
     let chunk: u64 = if n > 1024u64 { 32u64 } else { 16u64 }
@@ -768,7 +818,7 @@ pub fn execute_plan(
     }
     spoor.search.Found {
         root: req.display_root.clone(),
-        filters: spoor.files.Filters {},
+        filters: filters,
         files: move found,
         total: total,
         examined: tally.text,
@@ -784,7 +834,7 @@ pub fn execute_plan(
 priv fn spawn_daemon_workers(
     rem: u64,
     st: std.sync.Shared<Vec<TargetFile>>,
-    sq: std.sync.Shared<spoor.query.Query>,
+    sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>>,
     cache: GlobalCache,
@@ -813,7 +863,7 @@ priv fn spawn_daemon_workers(
 
 priv fn daemon_search_worker(
     move st: std.sync.Shared<Vec<TargetFile>>,
-    move sq: std.sync.Shared<spoor.query.Query>,
+    move sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>>,
     move cache: GlobalCache,
@@ -840,9 +890,9 @@ priv fn daemon_search_worker(
             for idx in start..end { b.push((idx, ts[idx].clone())) }
             b
         })
-        sq.with({ qv: spoor.query.Query =>
+        sq.with({ qe: (spoor.query.Query, Option<spoor.query.QueryExpr>) =>
             for (idx, t) in batch {
-                let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, t.mtime_ns, options, qv, cache, mut sc, mut buf)
+                let (seen, maybe_rec) = search_one_cached_expr(repo_id, t.file_id, t.abspath, t.display, t.mtime_ns, options, qe.0, qe.1, cache, mut sc, mut buf)
                 local_tally.add(seen)
                 if move maybe_rec is .Some(rec) {
                     rec.changed_ms = t.changed_ms
@@ -870,7 +920,7 @@ priv fn daemon_search_worker(
     std.sync.Shared.release_mutex(move res)
 }
 
-priv fn search_one_cached(
+priv fn search_one_cached_expr(
     repo_id: u64,
     file_id: u32,
     abspath: str,
@@ -878,11 +928,12 @@ priv fn search_one_cached(
     known_mtime_ns: i64,
     options: spoor.search.Options,
     q: spoor.query.Query,
+    maybe_expr: Option<spoor.query.QueryExpr>,
     cache: GlobalCache,
     mut sc: regex.Scratch,
     mut buf: std.bytes.Bytes,
 ) -> (spoor.search.Seen, Option<spoor.search.FileRec>) needs { std.sys.Fs } {
-    if move cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
+    if move cache.search_cached_expr(repo_id, file_id, display, options, q, maybe_expr, mut sc) is .Some(hit) {
         return if spoor.search.wants_mtime(options) { spoor.search.apply_mtime(move hit, abspath, known_mtime_ns) } else { move hit }
     }
     buf.clear()
@@ -893,7 +944,7 @@ priv fn search_one_cached(
     if !ok { return (.Unreadable, .None) }
     let data: [u8] = buf.view_of()
     let flags: u8 = spoor.search.compute_buf_flags(data)
-    let res: (spoor.search.Seen, Option<spoor.search.FileRec>) = spoor.search.search_bytes(data, display, options, q, mut sc, flags)
+    let res: (spoor.search.Seen, Option<spoor.search.FileRec>) = spoor.search.search_bytes_expr(data, display, options, q, maybe_expr, mut sc, flags)
     cache.put(repo_id, file_id, data.to_vec(), flags)
     if spoor.search.wants_mtime(options) { spoor.search.apply_mtime(move res, abspath, known_mtime_ns) } else { move res }
 }

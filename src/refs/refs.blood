@@ -31,6 +31,7 @@ pub struct Wanted {
     pub no_daemon: bool = false,
     pub mcp: bool = false,
     pub limit_ms: u64 = 0,
+    pub session: str = "",
 }
 
 pub struct RefLine {
@@ -60,6 +61,7 @@ pub struct FileEntry {
     pub prose: bool,
     pub defs: Vec<DefEntry>,
     pub refs: Vec<RefLine>,
+    pub version: u64 = 0,
 }
 
 pub struct Gathered {
@@ -69,6 +71,7 @@ pub struct Gathered {
     pub route: spoor.search.Route,
     pub listing: spoor.search.Listing,
     pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub repo_root: str = "",
     pub examined: u64,
     pub ruled_out: u64,
     pub binary: u64,
@@ -85,6 +88,7 @@ pub struct Answer {
     pub total: u64,
     pub stats: str,
     pub notes: Vec<str>,
+    pub served: Vec<spoor.search.Served> = [],
 }
 
 pub struct Refused {
@@ -125,6 +129,13 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
         no_daemon: w.no_daemon,
         killable: w.mcp,
     }, q)
+
+    let ver_by_display: Map<str, u64> = Map.new()
+    if nom.listing == .Daemon {
+        for i in 0..std.num.min(nom.targets.len(), nom.versions.len()) {
+            ver_by_display.insert(nom.targets[i].1.clone(), nom.versions[i])
+        }
+    }
 
     let daemon_ctx: Option<(spoor.daemon.DaemonInfo, str)> = if nom.listing == .Daemon && !w.no_daemon {
         if spoor.index.find_index_root(w.root) is .Some((repo_root, _prefix)) {
@@ -179,7 +190,8 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     let defs_total: u64 = 0
     let def_files: u64 = 0
     let single_def_loc: str = ""
-    for fe in files {
+    for fe in mut files {
+        fe.version = ver_by_display.lookup(fe.path) ?? 0u64
         if fe.defs.len() > 0 {
             def_files += 1
             defs_total += fe.defs.len()
@@ -193,10 +205,11 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     Gathered {
         root: w.root.clone(),
         name: w.name.clone(),
-        filters: w.options.filters,
+        filters: w.options.filters.clone(),
         route: move nom.route,
         listing: nom.listing,
         watched: nom.watched,
+        repo_root: nom.repo_root,
         examined: examined,
         ruled_out: nom.ruled_out,
         binary: binary,
@@ -399,11 +412,60 @@ priv fn best_rank(fe: FileEntry) -> u64 {
     best
 }
 
+/// Query daemon `Memory` for gathered daemon files and build a `Served` record
+/// so `refs` and `explore` share session awareness (`changed_since_sent` and
+/// remembered lines) with `search_code` and `read_code`.
+pub fn recall_and_build_served(g: Gathered, session: str) -> (Vec<str>, Vec<spoor.search.Served>) needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    if session.len() == 0u64 || g.listing != .Daemon || g.repo_root.len() == 0u64 || g.files.len() == 0u64 {
+        return ([], [])
+    }
+    let recs: Vec<spoor.search.FileRec> = []
+    for fe in g.files {
+        if fe.version == 0u64 { continue }
+        let lines: Vec<spoor.search.MatchRec> = []
+        for d in fe.defs {
+            lines.push(spoor.search.MatchRec { line: d.line, text: d.text.clone(), clipped: d.clipped })
+        }
+        for r in fe.refs {
+            lines.push(spoor.search.MatchRec { line: r.line, text: r.text.clone(), clipped: r.clipped })
+        }
+        recs.push(spoor.search.FileRec { path: fe.path.clone(), total: lines.len(), shown: move lines, version: fe.version })
+    }
+    if recs.len() == 0u64 { return ([], []) }
+    let dummy: spoor.search.Found = spoor.search.Found {
+        root: g.root.clone(), filters: g.filters.clone(), files: move recs, total: 0u64,
+        examined: g.examined, route: g.route.clone(), listing: .Daemon, watched: g.watched,
+    }
+    spoor.daemon.recall(g.repo_root, session, mut dummy, spoor.search.Options {})
+    let changed_paths: Vec<str> = []
+    let served_files: Vec<(u64, Vec<(u64, u64)>)> = []
+    for f in dummy.files {
+        if f.sent == .Changed { changed_paths.push(f.path.clone()) }
+        if f.version == 0u64 || f.shown.len() == 0u64 { continue }
+        let pairs: Vec<(u64, u64)> = []
+        for m in f.shown {
+            pairs.push((m.line, m.fingerprint()))
+        }
+        served_files.push((f.version, move pairs))
+    }
+    let served: Vec<spoor.search.Served> = []
+    if dummy.memory is .Some(mem) && mem.watch != 0u64 && served_files.len() > 0u64 {
+        served.push(spoor.search.Served { memory: mem, asked_ms: g.watched.asked_ms, files: move served_files })
+    }
+    (move changed_paths, move served)
+}
+
 pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
     let g: Gathered = gather(w, w.mode == .Callees)?
     let notes: Vec<str> = []
     let mark: str = if w.mcp { "note: " } else { "spoor: " }
     let beside: u64 = 0
+    let (changed_paths, served) = recall_and_build_served(g, w.session)
+    if changed_paths.len() > 0u64 {
+        let msg: str = spoor.budget.one_line("${mark}${changed_paths.len()} files changed since it was sent (${std.text.join(changed_paths, ", ")})")
+        beside += msg.len()
+        notes.push(msg)
+    }
     match g.route {
         .NoIndex(why) => {
             let line: str = spoor.budget.one_line("${mark}read every file, without the index ($why)")
@@ -420,7 +482,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
         .Index | .Scan => (),
     }
     let dummy: spoor.search.Found = spoor.search.Found {
-        root: g.root.clone(), filters: g.filters, files: [], total: 0, examined: g.examined,
+        root: g.root.clone(), filters: g.filters.clone(), files: [], total: 0, examined: g.examined,
         route: g.route.clone(), listing: g.listing, watched: g.watched,
     }
     let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
@@ -446,7 +508,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     } else {
         stats_line = spoor.budget.stats_of(t, body)
     }
-    Answer { text: final_text, total: total, stats: stats_line, notes: move notes }
+    Answer { text: final_text, total: total, stats: stats_line, notes: move notes, served: move served }
 }
 
 priv fn safe_path(path: str) -> str {

@@ -64,6 +64,7 @@ pub fn rank(found: spoor.search.Found, required: Vec<str>, order: Order, max_per
         let best: i64 = files[i]
         let first: bool = true
         for k in 0..found.files[i].shown.len() {
+            if found.files[i].shown[k].context { continue }
             let score: i64 = line_score(found.files[i], k, files[i], if bonus.len() > 0 { bonus[i][k] } else { 0 })
             if first || score > best { best = score }
             first = false
@@ -146,7 +147,11 @@ priv fn walked(found: spoor.search.Found, per_round: u64, by_file: bool) -> Vec<
     while more {
         more = false
         for i in 0..found.files.len() {
-            let n: u64 = found.files[i].shown.len()
+            let idxs: Vec<u64> = []
+            for k in 0..found.files[i].shown.len() {
+                if !found.files[i].shown[k].context { idxs.push(k) }
+            }
+            let n: u64 = idxs.len()
             if by_file || n == 0 {
                 if round == 0 { out.push(Piece { file: i, lines: [] }) }
                 continue
@@ -155,7 +160,7 @@ priv fn walked(found: spoor.search.Found, per_round: u64, by_file: bool) -> Vec<
             let from: u64 = if round == 0 { 0 } else { round * per_round }
             if from >= n { continue }
             let to: u64 = if n - from > per_round { from + per_round } else { n }
-            for k in from..to { out.push(Piece { file: i, lines: [Line { at: k }] }) }
+            for k in from..to { out.push(Piece { file: i, lines: [Line { at: idxs[k] }] }) }
             if to < n { more = true }
         }
         round += 1

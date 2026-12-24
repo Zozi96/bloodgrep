@@ -1,0 +1,152 @@
+namespace spoor.cli
+
+/// `spoor files`: zero-walk filename/path finder over daemon RAM (`OP_FIND_FILES`)
+/// with parallel walk fallback on unindexed or overridden repos (ADR-0006 §2).
+pub fn files(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let opts: spoor.files.FindOptions = spoor.files.FindOptions {
+        query: "",
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        budget_tokens: 2000u64,
+        max_files: 50u64,
+        json: false,
+    }
+    let no_ignore: bool = false
+    let include_noise: bool = false
+    let force_scan: bool = false
+    let no_daemon: bool = false
+    let pos: Vec<str> = []
+    let end_opts: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if end_opts || !a.starts_with("-") || a.len() == 1u64 {
+            pos.push(a)
+        } else if a == "--" {
+            end_opts = true
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--hidden" {
+            opts.hidden = true
+        } else if a == "--no-ignore" {
+            no_ignore = true
+        } else if a == "--include-noise" {
+            include_noise = true
+        } else if a == "--scan" {
+            force_scan = true
+        } else if a == "--no-daemon" {
+            no_daemon = true
+        } else if a == "-g" || a == "--glob" || a == "-t" || a == "--type" || a == "-T" || a == "--type-not" {
+            if i + 1u64 >= args.len() {
+                complain("spoor files: $a needs a value")
+                return 2u8
+            }
+            i += 1u64
+            let v: str = args[i].clone()
+            if a == "-g" || a == "--glob" { opts.globs.push(v) }
+            else if a == "-t" || a == "--type" { opts.types.push(v) }
+            else if a == "-T" || a == "--type-not" { opts.types_not.push(v) }
+        } else if a == "--budget" || a == "--max-tokens" || a == "--max-files" {
+            if i + 1u64 >= args.len() {
+                complain("spoor files: $a needs a value")
+                return 2u8
+            }
+            i += 1u64
+            let v: u64 = std.num.parse_u64(args[i]) ?? {
+                complain("spoor files: $a needs a whole number, not ${args[i]}")
+                return 2u8
+            }
+            if a == "--budget" || a == "--max-tokens" { opts.budget_tokens = v }
+            if a == "--max-files" { opts.max_files = v }
+        } else {
+            complain("spoor files: unknown option $a")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if pos.len() > 2u64 {
+        complain("spoor files: unexpected argument ${pos[pos.len() - 1u64]}")
+        return 2u8
+    }
+    let root: str = "."
+    if pos.len() == 1u64 {
+        let p0: str = pos[0u64].clone()
+        if looks_like_dir_arg(p0) {
+            root = p0
+        } else {
+            opts.query = p0
+        }
+    } else if pos.len() == 2u64 {
+        opts.query = pos[0u64].clone()
+        root = pos[1u64].clone()
+    }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if !(st is .Some(s) && s.kind == std.sys.FileKind.Dir) {
+        complain("spoor files: no folder at $root")
+        return 2u8
+    }
+    let rows: Vec<spoor.files.FileEntryRow> = []
+    let source: str = "walk"
+    let used_daemon: bool = false
+    if !force_scan && !no_daemon && !no_ignore && !include_noise {
+        if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+            let _ = spoor.daemon.ensure_running(version, .None)
+            if move spoor.daemon.try_list_files(version, repo_root, opts.hidden) is .Ok(resp) {
+                let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
+                for lf in resp.files {
+                    if prefix_slash.len() > 0u64 {
+                        if !lf.rel.starts_with(prefix_slash) { continue }
+                        rows.push(spoor.files.FileEntryRow {
+                            rel: spoor.index.strip_rel_prefix(lf.rel, rel_prefix),
+                            mtime_ns: lf.mtime_ns,
+                            size: lf.size,
+                            hidden: lf.hidden,
+                        })
+                    } else {
+                        rows.push(spoor.files.FileEntryRow {
+                            rel: lf.rel.clone(),
+                            mtime_ns: lf.mtime_ns,
+                            size: lf.size,
+                            hidden: lf.hidden,
+                        })
+                    }
+                }
+                source = "daemon"
+                used_daemon = true
+            }
+        }
+    }
+    if !used_daemon {
+        let wf: spoor.files.Filters = spoor.files.Filters {
+            hidden: opts.hidden,
+            no_ignore: no_ignore,
+            include_noise: include_noise,
+        }
+        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, wf)
+        for r in walked {
+            rows.push(spoor.files.FileEntryRow {
+                rel: r.rel.clone(),
+                mtime_ns: r.mtime_ns,
+                size: r.size,
+                hidden: spoor.files.is_hidden_rel(r.rel),
+            })
+        }
+    }
+    let res: spoor.files.FindResult = spoor.files.find_in_rows(rows, opts.clone(), source)
+    let out: str = spoor.files.render_find(res, opts)
+    put_out(out, [])
+    if res.total_matched > 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn looks_like_dir_arg(s: str) -> bool needs { std.sys.Fs } {
+    if s == "." || s == ".." || s.starts_with("/") || s.starts_with("./") || s.starts_with("../") {
+        return true
+    }
+    if s.contains("/") || s.contains("\\") {
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(s)?) } catch { std.sys.IoError { .. } => .None }
+        return st is .Some(st_val) && st_val.kind == std.sys.FileKind.Dir
+    }
+    false
+}

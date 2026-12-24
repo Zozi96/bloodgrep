@@ -416,6 +416,53 @@ pub fn delta_hits_for(d: [u8], h: DeltaHeader, required: Vec<str>) -> Vec<u32> f
     out
 }
 
+/// True when at least one conjunction group has a literal >= 3 bytes usable for Nomination.
+pub fn can_nominate_groups(groups: Vec<Vec<str>>) -> bool {
+    for g in groups {
+        if can_nominate(g) { return true }
+    }
+    false
+}
+
+/// Evaluate conjunction of disjunction groups against `base.bgi` postings.
+/// Only nominatable groups constrain the result (sound over-approximation).
+pub fn base_hits_for_groups(d: [u8], h: BaseHeader, groups: Vec<Vec<str>>) -> Vec<u32> fails { Fault } {
+    let have: bool = false
+    let acc: Vec<u32> = []
+    for g in groups {
+        if !can_nominate(g.clone()) { continue }
+        let gh: Vec<u32> = base_hits_for(d, h, g)?
+        if gh.len() == 0u64 { return [] }
+        if !have {
+            acc = move gh
+            have = true
+        } else {
+            acc = intersect_sorted(acc, gh)
+            if acc.len() == 0u64 { return [] }
+        }
+    }
+    acc
+}
+
+/// Evaluate conjunction of disjunction groups against `delta.bgi` postings.
+pub fn delta_hits_for_groups(d: [u8], h: DeltaHeader, groups: Vec<Vec<str>>) -> Vec<u32> fails { Fault } {
+    let have: bool = false
+    let acc: Vec<u32> = []
+    for g in groups {
+        if !can_nominate(g.clone()) { continue }
+        let gh: Vec<u32> = delta_hits_for(d, h, g)?
+        if gh.len() == 0u64 { return [] }
+        if !have {
+            acc = move gh
+            have = true
+        } else {
+            acc = intersect_sorted(acc, gh)
+            if acc.len() == 0u64 { return [] }
+        }
+    }
+    acc
+}
+
 /// Fast prefix filter check: returns true if `rel` matches `prefix` (empty prefix matches all).
 @inline
 pub fn matches_rel_prefix(rel: [u8], prefix: [u8]) -> bool {

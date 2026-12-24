@@ -478,6 +478,124 @@ pub fn expr_verify_bytes(e: QueryExpr, data: [u8]) -> bool {
     eval_node(e, e.root, data, spans, mut sc)
 }
 
+/// Evaluate `e` against `data` and, when matched, return sorted 0-based line
+/// indices plus the first matching byte span `(lo, hi)` within each line
+/// (excluding `Not` subtrees so negative terms never highlight as matches).
+/// For pure-negation expressions (`NOT foo`) that match a file with lines,
+/// returns line `0` with span `(0, 0)`.
+pub fn expr_verify_with_lines(e: QueryExpr, data: [u8]) -> (bool, Vec<(u64, u64, u64)>) {
+    if e.root >= e.nodes.len() { return (false, []) }
+    let spans: Vec<(u64, u64)> = split_line_spans(data)
+    let sc: regex.Scratch = regex.Scratch.new()
+    if !eval_node(e, e.root, data, spans, mut sc) { return (false, []) }
+    let idxs: Vec<u64> = evidence_lines(e, e.root, data, spans, mut sc)
+    if idxs.len() == 0u64 && spans.len() > 0u64 {
+        return (true, [(0u64, 0u64, 0u64)])
+    }
+    let out: Vec<(u64, u64, u64)> = Vec.with_capacity(idxs.len())
+    for li in idxs {
+        if li >= spans.len() { continue }
+        let sp: (u64, u64) = spans[li]
+        let (mlo, mhi) = first_positive_span(e, e.root, data[sp.0..sp.1], mut sc)
+        out.push((li, mlo, mhi))
+    }
+    (true, move out)
+}
+
+/// Canonical cursor fingerprint string for `expr` or `--and`/`--not`/`--near` flags.
+pub fn expr_canon(expr: str, must: Vec<str>, must_not: Vec<str>, near_lines: u64) -> str {
+    if expr.len() > 0u64 { return "e:${expr.len()}:$expr" }
+    if must.len() == 0u64 && must_not.len() == 0u64 && near_lines == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("m:")
+    for m in must {
+        out.push_u64(m.len())
+        out.push_byte(':')
+        out.push_str(m)
+        out.push_byte(';')
+    }
+    out.push_str("|n:")
+    for mn in must_not {
+        out.push_u64(mn.len())
+        out.push_byte(':')
+        out.push_str(mn)
+        out.push_byte(';')
+    }
+    if near_lines > 0u64 {
+        out.push_str("|d:")
+        out.push_u64(near_lines)
+    }
+    out.to_str() ?? ""
+}
+
+/// Compile a `QueryExpr` from either `--expr` or `pattern` + `--and`/`--not`/`--near`.
+/// Returns `Ok(.None)` when no boolean/proximity operator is active.
+pub fn compile_opt_expr(pattern: str, expr: str, must: Vec<str>, must_not: Vec<str>, near_lines: u64, rules: Rules) -> std.Result<Option<QueryExpr>, str> {
+    if expr.len() > 0u64 {
+        return match parse_expr(expr, rules) {
+            .Ok(qe) => .Ok(.Some(move qe)),
+            .Err(why) => .Err(why),
+        }
+    }
+    if must.len() == 0u64 && must_not.len() == 0u64 && near_lines == 0u64 {
+        return .Ok(.None)
+    }
+    match build_query_expr(pattern, must, must_not, near_lines, rules) {
+        .Ok(qe) => .Ok(.Some(move qe)),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// Returns the first positive `Query` pattern if present (used when a caller
+/// passes `--expr` without a separate positional `<pattern>`).
+pub fn expr_primary_pattern(e: QueryExpr) -> str {
+    for nd in e.nodes {
+        match nd {
+            .Term { pattern: p, .. } => return p.clone(),
+            _ => continue,
+        }
+    }
+    ""
+}
+
+priv fn evidence_lines(e: QueryExpr, idx: u64, data: [u8], spans: Vec<(u64, u64)>, mut sc: regex.Scratch) -> Vec<u64> {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => {
+            let q: Query = e.queries[qi]
+            let hits: Vec<u64> = []
+            for i in 0..spans.len() {
+                let sp: (u64, u64) = spans[i]
+                if find_bytes_scratch(q, data[sp.0..sp.1], mut sc) is .Some(_) {
+                    hits.push(i)
+                }
+            }
+            hits
+        },
+        .Near { left: l, right: r, max_lines: max_lines } => {
+            let ls: Vec<u64> = match_lines(e, l, data, spans, mut sc)
+            let rs: Vec<u64> = match_lines(e, r, data, spans, mut sc)
+            near_participating_lines(ls, rs, max_lines)
+        },
+        .And { left: l, right: r } => {
+            let ls: Vec<u64> = evidence_lines(e, l, data, spans, mut sc)
+            let rs: Vec<u64> = evidence_lines(e, r, data, spans, mut sc)
+            merge_unique_sorted(ls, rs)
+        },
+        .Not { .. } => [],
+    }
+}
+
+priv fn first_positive_span(e: QueryExpr, idx: u64, line: [u8], mut sc: regex.Scratch) -> (u64, u64) {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => find_bytes_scratch(e.queries[qi], line, mut sc) ?? (0u64, 0u64),
+        .And { left: l, right: r } | .Near { left: l, right: r, .. } => {
+            let ls: (u64, u64) = first_positive_span(e, l, line, mut sc)
+            if ls.1 > ls.0 { ls } else { first_positive_span(e, r, line, mut sc) }
+        },
+        .Not { .. } => (0u64, 0u64),
+    }
+}
+
 priv fn split_line_spans(data: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let n: u64 = data.len

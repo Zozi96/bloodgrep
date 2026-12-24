@@ -4,11 +4,35 @@ namespace spoor.files
 // what counts as binary. Ported from prometheus-kit.
 
 /// What the walk leaves out. By default all three kinds.
-@derive(Copy)
 pub struct Filters {
     pub include_noise: bool = false,
     pub hidden: bool = false,
     pub no_ignore: bool = false,
+    pub globs: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub types_not: Vec<str> = [],
+}
+
+pub fn Filters.has_path_filters(f: Filters) -> bool {
+    f.globs.len() > 0u64 || f.types.len() > 0u64 || f.types_not.len() > 0u64
+}
+
+pub fn Filters.matches_rel(f: Filters, rel: str) -> bool {
+    if !f.has_path_filters() { return true }
+    matches_path_filters(rel, f.globs, f.types, f.types_not)
+}
+
+/// Length-prefixed canonical serialization so `{a,b}` and `a`+`b` never collide in cursor fingerprints.
+pub fn canon_filter_list(items: Vec<str>) -> str {
+    if items.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for it in items {
+        out.push_u64(it.len())
+        out.push_byte(':')
+        out.push_str(it)
+        out.push_byte(';')
+    }
+    out.to_str() ?? ""
 }
 
 /// One walked file path with no `stat()` performed (for `--scan`).
@@ -34,8 +58,9 @@ pub fn walk_paths(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.F
     let out: Vec<ScanRow> = []
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        if filters.include_noise || !is_noise_path(root) {
-            out.push(ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() })
+        let rel: str = normalize_sep(root)
+        if (filters.include_noise || !is_noise_path(root)) && filters.matches_rel(rel) {
+            out.push(ScanRow { abspath: root.clone(), rel: rel, display: root.clone() })
         }
         return out
     }
@@ -51,6 +76,7 @@ pub fn walk_paths(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.F
                 let rel_bytes: [u8] = std.bytes.of_str(e.rel)
                 if !filters.include_noise && is_noise_bytes(rel_bytes) { continue }
                 let rel: str = normalize_sep(e.rel)
+                if !filters.matches_rel(rel) { continue }
                 let display: str = if root == "." { rel.clone() } else { e.path.clone() }
                 out.push(ScanRow { abspath: e.path, rel: rel, display: display })
             },
@@ -108,8 +134,9 @@ pub fn walk_stream_parallel(
     let eff_batch: u64 = if batch_size == 0u64 { 32u64 } else { batch_size }
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        if filters.include_noise || !is_noise_path(root) {
-            let one: Vec<ScanRow> = [ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() }]
+        let rel: str = normalize_sep(root)
+        if (filters.include_noise || !is_noise_path(root)) && filters.matches_rel(rel) {
+            let one: Vec<ScanRow> = [ScanRow { abspath: root.clone(), rel: rel, display: root.clone() }]
             let _ = std.sync.Sink.send(out_sink, move one)
         }
         return
@@ -142,6 +169,7 @@ priv fn walk_stream_serial(
                 if e.kind != std.sys.FileKind.File { continue }
                 if !filters.include_noise && is_noise_bytes(std.bytes.of_str(e.rel)) { continue }
                 let rel: str = normalize_sep(e.rel)
+                if !filters.matches_rel(rel) { continue }
                 let display: str = if root == "." { rel.clone() } else { e.path.clone() }
                 batch.push(ScanRow { abspath: e.path, rel: rel, display: display })
                 if batch.len() >= batch_size {
@@ -163,8 +191,9 @@ pub fn walk_paths_parallel(root: str, filters: Filters) -> Vec<ScanRow> needs { 
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
         let out: Vec<ScanRow> = []
-        if filters.include_noise || !is_noise_path(root) {
-            out.push(ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() })
+        let rel: str = normalize_sep(root)
+        if (filters.include_noise || !is_noise_path(root)) && filters.matches_rel(rel) {
+            out.push(ScanRow { abspath: root.clone(), rel: rel, display: root.clone() })
         }
         return out
     }
@@ -183,6 +212,7 @@ pub fn walk_paths_parallel(root: str, filters: Filters) -> Vec<ScanRow> needs { 
                     if e.kind != std.sys.FileKind.File { continue }
                     if !filters.include_noise && is_noise_bytes(std.bytes.of_str(e.rel)) { continue }
                     let rel: str = normalize_sep(e.rel)
+                    if !filters.matches_rel(rel) { continue }
                     let display: str = if root == "." { rel.clone() } else { e.path.clone() }
                     out.push(ScanRow { abspath: e.path, rel: rel, display: display })
                 },
@@ -511,6 +541,7 @@ priv fn fs_walk_worker(
                 } else if is_hidden && !filters.hidden {
                     continue
                 }
+                if !filters.matches_rel(rel) { continue }
                 let abspath: str = join_fs_path(job.dir_path, e.name)
                 let display: str = if root_orig == "." { rel.clone() } else { abspath.clone() }
                 batch.push(ScanRow { abspath: abspath, rel: rel, display: display })

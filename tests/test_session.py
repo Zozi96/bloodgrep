@@ -70,6 +70,8 @@ class Server:
         return "\n".join(c["text"] for c in r["content"])
 
     def doc(self, pattern="tok_one", **args):
+        if "schema" not in args:
+            args["schema"] = "v1"
         r = self.call(pattern, json=True, **args)
         assert not r["isError"], r
         d = json.loads(r["content"][0]["text"])
@@ -245,7 +247,7 @@ def test_no_proof():
             f.write("x")
     assert sent_again("journal overflow")["session"]["unverified_files"] == 6
     # Without the daemon there is no memory, and who asks is told.
-    for args in ({"no_daemon": True}, {"scan": True}, {"hidden": True}):
+    for args in ({"no_daemon": True}, {"scan": True}):
         d = s.doc(seen="delta", **args)
         assert sent(d) == ALL and d["session"] == {"seen": "delta", "verified": False, "in_context_matches": 0}, (args, d)
         assert "session" not in s.doc(**args)

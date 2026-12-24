@@ -78,7 +78,7 @@ Install the prebuilt binary without cloning the repository (no Blood or Clang re
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh
 ```
 
-This downloads the latest release for **macOS arm64**, **Linux x86-64**, or **Linux arm64**, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `spoor` to `~/.local/bin/spoor`.
+This downloads the latest release for **macOS arm64**, **Linux x86-64**, or **Linux arm64**, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `spoor` to `~/.local/bin/spoor`. See the [changelog](CHANGELOG.md) for what changed in each version.
 
 > [!TIP]
 > `install.sh` automatically runs `spoor setup` for any detected agents after verifying the binary. Pass `--no-setup` (or set `SPOOR_NO_SETUP=1`) to install only the binary.

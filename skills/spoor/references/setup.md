@@ -35,7 +35,7 @@ For agent-delegated setup prompts, the full capability matrix, and manual step-b
 
 ## Connect the MCP server
 
-`spoor mcp` is a stdio server exposing four tools with MCP annotations: `search_code` (full CLI parity), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
+`spoor mcp` is a stdio server exposing seven tools with MCP annotations: `search_code` (full CLI parity), `find_symbol` (definitions and file outlines at query time), `find_references` (classified references and approximate callers/callees by name), `explore` (combined definitions, callers, callees, and references in a 1,000-token budget), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
 
 ```json
 { "mcpServers": { "spoor": { "command": "/absolute/path/to/spoor", "args": ["mcp"] } } }
@@ -51,7 +51,7 @@ The server stops a search after 10 seconds (`index_repo` gets at least 60 second
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | spoor mcp
 ```
 
-The reply is one line of JSON listing `search_code`, `index_repo`, `index_status`, and `drop_index`.
+The reply is one line of JSON listing `search_code`, `find_symbol`, `find_references`, `explore`, `index_repo`, `index_status`, and `drop_index`.
 
 ## Uninstall
 

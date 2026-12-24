@@ -128,12 +128,14 @@ check "indexed search exit 0" 0 "$RC"
 contains "indexed finds planted file" "$OUT" "file_1234.rs"
 lacks "indexed respects gitignore" "$OUT" "skipped.rs"
 
+# the results without what the search cost and which index it had
+bare() { sed -E 's/,"freshness":\{[^}]*\},"usage":\{[^}]*\}\}$/}/'; }
 # the index must never hide a match a scan finds, whatever the syntax
 same() { # same <label> <search args...>
     L="$1"; shift
     I="$("$TRI" search "$@" "$BIG" --index --json --budget 0 2>"$WORK/err")"; RC=$?
     check "index finds $L" 0 "$RC"
-    check "index equals scan for $L" "$("$TRI" search "$@" "$BIG" --scan --json --budget 0 2>/dev/null)" "$I"
+    check "index equals scan for $L" "$("$TRI" search "$@" "$BIG" --scan --json --budget 0 2>/dev/null | bare)" "$(printf '%s\n' "$I" | bare)"
 }
 same "POSIX class" '[[:alpha:]]_handler'
 same "Unicode property" '\p{Lu}foo'
@@ -390,7 +392,7 @@ contains "daemon search finds initial file" "$("$TRI" search LIVE_INIT_TOK "$WOR
 # Parent-index discovery & subdir display parity vs --scan
 SUB_D="$("$TRI" search LIVE_SUB_TOK "$WORK/live/sub" --json --budget 0 2>/dev/null)"
 SUB_S="$("$TRI" search LIVE_SUB_TOK "$WORK/live/sub" --scan --json --budget 0 2>/dev/null)"
-check "subdir parent-index matches --scan" "$SUB_S" "$SUB_D"
+check "subdir parent-index matches --scan" "$(printf '%s\n' "$SUB_S" | bare)" "$(printf '%s\n' "$SUB_D" | bare)"
 
 # Live edits seen immediately via daemon watcher without --fresh or reindex
 printf 'LIVE_EDIT_TOK\n' > "$WORK/live/a.txt"
@@ -568,5 +570,257 @@ finally:
         except OSError: pass
     th.join(timeout=2)
 PYEOF
+
+# ---- ranked pages, cursors and rollups (ADR-0005) ----
+mkdir -p "$WORK/rank/a" "$WORK/rank/tests" "$WORK/rank/z"
+for I in 1 2 3 4 5 6 7 8 9; do
+    printf 'call_%s(rank_me)\nagain_%s(rank_me)\n' "$I" "$I" > "$WORK/rank/a/use$I.rs"
+    printf 'check_%s(rank_me)\n' "$I" > "$WORK/rank/tests/t$I.rs"
+    printf 'other_%s(rank_me)\n' "$I" > "$WORK/rank/z/more$I.rs"
+done
+printf 'pub fn rank_me() {}\n' > "$WORK/rank/z/def.rs"
+"$TRI" index "$WORK/rank" >/dev/null 2>&1
+python3 - "$TRI" "$WORK/rank" <<'PYEOF' && say "ok   ranked pages, cursors and rollups" || { say "FAIL ranked pages, cursors and rollups"; FAIL=1; }
+import json,subprocess,sys
+tri,repo=sys.argv[1],sys.argv[2]
+def run(*extra, pat="rank_me"):
+    return subprocess.run([tri,"search",pat,repo,*extra],capture_output=True,text=True)
+def doc(*extra):
+    p=run("--json",*extra); assert p.returncode==0,(p.returncode,p.stderr); return json.loads(p.stdout)
+rel=lambda d:[f["path"][len(repo)+1:] for f in d["files"]]
+
+# the contract: schema first, every match has an id, the definition leads
+p=run("--json"); assert p.stdout.startswith('{"schema":"spoor.search/v1",'),p.stdout[:80]
+d=json.loads(p.stdout)
+assert rel(d)[0]=="z/def.rs" and d["files"][0]["matches"][0]["id"]==repo+"/z/def.rs#L1",d
+order=[r.split("/")[0] for r in rel(doc("--budget","0"))[1:]]
+assert order==["a"]*9+["z"]*9+["tests"]*9,order
+# every way to search ranks the same, to the byte; only the stamp of what
+# it cost and of the index is its own, and it comes last
+routes=([],["--no-daemon"],["--no-daemon","--fresh"],["--scan"])
+def unstamped(s): d=json.loads(s); assert list(d)[-2:]==["freshness","usage"],d; return s[:s.rindex(',"freshness":')]
+assert len({unstamped(run("--json","--budget","400",*r).stdout) for r in routes})==1
+# pages, each from another route, have every match once and keep to the budget
+ids,cursor,pages=[],[],0
+while True:
+    p=run("--json","--budget","400",*cursor,*routes[pages%4]); d=json.loads(p.stdout); pages+=1
+    assert len(p.stdout)<=1600 and "cursor_drift" not in d,d
+    assert d["shown_matches"]+d["omitted_matches"]+d.get("earlier_matches",0)==37,d
+    ids+=[m["id"] for f in d["files"] for m in f["matches"]]
+    assert d["truncated"]==("next" in d),d
+    if "next" not in d: break
+    cursor=["--cursor",d["next"]]
+assert pages>2 and len(ids)==len(set(ids))==37,(pages,len(ids))
+# a rollup counts everything, and its cursors open just one group
+d=doc("--max-files","3"); r=d["rollup"]
+assert sum(g["files"] for g in r["by_dir"])==28 and sum(g["matches"] for g in r["by_dir"])==37,r
+g=next(g for g in r["by_dir"] if g["dir"].endswith("/tests/")); part=doc("--cursor",g["cursor"])
+assert part["total_files"]==9 and all(x.startswith("tests/") for x in rel(part)),part
+# text: as it was unless pages are asked for
+t=run("--budget","100").stdout
+assert "a/use1.rs" in t.split("\n")[0] and "cursor" not in t and t.rstrip().endswith("narrow with --max-tokens)"),t
+t=run("--budget","100","--order","ranked").stdout
+assert "z/def.rs" in t.split("\n")[0] and len(t)<=400,t
+cur=t.rstrip().split("next cursor: ")[1].rstrip(")")
+assert "z/def.rs" not in run("--cursor",cur).stdout
+assert "rollup: 37 matches in 28 files" in run("--overview").stdout
+assert "a/use1.rs" in run("--json","--order","walk","--no-overview").stdout[:200]
+# a cursor from elsewhere is a usage error, with nothing on stdout
+for bad in (run("--cursor",cur,pat="other"),run("--cursor",cur,"-i"),run("--cursor","junk"),run("--cursor"),run("--order","best")):
+    assert bad.returncode==2 and bad.stdout=="" and bad.stderr,bad
+# changed files are found out
+with open(repo+"/z/def.rs","w") as f: f.write("\n\npub fn rank_me() {}\n")
+p=run("--json","--cursor",cur,"--scan"); assert json.loads(p.stdout)["cursor_drift"] is True and "files changed" in p.stderr,p
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+
+# ---- why a search found nothing, and what it may have meant (ADR-0005 5) ----
+python3 - "$TRI" "$WORK/why" <<'PYEOF' && say "ok   empty searches are explained with real counts" || { say "FAIL empty searches are explained with real counts"; FAIL=1; }
+import json,os,subprocess,sys
+tri,repo=sys.argv[1],sys.argv[2]
+def write(path,data):
+    path=os.path.join(repo,path); os.makedirs(os.path.dirname(path),exist_ok=True)
+    with open(path,"wb") as f: f.write(data.encode())
+os.makedirs(repo+"/.git")
+write(".gitignore","gen/\n*.log\n.spoor/\n")
+for i in range(3): write(f"gen/g{i}.rs","fetch_only_ignored\n")
+write("trace.log","fetch_only_ignored\n")
+write(".github/ci.yml","on: push\n")
+write("node_modules/m/i.js","x\n"); write("Cargo.lock","x\n")
+write("src/blob.dat","a\0b"); write("src/deep/pic.dat","\0\1\2")
+write("src/user.rs","pub fn getUserName() {}\nlet a = getUserName();\n"); write("lib/use.rs","getUserName();\nMAX_RETRY_COUNT\n")
+write("lib/conf.rs","fn parse_configuration() {}\n")
+def run(*a): return subprocess.run([tri,"search",*a],capture_output=True,text=True)
+def doc(pat,*a,path=repo):
+    p=run(pat,path,"--json",*a); return p.returncode,json.loads(p.stdout)
+# counted here without spoor: every file by the reasons that skip it
+want={"ignored":0,"hidden":0,"noise":0,"binary":0}; text=0
+for base,dirs,names in os.walk(repo):
+    if ".git" in dirs: dirs.remove(".git")
+    for n in names:
+        rel=os.path.relpath(os.path.join(base,n),repo); why=set()
+        if rel.startswith("gen/") or rel.endswith(".log"): why.add("ignored")
+        if rel.startswith("."): why.add("hidden")
+        if rel.startswith("node_modules/") or n=="Cargo.lock": why.add("noise")
+        if not why and b"\0" in open(os.path.join(base,n),"rb").read(): why.add("binary")
+        for w in why: want[w]+=1
+        text+=not why
+assert want=={"ignored":4,"hidden":2,"noise":2,"binary":2} and text==3,want
+def check(routes,index,by_index):
+    for r in routes:
+        for pat,name,kind in (("get_user_name","getUserName","style"),("getusername","getUserName","case"),("GetUserName","getUserName","case"),("getUsrName","getUserName","similar"),
+                              ("maxRetryCount","MAX_RETRY_COUNT","style"),("parse_configuraton","parse_configuration","similar")):
+            rc,d=doc(pat,*r); g=d["diagnostics"]
+            assert rc==1 and d["total_matches"]==0 and d["examined_files"]==text,(r,d)
+            assert g["skipped"]==want and g["index"]==index and g["route"]==("index" if by_index else "scan") and "partial" not in g,(r,g)
+            assert [(s["pattern"],s["kind"]) for s in d["suggestions"]]==[(name,kind)],(r,pat,d)
+            # a suggestion gives exactly the counts that it promises
+            s=d["suggestions"][0]; rc,hit=doc(s["pattern"],*r)
+            assert rc==0 and (hit["total_matches"],hit["total_files"])==(s["matches"],s["files"]),(r,s,hit)
+        # nothing is suggested from files that were not searched, or for no reason
+        for pat in ("fetchOnlyIgnored","zzz_absent_token","get\\w+Nope"): assert "suggestions" not in doc(pat,*r)[1],(r,pat)
+check(([],["--scan"]),"none",False)
+subprocess.run([tri,"index",repo],capture_output=True,check=True)
+check(([],),"live",True); check((["--no-daemon"],["--no-daemon","--fresh"]),"current",True); check((["--scan"],),"unused",False)
+# a filter that is on skips nothing (the third binary file is the index itself)
+assert doc("get_user_name","--no-ignore","--hidden","--include-noise")[1]["diagnostics"]["skipped"]=={"binary":3}
+assert doc("fetchOnlyIgnored","--no-ignore")[1]["suggestions"]==[{"pattern":"fetch_only_ignored","kind":"style","matches":4,"files":4}]
+# a path counts what it leaves out of the repo
+g=doc("get_user_name",path=repo+"/lib")[1]["diagnostics"]; assert g["skipped"]=={"outside_path":3},g
+# text: the result on stdout as ever, the notes on stderr
+p=run("get_user_name",repo)
+assert p.stdout.startswith("scope: 3 examined, 0 matched") and p.stdout.count("\n")==1,p
+assert "nothing in 3 text files; not searched: 4 by ignore rules (--no-ignore), 2 hidden (--hidden), 2 as noise (--include-noise), 2 binary" in p.stderr and "did you mean: getUserName (3 matches in 2 files)" in p.stderr,p
+# an index the daemon does not keep up is told apart from an empty repo; the daemon sees the file
+write("src/late.rs","brand_new_token\n")
+rc,d=doc("brand_new_token","--no-daemon"); assert rc==1 and d["diagnostics"]["index"]=="stale" and d["diagnostics"]["behind"]=={"added":1,"changed":0,"gone":0},d
+assert "search again with --fresh" in run("brand_new_token",repo,"--no-daemon").stderr
+assert doc("brand_new_token","--no-daemon","--fresh")[0]==0 and doc("brand_new_token")[0]==0
+# found, but mostly spelled otherwise
+d=doc("MaxRetryCount")[1]; assert d["total_matches"]==0
+write("lib/two.rs","get_user_name\n"); d=doc("get_user_name")[1]
+assert d["total_matches"]==1 and "diagnostics" not in d and d["suggestions"]==[{"pattern":"getUserName","kind":"style","matches":3,"files":2}],d
+# plain matches say nothing more
+assert set(doc("getUserName")[1])&{"diagnostics","suggestions"}==set()
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+
+# ---- batches, windows and stamps (ADR-0005 8-10) ----
+python3 - "$TRI" "$WORK/v3" <<'PYEOF' && say "ok   batches share a budget, a time limit and their lines" || { say "FAIL batches share a budget, a time limit and their lines"; FAIL=1; }
+import json,os,subprocess,sys,time
+tri,repo=sys.argv[1],sys.argv[2]
+def write(path,data):
+    path=os.path.join(repo,path); os.makedirs(os.path.dirname(path),exist_ok=True)
+    with open(path,"w") as f: f.write(data)
+for i in range(60): write(f"a/f{i}.rs",f"let x{i} = common_one({i}); // {'pad '*i}\nlet y{i} = common_two({i});\n")
+write("b/rare.rs","fn rare_thing() { common_one(1) }\n")
+write("b/slow.txt","a"*2000000+"\n")
+def run(*a): return subprocess.run([tri,"search",*a],capture_output=True,text=True)
+def doc(*a,rc=0):
+    p=run(*a,"--json"); assert p.returncode==rc,(p.returncode,p.stderr); d=json.loads(p.stdout)
+    assert d["usage"]["tokens"]==(len(p.stdout.encode())+3)//4,d["usage"]; return d
+ids=lambda q:[m["id"] for f in q["files"] for m in f["matches"]]
+subprocess.run([tri,"index",repo],capture_output=True,check=True)
+for route in ([],["--no-daemon"],["--scan"]):
+    for budget in (800,2000):
+        d=doc("common_one",repo,"--also","rare_thing","--also","common_two","--budget",str(budget),"--no-overview",*route)
+        assert d["schema"]=="spoor.search/v1" and d["usage"]["tokens"]<=budget and d["truncated"] is True,d
+        one,rare,two=d["queries"]
+        # the small one is whole, the large ones share the rest about equally
+        assert rare["omitted_matches"]==0 and one["shown_matches"]>1 and two["shown_matches"]>1
+        assert abs(one["shown_matches"]-two["shown_matches"])<=5,(one["shown_matches"],two["shown_matches"])
+        for q in d["queries"]: assert q["shown_matches"]+q["omitted_matches"]==q["total_matches"] and q["usage"]["ruled_out_files"]<=q["examined_files"]
+    # together they get what each gets alone, and a cursor works alone
+    alone=json.loads(run("common_one",repo,"--json","--budget","0","--max-files","0",*route).stdout)
+    assert alone["total_matches"]==one["total_matches"]==61
+    more=json.loads(run("common_one",repo,"--json","--cursor",one["next"],"--no-overview",*route).stdout)
+    assert more["earlier_matches"]==one["shown_matches"] and "cursor_drift" not in more and not set(ids(more))&set(ids(one)),more
+# a line that two queries match is paid for once, and nothing is lost
+d=doc("common_one",repo+"/b","--also","rare_thing","--also","common_one","--budget","0"); a,b,c=d["queries"]
+assert len(ids(a))==1 and ids(b)==ids(c)==[] and b["shown_matches"]==c["shown_matches"]==1,d
+assert b["files"][0]["shown_elsewhere"]==[{"line":1,"query":1}],b
+# what goes wrong with one is its own; so are its diagnostics
+d=doc("common_one",repo,"--also","ab(?=c)","--also","Rare_Thing","--also","zzz_absent")
+assert "refused at bytes 2..5" in d["queries"][1]["error"] and "files" not in d["queries"][1],d["queries"][1]
+assert d["queries"][2]["diagnostics"]["index"]=="live" and d["queries"][2]["suggestions"][0]["pattern"]=="rare_thing",d["queries"][2]
+assert "suggestions" not in d["queries"][3] and "diagnostics" in d["queries"][3] and "diagnostics" not in d["queries"][0],d
+assert "explain_ms" in d["queries"][3]["usage"] and "explain_ms" not in d["queries"][0]["usage"]
+# one time limit for all: what cannot keep to it does not cost the others theirs
+start=time.monotonic(); d=doc("(?:\\w??){4000}[~%]",repo,"--also","rare_thing","--timeout","2")
+assert time.monotonic()-start<4 and "search for it alone" in d["queries"][0]["error"] and d["queries"][1]["total_matches"]==1,d
+# text: a heading for each, notes and the stamp on stderr
+p=run("common_one",repo,"--also","ab(?=c)","--also","zzz_absent","--budget","300")
+assert p.stdout.startswith("query 1: common_one\n") and "\nquery 2: ab(?=c)\n  error: " in p.stdout and "\nquery 3: zzz_absent\n" in p.stdout and len(p.stdout)<=1200,p.stdout
+assert "spoor: query 3: nothing in 62 text files" in p.stderr and "index live" in p.stderr,p.stderr
+# exit codes and usage errors
+assert run("zzz_a",repo,"--also","zzz_b").returncode==1 and run("ab(?=c)",repo,"--also","zzz_b").returncode==2
+for bad in (["--also"],["--also","x","--cursor","y"],["--timeout","3"],["--also","x","--timeout","x"],["--order","best"],["--modified-since","yesterday"],sum((["--also","x"] for _ in range(10)),[])):
+    p=run("common_one",repo,*bad); assert p.returncode==2 and p.stdout=="" and p.stderr,(bad,p)
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+python3 - "$TRI" "$WORK/recent" <<'PYEOF' && say "ok   windows, session changes and stamps come from real data" || { say "FAIL windows, session changes and stamps come from real data"; FAIL=1; }
+import json,os,re,subprocess,sys,time
+tri,repo=sys.argv[1],sys.argv[2]
+os.makedirs(repo+"/src")
+now=time.time()
+def write(path,age=None,text="win_tok\n"):
+    p=os.path.join(repo,path)
+    with open(p,"w") as f: f.write(text)
+    if age is not None: os.utime(p,(now-age,now-age))
+for name,age in (("m5",300),("h3",3*3600),("d2",2*86400),("d40",40*86400)): write(f"src/{name}.rs",age)
+write("src/other.rs",60,"nothing here\n")
+def run(*a,pat="win_tok"): return subprocess.run([tri,"search",pat,repo,*a],capture_output=True,text=True)
+def doc(*a,rc=0,pat="win_tok"):
+    p=run(*a,"--json",pat=pat); assert p.returncode==rc,(p.returncode,p.stderr); return json.loads(p.stdout)
+rel=lambda d:sorted(os.path.basename(f["path"])[:-3] for f in d["files"])
+routes=([],["--no-daemon"],["--no-daemon","--fresh"],["--scan"])
+def windows(routes):
+    for r in routes:
+        for since,want in (("1h",["m5"]),("4h",["h3","m5"]),("7d",["d2","h3","m5"]),("2020-01-01",["d2","d40","h3","m5"])):
+            d=doc("--modified-since",since,*r); w=d["window"]
+            assert rel(d)==want and d["total_files"]==len(want) and w["left_out_files"]==w["left_out_matches"]==4-len(want),(r,since,d)
+        # nothing in the window: the matches outside of it are the reason
+        d=doc("--modified-since","1m",*r,rc=1); assert d["window"]["left_out_matches"]==4 and "suggestions" not in d and "diagnostics" in d,d
+        assert "left out 4 matches in 4 files that did not change since 20" in run("--modified-since","1m",*r).stderr
+        assert [os.path.basename(f["path"]) for f in doc("--order","recent",*r)["files"]]==["m5.rs","h3.rs","d2.rs","d40.rs"],r
+        assert run("--modified-since","1h",*r).stdout.startswith(repo+"/src/m5.rs (1 matches)\n  L1: win_tok\n") 
+        assert run("--modified-since","1h","-l",*r).stdout==repo+"/src/m5.rs\n",r
+        # pages of a window keep to it
+        first=doc("--modified-since","7d","--max-files","1",*r); rest=doc("--modified-since","7d","--cursor",first["next"],*r)
+        assert sorted(rel(first)+rel(rest))==["d2","h3","m5"] and "cursor_drift" not in rest,(first,rest)
+        assert run("--modified-since","1h","--cursor",first["next"],*r).returncode==2
+windows([["--scan"],["--no-daemon"]])
+assert doc()["freshness"]=={"index":"none"} and doc("--scan")["usage"]["ruled_out_files"]==0
+subprocess.run([tri,"index",repo],capture_output=True,check=True)
+windows(routes)
+# the stamp: the state of the index, its age, and one generation on every route
+states=[doc(*r)["freshness"] for r in routes]
+assert [s["index"] for s in states]==["live","unchecked","current","unused"] and set(states[3])=={"index"},states
+assert len({s["generation"] for s in states[:3]})==1 and all(0<=s["age_s"]<60 for s in states[:3]),states
+out=subprocess.run([tri,"status",repo],capture_output=True,text=True).stdout; assert f"generation: {states[0]['generation']}\n" in out,out
+u=doc()["usage"]; d=doc(); assert d["examined_files"]==5 and u["ruled_out_files"]==1 and 0<=u["search_ms"]<5000 and "explain_ms" not in u,(u,d)
+# plain text has nothing new unless asked, then on stderr
+p=run("--no-daemon"); q=run("--no-daemon","--stats")
+assert p.stderr=="" and p.stdout==q.stdout and "stats" not in p.stdout,p
+assert re.fullmatch(r"spoor: (\d+) tokens, \d+ ms; read 4 of 5 text files; index unchecked, changed \d+ s ago, generation [0-9a-f]{8}\n",q.stderr) and int(q.stderr.split()[1])==(len(q.stdout)+3)//4,q.stderr
+# a session has what the daemon saw change, even under an old time
+S="--changed-this-session"
+assert doc(S,rc=1)["window"]["session"]["complete"] is True
+write("src/new.rs"); write("src/d40.rs",50*86400,"win_tok again\n"); os.rename(repo+"/src/d2.rs",repo+"/src/moved.rs"); os.remove(repo+"/src/h3.rs")
+time.sleep(0.3); d=doc(S)
+assert rel(d)==["d40","moved","new"] and d["window"]["left_out_files"]==1,d
+g=d["freshness"]; assert g["generation"]!=states[0]["generation"] and g["index"]=="live",g
+assert rel(doc("--modified-since","1h"))==["m5","new"]
+assert rel(doc(S,"--also","again")["queries"][1])==["d40"]
+# a new index does not end the session, but no one watched in between
+subprocess.run([tri,"index",repo,"--rebuild"],capture_output=True,check=True); d=doc(S)
+assert rel(d)==["d40","moved","new"] and d["window"]["session"]["complete"] is False,d
+assert "earlier changes of the session are known by modification time only" in run(S).stderr
+# without a daemon there is no session, and none is made up
+for r in (["--no-daemon"],["--scan"],["--hidden"]):
+    p=run(S,*r); assert p.returncode==2 and p.stdout=="" and "--modified-since" in p.stderr,p
+    p=run(S,"--also","again",*r); assert p.returncode==2 and p.stdout=="",p
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
 
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

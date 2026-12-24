@@ -22,8 +22,8 @@ arm64, verifies its SHA-256 checksum against `SHA256SUMS.txt`, installs
 Customize version, destination, or setup behavior:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh -s -- --version 0.1.0 --dir /usr/local/bin --no-setup
-# or: SPOOR_VERSION=0.1.0 SPOOR_INSTALL_DIR=/usr/local/bin SPOOR_NO_SETUP=1
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh -s -- --version 0.2.0 --dir /usr/local/bin --no-setup
+# or: SPOOR_VERSION=0.2.0 SPOOR_INSTALL_DIR=/usr/local/bin SPOOR_NO_SETUP=1
 ```
 
 ## From source
@@ -42,7 +42,7 @@ filesystem watcher are Blood packages pinned in `package.lock`.
 ## Verify
 
 ```sh
-spoor --version   # spoor 0.1.0
+spoor --version   # spoor 0.2.0
 spoor doctor      # audits binary, daemon, and agent integrations
 ```
 

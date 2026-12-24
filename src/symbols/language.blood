@@ -1,0 +1,82 @@
+namespace spoor.symbols
+
+// Which language a file is in, and how far its definitions can be trusted
+// (ADR-0005 §12). Tier 1 has patterns of its own. Tier 2 shares a generic
+// one, and whatever it finds is marked as low confidence. Every other file
+// is prose or data, or in a language that nothing is known about, and has
+// no definitions.
+
+@derive(Copy, Eq)
+pub enum Language {
+    Python
+    Go
+    Rust
+    Ruby
+    Php
+    /// JavaScript and TypeScript.
+    Script
+    Kotlin
+    Swift
+    Blood
+    /// Tier 2, by how its comments look: `//`, `#` or `--`.
+    Slashes
+    Hashes
+    Dashes
+    None
+}
+
+pub fn Language.solid(l: Language) -> bool { !(l is .Slashes | .Hashes | .Dashes | .None) }
+
+/// The same for the name of a language. Prose and data have no name, and
+/// nothing to be unsure about.
+pub fn solid(name: str) -> bool {
+    for (_, l, n) in EXTENSIONS { if n == name { return l.solid() } }
+    true
+}
+
+/// The extension, the language, and its name in results.
+priv const EXTENSIONS: [(str, Language, str); 58] = [
+    (".py", .Python, "python"), (".pyi", .Python, "python"), (".pyw", .Python, "python"),
+    (".go", .Go, "go"), (".rs", .Rust, "rust"),
+    (".rb", .Ruby, "ruby"), (".rake", .Ruby, "ruby"), (".gemspec", .Ruby, "ruby"),
+    (".php", .Php, "php"), (".phtml", .Php, "php"),
+    (".js", .Script, "javascript"), (".jsx", .Script, "javascript"), (".mjs", .Script, "javascript"), (".cjs", .Script, "javascript"),
+    (".ts", .Script, "typescript"), (".tsx", .Script, "typescript"), (".mts", .Script, "typescript"), (".cts", .Script, "typescript"),
+    (".kt", .Kotlin, "kotlin"), (".kts", .Kotlin, "kotlin"), (".swift", .Swift, "swift"), (".blood", .Blood, "blood"),
+    (".java", .Slashes, "java"), (".cs", .Slashes, "csharp"), (".scala", .Slashes, "scala"), (".dart", .Slashes, "dart"),
+    (".groovy", .Slashes, "groovy"), (".gradle", .Slashes, "groovy"), (".zig", .Slashes, "zig"), (".proto", .Slashes, "protobuf"),
+    (".c", .Slashes, "c"), (".h", .Slashes, "c"), (".cc", .Slashes, "cpp"), (".cpp", .Slashes, "cpp"), (".cxx", .Slashes, "cpp"),
+    (".hh", .Slashes, "cpp"), (".hpp", .Slashes, "cpp"), (".hxx", .Slashes, "cpp"), (".m", .Slashes, "objective-c"), (".mm", .Slashes, "objective-c"),
+    (".sol", .Slashes, "solidity"), (".vue", .Slashes, "vue"), (".svelte", .Slashes, "svelte"),
+    (".sh", .Hashes, "shell"), (".bash", .Hashes, "shell"), (".zsh", .Hashes, "shell"),
+    (".pl", .Hashes, "perl"), (".pm", .Hashes, "perl"), (".ex", .Hashes, "elixir"), (".exs", .Hashes, "elixir"),
+    (".jl", .Hashes, "julia"), (".cr", .Hashes, "crystal"), (".nim", .Hashes, "nim"), (".r", .Hashes, "r"),
+    (".lua", .Dashes, "lua"), (".hs", .Dashes, "haskell"), (".elm", .Dashes, "elm"), (".sql", .Dashes, "sql"),
+]
+
+/// What the first line of a script without an extension can name.
+priv const INTERPRETERS: [(str, Language, str); 6] = [
+    ("python", .Python, "python"), ("ruby", .Ruby, "ruby"), ("php", .Php, "php"), ("node", .Script, "javascript"),
+    ("bash", .Hashes, "shell"), ("/sh", .Hashes, "shell"),
+]
+
+/// The language of a file and its name (empty for `.None`).
+pub fn language_of(path: str, d: [u8]) -> (Language, str) {
+    let name: u64 = path.len()
+    while name > 0 && path.byte(name - 1) != '/' { name -= 1 }
+    let base: str = path[name..path.len()].clone()
+    let file: str = std.text.ascii_lower_str(base)
+    let dot: u64 = file.len()
+    while dot > 0 && file.byte(dot - 1) != '.' { dot -= 1 }
+    if dot > 1 {
+        let ext: view str = file[dot - 1..file.len()]
+        for (e, l, n) in EXTENSIONS { if ext == e { return (l, n.clone()) } }
+        return (.None, "")
+    }
+    if file == "rakefile" || file == "gemfile" { return (.Ruby, "ruby") }
+    if d.len > 2 && d[0] == '#' && d[1] == '!' {
+        let end: u64 = std.bytes.find_byte(d, 0, std.num.min(d.len, 200), '\n')
+        for (word, l, n) in INTERPRETERS { if std.bytes.find(d, 0, end, std.bytes.of_str(word)) < end { return (l, n.clone()) } }
+    }
+    (.None, "")
+}

@@ -1,0 +1,107 @@
+namespace spoor.define
+
+// Where a name is defined, or what one file defines (ADR-0005 §12): `spoor
+// def` and `find_symbol`. It is a search by the best route there is, with
+// the lines that define something in place of the lines that match. So it is
+// as fresh, as complete and as well explained as a search is. Nothing is
+// kept between two calls, and the index has no part in it but to say which
+// files to read.
+
+pub struct Wanted {
+    pub version: str,
+    /// Empty for an outline: everything that the file at `root` defines.
+    pub name: str,
+    pub root: str,
+    pub options: spoor.search.Options,
+    pub shape: spoor.budget.Shape,
+    pub overview: spoor.budget.Overview = .Auto,
+    pub cursor: Option<str> = .None,
+    pub no_daemon: bool = false,
+    /// For an agent through MCP, which reads the notes and pays for them.
+    pub mcp: bool = false,
+    /// This process is killed after this time (0 = never).
+    pub limit_ms: u64 = 0,
+}
+
+pub struct Answer {
+    pub page: spoor.budget.Paged,
+    /// To tell next to the page, one line each.
+    pub notes: Vec<str>,
+}
+
+pub struct Refused { pub why: str }
+
+pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
+    let started_ms: u64 = spoor.index.now_ms()
+    let outline: bool = w.name.len() == 0
+    if !outline && !spoor.symbols.is_symbol(w.name) { fail Refused { why: "a definition is found by its plain name, such as save, not by a pattern or a path: ${w.name}" } }
+    let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(w.root)?.kind) } catch { std.sys.IoError { .. } => .None }
+    let is_dir: bool = kind is .Some(k) && k == std.sys.FileKind.Dir
+    let is_file: bool = kind is .Some(k) && k == std.sys.FileKind.File
+    if outline && !is_file { fail Refused { why: "no file at ${w.root}; an outline is of one file" } }
+    if !is_dir && !is_file { fail Refused { why: "no folder at ${w.root}" } }
+    let options: spoor.search.Options = w.options.clone()
+    options.definitions = .Some(w.name.clone())
+    if outline {
+        // Asked for by its path, so no filter applies to it.
+        options.filters.include_noise = true
+        options.use_index = .Never
+        options.max_per_file = 0
+    }
+    // It picks the files that have the name anywhere.
+    let rules: spoor.query.Rules = spoor.query.Rules { fixed: true }
+    let pattern: str = if outline { "." } else { w.name.clone() }
+    let q: spoor.query.Query = try { spoor.query.compile(pattern, rules)? } catch { spoor.query.Refused { why, .. } => fail Refused { why: why } }
+    let page: spoor.budget.Request = try {
+        spoor.budget.request(pattern, rules, q, w.root, options, w.shape, if outline { .Walk } else { .Ranked }, "", w.overview, w.cursor.clone())?
+    } catch { spoor.contract.BadCursor { why } => fail Refused { why: why } }
+    options = spoor.budget.collecting(options)
+    let found: spoor.search.Found = spoor.ask.find(spoor.ask.Wanted {
+        version: w.version.clone(), pattern: pattern.clone(), rules: rules, root: w.root.clone(), root_is_dir: is_dir,
+        options: options.clone(), no_daemon: w.no_daemon, killable: w.mcp,
+    }, q)
+    let took_ms: u64 = spoor.index.now_ms() - started_ms
+    let explained: bool = found.total == 0 && page.cursor is .None && !outline
+    if explained {
+        let left_ms: u64 = if w.limit_ms == 0 { std.u64.MAX } else if w.limit_ms > took_ms { w.limit_ms - took_ms } else { 0 }
+        let asked: spoor.explain.Asked = spoor.explain.Asked { version: w.version.clone(), pattern: pattern, rules: rules, root: w.root.clone(), options: options.clone(), took_ms: took_ms }
+        page.explained = spoor.explain.explain(found, asked, std.num.min(spoor.explain.BUDGET_MS, left_ms / 2))
+    }
+    let explain_ms: Option<u64> = if explained { .Some(spoor.index.now_ms() - started_ms - took_ms) } else { .None }
+    let mark: str = if w.mcp { "note: " } else { "spoor: " }
+    let notes: Vec<str> = []
+    let beside: u64 = 0
+    for line in told(w, found, page.explained) {
+        notes.push(spoor.budget.one_line("$mark$line"))
+        beside += notes[notes.len() - 1].len()
+    }
+    page.telemetry = .Some(spoor.budget.Telemetry {
+        fresh: spoor.explain.freshness(found, w.root, page.explained), search_ms: took_ms, explain_ms: explain_ms,
+        examined: found.examined, ruled_out: found.ruled_out, inline: w.mcp, beside: beside,
+    })
+    let shown: spoor.budget.Paged = spoor.budget.present_page(move found, page)
+    if shown.drifted { notes.push("$mark${spoor.budget.DRIFTED}") }
+    Answer { page: move shown, notes: move notes }
+}
+
+priv fn told(w: Wanted, found: spoor.search.Found, e: spoor.explain.Explained) -> Vec<str> {
+    let out: Vec<str> = []
+    match found.route {
+        .NoIndex(why) => out.push("read every file, without the index ($why)"),
+        // For an agent that is no news.
+        .FewFiles(why) => { if !w.mcp { out.push("read every file ($why)") } },
+        .Index | .Scan => (),
+    }
+    // JSON has the rest.
+    if w.shape.json || found.total > 0 { return out }
+    if w.name.len() == 0 {
+        out.push(if found.binary > 0 { "a binary file has no definitions" } else if found.unreadable > 0 { "the file cannot be read" } else { "no definitions were recognized in this file; it can be in a language without patterns" })
+        return out
+    }
+    if found.mentions.files > 0 {
+        let unsure: str = if found.mentions.unsure > 0 { ", and ${found.mentions.unsure} of them are in languages with low-confidence patterns only" } else { "" }
+        out.push("${w.name} is in ${found.mentions.files} files, but no definition of it was recognized$unsure; search for it as text to see them")
+    }
+    for line in spoor.explain.notes_on(e, !w.mcp, "definitions") { out.push(line.clone()) }
+    out
+}

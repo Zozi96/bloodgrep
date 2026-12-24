@@ -99,3 +99,105 @@ test "hook allows small unindexed repo" {
         assert eval_pre_tool(.Claude, claude_in) == ""
     }
 }
+
+test "C6 hot map gates below 20 files and stays under 250 tokens above 20 files" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let small: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hm-small")?
+            defer std.r#test.TempDir.close_quiet(move small)
+            let sroot: str = small.path()
+            for i in 0u64..10u64 {
+                std.sys.write_text("$sroot/f$i.py", "def fn_$i():\n    return $i\n")?
+            }
+            let _ = spoor.index.refresh(sroot, spoor.files.walked(sroot, spoor.files.Filters {}), true)?
+            let (slive, smap) = build_hot_map(sroot, HOTMAP_MAX_BYTES)
+            assert slive == 10u64 && smap == ""
+
+            let big: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hm-big")?
+            defer std.r#test.TempDir.close_quiet(move big)
+            let broot: str = big.path()
+            std.sys.Fs.make_dir_all("$broot/core")?
+            std.sys.Fs.make_dir_all("$broot/api")?
+            for i in 0u64..15u64 {
+                std.sys.write_text("$broot/core/m$i.py", "def core_$i():\n    return $i\n")?
+            }
+            for i in 0u64..10u64 {
+                std.sys.write_text("$broot/api/r$i.ts", "export function api_$i() { return $i; }\n")?
+            }
+            let _ = spoor.index.refresh(broot, spoor.files.walked(broot, spoor.files.Filters {}), true)?
+            let (blive, bmap) = build_hot_map(broot, 700u64)
+            assert blive == 25u64
+            assert bmap.starts_with("hot map:")
+            assert bmap.contains("areas:") && bmap.contains("core (15)")
+            assert bmap.contains("types:") && bmap.contains(".py (15)")
+            assert bmap.contains("recent:")
+            assert bmap.len() <= 700u64
+            assert bmap.len() <= HOTMAP_MAX_BYTES
+        }
+    }
+}
+
+test "C6 pre-edit fan-out guardrail warns without blocking and respects strict gates" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-fanout")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all("$root/src")?
+            std.sys.Fs.make_dir_all("$root/tests")?
+            std.sys.write_text("$root/src/core.py", "def render_widget(x):\n    return x\n\ndef rare_helper(y):\n    return y\n")?
+            std.sys.write_text("$root/tests/test_core.py", "def test_helper(z):\n    return z\n")?
+            std.sys.write_text("$root/src/notes.md", "def render_widget(x):\n")?
+            // 16 other files reference render_widget; only 3 reference rare_helper.
+            for i in 0u64..16u64 {
+                let extra: str = if i < 3u64 { "rare_helper($i)\n" } else { "" }
+                std.sys.write_text("$root/src/u$i.py", "render_widget($i)\n$extra")?
+            }
+            // Unindexed: silent.
+            let claude_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, opts=None):\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, claude_edit) == ""
+
+            let _ = spoor.index.refresh(root, spoor.files.walked(root, spoor.files.Filters {}), true)?
+
+            // Unchanged signature line (body edit only): silent.
+            let body_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\\n    return x\",\"new_string\":\"def render_widget(x):\\n    return x + 1\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, body_edit) == ""
+
+            // Below fan-out threshold (<15 files): silent.
+            let rare_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def rare_helper(y):\",\"new_string\":\"def rare_helper(y, z=0):\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, rare_edit) == ""
+
+            // Test file & prose file: silent.
+            let test_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/tests/test_core.py\",\"old_string\":\"def test_helper(z):\",\"new_string\":\"def test_helper(z, w=1):\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, test_edit) == ""
+            let md_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/notes.md\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, y):\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, md_edit) == ""
+
+            // High fan-out modified definition: ADVISORY ALLOW (never deny/block) across all 6 agents.
+            let c_out: str = eval_pre_tool(.Claude, claude_edit)
+            assert c_out.contains("\"permissionDecision\":\"allow\"") && !c_out.contains("deny")
+            assert c_out.contains("render_widget") && c_out.contains("17 other files") && c_out.contains("explore")
+
+            let agy_edit: str = "{\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"$root/src/core.py\",\"TargetContent\":\"def render_widget(x):\",\"ReplacementContent\":\"def render_widget(x, opts=None):\"}},\"cwd\":\"$root\"}"
+            let a_out: str = eval_pre_tool(.Antigravity, agy_edit)
+            assert a_out.contains("\"decision\":\"allow\"") && a_out.contains("injectSteps") && !a_out.contains("deny")
+
+            let codex_edit: str = "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":\"*** Begin Patch\\n*** Update File: src/core.py\\n@@\\n-def render_widget(x):\\n+def render_widget(x, opts=None):\\n*** End Patch\"},\"cwd\":\"$root\"}"
+            let cx_out: str = eval_pre_tool(.Codex, codex_edit)
+            assert cx_out.contains("\"permissionDecision\":\"allow\"") && cx_out.contains("render_widget")
+
+            let grok_edit: str = "{\"toolName\":\"edit_file\",\"toolInput\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, opts=None):\"},\"workspaceRoot\":\"$root\"}"
+            let g_out: str = eval_pre_tool(.Grok, grok_edit)
+            assert g_out.contains("\"decision\":\"allow\"") && g_out.contains("additionalContext")
+
+            let oc_edit: str = "{\"tool\":\"edit\",\"args\":{\"filePath\":\"$root/src/core.py\",\"oldString\":\"def render_widget(x):\",\"newString\":\"def render_widget(x, opts=None):\"},\"cwd\":\"$root\"}"
+            let o_out: str = eval_pre_tool(.OpenCode, oc_edit)
+            assert o_out.contains("\"decision\":\"allow\"") && o_out.contains("additionalContext")
+
+            let h_edit: str = "{\"tool_name\":\"patch\",\"tool_input\":{\"path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, opts=None):\"},\"cwd\":\"$root\"}"
+            let h_out: str = eval_pre_tool(.Hermes, h_edit)
+            assert h_out.contains("\"action\":\"allow\"") && !h_out.contains("block") && h_out.contains("additionalContext")
+        }
+    }
+}
+

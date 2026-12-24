@@ -1,0 +1,42 @@
+namespace spoor.explain
+
+// How fresh the index behind a result was (ADR-0005 §9), told with every
+// result for agents. Matches are always checked against the files as they
+// are; what an old index can do is miss files.
+
+@derive(Copy)
+pub struct Freshness {
+    pub index: IndexState,
+    /// When the index last changed, in milliseconds since 1970, and what
+    /// `spoor.index.generation` says. Both 0 if it was not used.
+    pub updated_ms: u64 = 0,
+    pub generation: u64 = 0,
+    /// How long ago that was.
+    pub age_s: u64 = 0,
+}
+
+/// As told by the search itself, or by its explanation where that compared
+/// the index with the disk.
+pub fn freshness(found: spoor.search.Found, root: str, e: Explained) -> Freshness needs { std.sys.Fs, std.sys.Clock } {
+    let home: Option<(str, str)> = spoor.index.find_index_root(root)
+    let f: Freshness = Freshness { index: if e.diagnostics is .Some(d) { d.index } else { state(found, home.is_some()) } }
+    if f.index == .Missing || f.index == .Unused { return f }
+    if found.watched.updated_ms > 0 {
+        f.updated_ms = found.watched.updated_ms
+        f.generation = found.watched.generation
+    } else if home is .Some((repo, _)) && spoor.index.version_of(repo) is .Some(v) {
+        f.updated_ms = v.updated_ms
+        f.generation = v.generation
+    }
+    let now: u64 = spoor.index.wall_ms()
+    if f.updated_ms > 0 && now > f.updated_ms { f.age_s = (now - f.updated_ms) / 1000 }
+    f
+}
+
+priv fn state(found: spoor.search.Found, has_index: bool) -> IndexState {
+    match found.listing {
+        .Daemon => .Live,
+        .Index => .Unchecked,
+        .Disk => if found.route is .Index { .Current } else if has_index { .Unused } else { .Missing },
+    }
+}

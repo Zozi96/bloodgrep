@@ -1,0 +1,108 @@
+namespace spoor.symbols
+
+priv fn ref_lines(path: str, text: str, name: str) -> str {
+    let d: Vec<u8> = std.bytes.of_str(text)
+    let (lang, _) = language_of(path, d)
+    let r: FileRefs = analyze_file(d, lang, name, false)
+    let out: Vec<str> = []
+    for h in r.hits {
+        let enc: str = if h.enclosing.len() > 0 { " in ${h.enclosing}" } else { "" }
+        out.push("${h.line} ${h.kind.name()}$enc")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn callee_names(path: str, text: str, name: str) -> Vec<str> {
+    let d: Vec<u8> = std.bytes.of_str(text)
+    let (lang, _) = language_of(path, d)
+    let r: FileRefs = analyze_file(d, lang, name, true)
+    let out: Vec<str> = []
+    for dc in r.def_callees {
+        for cal in dc.callees { out.push("${cal.name}:${cal.count}") }
+    }
+    out
+}
+
+test "python: reference kinds, multiline imports, enclosing scope, and callees" {
+    let text: str = r#"from django.utils import (
+    parse_datetime,
+    other_fn,
+)
+# parse_datetime comment
+DOC = "parse_datetime string"
+
+def parse_datetime(value):
+    if value is None:
+        return None
+    match = datetime_re.match(value)
+    return get_fixed_timezone(match)
+
+class Handler:
+    def run(self, raw):
+        return parse_datetime(raw)
+
+def register(cb):
+    cb(parse_datetime)
+
+TOP = parse_datetime("2026-01-01")
+"#
+    let got: str = ref_lines("dates.py", text, "parse_datetime")
+    let expected: str = "2 import\n5 comment\n6 string\n8 definition\n16 call in Handler.run\n19 reference in register\n21 call"
+    assert got == expected
+    let cals: Vec<str> = callee_names("dates.py", text, "parse_datetime")
+    assert cals.len() == 2 && cals[0] == "datetime_re.match:1" && cals[1] == "get_fixed_timezone:1"
+}
+
+test "go, rust, ts, and blood: generic calls, imports, comments, and callees" {
+    let rs: str = r#"use crate::fmt::render;
+// render comment
+pub fn render<T>(x: T) -> T {
+    helper::<T>(x)
+}
+pub fn caller<T>(x: T) -> T {
+    render::<T>(x)
+}
+"#
+    assert ref_lines("lib.rs", rs, "render") == "1 import\n2 comment\n3 definition\n7 call in caller"
+    let rs_cals: Vec<str> = callee_names("lib.rs", rs, "render")
+    assert rs_cals.len() == 1 && rs_cals[0] == "helper:1"
+
+    let ts: str = r#"import { save } from "./store";
+// save later
+export const save = (x: number) => persist(x);
+export class Box {
+  run(x: number) { return save(x); }
+}
+"#
+    assert ref_lines("app.ts", ts, "save") == "1 import\n2 comment\n3 definition\n5 call in Box.run"
+    let ts_cals: Vec<str> = callee_names("app.ts", ts, "save")
+    assert ts_cals.len() == 1 && ts_cals[0] == "persist:1"
+
+    let go: str = r#"package p
+import (
+    "fmt"
+)
+func run(x int) int {
+    return build[int](x)
+}
+func build[T any](x T) T { return x }
+"#
+    assert ref_lines("a.go", go, "build") == "6 call in run\n8 definition"
+
+    let bl: str = r#"namespace demo
+pub fn work(x: u64) -> u64 {
+    helper(x)
+}
+pub fn main() -> u64 {
+    work(1)
+}
+"#
+    assert ref_lines("a.blood", bl, "work") == "2 definition\n6 call in main"
+    let bl_cals: Vec<str> = callee_names("a.blood", bl, "work")
+    assert bl_cals.len() == 1 && bl_cals[0] == "helper:1"
+}
+
+test "prose files classify mentions as text" {
+    let md: str = "# QuerySet\nSee QuerySet docs.\n"
+    assert ref_lines("README.md", md, "QuerySet") == "1 text\n2 text"
+}

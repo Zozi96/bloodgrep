@@ -1,0 +1,171 @@
+namespace spoor.search
+
+// Results from files that changed lately (ADR-0005 §9). Whether a file did is
+// told by its modification time and, for a session, also by what the daemon
+// saw: a file that is moved into place or checked out can be new here and yet
+// have an old time. A window never hides anything in silence: what it leaves
+// out is counted.
+
+@derive(Copy, Eq)
+pub struct Window {
+    /// Modified at or after this time, in nanoseconds since 1970 (0 = any).
+    pub since_ns: i64 = 0,
+    /// Changed during the session.
+    pub session: bool = false,
+    /// When the session began, in milliseconds since 1970. 0 stands for when
+    /// the daemon began to watch the repo.
+    pub session_ms: u64 = 0,
+}
+
+/// Matches in files that a window left out.
+@derive(Copy)
+pub struct Older {
+    pub files: u64 = 0,
+    pub matches: u64 = 0,
+}
+
+/// What the daemon knows about a repo at the time of a search.
+@derive(Copy, Eq)
+pub struct Watched {
+    /// When it began to note changes, in milliseconds since 1970 (0 = the
+    /// daemon was not asked).
+    pub began_ms: u64 = 0,
+    /// Since when it has noted all of them.
+    pub since_ms: u64 = 0,
+    /// When the index last changed.
+    pub updated_ms: u64 = 0,
+    /// `spoor.index.generation` of the index.
+    pub generation: u64 = 0,
+    /// Stands for the time that the daemon has watched without a gap. After
+    /// a gap it is another one, and 0 if parts of the repo are not watched.
+    pub watch: u64 = 0,
+    /// When the files to read were picked: every change before is known.
+    pub asked_ms: u64 = 0,
+}
+
+pub fn Window.active(w: Window) -> bool { w.since_ns > 0 || w.session }
+
+pub fn wants_mtime(options: Options) -> bool { options.for_ranking || options.window.active() }
+
+priv fn out_of_time(options: Options) -> bool needs { std.sys.Clock } {
+    options.deadline_ms > 0 && spoor.index.now_ms() >= options.deadline_ms
+}
+
+/// The start of the session that `w` asks for, as far as `found` can tell.
+pub fn session_start(found: Found, w: Window) -> u64 { if w.session_ms > 0 { w.session_ms } else { found.watched.began_ms } }
+
+/// Whether every change of the session was watched. Otherwise a file that
+/// changed but kept an old modification time can be missing.
+pub fn session_complete(found: Found, w: Window) -> bool { found.watched.since_ms > 0 && found.watched.since_ms <= session_start(found, w) }
+
+/// What a reader should know about a window: what it left out, and how far
+/// the session can be told.
+pub fn window_notes(found: Found, w: Window) -> Vec<str> {
+    let out: Vec<str> = []
+    if found.older.files > 0 { out.push("left out ${found.older.matches} matches in ${found.older.files} files that did not change since ${window_start(found, w)}") }
+    if w.session && !session_complete(found, w) {
+        out.push(if found.watched.since_ms > 0 {
+            "the daemon watches this repo since ${utc(found.watched.since_ms)}; earlier changes of the session are known by modification time only"
+        } else {
+            "the daemon did not watch these files; changes of the session are known by modification time only"
+        })
+    }
+    out
+}
+
+/// The later one of the two times that a window can have.
+priv fn window_start(found: Found, w: Window) -> str {
+    let since_ms: u64 = (w.since_ns / 1000000).to_u64()
+    utc(if w.session { std.num.max(since_ms, session_start(found, w)) } else { since_ms })
+}
+
+/// `2026-12-24T18:30:00Z`
+pub fn utc(ms: u64) -> str {
+    let seconds: u64 = ms / 1000
+    let days: u64 = seconds / 86400
+    let year: u64 = 1970
+    while days >= if leap(year) { 366 } else { 365 } {
+        days -= if leap(year) { 366 } else { 365 }
+        year += 1
+    }
+    let month: u64 = 1
+    while days >= month_days(year, month) {
+        days -= month_days(year, month)
+        month += 1
+    }
+    let of_day: u64 = seconds % 86400
+    "$year-${two(month)}-${two(days + 1)}T${two(of_day / 3600)}:${two(of_day / 60 % 60)}:${two(of_day % 60)}Z"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Keep only the files of `found` that are in the window.
+pub fn keep_changed(mut found: Found, w: Window) {
+    if !w.active() { return }
+    let start: u64 = session_start(found, w)
+    let files: Vec<FileRec> = std.mem.take(mut found.files)
+    for f in move files {
+        let modified: bool = f.mtime_ns >= w.since_ns
+        let in_session: bool = !w.session || (start > 0 && (f.changed_ms >= start || f.mtime_ns >= (start * 1000000).to_i64()))
+        if modified && in_session {
+            found.files.push(move f)
+        } else {
+            found.total -= f.total
+            found.older.files += 1
+            found.older.matches += f.total
+        }
+    }
+}
+
+priv const UNITS: [(u8, u64); 5] = [('s', 1), ('m', 60), ('h', 3600), ('d', 86400), ('w', 604800)]
+
+/// A time as people give it: `90m`, `2h`, `3d` before `now_ns`, or a UTC date
+/// `2026-12-24`, also with a time as in `2026-12-24T18:30:00Z`. None if it is
+/// neither.
+pub fn parse_since(text: str, now_ns: i64) -> Option<i64> {
+    let d: [u8] = std.bytes.of_str(text)
+    if d.len < 2 { return .None }
+    for (letter, seconds) in UNITS {
+        if d[d.len - 1] != letter { continue }
+        let n: u64 = digits(d, 0, d.len - 1) ?? return .None
+        // A thousand years is as good as ever.
+        if n > 31536000000 / seconds { return .None }
+        return .Some(std.num.max(now_ns - (n * seconds).to_i64() * 1000000000, 1))
+    }
+    if d.len < 10 || d[4] != '-' || d[7] != '-' { return .None }
+    let year: u64 = digits(d, 0, 4) ?? return .None
+    let month: u64 = digits(d, 5, 7) ?? return .None
+    let day: u64 = digits(d, 8, 10) ?? return .None
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
+    let days: u64 = day - 1
+    for y in 1970..year { days += if leap(y) { 366 } else { 365 } }
+    for m in 1..month { days += month_days(year, m) }
+    let seconds: u64 = days * 86400
+    if d.len > 10 {
+        if (d.len != 17 && d.len != 20) || d[10] != 'T' || d[13] != ':' || d[d.len - 1] != 'Z' || (d.len == 20 && d[16] != ':') { return .None }
+        let hour: u64 = digits(d, 11, 13) ?? return .None
+        let minute: u64 = digits(d, 14, 16) ?? return .None
+        let second: u64 = if d.len == 20 { digits(d, 17, 19) ?? return .None } else { 0 }
+        if hour > 23 || minute > 59 || second > 59 { return .None }
+        seconds += hour * 3600 + minute * 60 + second
+    }
+    // 1970 itself is "any time", which 0 would say too.
+    .Some(std.num.max(seconds.to_i64() * 1000000000, 1))
+}
+
+priv fn digits(d: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to || to - from > 12 { return .None }
+    let n: u64 = 0
+    for i in from..to {
+        if d[i] < '0' || d[i] > '9' { return .None }
+        n = n * 10 + (d[i] - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn leap(year: u64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn month_days(year: u64, month: u64) -> u64 {
+    if month == 2 { return if leap(year) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}

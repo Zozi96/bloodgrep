@@ -1,0 +1,141 @@
+namespace spoor.rank
+
+// Where the matches of a large result are, by folder, by extension and in
+// which files, for a reader who gets to see only a few of them.
+
+pub struct Group {
+    /// `src/core/`, `.rs`, `src/a.rs`; `src/*` is the files right in
+    /// `src`, and `(none)` the files without an extension.
+    pub label: str,
+    pub files: u64,
+    pub matches: u64,
+    /// What to narrow to for just this group, as in a cursor. Both are
+    /// empty when that cannot be said.
+    pub under: str = "",
+    pub ext: str = "",
+}
+
+pub struct Rollup {
+    pub dirs: Vec<Group>,
+    pub exts: Vec<Group>,
+    /// The files with the most matches.
+    pub files: Vec<Group>,
+}
+
+/// Count `found` in at most `most` groups of each kind. Folders and
+/// extensions always add up to the whole: what does not fit is summed up
+/// in a last group. Nothing is listed that would be one group only.
+pub fn roll_up(found: spoor.search.Found, most: u64) -> Rollup {
+    Rollup {
+        dirs: largest(by_dir(found, most), most, true),
+        exts: largest(by_ext(found), most, true),
+        files: largest(by_name(found), most, false),
+    }
+}
+
+priv fn largest(move groups: Vec<Group>, most: u64, sum_up: bool) -> Vec<Group> {
+    if groups.len() < 2 { return [] }
+    groups.sort_by_key({ (g: Group) -> (u64, str) => (std.u64.MAX - g.matches, g.label.clone()) })
+    if groups.len() <= most { return groups }
+    if !sum_up { return groups.slice(0, most) }
+    let out: Vec<Group> = groups.slice(0, most - 1)
+    let rest: Group = Group { label: "(${groups.len() - out.len()} more)", files: 0, matches: 0 }
+    for i in out.len()..groups.len() {
+        rest.files += groups[i].files
+        rest.matches += groups[i].matches
+    }
+    out.push(move rest)
+    out
+}
+
+priv fn by_name(found: spoor.search.Found) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for f in found.files { out.push(Group { label: f.path.clone(), files: 1, matches: f.total, under: f.path.clone() }) }
+    out
+}
+
+priv fn by_ext(found: spoor.search.Found) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let known: Map<str, u64> = Map.new()
+    for f in found.files {
+        let ext: str = spoor.search.extension(f.path)
+        let at: u64 = known.lookup(ext) ?? out.len()
+        if at == out.len() {
+            known.insert(ext.clone(), at)
+            out.push(Group { label: if ext.len() > 0 { ext.clone() } else { "(none)" }, files: 0, matches: 0, ext: ext })
+        }
+        out[at].files += 1
+        out[at].matches += f.total
+    }
+    out
+}
+
+/// A folder and which files of the result are somewhere below it.
+priv struct Dir {
+    /// Without a slash at the end; empty for the top.
+    path: str,
+    files: Vec<u64>,
+    /// Stands for the files right in `path`, not for those further down.
+    flat: bool,
+    /// Has no folders in it, so there is nothing to open.
+    leaf: bool = false,
+}
+
+/// Open folders, the one with the most files first, as long as the result
+/// still has at most `most` groups. The first one is opened in any case.
+priv fn by_dir(found: spoor.search.Found, most: u64) -> Vec<Group> {
+    let all: Vec<u64> = []
+    for i in 0..found.files.len() { all.push(i) }
+    let dirs: Vec<Dir> = [Dir { path: "", files: move all, flat: false }]
+    loop {
+        let widest: u64 = dirs.len()
+        for i in 0..dirs.len() {
+            if !dirs[i].flat && !dirs[i].leaf && (widest == dirs.len() || dirs[i].files.len() > dirs[widest].files.len()) { widest = i }
+        }
+        if widest == dirs.len() { break }
+        let inside: Vec<Dir> = open_dir(found, dirs[widest].path, dirs[widest].files)
+        if inside.len() == 1 && inside[0].flat {
+            dirs[widest].leaf = true
+            continue
+        }
+        if dirs.len() > 1 && dirs.len() - 1 + inside.len() > most { break }
+        let next: Vec<Dir> = []
+        for i in 0..dirs.len() { if i != widest { next.push(dirs[i].clone()) } }
+        for d in move inside { next.push(move d) }
+        dirs = move next
+    }
+    let out: Vec<Group> = []
+    for d in dirs {
+        let matches: u64 = 0
+        for i in d.files { matches += found.files[i].total }
+        let prefix: str = if d.path.len() > 0 { "${d.path}/" } else { "" }
+        out.push(Group {
+            label: if d.flat { "$prefix*" } else { prefix },
+            files: d.files.len(),
+            matches: matches,
+            under: if d.flat { "" } else { d.path.clone() },
+        })
+    }
+    out
+}
+
+/// The folders right in `path`, and its own files as one flat group.
+priv fn open_dir(found: spoor.search.Found, path: str, files: Vec<u64>) -> Vec<Dir> {
+    let out: Vec<Dir> = []
+    let known: Map<str, u64> = Map.new()
+    let start: u64 = if path.len() > 0 { path.len() + 1 } else { 0 }
+    for i in files {
+        let p: str = found.files[i].path.clone()
+        // From `start + 1`: the `/` of an absolute path is part of a name.
+        let slash: u64 = std.bytes.find_byte(std.bytes.of_str(p), std.num.min(start + 1, p.len()), p.len(), '/')
+        let flat: bool = slash >= p.len()
+        let key: str = if flat { "" } else { p[0..slash].clone() }
+        let at: u64 = known.lookup(key) ?? out.len()
+        if at == out.len() {
+            known.insert(key.clone(), at)
+            out.push(Dir { path: if flat { path.clone() } else { key }, files: [], flat: flat })
+        }
+        out[at].files.push(i)
+    }
+    out
+}

@@ -100,8 +100,8 @@ const config: Config = {
           position: 'right',
         },
         {
-          href: 'https://github.com/Zozi96/spoor/releases/tag/v0.1.0',
-          label: 'v0.1.0',
+          href: 'https://github.com/Zozi96/spoor/releases/tag/v0.2.0',
+          label: 'v0.2.0',
           position: 'right',
           className: 'navbarVersionBadge',
         },

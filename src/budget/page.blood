@@ -1,0 +1,429 @@
+namespace spoor.budget
+
+// Pages: a result for a reader who pays for every token (ADR-0005). The
+// pieces of a result are shown best first, as many as fit the budget and
+// the caps, and a cursor continues with the next one. When most files are
+// left out, a rollup says where the matches are, and each of its groups
+// has a cursor too. Whatever is not shown is counted.
+
+@derive(Copy, Eq)
+pub enum Overview {
+    /// When a page leaves out most of many files.
+    Auto
+    On
+    Off
+}
+
+pub struct Request {
+    pub shape: Shape = Shape {},
+    pub order: spoor.rank.Order = .Ranked,
+    /// Lines per file on one page (0 = all).
+    pub max_per_file: u64 = 5,
+    pub overview: Overview = .Auto,
+    /// `spoor.contract.fingerprint` of the search.
+    pub search: u64 = 0,
+    pub cursor: Option<spoor.contract.Cursor> = .None,
+    /// The query's **Required Text**, to tell rare lines from common ones.
+    pub required: Vec<str> = [],
+    /// Goes into the JSON, as far as there is room. Text readers get
+    /// `spoor.explain.notes` next to the result.
+    pub explained: spoor.explain.Explained = spoor.explain.Explained {},
+    /// `Options.window`, to say in the JSON what it left out.
+    pub window: spoor.search.Window = spoor.search.Window {},
+    pub telemetry: Option<Telemetry> = .None,
+    // The rest is set in this module.
+    /// Bytes of the budget that are not for the page.
+    pub reserved: u64 = 0,
+    /// Set for a query of a batch, see `Extras`.
+    pub query: u64 = 0,
+    pub pattern: str = "",
+    pub bare: bool = false,
+    /// The result has definitions, of this name or, if it is empty, all.
+    pub symbols: Option<str> = .None,
+}
+
+/// What to tell a reader when `Paged.drifted`.
+pub const DRIFTED: str = "files changed since the cursor was made; this page may repeat or skip matches"
+
+/// The page that a caller of `spoor search` or `search_code` asks for,
+/// before anything is searched: a cursor from elsewhere is refused here.
+pub fn request(pattern: str, rules: spoor.query.Rules, q: spoor.query.Query, root: str, options: spoor.search.Options, shape: Shape, order: spoor.rank.Order, since: str, overview: Overview, token: Option<str>) -> Request fails { spoor.contract.BadCursor } {
+    let search: u64 = spoor.contract.fingerprint(spoor.contract.Search {
+        pattern: pattern.clone(),
+        rules: rules,
+        filters: options.filters,
+        root: root.clone(),
+        ranked: order != .Walk,
+        recent: order == .Recent,
+        since: since.clone(),
+        session: options.window.session,
+        by_file: shape.files_only || shape.files_with_matches,
+        max_per_file: options.max_per_file,
+        max_line_chars: options.max_line_chars,
+        symbols: if options.definitions is .Some(name) { if name.len() > 0 { "name" } else { "outline" } } else { "" },
+    })
+    let cursor: Option<spoor.contract.Cursor> = .None
+    if token is .Some(t) { cursor = .Some(spoor.contract.open_cursor(t, search)?) }
+    Request {
+        shape: shape.clone(), order: order, max_per_file: options.max_per_file, overview: overview,
+        search: search, cursor: move cursor, required: spoor.query.required_text(q),
+        window: options.window, symbols: options.definitions.clone(),
+    }
+}
+
+/// `options` for a result that `present_page` will show.
+pub fn collecting(options: spoor.search.Options) -> spoor.search.Options {
+    let o: spoor.search.Options = options.clone()
+    o.for_ranking = true
+    o.max_per_file = spoor.rank.collect(options.max_per_file)
+    o
+}
+
+pub struct Paged {
+    pub text: str,
+    /// Matches in what the page is about, which a cursor can narrow.
+    pub total: u64,
+    /// What the cursor continues is no longer what was served then, so
+    /// this page can repeat or skip something.
+    pub drifted: bool,
+    /// The telemetry in words, if it is not in `text`.
+    pub stats: str = "",
+    pub context: Context = Context {},
+    /// What the page sent, for `spoor.daemon.remember` once it has arrived.
+    pub served: Vec<spoor.search.Served> = [],
+}
+
+/// Fewer files than this are listed rather than summed up.
+priv const ROLLUP_FILES: u64 = 20
+/// Groups of each kind in a rollup; the second when the first is too long.
+priv const ROLLUP_GROUPS: [u64; 2] = [8, 4]
+
+pub fn present_page(move found: spoor.search.Found, asked: Request) -> Paged {
+    let r: Request = asked.clone()
+    let budget: u64 = budget_bytes(r.shape.max_tokens)
+    r.reserved = stamp_room(r.telemetry, r.shape.json, budget)
+    let b: Book = open_book(move found, r)
+    let best: Fitted = if b.found.total == 0 && !r.shape.json {
+        r.shape.max_tokens = std.num.max(room(r) / 4, 1)
+        Fitted { text: present(b.found, r.shape), notice: "", n: 0, files: 0 }
+    } else {
+        best_page(b, r)
+    }
+    let paged: Paged = Paged { text: best.text.clone(), total: b.found.total, drifted: b.drifted, context: best.context }
+    if !best.cut && served(b, best.n) is .Some(s) { paged.served.push(move s) }
+    if move r.telemetry is .Some(t) {
+        if b.drifted { t.beside += DRIFTED.len() }
+        if !asked.shape.json { for n in context_notes(best.context, asked.shape) { t.beside += n.len() } }
+        if asked.shape.json || (r.reserved > 0 || budget == std.u64.MAX) && t.inline && !asked.shape.files_with_matches {
+            paged.text = stamped(best.text, best.notice, t, asked.shape.json, "")
+        } else {
+            paged.stats = stats_of(t, best.text)
+        }
+    }
+    paged
+}
+
+/// The bytes a page may take, without the room for its stamp.
+priv fn room(r: Request) -> u64 {
+    let budget: u64 = budget_bytes(r.shape.max_tokens)
+    if budget == std.u64.MAX { budget } else { budget - std.num.min(r.reserved, budget) }
+}
+
+priv fn open_book(move found: spoor.search.Found, r: Request) -> Book {
+    let c: spoor.contract.Cursor = r.cursor.clone() ?? spoor.contract.Cursor { search: r.search }
+    spoor.search.narrow(mut found, c.under, c.ext)
+    let by_file: bool = r.shape.files_only || r.shape.files_with_matches
+    if by_file || r.shape.seen == .Full { for f in mut found.files { for m in mut f.shown { m.in_context = false } } }
+    let pieces: Vec<spoor.rank.Piece> = spoor.rank.rank(found, r.required, r.order, r.max_per_file, by_file)
+    let from: u64 = std.num.min(c.offset, pieces.len())
+    let drifted: bool = c.offset > 0 && (from < c.offset || spoor.rank.served(found, pieces, from) != c.stamp)
+    let b: Book = Book { found: found, pieces: pieces, from: from, by_file: by_file, drifted: drifted, cursor: c, earlier_matches: 0, earlier_files: 0, uncollected: 0, earlier: [], seen: [], most: 0 }
+    for f in b.found.files {
+        b.earlier.push(0)
+        b.seen.push(false)
+        if !by_file { b.uncollected += f.total - f.shown.len() }
+    }
+    for i in 0..from {
+        let f: u64 = b.pieces[i].file
+        let n: u64 = if by_file { b.found.files[f].total } else { b.pieces[i].lines.len() }
+        b.earlier[f] += n
+        b.earlier_matches += n
+        if !b.seen[f] { b.earlier_files += 1 }
+        b.seen[f] = true
+    }
+    b.most = page_limit(b, r)
+    b
+}
+
+/// The page to show for the budget of `asked`.
+priv fn best_page(b: Book, asked: Request) -> Fitted {
+    let r: Request = asked.clone()
+    let trimmed: bool = false
+    let none: spoor.rank.Rollup = spoor.rank.Rollup { dirs: [], exts: [], files: [] }
+    let best: Fitted = fit_page(b, r, none, true)
+    // Where the budget is short, suggestions go first, then diagnostics:
+    // no match is left out to make room for them.
+    while r.shape.json && (best.n < b.most || best.text.len() > room(r)) {
+        if r.explained.suggestions.len() > 0 {
+            r.explained.suggestions = r.explained.suggestions.slice(0, r.explained.suggestions.len() - 1)
+        } else if r.explained.diagnostics is .Some(_) {
+            r.explained.diagnostics = .None
+        } else {
+            break
+        }
+        trimmed = true
+        best = fit_page(b, r, none, true)
+    }
+    if best.n == 0 && !r.shape.json { best = fit_page(b, r, none, false) }
+    let crowded: bool = b.from == 0 && b.found.files.len() >= ROLLUP_FILES && best.files * 2 < b.found.files.len()
+    let plain_list: bool = r.shape.files_with_matches && !r.shape.json
+    if !plain_list && (r.overview == .On || (r.overview == .Auto && crowded)) {
+        for groups in ROLLUP_GROUPS {
+            let rollup: spoor.rank.Rollup = spoor.rank.roll_up(b.found, groups)
+            if !has_groups(rollup) { break }
+            let empty: u64 = render_page(b, r, 0, none, true).text.len()
+            let with: u64 = render_page(b, r, 0, rollup, true).text.len()
+            // The matches themselves get at least half of the budget.
+            if with - empty > budget_bytes(r.shape.max_tokens) / 2 { continue }
+            let both: Fitted = fit_page(b, r, rollup, true)
+            if both.n > 0 {
+                best = move both
+                break
+            }
+        }
+    }
+    best.trimmed = trimmed
+    if !r.shape.json {
+        let whole: u64 = best.text.len()
+        best.text = finish_text(best.text, room(r), best.notice)
+        best.cut = best.text.len() != whole
+    }
+    best
+}
+
+/// A ranked result opened at a cursor.
+priv struct Book {
+    found: spoor.search.Found,
+    pieces: Vec<spoor.rank.Piece>,
+    /// The first piece of the page.
+    from: u64,
+    by_file: bool,
+    drifted: bool,
+    cursor: spoor.contract.Cursor,
+    /// What the pages before showed.
+    earlier_matches: u64,
+    earlier_files: u64,
+    /// Matching lines that were only counted, so no piece has them.
+    uncollected: u64,
+    /// For each file, the matches that pages before showed, and if they
+    /// showed any of it.
+    earlier: Vec<u64>,
+    seen: Vec<bool>,
+    /// The most pieces that the caps let on this page.
+    most: u64,
+}
+
+/// How many pieces the caps on files and on lines per file let on a page.
+/// What the session has does not count: it makes room for what is new.
+priv fn page_limit(b: Book, r: Request) -> u64 {
+    let lines: Map<u64, u64> = Map.new()
+    for i in b.from..b.pieces.len() {
+        if known(b, i) { continue }
+        let had: Option<u64> = lines.lookup(b.pieces[i].file)
+        if had is .None && r.shape.max_files > 0 && lines.len() == r.shape.max_files { return i - b.from }
+        let n: u64 = (had ?? 0) + b.pieces[i].lines.len()
+        if had is .Some(_) && r.max_per_file > 0 && n > r.max_per_file { return i - b.from }
+        lines.insert(b.pieces[i].file, n)
+    }
+    b.pieces.len() - b.from
+}
+
+/// A page of `n` pieces.
+priv struct Fitted {
+    text: str,
+    notice: str,
+    n: u64,
+    files: u64,
+    /// Parts of the explanation were left out for want of room.
+    trimmed: bool = false,
+    /// Not every match of the result is on this page or one before.
+    left_out: bool = false,
+    context: Context = Context {},
+    /// The text was cut after the last piece that fits, so not all of the
+    /// `n` pieces are there.
+    cut: bool = false,
+}
+
+/// The page with the most pieces, up to `most`, that is within the budget;
+/// the one without any if none is.
+priv fn fit_page(b: Book, r: Request, rollup: spoor.rank.Rollup, scoped: bool) -> Fitted {
+    let budget: u64 = room(r)
+    let most: u64 = b.most
+    if budget == std.u64.MAX { return render_page(b, r, most, rollup, scoped) }
+    // Double until it does not fit, then halve the gap.
+    let good: Fitted = render_page(b, r, 0, rollup, scoped)
+    let bad: u64 = most + 1
+    let step: u64 = 1
+    while good.n + 1 < bad {
+        let n: u64 = if bad > most { std.num.min(good.n + step, most) } else { good.n + (bad - good.n) / 2 }
+        let p: Fitted = render_page(b, r, n, rollup, scoped)
+        if p.text.len() <= budget { good = move p } else { bad = n }
+        step *= 2
+    }
+    good
+}
+
+priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scoped: bool) -> Fitted {
+    // Files in the order of their first piece, lines in line order.
+    let work: Vec<spoor.search.FileRec> = []
+    let origin: Vec<u64> = []
+    let place: Map<u64, u64> = Map.new()
+    let shown_matches: u64 = 0
+    let new_files: u64 = 0
+    let context: Context = Context { verified: b.found.memory is .Some(m) && m.watch != 0 }
+    // For each file on the page, how many of its lines a delta leaves out.
+    let held: Map<u64, u64> = Map.new()
+    let with_known: Set<u64> = Set.new()
+    for i in b.from..b.from + n {
+        let f: u64 = b.pieces[i].file
+        if held.lookup(f) is .None {
+            held.insert(f, 0)
+            if !b.seen[f] { new_files += 1 }
+            if b.found.files[f].sent == .Changed { context.changed += 1 }
+            if b.found.files[f].sent == .Unproven { context.unverified += 1 }
+        }
+        for l in b.pieces[i].lines {
+            if !b.found.files[f].shown[l.at].in_context { continue }
+            context.matches += 1
+            if with_known.insert(f) { context.files += 1 }
+        }
+        if r.shape.seen == .Delta && known(b, i) {
+            held.insert(f, (held.lookup(f) ?? 0) + b.pieces[i].lines.len())
+            shown_matches += b.pieces[i].lines.len()
+            continue
+        }
+        let at: u64 = place.lookup(f) ?? work.len()
+        if at == work.len() {
+            place.insert(f, at)
+            origin.push(f)
+            work.push(spoor.search.FileRec { path: b.found.files[f].path.clone(), total: b.found.files[f].total, shown: [], sent: b.found.files[f].sent, language: b.found.files[f].language.clone() })
+            if b.by_file { shown_matches += b.found.files[f].total }
+        }
+        for l in b.pieces[i].lines {
+            let m: spoor.search.MatchRec = b.found.files[f].shown[l.at].clone()
+            m.repeats = l.repeats
+            shown_matches += 1
+            if m.in_context && r.shape.seen == .Delta {
+                held.insert(f, (held.lookup(f) ?? 0) + 1)
+                continue
+            }
+            work[at].shown.push(move m)
+        }
+    }
+    for f in mut work { f.shown.sort_by_key({ (m: spoor.search.MatchRec) -> u64 => m.line }) }
+    let end: u64 = b.from + n
+    // A page that shows nothing has no next one: it takes a larger budget.
+    let next: str = if n > 0 && end < b.pieces.len() {
+        spoor.contract.encode_cursor(spoor.contract.Cursor { search: b.cursor.search, offset: end, stamp: spoor.rank.served(b.found, b.pieces, end), under: b.cursor.under.clone(), ext: b.cursor.ext.clone() })
+    } else {
+        ""
+    }
+    let c: Counts = Counts {
+        shown_matches: shown_matches,
+        omitted_matches: b.found.total - b.earlier_matches - shown_matches,
+        omitted_files: b.found.files.len() - b.earlier_files - new_files,
+    }
+    let x: Extras = Extras {
+        handles: true, earlier_matches: b.earlier_matches, uncollected_matches: b.uncollected, drifted: b.drifted,
+        rollup: rollup.clone(), search: b.cursor.search, under: b.cursor.under.clone(), ext: b.cursor.ext.clone(), next: next.clone(), explained: r.explained.clone(),
+        window: r.window, query: r.query, pattern: r.pattern.clone(), bare: r.bare,
+        context: context, shape: r.shape.clone(),
+    }
+    if r.shape.json { return Fitted { text: if r.symbols is .Some(name) { json_symbols(b.found, work, c, x, name) } else { json_document(b.found, work, c, x) }, notice: "", n: n, files: held.len(), context: context, left_out: c.omitted_matches > 0 || c.omitted_files > 0 } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let what: str = if r.symbols is .Some(_) { "definitions" } else { "matches" }
+    if r.symbols is .Some(name) && scoped { out.push_str(symbols_head(b.found, name)) }
+    for i in 0..work.len() {
+        let left: u64 = if b.by_file { 0 } else { work[i].total - b.earlier[origin[i]] - work[i].shown.len() - (held.lookup(origin[i]) ?? 0) }
+        let has: Vec<u64> = []
+        for m in work[i].shown { if m.in_context { has.push(m.line) } }
+        if has.len() > 0 && has.len() == work[i].shown.len() {
+            out.push_str("[in context: ${one_line(work[i].path)}:${std.text.join(spans(has), ",")}, unchanged]")
+            out.push_str(if left > 0 { " (+$left omitted)\n" } else { "\n" })
+            continue
+        }
+        out.push_str(if r.symbols is .Some(_) && work[i].path.starts_with("definitions") { "./${one_line(work[i].path)}" } else { page_path(work[i].path) })
+        if r.shape.files_with_matches {
+            out.push_str("\n")
+            continue
+        }
+        out.push_str(" (${work[i].total} $what")
+        if work[i].sent == .Changed { out.push_str(", changed since it was sent") }
+        out.push_str(if left > 0 { ", +$left omitted)\n" } else { ")\n" })
+        for m in work[i].shown {
+            if m.in_context { continue }
+            out.push_str("  L${m.line}")
+            if m.same_as > 0 {
+                out.push_str(" (shown for query ${m.same_as})\n")
+                continue
+            }
+            // Before the text, where no line of a file can fake it.
+            if m.symbol is .Some(symbol) { out.push_str(symbol_label(symbol)) }
+            if m.repeats > 0 { out.push_str(" (+${m.repeats} identical)") }
+            out.push_str(": ")
+            out.push_str(one_line(if m.symbol is .Some(_) { m.text.trim() } else { m.text.clone() }))
+            out.push_str("\n")
+        }
+        if has.len() > 0 { out.push_str("  [in context: lines ${std.text.join(spans(has), ",")}, unchanged]\n") }
+    }
+    if has_groups(rollup) {
+        out.push_str("rollup: ${b.found.total} $what in ${b.found.files.len()} files; a cursor shows just its group\n")
+        text_groups(mut out, rollup.dirs, x, what)
+        text_groups(mut out, rollup.exts, x, what)
+        text_groups(mut out, rollup.files, x, what)
+    }
+    if scoped && !r.shape.files_with_matches {
+        out.push_str("scope: ${b.found.examined} examined, ${b.found.files.len()} matched")
+        if !r.shape.files_only {
+            out.push_str(", roots=${one_line(b.found.root)}, hidden=${b.found.filters.hidden}, no_ignore=${b.found.filters.no_ignore}, include_noise=${b.found.filters.include_noise}")
+        }
+        out.push_str("\n")
+    }
+    let notice: str = ""
+    if c.omitted_matches > 0 || c.omitted_files > 0 {
+        let how: str = if next.len() > 0 { "next cursor: $next" } else if n > 0 || b.from == b.pieces.len() { "raise the $what per file to see them" } else { "raise the token budget to see them" }
+        notice = "... (+${c.omitted_matches} omitted $what across ${c.omitted_files} files; $how)"
+        out.push_str("$notice\n")
+    }
+    Fitted { text: out.to_str() ?? "", notice: notice, n: n, files: held.len(), context: context, left_out: c.omitted_matches > 0 || c.omitted_files > 0 }
+}
+
+priv fn page_path(path: str) -> str {
+    let shown: str = path_line(path)
+    for mark in ["rollup:", "stats:", "query ", "[in context:"] { if shown.starts_with(mark) { return "./$shown" } }
+    shown
+}
+
+priv fn has_groups(r: spoor.rank.Rollup) -> bool { r.dirs.len() + r.exts.len() + r.files.len() > 0 }
+
+priv fn text_groups(mut out: std.bytes.Bytes, groups: Vec<spoor.rank.Group>, x: Extras, what: str) {
+    for g in groups {
+        out.push_str("  ${one_line(g.label)}: ")
+        if g.files > 1 { out.push_str("${g.files} files, ") }
+        out.push_str("${g.matches} $what")
+        let cursor: str = group_cursor(g, x)
+        if cursor.len() > 0 { out.push_str(", cursor: $cursor") }
+        out.push_str("\n")
+    }
+}
+
+/// The cursor to the start of one group, within what is already narrowed.
+/// Empty for a group that cannot be narrowed to.
+priv fn group_cursor(g: spoor.rank.Group, x: Extras) -> str {
+    if g.under.len() == 0 && g.ext.len() == 0 { return "" }
+    spoor.contract.encode_cursor(spoor.contract.Cursor {
+        search: x.search,
+        under: if g.under.len() > 0 { g.under.clone() } else { x.under.clone() },
+        ext: if g.ext.len() > 0 { g.ext.clone() } else { x.ext.clone() },
+    })
+}

@@ -1,0 +1,908 @@
+namespace spoor.refs
+
+// Ranked references and approximate callers/callees at query time
+// (ADR-0005 §13). Nominates files through the existing daemon/index/scan
+// route (0 bytes added to `.spoor/`), reads live content, classifies every
+// matching line with `spoor.symbols.analyze_file`, and ALWAYS declares
+// name ambiguity without type resolution.
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Refs
+    Callers
+    Callees
+}
+
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        .Refs => "refs",
+        .Callers => "callers",
+        .Callees => "callees",
+    }
+}
+
+pub struct Wanted {
+    pub version: str,
+    pub name: str,
+    pub root: str,
+    pub mode: Mode = .Refs,
+    pub options: spoor.search.Options,
+    pub shape: spoor.budget.Shape,
+    pub no_daemon: bool = false,
+    pub mcp: bool = false,
+    pub limit_ms: u64 = 0,
+}
+
+pub struct RefLine {
+    pub line: u64,
+    pub kind: spoor.symbols.RefKind,
+    pub enclosing: str,
+    pub enclosing_line: u64,
+    pub text: str,
+    pub clipped: bool,
+}
+
+pub struct DefEntry {
+    pub line: u64,
+    pub name: str,
+    pub kind: str,
+    pub within: str,
+    pub sure: bool,
+    pub text: str,
+    pub clipped: bool,
+    pub callees: Vec<spoor.symbols.Callee>,
+}
+
+pub struct FileEntry {
+    pub path: str,
+    pub language: str,
+    pub path_class: i64,
+    pub prose: bool,
+    pub defs: Vec<DefEntry>,
+    pub refs: Vec<RefLine>,
+}
+
+pub struct Gathered {
+    pub root: str,
+    pub name: str,
+    pub filters: spoor.files.Filters,
+    pub route: spoor.search.Route,
+    pub listing: spoor.search.Listing,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub examined: u64,
+    pub ruled_out: u64,
+    pub binary: u64,
+    pub unreadable: u64,
+    pub defs_total: u64,
+    pub def_files: u64,
+    pub single_def_loc: str,
+    pub files: Vec<FileEntry>,
+    pub took_ms: u64,
+}
+
+pub struct Answer {
+    pub text: str,
+    pub total: u64,
+    pub stats: str,
+    pub notes: Vec<str>,
+}
+
+pub struct Refused {
+    pub why: str,
+}
+
+pub fn ambiguity_note(g: Gathered) -> str {
+    if g.defs_total == 0 {
+        return "approximate by name (${g.name} has 0 definitions in scope; no type resolution)"
+    }
+    if g.defs_total == 1 {
+        return "approximate by name (${g.name} has 1 definition at ${g.single_def_loc}; no type resolution)"
+    }
+    "approximate by name (${g.name} has ${g.defs_total} definitions across ${g.def_files} files; results match by name without type resolution)"
+}
+
+/// Nominate and analyze all files matching `w.name` once. Reusable by N4 (`explore`).
+pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
+    let started_ms: u64 = spoor.index.now_ms()
+    if !spoor.symbols.is_symbol(w.name) {
+        fail Refused { why: "references are found by plain name, such as save, not by a pattern or a path: ${w.name}" }
+    }
+    let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(w.root)?.kind) } catch { std.sys.IoError { .. } => .None }
+    let is_dir: bool = kind is .Some(k) && k == std.sys.FileKind.Dir
+    let is_file: bool = kind is .Some(k) && k == std.sys.FileKind.File
+    if !is_dir && !is_file {
+        fail Refused { why: "no folder at ${w.root}" }
+    }
+    let rules: spoor.query.Rules = spoor.query.Rules { fixed: true }
+    let q: spoor.query.Query = try { spoor.query.compile(w.name, rules)? } catch { spoor.query.Refused { why, .. } => fail Refused { why: why } }
+    let nom: spoor.ask.Nominated = spoor.ask.nominate(spoor.ask.Wanted {
+        version: w.version.clone(),
+        pattern: w.name.clone(),
+        rules: rules,
+        root: w.root.clone(),
+        root_is_dir: is_dir,
+        options: w.options.clone(),
+        no_daemon: w.no_daemon,
+        killable: w.mcp,
+    }, q)
+
+    let examined: u64 = 0
+    let binary: u64 = nom.binary
+    let unreadable: u64 = 0
+    let files: Vec<FileEntry> = []
+    let n: u64 = nom.targets.len()
+
+    if n < 32 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for (abspath, display) in nom.targets {
+            let (st, entry) = analyze_path(abspath, display, w.root, w.name, w.options.max_line_chars, want_callees, mut buf)
+            if st == 1 { examined += 1 }
+            if st == 2 { binary += 1 }
+            if st == 3 { unreadable += 1 }
+            if move entry is .Some(fe) { files.push(move fe) }
+        }
+    } else {
+        let width: u64 = std.num.min(std.num.max(std.tasks.Tasks.width(), 1u64), 8u64)
+        let shared_t: std.sync.Shared<Vec<(str, str)>> = std.sync.Shared.new(move nom.targets)
+        let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+        let res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>> = std.sync.Shared.new_mutex((0u64, 0u64, 0u64, []))
+        scope {
+            spawn_workers(width, shared_t, cur, res, n, w.root.clone(), w.name.clone(), w.options.max_line_chars, want_callees)
+        }
+        res.with_mutex({ mut acc: (u64, u64, u64, Vec<FileEntry>) =>
+            examined = acc.0
+            binary += acc.1
+            unreadable = acc.2
+            files = std.mem.take(mut acc.3)
+        })
+        std.sync.Shared.release_mutex(move res)
+        std.sync.Shared.release_atomic(move cur)
+        std.sync.Shared.release(move shared_t)
+    }
+
+    let defs_total: u64 = 0
+    let def_files: u64 = 0
+    let single_def_loc: str = ""
+    for fe in files {
+        if fe.defs.len() > 0 {
+            def_files += 1
+            defs_total += fe.defs.len()
+            if defs_total == 1 { single_def_loc = "${fe.path}:L${fe.defs[0].line}" }
+        }
+    }
+    files.sort_by_key({ (fe: FileEntry) -> (u64, u64, str) =>
+        (file_tier(fe), best_rank(fe), fe.path.clone())
+    })
+    let took_ms: u64 = spoor.index.now_ms() - started_ms
+    Gathered {
+        root: w.root.clone(),
+        name: w.name.clone(),
+        filters: w.options.filters,
+        route: move nom.route,
+        listing: nom.listing,
+        watched: nom.watched,
+        examined: examined,
+        ruled_out: nom.ruled_out,
+        binary: binary,
+        unreadable: unreadable,
+        defs_total: defs_total,
+        def_files: def_files,
+        single_def_loc: single_def_loc,
+        files: move files,
+        took_ms: took_ms,
+    }
+}
+
+priv fn spawn_workers(
+    rem: u64,
+    st: std.sync.Shared<Vec<(str, str)>>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>>,
+    n: u64,
+    root: str,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            refs_worker(st.share(), cur.share(), res.share(), n, root.clone(), name.clone(), max_line_chars, want_callees)
+        }
+        spawn_workers(rem - 1u64, st, cur, res, n, root, name, max_line_chars, want_callees)
+        std.tasks.Task.join_ok(move h)
+    }
+}
+
+priv fn refs_worker(
+    move st: std.sync.Shared<Vec<(str, str)>>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>>,
+    n: u64,
+    root: str,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+) needs { std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ex: u64 = 0
+    let bi: u64 = 0
+    let un: u64 = 0
+    let local: Vec<FileEntry> = []
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(16u64, .Relaxed) })
+        if start >= n { break }
+        let end: u64 = std.num.min(start + 16u64, n)
+        let batch: Vec<(str, str)> = st.with({ (ts: Vec<(str, str)>) -> Vec<(str, str)> =>
+            let b: Vec<(str, str)> = Vec.with_capacity(end - start)
+            for idx in start..end { b.push((ts[idx].0.clone(), ts[idx].1.clone())) }
+            b
+        })
+        for (abspath, display) in batch {
+            let (code, entry) = analyze_path(abspath, display, root, name, max_line_chars, want_callees, mut buf)
+            if code == 1 { ex += 1 }
+            if code == 2 { bi += 1 }
+            if code == 3 { un += 1 }
+            if move entry is .Some(fe) { local.push(move fe) }
+        }
+    }
+    res.with_mutex({ mut acc: (u64, u64, u64, Vec<FileEntry>) =>
+        acc.0 += ex
+        acc.1 += bi
+        acc.2 += un
+        while local.len() > 0 {
+            match (try local.pop()) {
+                .Ok(fe) => acc.3.push(move fe),
+                .Err(_) => break,
+            }
+        }
+    })
+    std.sync.Shared.release(move st)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+/// Status: 1 = text, 2 = binary, 3 = unreadable.
+priv fn analyze_path(abspath: str, display: str, root: str, name: str, max_line_chars: u64, want_callees: bool, mut buf: std.bytes.Bytes) -> (u8, Option<FileEntry>) needs { std.sys.Fs } {
+    buf.clear()
+    let ok: bool = try {
+        std.sys.Fs.read_into(abspath, mut buf)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return (3, .None) }
+    let d: [u8] = buf.view_of()
+    if spoor.files.is_binary(d) { return (2, .None) }
+    if !spoor.symbols.mentions(d, name) { return (1, .None) }
+    let (lang, language) = spoor.symbols.language_of(display, d)
+    let fr: spoor.symbols.FileRefs = spoor.symbols.analyze_file(d, lang, name, want_callees)
+    if fr.hits.len() == 0 && fr.defs.len() == 0 { return (1, .None) }
+    let defs: Vec<DefEntry> = []
+    for i in 0..fr.defs.len() {
+        let def: spoor.symbols.Definition = fr.defs[i].clone()
+        let (text, clipped) = line_snippet(d, def.from, def.to, max_line_chars)
+        let cals: Vec<spoor.symbols.Callee> = if want_callees && i < fr.def_callees.len() {
+            fr.def_callees[i].callees.clone()
+        } else {
+            []
+        }
+        defs.push(DefEntry {
+            line: def.line,
+            name: std.text.from_utf8_lossy(d[def.from..def.to]),
+            kind: def.kind,
+            within: def.within,
+            sure: lang.solid(),
+            text: text.trim().clone(),
+            clipped: clipped,
+            callees: move cals,
+        })
+    }
+    let refs: Vec<RefLine> = []
+    for h in fr.hits {
+        let (text, clipped) = line_snippet(d, h.from, h.to, max_line_chars)
+        refs.push(RefLine {
+            line: h.line,
+            kind: h.kind,
+            enclosing: h.enclosing.clone(),
+            enclosing_line: h.enclosing_line,
+            text: text.trim().clone(),
+            clipped: clipped,
+        })
+    }
+    refs.sort_by_key({ (r: RefLine) -> (u64, u64) => (r.kind.rank(), r.line) })
+    let rel: str = spoor.search.relative_path(root, display)
+    (1, .Some(FileEntry {
+        path: display.clone(),
+        language: language,
+        path_class: spoor.rank.path_class(rel),
+        prose: lang == .None || spoor.search.is_prose(rel),
+        defs: move defs,
+        refs: move refs,
+    }))
+}
+
+priv fn line_snippet(d: [u8], pos: u64, end: u64, max_chars: u64) -> (str, bool) {
+    let from: u64 = pos
+    while from > 0 && d[from - 1] != '\n' { from -= 1 }
+    let to: u64 = std.bytes.find_byte(d, pos, d.len, '\n')
+    if to > from && d[to - 1] == '\r' { to -= 1 }
+    let raw: str = std.text.from_utf8_lossy(d[from..to])
+    let at: u64 = std.num.min(pos - from, raw.len())
+    let stop: u64 = std.num.min(end - from, raw.len())
+    spoor.search.clip_centered(raw, at, stop, max_chars)
+}
+
+priv fn file_tier(fe: FileEntry) -> u64 {
+    if fe.path_class == 0 { return 3 }
+    if fe.prose { return 2 }
+    if fe.path_class == 1 { return 1 }
+    0
+}
+
+priv fn best_rank(fe: FileEntry) -> u64 {
+    let best: u64 = 99
+    for r in fe.refs { best = std.num.min(best, r.kind.rank()) }
+    best
+}
+
+pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
+    let g: Gathered = gather(w, w.mode == .Callees)?
+    let notes: Vec<str> = []
+    let mark: str = if w.mcp { "note: " } else { "spoor: " }
+    let beside: u64 = 0
+    match g.route {
+        .NoIndex(why) => {
+            let line: str = spoor.budget.one_line("${mark}read every file, without the index ($why)")
+            beside += line.len()
+            notes.push(line)
+        },
+        .FewFiles(why) => {
+            if !w.mcp {
+                let line: str = spoor.budget.one_line("${mark}read every file ($why)")
+                beside += line.len()
+                notes.push(line)
+            }
+        },
+        .Index | .Scan => (),
+    }
+    let dummy: spoor.search.Found = spoor.search.Found {
+        root: g.root.clone(), filters: g.filters, files: [], total: 0, examined: g.examined,
+        route: g.route.clone(), listing: g.listing, watched: g.watched,
+    }
+    let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
+        fresh: spoor.explain.freshness(dummy, g.root, spoor.explain.Explained {}),
+        search_ms: g.took_ms,
+        examined: g.examined,
+        ruled_out: g.ruled_out,
+        inline: w.mcp,
+        beside: beside,
+    }
+    let budget: u64 = spoor.budget.budget_bytes(w.shape.max_tokens)
+    let reserve: u64 = spoor.budget.stamp_room(.Some(t.clone()), w.shape.json, budget)
+    let room: u64 = if budget == std.u64.MAX { budget } else { budget - std.num.min(reserve, budget) }
+    let (body, notice, total) = match w.mode {
+        .Refs => render_refs(g, w, room),
+        .Callers => render_callers(g, w, room),
+        .Callees => render_callees(g, w, room),
+    }
+    let stats_line: str = ""
+    let final_text: str = body.clone()
+    if w.shape.json || (reserve > 0 || budget == std.u64.MAX) && t.inline {
+        final_text = spoor.budget.stamped(body, notice, t, w.shape.json, "")
+    } else {
+        stats_line = spoor.budget.stats_of(t, body)
+    }
+    Answer { text: final_text, total: total, stats: stats_line, notes: move notes }
+}
+
+priv fn safe_path(path: str) -> str {
+    let p: str = spoor.budget.one_line(path)
+    if p.starts_with("references") || p.starts_with("callers") || p.starts_with("callees") || p.starts_with("note:") || p.starts_with("scope:") || p.starts_with("stats:") || p.starts_with("...") {
+        return "./$p"
+    }
+    p
+}
+
+priv fn scope_line(g: Gathered, matched_files: u64) -> str {
+    "scope: ${g.examined} examined, $matched_files matched, roots=${spoor.budget.one_line(g.root)}, hidden=${g.filters.hidden}, no_ignore=${g.filters.no_ignore}, include_noise=${g.filters.include_noise}\n"
+}
+
+priv fn ref_kinds(g: Gathered) -> Vec<(str, u64)> {
+    let counts: Vec<(str, u64)> = []
+    for k in [spoor.symbols.RefKind.Definition, .Call, .Reference, .Import, .Comment, .StringLit, .Text] {
+        let n: u64 = 0
+        for fe in g.files { for r in fe.refs { if r.kind == k { n += 1 } } }
+        if n > 0 { counts.push((k.name(), n)) }
+    }
+    counts
+}
+
+priv fn render_refs(g: Gathered, w: Wanted, room: u64) -> (str, str, u64) {
+    let total_refs: u64 = 0
+    for fe in g.files { total_refs += fe.refs.len() }
+    let total_files: u64 = g.files.len()
+    let kinds: Vec<(str, u64)> = ref_kinds(g)
+    let amb: str = ambiguity_note(g)
+    let max_files: u64 = if w.shape.max_files == 0 { total_files } else { std.num.min(w.shape.max_files, total_files) }
+    let max_per: u64 = w.options.max_per_file
+
+    if w.shape.json {
+        let shown_f: u64 = max_files
+        let cap_per: Vec<u64> = []
+        for i in 0..max_files {
+            let n: u64 = g.files[i].refs.len()
+            cap_per.push(if max_per == 0 { n } else { std.num.min(max_per, n) })
+        }
+        loop {
+            let (doc, shown_r, omitted_r, omitted_f) = build_refs_json(g, kinds, amb, total_refs, total_files, shown_f, cap_per)
+            if doc.len() <= room || !trim_caps(mut shown_f, mut cap_per) {
+                let _ = omitted_r
+                let _ = omitted_f
+                return (doc, "", total_refs)
+            }
+        }
+    }
+
+    let kind_parts: Vec<str> = []
+    for (k, n) in kinds { kind_parts.push("$n $k") }
+    let head: str = "references to ${g.name}: $total_refs in $total_files files"
+    if kind_parts.len() > 0 { head.push(" (${std.text.join(kind_parts, ", ")})") }
+    head.push("\nnote: $amb\n")
+    let scope: str = scope_line(g, total_files)
+
+    let shown_f: u64 = max_files
+    let cap_per: Vec<u64> = []
+    for i in 0..max_files {
+        let n: u64 = g.files[i].refs.len()
+        cap_per.push(if max_per == 0 { n } else { std.num.min(max_per, n) })
+    }
+    loop {
+        let (body, notice) = build_refs_text(g, head, scope, total_refs, total_files, shown_f, cap_per)
+        if body.len() <= room || !trim_caps(mut shown_f, mut cap_per) {
+            return (spoor.budget.finish_text(body, room, notice), notice, total_refs)
+        }
+    }
+}
+
+priv fn trim_caps(mut shown_f: u64, mut cap_per: Vec<u64>) -> bool {
+    if shown_f == 0 { return false }
+    let last: u64 = shown_f - 1
+    if cap_per[last] > 1 {
+        cap_per[last] -= 1
+    } else {
+        shown_f -= 1
+    }
+    true
+}
+
+priv fn build_refs_text(g: Gathered, head: str, scope: str, total_refs: u64, total_files: u64, shown_f: u64, cap_per: Vec<u64>) -> (str, str) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head)
+    let shown_r: u64 = 0
+    for i in 0..shown_f {
+        let fe: FileEntry = g.files[i].clone()
+        let take: u64 = cap_per[i]
+        if take == 0 { continue }
+        let left: u64 = fe.refs.len() - take
+        out.push_str(safe_path(fe.path))
+        out.push_str(" (${fe.refs.len()} references")
+        if left > 0 { out.push_str(", +$left omitted") }
+        out.push_str(")\n")
+        // Group shown refs by enclosing scope, preserving order of first appearance.
+        let groups: Vec<(str, u64, Vec<RefLine>)> = []
+        for k in 0..take {
+            let r: RefLine = fe.refs[k].clone()
+            let gi: u64 = 0
+            while gi < groups.len() && !(groups[gi].0 == r.enclosing && groups[gi].1 == r.enclosing_line) { gi += 1 }
+            if gi == groups.len() { groups.push((r.enclosing.clone(), r.enclosing_line, [])) }
+            groups[gi].2.push(move r)
+            shown_r += 1
+        }
+        for (enc, enc_line, lines) in groups {
+            let label: str = if enc.len() > 0 {
+                if enc_line > 0 { "  in ${spoor.budget.one_line(enc)} (L$enc_line):\n" } else { "  in ${spoor.budget.one_line(enc)}:\n" }
+            } else {
+                "  <top-level>:\n"
+            }
+            out.push_str(label)
+            for r in lines {
+                out.push_str("    L${r.line} ${r.kind.name()}: ${spoor.budget.one_line(r.text)}\n")
+            }
+        }
+    }
+    out.push_str(scope)
+    let omitted_r: u64 = total_refs - shown_r
+    let omitted_f: u64 = total_files - shown_f
+    let notice: str = ""
+    if omitted_r > 0 || omitted_f > 0 {
+        notice = "... (+$omitted_r omitted references across $omitted_f files; raise --budget, --max-files, or --max-per-file to see them)"
+        out.push_str("$notice\n")
+    }
+    (out.to_str() ?? "", notice)
+}
+
+priv fn build_refs_json(g: Gathered, kinds: Vec<(str, u64)>, amb: str, total_refs: u64, total_files: u64, shown_f: u64, cap_per: Vec<u64>) -> (str, u64, u64, u64) {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", spoor.contract.REFS_SCHEMA)
+    w.field_str("mode", "refs")
+    w.field_str("name", g.name)
+    w.field_bool("approximate", true)
+    write_ambiguity(mut w, g, amb)
+    w.field_u64("total_references", total_refs)
+    w.field_u64("total_files", total_files)
+    w.key("kinds")
+    w.begin_object()
+    for (k, n) in kinds { w.field_u64(k, n) }
+    w.end_object()
+    w.key("files")
+    w.begin_array()
+    let shown_r: u64 = 0
+    let emitted_files: u64 = 0
+    for i in 0..shown_f {
+        let fe: FileEntry = g.files[i].clone()
+        let take: u64 = cap_per[i]
+        if take == 0 { continue }
+        emitted_files += 1
+        w.begin_object()
+        w.field_str("path", fe.path)
+        w.field_str("language", fe.language)
+        w.field_u64("total_references", fe.refs.len())
+        w.key("references")
+        w.begin_array()
+        for k in 0..take {
+            let r: RefLine = fe.refs[k].clone()
+            w.begin_object()
+            w.field_u64("line", r.line)
+            w.field_str("kind", r.kind.name())
+            if r.enclosing.len() > 0 { w.field_str("in", r.enclosing) }
+            if r.enclosing_line > 0 { w.field_u64("in_line", r.enclosing_line) }
+            w.field_str("text", r.text)
+            if r.clipped { w.field_bool("clipped", true) }
+            w.field_str("id", spoor.contract.handle(fe.path, r.line))
+            w.end_object()
+            shown_r += 1
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    let omitted_r: u64 = total_refs - shown_r
+    let omitted_f: u64 = total_files - emitted_files
+    w.field_u64("examined_files", g.examined)
+    w.field_u64("shown_references", shown_r)
+    w.field_u64("shown_files", emitted_files)
+    w.field_u64("omitted_references", omitted_r)
+    w.field_u64("omitted_files", omitted_f)
+    w.field_bool("truncated", omitted_r > 0 || omitted_f > 0)
+    spoor.budget.json_scope(mut w, g.root, g.filters)
+    w.end_object()
+    w.newline()
+    (std.json.Writer.finish(move w), shown_r, omitted_r, omitted_f)
+}
+
+priv struct CallerGroup {
+    name: str,
+    line: u64,
+    calls: Vec<RefLine>,
+}
+
+priv struct CallerFile {
+    path: str,
+    language: str,
+    callers: Vec<CallerGroup>,
+}
+
+priv fn build_caller_files(g: Gathered) -> (Vec<CallerFile>, u64, u64, u64) {
+    let out: Vec<CallerFile> = []
+    let total_callers: u64 = 0
+    let total_calls: u64 = 0
+    let other_refs: u64 = 0
+    for fe in g.files {
+        let groups: Vec<CallerGroup> = []
+        for r in fe.refs {
+            if r.kind == .Call {
+                total_calls += 1
+                let gi: u64 = 0
+                while gi < groups.len() && !(groups[gi].name == r.enclosing && groups[gi].line == r.enclosing_line) { gi += 1 }
+                if gi == groups.len() { groups.push(CallerGroup { name: r.enclosing.clone(), line: r.enclosing_line, calls: [] }) }
+                groups[gi].calls.push(r.clone())
+            } else if r.kind != .Definition {
+                other_refs += 1
+            }
+        }
+        if groups.len() > 0 {
+            groups.sort_by_key({ (cg: CallerGroup) -> (u64, u64, str) => (if cg.name.len() > 0 { 0u64 } else { 1u64 }, cg.line, cg.name.clone()) })
+            total_callers += groups.len()
+            out.push(CallerFile { path: fe.path.clone(), language: fe.language.clone(), callers: move groups })
+        }
+    }
+    (out, total_callers, total_calls, other_refs)
+}
+
+priv fn render_callers(g: Gathered, w: Wanted, room: u64) -> (str, str, u64) {
+    let (cfiles, total_callers, total_calls, other_refs) = build_caller_files(g)
+    let total_files: u64 = cfiles.len()
+    let amb: str = ambiguity_note(g)
+    let max_files: u64 = if w.shape.max_files == 0 { total_files } else { std.num.min(w.shape.max_files, total_files) }
+    let max_per: u64 = w.options.max_per_file
+    let shown_f: u64 = max_files
+    let cap_per: Vec<u64> = []
+    for i in 0..max_files {
+        let n: u64 = cfiles[i].callers.len()
+        cap_per.push(if max_per == 0 { n } else { std.num.min(max_per, n) })
+    }
+    if w.shape.json {
+        loop {
+            let doc: str = build_callers_json(g, cfiles, amb, total_callers, total_calls, total_files, other_refs, shown_f, cap_per)
+            if doc.len() <= room || !trim_caps(mut shown_f, mut cap_per) { return (doc, "", total_calls) }
+        }
+    }
+    let also: str = if other_refs > 0 { " (also $other_refs other references)" } else { "" }
+    let head: str = "callers of ${g.name}: $total_callers callers ($total_calls calls) in $total_files files$also\nnote: $amb\n"
+    let scope: str = scope_line(g, total_files)
+    loop {
+        let (body, notice) = build_callers_text(cfiles, head, scope, total_callers, total_files, shown_f, cap_per)
+        if body.len() <= room || !trim_caps(mut shown_f, mut cap_per) {
+            return (spoor.budget.finish_text(body, room, notice), notice, total_calls)
+        }
+    }
+}
+
+priv fn build_callers_text(cfiles: Vec<CallerFile>, head: str, scope: str, total_callers: u64, total_files: u64, shown_f: u64, cap_per: Vec<u64>) -> (str, str) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head)
+    let shown_c: u64 = 0
+    for i in 0..shown_f {
+        let cf: CallerFile = cfiles[i].clone()
+        let take: u64 = cap_per[i]
+        if take == 0 { continue }
+        let left: u64 = cf.callers.len() - take
+        out.push_str(safe_path(cf.path))
+        out.push_str(" (${cf.callers.len()} callers")
+        if left > 0 { out.push_str(", +$left omitted") }
+        out.push_str(")\n")
+        for k in 0..take {
+            let cg: CallerGroup = cf.callers[k].clone()
+            let label: str = if cg.name.len() > 0 {
+                if cg.line > 0 { "  ${spoor.budget.one_line(cg.name)} (L${cg.line}):\n" } else { "  ${spoor.budget.one_line(cg.name)}:\n" }
+            } else {
+                "  <top-level>:\n"
+            }
+            out.push_str(label)
+            for call in cg.calls {
+                out.push_str("    L${call.line}: ${spoor.budget.one_line(call.text)}\n")
+            }
+            shown_c += 1
+        }
+    }
+    out.push_str(scope)
+    let omitted_c: u64 = total_callers - shown_c
+    let omitted_f: u64 = total_files - shown_f
+    let notice: str = ""
+    if omitted_c > 0 || omitted_f > 0 {
+        notice = "... (+$omitted_c omitted callers across $omitted_f files; raise --budget, --max-files, or --max-per-file to see them)"
+        out.push_str("$notice\n")
+    }
+    (out.to_str() ?? "", notice)
+}
+
+priv fn build_callers_json(g: Gathered, cfiles: Vec<CallerFile>, amb: str, total_callers: u64, total_calls: u64, total_files: u64, other_refs: u64, shown_f: u64, cap_per: Vec<u64>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", spoor.contract.REFS_SCHEMA)
+    w.field_str("mode", "callers")
+    w.field_str("name", g.name)
+    w.field_bool("approximate", true)
+    write_ambiguity(mut w, g, amb)
+    w.field_u64("total_callers", total_callers)
+    w.field_u64("total_calls", total_calls)
+    w.field_u64("total_files", total_files)
+    w.field_u64("other_references", other_refs)
+    w.key("files")
+    w.begin_array()
+    let shown_c: u64 = 0
+    let shown_k: u64 = 0
+    let emitted_f: u64 = 0
+    for i in 0..shown_f {
+        let cf: CallerFile = cfiles[i].clone()
+        let take: u64 = cap_per[i]
+        if take == 0 { continue }
+        emitted_f += 1
+        w.begin_object()
+        w.field_str("path", cf.path)
+        w.field_str("language", cf.language)
+        w.key("callers")
+        w.begin_array()
+        for k in 0..take {
+            let cg: CallerGroup = cf.callers[k].clone()
+            w.begin_object()
+            w.field_str("name", if cg.name.len() > 0 { cg.name } else { "<top-level>" })
+            if cg.line > 0 { w.field_u64("line", cg.line) }
+            w.key("calls")
+            w.begin_array()
+            for call in cg.calls {
+                w.begin_object()
+                w.field_u64("line", call.line)
+                w.field_str("text", call.text)
+                if call.clipped { w.field_bool("clipped", true) }
+                w.field_str("id", spoor.contract.handle(cf.path, call.line))
+                w.end_object()
+                shown_k += 1
+            }
+            w.end_array()
+            w.end_object()
+            shown_c += 1
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    let omitted_c: u64 = total_callers - shown_c
+    let omitted_f: u64 = total_files - emitted_f
+    w.field_u64("examined_files", g.examined)
+    w.field_u64("shown_callers", shown_c)
+    w.field_u64("shown_calls", shown_k)
+    w.field_u64("shown_files", emitted_f)
+    w.field_u64("omitted_callers", omitted_c)
+    w.field_u64("omitted_files", omitted_f)
+    w.field_bool("truncated", omitted_c > 0 || omitted_f > 0)
+    spoor.budget.json_scope(mut w, g.root, g.filters)
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+priv fn render_callees(g: Gathered, w: Wanted, room: u64) -> (str, str, u64) {
+    let dfiles: Vec<FileEntry> = []
+    let total_defs: u64 = 0
+    let total_callees: u64 = 0
+    for fe in g.files {
+        if fe.defs.len() == 0 { continue }
+        total_defs += fe.defs.len()
+        for def in fe.defs { total_callees += def.callees.len() }
+        dfiles.push(fe.clone())
+    }
+    let total_files: u64 = dfiles.len()
+    let amb: str = ambiguity_note(g)
+    let max_files: u64 = if w.shape.max_files == 0 { total_files } else { std.num.min(w.shape.max_files, total_files) }
+    let max_per: u64 = w.options.max_per_file
+    let shown_f: u64 = max_files
+    let cap_per: Vec<u64> = []
+    for i in 0..max_files {
+        let n: u64 = dfiles[i].defs.len()
+        cap_per.push(if max_per == 0 { n } else { std.num.min(max_per, n) })
+    }
+    if w.shape.json {
+        loop {
+            let doc: str = build_callees_json(g, dfiles, amb, total_defs, total_callees, total_files, shown_f, cap_per)
+            if doc.len() <= room || !trim_caps(mut shown_f, mut cap_per) { return (doc, "", total_defs) }
+        }
+    }
+    let head: str = "callees of ${g.name}: $total_defs definitions in $total_files files ($total_callees calls)\nnote: $amb\n"
+    let scope: str = scope_line(g, total_files)
+    loop {
+        let (body, notice) = build_callees_text(dfiles, head, scope, total_defs, total_files, shown_f, cap_per)
+        if body.len() <= room || !trim_caps(mut shown_f, mut cap_per) {
+            return (spoor.budget.finish_text(body, room, notice), notice, total_defs)
+        }
+    }
+}
+
+priv fn build_callees_text(dfiles: Vec<FileEntry>, head: str, scope: str, total_defs: u64, total_files: u64, shown_f: u64, cap_per: Vec<u64>) -> (str, str) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head)
+    let shown_d: u64 = 0
+    for i in 0..shown_f {
+        let fe: FileEntry = dfiles[i].clone()
+        let take: u64 = cap_per[i]
+        if take == 0 { continue }
+        let left: u64 = fe.defs.len() - take
+        out.push_str(safe_path(fe.path))
+        out.push_str(" (${fe.defs.len()} definitions")
+        if left > 0 { out.push_str(", +$left omitted") }
+        out.push_str(")\n")
+        for k in 0..take {
+            let def: DefEntry = fe.defs[k].clone()
+            let within: str = if def.within.len() > 0 { " in ${spoor.budget.one_line(def.within)}" } else { "" }
+            out.push_str("  L${def.line} ${def.kind}$within: ${spoor.budget.one_line(def.text)}\n")
+            if def.callees.len() == 0 {
+                out.push_str("    callees: none recognized\n")
+            } else {
+                let parts: Vec<str> = []
+                for cal in def.callees {
+                    let mult: str = if cal.count > 1 { " x${cal.count}" } else { "" }
+                    parts.push("${spoor.budget.one_line(cal.name)} (L${cal.line}$mult)")
+                }
+                out.push_str("    callees: ${std.text.join(parts, ", ")}\n")
+            }
+            shown_d += 1
+        }
+    }
+    out.push_str(scope)
+    let omitted_d: u64 = total_defs - shown_d
+    let omitted_f: u64 = total_files - shown_f
+    let notice: str = ""
+    if omitted_d > 0 || omitted_f > 0 {
+        notice = "... (+$omitted_d omitted definitions across $omitted_f files; raise --budget, --max-files, or --max-per-file to see them)"
+        out.push_str("$notice\n")
+    }
+    (out.to_str() ?? "", notice)
+}
+
+priv fn build_callees_json(g: Gathered, dfiles: Vec<FileEntry>, amb: str, total_defs: u64, total_callees: u64, total_files: u64, shown_f: u64, cap_per: Vec<u64>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", spoor.contract.REFS_SCHEMA)
+    w.field_str("mode", "callees")
+    w.field_str("name", g.name)
+    w.field_bool("approximate", true)
+    write_ambiguity(mut w, g, amb)
+    w.field_u64("total_definitions", total_defs)
+    w.field_u64("total_callees", total_callees)
+    w.field_u64("total_files", total_files)
+    w.key("files")
+    w.begin_array()
+    let shown_d: u64 = 0
+    let shown_c: u64 = 0
+    let emitted_f: u64 = 0
+    for i in 0..shown_f {
+        let fe: FileEntry = dfiles[i].clone()
+        let take: u64 = cap_per[i]
+        if take == 0 { continue }
+        emitted_f += 1
+        w.begin_object()
+        w.field_str("path", fe.path)
+        w.field_str("language", fe.language)
+        w.key("definitions")
+        w.begin_array()
+        for k in 0..take {
+            let def: DefEntry = fe.defs[k].clone()
+            w.begin_object()
+            w.field_u64("line", def.line)
+            w.field_str("kind", def.kind)
+            if def.within.len() > 0 { w.field_str("in", def.within) }
+            w.field_str("text", def.text)
+            if def.clipped { w.field_bool("clipped", true) }
+            if !def.sure { w.field_str("confidence", "low") }
+            w.field_str("id", spoor.contract.handle(fe.path, def.line))
+            w.key("callees")
+            w.begin_array()
+            for cal in def.callees {
+                w.begin_object()
+                w.field_str("name", cal.name)
+                w.field_u64("line", cal.line)
+                w.field_u64("count", cal.count)
+                w.end_object()
+                shown_c += 1
+            }
+            w.end_array()
+            w.end_object()
+            shown_d += 1
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    let omitted_d: u64 = total_defs - shown_d
+    let omitted_f: u64 = total_files - emitted_f
+    w.field_u64("examined_files", g.examined)
+    w.field_u64("shown_definitions", shown_d)
+    w.field_u64("shown_callees", shown_c)
+    w.field_u64("shown_files", emitted_f)
+    w.field_u64("omitted_definitions", omitted_d)
+    w.field_u64("omitted_files", omitted_f)
+    w.field_bool("truncated", omitted_d > 0 || omitted_f > 0)
+    spoor.budget.json_scope(mut w, g.root, g.filters)
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+priv fn write_ambiguity(mut w: std.json.Writer, g: Gathered, amb: str) {
+    w.key("ambiguity")
+    w.begin_object()
+    w.field_u64("definitions", g.defs_total)
+    w.field_u64("definition_files", g.def_files)
+    w.field_str("note", amb)
+    w.end_object()
+}

@@ -1,0 +1,91 @@
+namespace spoor.budget
+
+// Definitions on a page (ADR-0005 §12). The pages, their budget, cursors
+// and rollups are those of page.blood; here is only how a definition reads.
+
+/// How many there are, before any of them: a name can stand for many things.
+priv fn symbols_head(found: spoor.search.Found, name: str) -> str {
+    if found.total == 0 { return "" }
+    let kinds: Vec<str> = []
+    for (kind, n) in spoor.search.kinds(found) { kinds.push("$n $kind") }
+    let of: str = if name.len() > 0 { " of $name" } else { "" }
+    "definitions$of: ${found.total} in ${found.files.len()} files (${std.text.join(kinds, ", ")})\n"
+}
+
+/// ` method in Shop`, after the number of the line.
+priv fn symbol_label(s: spoor.search.Symbol) -> str {
+    let within: str = if s.within.len() > 0 { " in ${one_line(s.within)}" } else { "" }
+    " ${s.kind}$within${if s.sure { "" } else { " (low confidence)" }}"
+}
+
+/// The JSON contract `spoor.symbols/v1`. Keys that it shares with
+/// `spoor.search/v1` mean the same.
+priv fn json_symbols(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, c: Counts, x: Extras, name: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", spoor.contract.SYMBOLS_SCHEMA)
+    if name.len() > 0 { w.field_str("name", name) } else { w.field_bool("outline", true) }
+    w.field_u64("total_definitions", found.total)
+    w.field_u64("total_files", found.files.len())
+    w.key("kinds")
+    w.begin_object()
+    for (kind, n) in spoor.search.kinds(found) { w.field_u64(kind, n) }
+    w.end_object()
+    w.key("files")
+    w.begin_array()
+    for f in work {
+        w.begin_object()
+        w.field_str("path", f.path)
+        w.field_str("language", f.language)
+        w.field_u64("total_definitions", f.total)
+        w.key("definitions")
+        w.begin_array()
+        for m in f.shown {
+            let .Some(s) = m.symbol else { continue }
+            w.begin_object()
+            w.field_u64("line", m.line)
+            // `pay!` can answer for `pay`, and an outline has every name.
+            if s.name != name { w.field_str("name", s.name) }
+            w.field_str("kind", s.kind)
+            if s.within.len() > 0 { w.field_str("in", s.within) }
+            w.field_str("text", m.text)
+            if m.clipped { w.field_bool("clipped", true) }
+            if !s.sure { w.field_str("confidence", "low") }
+            w.field_str("id", spoor.contract.handle(f.path, m.line))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("examined_files", found.examined)
+    w.field_u64("shown_definitions", c.shown_matches)
+    w.field_u64("shown_files", work.len())
+    w.field_u64("omitted_definitions", c.omitted_matches)
+    w.field_u64("omitted_files", c.omitted_files)
+    w.field_bool("truncated", c.omitted_matches > 0 || c.omitted_files > 0)
+    json_scope(mut w, found.root, found.filters)
+    if x.earlier_matches > 0 { w.field_u64("earlier_definitions", x.earlier_matches) }
+    if x.drifted { w.field_bool("cursor_drift", true) }
+    if has_groups(x.rollup) {
+        w.key("rollup")
+        w.begin_object()
+        json_groups(mut w, "by_dir", "dir", x.rollup.dirs, x, "definitions")
+        json_groups(mut w, "by_ext", "ext", x.rollup.exts, x, "definitions")
+        json_groups(mut w, "top_files", "path", x.rollup.files, x, "definitions")
+        w.end_object()
+    }
+    if found.total == 0 && found.mentions.files > 0 {
+        w.key("mentions")
+        w.begin_object()
+        w.field_u64("files", found.mentions.files)
+        w.field_u64("low_confidence_files", found.mentions.unsure)
+        w.end_object()
+    }
+    if x.explained.diagnostics is .Some(d) { json_diagnostics(mut w, d) }
+    json_suggestions(mut w, x.explained.suggestions, "name", "definitions")
+    if x.next.len() > 0 { w.field_str("next", x.next) }
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}

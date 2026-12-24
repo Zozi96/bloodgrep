@@ -9,13 +9,20 @@ pub struct TargetFile {
     pub file_id: u32,
     pub abspath: str,
     pub display: str,
+    /// `FileRec.changed_ms`
+    pub changed_ms: u64 = 0,
 }
+
+/// `FileRec.version`: the id, which no other content of the file gets.
+pub fn TargetFile.version(t: TargetFile) -> u64 { t.file_id.to_u64() + 1 }
 
 pub struct PlanResult {
     pub repo_id: u64,
     pub targets: Vec<TargetFile>,
     pub ruled_out: u64,
+    pub binary: u64 = 0,
     pub route: spoor.search.Route,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
 }
 
 pub linear struct RepoState {
@@ -30,6 +37,11 @@ pub linear struct RepoState {
     watch_root_id: u32,
     pub last_used_ms: u64,
     pub dirty_since_ms: u64,
+    pub journal: Journal,
+    /// When the index last changed, in milliseconds since 1970.
+    updated_ms: u64,
+    /// `Watched.watch`, as long as the watcher has no blind spot.
+    watch: u64,
 }
 
 priv fn watch_ignore_list() -> Vec<str> {
@@ -47,7 +59,7 @@ pub fn RepoState.close(move r: RepoState) needs { std.sys.Fs } {
     let RepoState {
         repo_id: _, root: _, base_map, base_hdr: _, base_stamp: _,
         overlay: _, path_to_id: _, watcher, watch_root_id: _,
-        last_used_ms: _, dirty_since_ms: _,
+        last_used_ms: _, dirty_since_ms: _, journal: _, updated_ms: _, watch: _,
     } = move r
     watch.Watch.close(move watcher)
     let _ = try std.ReadMap.close(move base_map)
@@ -59,6 +71,8 @@ pub fn RepoState.attach(
     repo_id: u64,
     root: str,
     skip_reconcile: bool,
+    before: Option<Journal>,
+    watch_id: u64,
     cache: GlobalCache,
 ) -> RepoState needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { spoor.index.Unusable } {
     let .Some(home) = spoor.index.resolved(root) else {
@@ -103,10 +117,15 @@ pub fn RepoState.attach(
         watch_root_id: wid,
         last_used_ms: now,
         dirty_since_ms: 0u64,
+        journal: Journal.start(.None, 0),
+        updated_ms: if spoor.index.version_of(root) is .Some(v) { v.updated_ms } else { 0 },
+        watch: watch_id,
     }
     if !skip_reconcile {
-        state.reconcile(cache)
+        let _ = state.reconcile(cache)
     }
+    // What changed before this is not news of the daemon's own.
+    state.journal = Journal.start(before, spoor.index.wall_ms())
     move state
 }
 
@@ -153,8 +172,10 @@ pub fn RepoState.summary(r: RepoState, now: u64) -> RepoSummary {
 pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let evs: Vec<watch.Event> = []
     let ovs: Vec<watch.Overflow> = []
-    let _ = try r.watcher.next_batch(mut evs, 0u64)
+    let dead: bool = (try r.watcher.next_batch(mut evs, 0u64)).is_err()
     let _ = r.watcher.take_overflow(mut ovs)
+    // Changes may have gone by unseen.
+    if dead || ovs.len() > 0u64 { r.lose_track() }
     if evs.len() == 0u64 && ovs.len() == 0u64 { return }
 
     let need_reconcile: bool = ovs.len() > 0u64
@@ -189,7 +210,7 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
         }
     }
     if need_reconcile {
-        r.reconcile(cache)
+        let _ = r.reconcile(cache)
         let _ = r.watcher.rescan()
         return
     }
@@ -229,6 +250,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         }
                         if r.path_to_id.lookup(rel) is .Some(old_id) {
                             if entry_fresh(r.base_map.view_of(), r.base_hdr, r.overlay, rel, old_id, s.modified.ns, s.len.to_i64()) {
+                                // Written to, whatever its time says.
+                                cache.invalidate(r.repo_id, old_id)
                                 continue
                             }
                             r.overlay.tombstone(old_id, now_wall)
@@ -249,6 +272,7 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         let binary: bool = spoor.files.is_binary(data)
                         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                         let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
+                        if !r.journal.note(rel, now_wall) { r.lose_track() }
                         r.path_to_id.insert(rel, new_id)
                     },
                 }
@@ -262,7 +286,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
 
 /// Full walk+stat reconcile against disk, folding changes into `r.overlay` and
 /// invalidating modified/deleted entries in `cache`.
-pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Returns how many files it found new or changed.
+pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let files: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(r.root, spoor.files.Filters {})
     let base_bytes: [u8] = r.base_map.view_of()
     let seen: Set<str> = Set.new()
@@ -271,6 +296,7 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys
     let tset: spoor.index.TrigramSet = spoor.index.TrigramSet.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
     let was_dirty: bool = r.overlay.dirty_count > 0u64
+    let changes: u64 = 0
     for f in files {
         let _ = seen.insert(f.rel.clone())
         if r.path_to_id.lookup(f.rel) is .Some(old_id) {
@@ -288,6 +314,8 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys
         let binary: bool = spoor.files.is_binary(data)
         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
         let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
+        if !r.journal.note(f.rel, now_wall) { r.lose_track() }
+        changes += 1
         r.path_to_id.insert(f.rel.clone(), new_id)
     }
     let existing_keys: Vec<str> = r.path_to_id.keys()
@@ -302,7 +330,11 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys
     if !was_dirty && r.overlay.dirty_count > 0u64 {
         r.dirty_since_ms = now_mono
     }
+    changes
 }
+
+/// From here on, nothing from before can be proven unchanged.
+priv fn RepoState.lose_track(mut r: RepoState) { r.watch = spoor.contract.hash_u64(r.watch, 1) }
 
 priv fn entry_fresh(
     base_bytes: [u8],
@@ -342,10 +374,10 @@ pub fn RepoState.plan_query(
     q: spoor.query.Query,
     cache: GlobalCache,
 ) -> PlanResult needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let asked_ms: u64 = spoor.index.wall_ms()
     r.drain_watcher(cache)
-    if req.fresh {
-        r.reconcile(cache)
-    }
+    // The watcher was just asked. What it did not know, it has missed.
+    if req.fresh && r.reconcile(cache) > 0 { r.lose_track() }
     r.last_used_ms = spoor.index.now_ms()
     let base_bytes: [u8] = r.base_map.view_of()
     let prefix_bytes: [u8] = std.bytes.of_str(req.rel_prefix)
@@ -369,10 +401,15 @@ pub fn RepoState.plan_query(
             }
         }
         let delta_live_text: u64 = 0u64
+        let binary: u64 = 0u64
         let delta_text_matched: u64 = 0u64
         for f in r.overlay.files {
-            if r.overlay.is_tombstoned(f.id) || f.binary { continue }
+            if r.overlay.is_tombstoned(f.id) { continue }
             if !prefix_empty && !spoor.index.matches_rel_prefix(std.bytes.of_str(f.path), prefix_bytes) { continue }
+            if f.binary {
+                binary += 1u64
+                continue
+            }
             delta_live_text += 1u64
             if spoor.index.contains_sorted(ov_hits, f.id) {
                 delta_text_matched += 1u64
@@ -381,11 +418,14 @@ pub fn RepoState.plan_query(
         }
         let ruled_out: u64 = if prefix_empty {
             let base_text_tombs: u64 = 0u64
+            let base_binary_tombs: u64 = 0u64
             r.overlay.tombstones.for_each({ tid: u32 =>
-                if tid < r.base_hdr.file_count && !spoor.index.base_file_is_binary(base_bytes, r.base_hdr, tid) {
-                    base_text_tombs += 1u64
+                if tid < r.base_hdr.file_count {
+                    if spoor.index.base_file_is_binary(base_bytes, r.base_hdr, tid) { base_binary_tombs += 1u64 } else { base_text_tombs += 1u64 }
                 }
             })
+            let base_binary: u64 = r.base_hdr.binary_count.to_u64()
+            if base_binary > base_binary_tombs { binary += base_binary - base_binary_tombs }
             let base_text_total: u64 = (r.base_hdr.file_count - r.base_hdr.binary_count).to_u64()
             let base_live_text: u64 = if base_text_total > base_text_tombs { base_text_total - base_text_tombs } else { 0u64 }
             let live_total: u64 = base_live_text + delta_live_text
@@ -394,10 +434,8 @@ pub fn RepoState.plan_query(
         } else {
             let base_live_prefix: u64 = 0u64
             for i in 0u32..r.base_hdr.file_count {
-                if r.overlay.is_tombstoned(i) || spoor.index.base_file_is_binary(base_bytes, r.base_hdr, i) { continue }
-                if spoor.index.matches_rel_prefix(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) {
-                    base_live_prefix += 1u64
-                }
+                if r.overlay.is_tombstoned(i) || !spoor.index.matches_rel_prefix(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) { continue }
+                if spoor.index.base_file_is_binary(base_bytes, r.base_hdr, i) { binary += 1u64 } else { base_live_prefix += 1u64 }
             }
             let live_total: u64 = base_live_prefix + delta_live_text
             let matched: u64 = base_text_matched + delta_text_matched
@@ -406,14 +444,20 @@ pub fn RepoState.plan_query(
         if delta_text_matched > 0u64 {
             targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
         }
-        return PlanResult { repo_id: r.repo_id, targets: move targets, ruled_out: ruled_out, route: .Index }
+        r.note_changes(mut targets, req)
+        return PlanResult { repo_id: r.repo_id, targets: move targets, ruled_out: ruled_out, binary: binary, route: .Index, watched: r.watched(asked_ms) }
     }
 
     // No usable required text: return all live non-binary indexed files to scan from RAM LRU.
     let targets: Vec<TargetFile> = Vec.with_capacity(r.base_hdr.file_count.to_u64() + r.overlay.files.len())
+    let binary: u64 = 0u64
     for i in 0u32..r.base_hdr.file_count {
-        if r.overlay.is_tombstoned(i) || spoor.index.base_file_is_binary(base_bytes, r.base_hdr, i) { continue }
+        if r.overlay.is_tombstoned(i) { continue }
         if !prefix_empty && !spoor.index.matches_rel_prefix(spoor.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) {
+            continue
+        }
+        if spoor.index.base_file_is_binary(base_bytes, r.base_hdr, i) {
+            binary += 1u64
             continue
         }
         if (try spoor.index.base_file_at(base_bytes, r.base_hdr, i)) is .Ok(fe) {
@@ -422,20 +466,96 @@ pub fn RepoState.plan_query(
     }
     let ov_added: u64 = 0u64
     for f in r.overlay.files {
-        if r.overlay.is_tombstoned(f.id) || f.binary { continue }
+        if r.overlay.is_tombstoned(f.id) { continue }
         if !prefix_empty && !spoor.index.matches_rel_prefix(std.bytes.of_str(f.path), prefix_bytes) { continue }
+        if f.binary {
+            binary += 1u64
+            continue
+        }
         ov_added += 1u64
         targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone()))
     }
     if ov_added > 0u64 {
         targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
     }
+    r.note_changes(mut targets, req)
     PlanResult {
         repo_id: r.repo_id,
+        watched: r.watched(asked_ms),
         targets: move targets,
         ruled_out: 0u64,
+        binary: binary,
         route: .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"),
     }
+}
+
+/// What a client gets to know about the index and the journal.
+priv fn RepoState.watched(r: RepoState, asked_ms: u64) -> spoor.search.Watched {
+    spoor.search.Watched {
+        began_ms: r.journal.began_ms,
+        since_ms: r.journal.since_ms,
+        updated_ms: std.num.max(r.updated_ms, r.overlay.last_dirty_ms),
+        generation: spoor.index.generation(r.overlay.base_tag, r.overlay.next_id, r.overlay.tombstones.len()),
+        watch: r.seamless(),
+        asked_ms: asked_ms,
+    }
+}
+
+/// `Watched.watch`: 0 if there are folders that the watcher cannot watch.
+priv fn RepoState.seamless(r: RepoState) -> u64 { if r.watcher.watch_errors() > 0 { 0 } else { r.watch } }
+
+/// What became of the files in `sent` whose version is in `versions`. Asked
+/// after a search has read them, this covers changes during the search too.
+pub fn RepoState.recall(mut r: RepoState, sent: Map<str, SentFile>, versions: Vec<u64>, era: u64, cache: GlobalCache) -> RecallReply needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    r.drain_watcher(cache)
+    let wanted: Set<u64> = Set.with_capacity(versions.len())
+    for v in versions { let _ = wanted.insert(v) }
+    let watch: u64 = r.seamless()
+    let out: RecallReply = RecallReply { era: era, watch: watch, files: [] }
+    for rel in sent.keys() {
+        let .Some(id) = r.path_to_id.lookup(rel) else { continue }
+        let version: u64 = id.to_u64() + 1
+        let .Some(f) = sent.lookup(rel) else { continue }
+        if !wanted.contains(version) { continue }
+        let st: Option<std.sys.Stat> = r.stat_of(rel)
+        let ident: Option<Ident> = if st is .Some(s) { .Some(ident_of(s)) } else { .None }
+        let indexed: bool = if st is .Some(s) { entry_fresh(r.base_map.view_of(), r.base_hdr, r.overlay, rel, id, s.modified.ns, s.len.to_i64()) } else { false }
+        let state: spoor.search.Sent = judge(f, version, watch, ident, indexed)
+        out.files.push(Recalled { version: version, state: state, lines: if state == .Same { f.lines.clone() } else { [] } })
+    }
+    out
+}
+
+/// Put into `memory` what a page sent. Versions of another watch cannot be
+/// told any more, so that page is as good as never sent.
+pub fn RepoState.remember(r: RepoState, served: spoor.search.Served, mut memory: Memory) needs { std.sys.Fs, std.sys.Clock } {
+    if served.memory.watch == 0 || served.memory.watch != r.seamless() { return }
+    let now: u64 = spoor.index.now_ms()
+    let added: Map<u64, str> = Map.new()
+    for f in r.overlay.files { added.insert(f.id.to_u64() + 1, f.path.clone()) }
+    for (version, lines) in served.files {
+        let rel: str = added.lookup(version) ?? ""
+        if rel.len() == 0 && version > 0 && version <= r.base_hdr.file_count.to_u64() {
+            if (try spoor.index.base_file_at(r.base_map.view_of(), r.base_hdr, (version - 1).to_u32())) is .Ok(fe) { rel = fe.path }
+        }
+        if rel.len() == 0 { continue }
+        let ident: Option<Ident> = if r.stat_of(rel) is .Some(s) { ident_since(s, served.asked_ms) } else { .None }
+        memory.note(served.memory.session, r.root, rel, SentFile { version: version, watch: served.memory.watch, ident: ident, at_ms: now, lines: lines.clone() }, now)
+    }
+}
+
+priv fn RepoState.stat_of(r: RepoState, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(join_repo_path(r.root, rel))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Look the targets up in the journal.
+priv fn RepoState.note_changes(r: RepoState, mut targets: Vec<TargetFile>, req: SearchRequest) {
+    if r.journal.changes.len() == 0 { return }
+    let by_display: Map<str, u64> = Map.new()
+    for rel in r.journal.changes.keys() {
+        by_display.insert(spoor.index.format_display(req.rel_prefix, req.display_root, rel), r.journal.changes.lookup(rel) ?? 0)
+    }
+    for t in mut targets { t.changed_ms = by_display.lookup(t.display) ?? 0 }
 }
 
 priv fn make_target(repo_root: str, rel_prefix: str, display_root: str, file_id: u32, rel: str) -> TargetFile {
@@ -460,6 +580,9 @@ pub fn RepoState.persist_or_compact(mut r: RepoState, cache: GlobalCache, pid: u
                     r.overlay = spoor.index.LiveOverlay.new(r.base_hdr.header_hash, r.base_hdr.next_id)
                     r.path_to_id = build_path_map(r.base_map.view_of(), r.base_hdr, r.overlay)
                     r.dirty_since_ms = 0u64
+                    r.updated_ms = spoor.index.wall_ms()
+                    // The ids start over.
+                    r.lose_track()
                     cache.invalidate_repo(r.repo_id)
                     return
                 }
@@ -515,7 +638,7 @@ pub fn execute_plan(
     req: SearchRequest,
     q: spoor.query.Query,
     cache: GlobalCache,
-) -> spoor.search.Found needs { std.sys.Fs, std.tasks.Tasks } {
+) -> spoor.search.Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let options: spoor.search.Options = spoor.search.Options {
         filters: spoor.files.Filters {},
         max_per_file: req.max_per_file,
@@ -523,32 +646,46 @@ pub fn execute_plan(
         use_index: .Always,
         files_with_matches: req.files_with_matches,
         fresh: req.fresh,
+        for_ranking: req.for_ranking,
+        // Only to have the times noted; the client applies the window.
+        window: spoor.search.Window { session: req.mtime },
+        deadline_ms: if req.limit_ms > 0 { spoor.index.now_ms() + req.limit_ms } else { 0 },
     }
     let n: u64 = plan.targets.len()
     let repo_id: u64 = plan.repo_id
-    let ruled_out: u64 = plan.ruled_out
+    let tally: spoor.search.Tally = spoor.search.Tally { text: plan.ruled_out, binary: plan.binary }
     let route: spoor.search.Route = plan.route
+    let ruled_out: u64 = plan.ruled_out
+    let watched: spoor.search.Watched = plan.watched
     if n == 0u64 {
         return spoor.search.Found {
             root: req.display_root.clone(),
             filters: spoor.files.Filters {},
             files: [],
             total: 0u64,
-            examined: ruled_out,
+            examined: tally.text,
+            binary: tally.binary,
             route: move route,
+            ruled_out: ruled_out,
+            watched: watched,
         }
     }
     let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
     if n <= 8u64 || width <= 1u64 {
         let found: Vec<spoor.search.FileRec> = []
-        let examined: u64 = ruled_out
         let total: u64 = 0u64
         let sc: regex.Scratch = regex.Scratch.new()
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for t in plan.targets {
-            let (ex, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, options, q, cache, mut sc, mut buf)
-            if ex { examined += 1u64 }
+            if options.deadline_ms > 0 && spoor.index.now_ms() >= options.deadline_ms {
+                tally.cut_short = true
+                break
+            }
+            let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, options, q, cache, mut sc, mut buf)
+            tally.add(seen)
             if move maybe_rec is .Some(rec) {
+                rec.changed_ms = t.changed_ms
+                rec.version = t.version()
                 total += rec.total
                 found.push(move rec)
             }
@@ -558,23 +695,27 @@ pub fn execute_plan(
             filters: spoor.files.Filters {},
             files: move found,
             total: total,
-            examined: examined,
+            examined: tally.text,
+            binary: tally.binary,
+            unreadable: tally.unreadable,
             route: move route,
+            ruled_out: ruled_out,
+            cut_short: tally.cut_short,
+            watched: watched,
         }
     }
     let shared_targets: std.sync.Shared<Vec<TargetFile>> = std.sync.Shared.new(move plan.targets)
     let shared_q: std.sync.Shared<spoor.query.Query> = std.sync.Shared.new(q.clone())
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-    let results: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, spoor.search.FileRec)>)>> = std.sync.Shared.new_mutex((0u64, 0u64, []))
+    let results: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>> = std.sync.Shared.new_mutex((spoor.search.Tally {}, 0u64, []))
     let chunk: u64 = if n > 1024u64 { 32u64 } else { 16u64 }
     scope {
         spawn_daemon_workers(width, shared_targets, shared_q, cursor, results, cache, repo_id, n, chunk, options)
     }
-    let examined: u64 = ruled_out
     let total: u64 = 0u64
     let items: Vec<(u64, spoor.search.FileRec)> = []
-    results.with_mutex({ mut acc: (u64, u64, Vec<(u64, spoor.search.FileRec)>) =>
-        examined += acc.0
+    results.with_mutex({ mut acc: (spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>) =>
+        tally.join(acc.0)
         total = acc.1
         items = std.mem.take(mut acc.2)
     })
@@ -595,8 +736,13 @@ pub fn execute_plan(
         filters: spoor.files.Filters {},
         files: move found,
         total: total,
-        examined: examined,
+        examined: tally.text,
+        binary: tally.binary,
+        unreadable: tally.unreadable,
         route: move route,
+        ruled_out: ruled_out,
+        cut_short: tally.cut_short,
+        watched: watched,
     }
 }
 
@@ -605,13 +751,13 @@ priv fn spawn_daemon_workers(
     st: std.sync.Shared<Vec<TargetFile>>,
     sq: std.sync.Shared<spoor.query.Query>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, spoor.search.FileRec)>)>>,
+    res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>>,
     cache: GlobalCache,
     repo_id: u64,
     n: u64,
     chunk: u64,
     options: spoor.search.Options,
-) needs { std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if rem == 0u64 { return }
     let c_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
     match move std.sync.Channel.send(c_ch, cache.share()) {
@@ -634,43 +780,46 @@ priv fn daemon_search_worker(
     move st: std.sync.Shared<Vec<TargetFile>>,
     move sq: std.sync.Shared<spoor.query.Query>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    move res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, spoor.search.FileRec)>)>>,
+    move res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>>,
     move cache: GlobalCache,
     repo_id: u64,
     n: u64,
     chunk: u64,
     options: spoor.search.Options,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock } {
     let sc: regex.Scratch = regex.Scratch.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let local_ex: u64 = 0u64
+    let local_tally: spoor.search.Tally = spoor.search.Tally {}
     let local_tot: u64 = 0u64
     let local_recs: Vec<(u64, spoor.search.FileRec)> = []
     loop {
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
         if start >= n { break }
+        if options.deadline_ms > 0 && spoor.index.now_ms() >= options.deadline_ms {
+            local_tally.cut_short = true
+            break
+        }
         let end: u64 = std.num.min(start + chunk, n)
-        let batch: Vec<(u64, u32, str, str)> = st.with({ (ts: Vec<TargetFile>) -> Vec<(u64, u32, str, str)> =>
-            let b: Vec<(u64, u32, str, str)> = Vec.with_capacity(end - start)
-            for idx in start..end {
-                let t: TargetFile = ts[idx].clone()
-                b.push((idx, t.file_id, t.abspath, t.display))
-            }
+        let batch: Vec<(u64, TargetFile)> = st.with({ (ts: Vec<TargetFile>) -> Vec<(u64, TargetFile)> =>
+            let b: Vec<(u64, TargetFile)> = Vec.with_capacity(end - start)
+            for idx in start..end { b.push((idx, ts[idx].clone())) }
             b
         })
         sq.with({ qv: spoor.query.Query =>
-            for (idx, file_id, abspath, display) in batch {
-                let (ex, maybe_rec) = search_one_cached(repo_id, file_id, abspath, display, options, qv, cache, mut sc, mut buf)
-                if ex { local_ex += 1u64 }
+            for (idx, t) in batch {
+                let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, options, qv, cache, mut sc, mut buf)
+                local_tally.add(seen)
                 if move maybe_rec is .Some(rec) {
+                    rec.changed_ms = t.changed_ms
+                    rec.version = t.version()
                     local_tot += rec.total
                     local_recs.push((idx, move rec))
                 }
             }
         })
     }
-    res.with_mutex({ mut acc: (u64, u64, Vec<(u64, spoor.search.FileRec)>) =>
-        acc.0 += local_ex
+    res.with_mutex({ mut acc: (spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>) =>
+        acc.0.join(local_tally)
         acc.1 += local_tot
         while local_recs.len() > 0u64 {
             match (try local_recs.pop()) {
@@ -696,19 +845,19 @@ priv fn search_one_cached(
     cache: GlobalCache,
     mut sc: regex.Scratch,
     mut buf: std.bytes.Bytes,
-) -> (bool, Option<spoor.search.FileRec>) needs { std.sys.Fs } {
-    if cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
-        return move hit
+) -> (spoor.search.Seen, Option<spoor.search.FileRec>) needs { std.sys.Fs } {
+    if move cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
+        return if spoor.search.wants_mtime(options) { spoor.search.with_mtime(move hit, abspath) } else { move hit }
     }
     buf.clear()
     let ok: bool = try {
         std.sys.Fs.read_into(abspath, mut buf)?
         true
     } catch { std.sys.IoError { .. } => false }
-    if !ok { return (false, .None) }
+    if !ok { return (.Unreadable, .None) }
     let data: [u8] = buf.view_of()
     let flags: u8 = spoor.search.compute_buf_flags(data)
-    let res: (bool, Option<spoor.search.FileRec>) = spoor.search.search_bytes(data, display, options, q, mut sc, flags)
+    let res: (spoor.search.Seen, Option<spoor.search.FileRec>) = spoor.search.search_bytes(data, display, options, q, mut sc, flags)
     cache.put(repo_id, file_id, data.to_vec(), flags)
-    move res
+    if spoor.search.wants_mtime(options) { spoor.search.with_mtime(move res, abspath) } else { move res }
 }

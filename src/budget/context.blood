@@ -1,0 +1,118 @@
+namespace spoor.budget
+
+// What a session has in context already (ADR-0005 §11). The daemon proves
+// which lines those are; here they are shown as references or left out, and
+// counted either way. A page also says what it sent, for the next one.
+
+@derive(Copy, Eq)
+pub enum Seen {
+    /// Name the lines that were sent before, without their text.
+    Refs
+    /// Only count them.
+    Delta
+    /// Send everything again.
+    Full
+}
+
+pub fn Seen.name(s: Seen) -> str {
+    match s {
+        .Refs => "refs",
+        .Delta => "delta",
+        .Full => "full",
+    }
+}
+
+pub fn parse_seen(text: str) -> Option<Seen> {
+    for s in [Seen.Refs, Seen.Delta, Seen.Full] { if text == s.name() { return .Some(s) } }
+    .None
+}
+
+/// What one page has to do with the pages before it in the session.
+@derive(Copy)
+pub struct Context {
+    /// The daemon answered, and can prove what did not change.
+    pub verified: bool = false,
+    pub matches: u64 = 0,
+    pub files: u64 = 0,
+    /// Files on the page that changed since the session was sent some of them.
+    pub changed: u64 = 0,
+    /// Files on the page that are sent again for want of proof.
+    pub unverified: u64 = 0,
+}
+
+pub fn Context.add(mut c: Context, other: Context) {
+    c.verified = c.verified || other.verified
+    c.matches += other.matches
+    c.files += other.files
+    c.changed += other.changed
+    c.unverified += other.unverified
+}
+
+/// Whether the page has to tell. Who asked is always answered.
+pub fn Context.tells(c: Context, shape: Shape) -> bool { shape.session || c.matches + c.changed + c.unverified > 0 }
+
+/// The same in words, for a text page. No line is left out without it.
+pub fn context_notes(c: Context, shape: Shape) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.matches > 0 {
+        let how: str = if shape.seen == .Delta { "left out" } else { "did not repeat" }
+        out.push("$how ${c.matches} matches in ${c.files} files that this session was sent before and that did not change; seen=full sends them again")
+    }
+    if c.changed > 0 { out.push("${c.changed} files changed since this session was sent lines of them") }
+    if c.unverified > 0 { out.push("${c.unverified} files were sent before, but nothing proves that they did not change, so they are shown again") }
+    if shape.session && !c.verified && shape.seen != .Full { out.push("nothing proves what this session was sent before, so everything is shown") }
+    out
+}
+
+priv fn json_context(mut w: std.json.Writer, c: Context, shape: Shape) {
+    w.key("session")
+    w.begin_object()
+    w.field_str("seen", shape.seen.name())
+    w.field_bool("verified", c.verified)
+    w.field_u64("in_context_matches", c.matches)
+    if c.files > 0 { w.field_u64("in_context_files", c.files) }
+    if c.changed > 0 { w.field_u64("changed_files", c.changed) }
+    if c.unverified > 0 { w.field_u64("unverified_files", c.unverified) }
+    w.end_object()
+}
+
+/// Line numbers in order as spans: `40-41`, `68`.
+pub fn spans(lines: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..lines.len() {
+        if i + 1 < lines.len() && lines[i + 1] == lines[i] + 1 { continue }
+        out.push(if from == i { "${lines[i]}" } else { "${lines[from]}-${lines[i]}" })
+        from = i + 1
+    }
+    out
+}
+
+/// A piece that the session has, all of it.
+priv fn known(b: Book, piece: u64) -> bool {
+    for l in b.pieces[piece].lines { if !b.found.files[b.pieces[piece].file].shown[l.at].in_context { return false } }
+    b.pieces[piece].lines.len() > 0
+}
+
+/// The lines that a page of `n` pieces sends, or None if nobody keeps them.
+priv fn served(b: Book, n: u64) -> Option<spoor.search.Served> {
+    let .Some(memory) = b.found.memory.clone() else { return .None }
+    if memory.watch == 0 || b.by_file { return .None }
+    let place: Map<u64, u64> = Map.new()
+    let out: spoor.search.Served = spoor.search.Served { memory: memory, asked_ms: b.found.watched.asked_ms, files: [] }
+    for i in b.from..b.from + n {
+        let f: u64 = b.pieces[i].file
+        if b.found.files[f].version == 0 { continue }
+        for l in b.pieces[i].lines {
+            let m: spoor.search.MatchRec = b.found.files[f].shown[l.at].clone()
+            if m.in_context || m.same_as > 0 { continue }
+            if place.lookup(f) is .None {
+                place.insert(f, out.files.len())
+                out.files.push((b.found.files[f].version, []))
+            }
+            let at: u64 = place.lookup(f) ?? continue
+            out.files[at].1.push((m.line, m.fingerprint()))
+        }
+    }
+    if out.files.len() > 0 { .Some(move out) } else { .None }
+}

@@ -124,11 +124,20 @@ def main():
     r = recv()
     tools = r["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert set(by_name.keys()) == {"search_code", "index_repo", "index_status", "drop_index"}, tools
+    assert set(by_name.keys()) == {"search_code", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
     assert "pattern" in by_name["search_code"]["inputSchema"]["required"], tools
     assert by_name["search_code"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["search_code"]
+    assert by_name["find_symbol"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["find_symbol"]
+    assert by_name["find_references"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["find_references"]
+    assert by_name["explore"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["explore"]
     assert by_name["index_repo"]["annotations"] == {
         "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["index_repo"]
@@ -143,7 +152,20 @@ def main():
               "max_files", "max_line_chars", "files_only", "files_with_matches",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
         assert p in sc_props, p
-    print("ok   tools/list exposes all 4 annotated tools with full search_code parity")
+    fs_props = by_name["find_symbol"]["inputSchema"]["properties"]
+    for p in ("name", "path", "outline", "budget", "max_per_file", "max_files", "max_line_chars",
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh",
+              "json", "cursor", "overview"):
+        assert p in fs_props, p
+    fr_props = by_name["find_references"]["inputSchema"]["properties"]
+    for p in ("name", "path", "mode", "budget", "max_per_file", "max_files", "max_line_chars",
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
+        assert p in fr_props, p
+    ex_props = by_name["explore"]["inputSchema"]["properties"]
+    for p in ("name", "path", "budget", "max_files", "max_line_chars",
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
+        assert p in ex_props, p
+    print("ok   tools/list exposes all 7 annotated tools with full search_code parity")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
@@ -183,6 +205,131 @@ def main():
     r = recv()
     assert r["result"]["isError"] is True and "no folder" in r["result"]["content"][0]["text"], r
     print("ok   expanded search_code flags and error handling work")
+
+    def search(rid, **arguments):
+        send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+              "params": {"name": "search_code", "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture, **arguments}}})
+        r = recv()["result"]
+        return r["isError"], r["content"][0]["text"]
+
+    failed, text = search(35, max_files=1)
+    assert not failed and "next cursor: " in text, text
+    cursor = text.rstrip().rsplit("next cursor: ", 1)[1].rstrip(")")
+    failed, more = search(36, max_files=1, cursor=cursor)
+    assert not failed and more.split("\n")[0] != text.split("\n")[0], more
+    failed, doc = search(37, cursor=cursor, json=True)
+    assert not failed and json.loads(doc)["schema"] == "spoor.search/v1" and json.loads(doc)["earlier_matches"] > 0, doc
+    assert "rollup: " in search(38, overview="on")[1]
+    for bad in ({"cursor": cursor, "word": True}, {"cursor": "junk"}, {"order": "best"}, {"overview": "yes"}):
+        failed, text = search(39, **bad)
+        assert failed and text.startswith("search_code: "), text
+    print("ok   ranked pages continue with a cursor, rollups on request")
+
+    send({"jsonrpc": "2.0", "id": 40, "method": "tools/call",
+          "params": {"name": "search_code", "arguments": {"pattern": "spoorNeedle", "path": fixture}}})
+    r = recv()["result"]
+    notes = [c["text"] for c in r["content"][1:]]
+    assert r["isError"] is False and "0 matched" in r["content"][0]["text"], r
+    assert any("2 by ignore rules (no_ignore)" in n for n in notes), notes
+    assert any(n.startswith("note: did you mean: ") and "SPOOR_NEEDLE (" in n for n in notes), notes
+    failed, doc = search(40, pattern="spoorNeedle", json=True)
+    doc = json.loads(doc)
+    assert not failed and doc["diagnostics"]["skipped"]["ignored"] == 2, doc
+    said = {s["pattern"]: (s["matches"], s["files"]) for s in doc["suggestions"]}
+    again = json.loads(search(40, json=True)[1])
+    assert said["SPOOR_NEEDLE"] == (again["total_matches"], again["total_files"]), (said, again)
+    print("ok   an empty search says what was skipped and which names do match")
+
+    # The pinned tool list has room for a batch in search_code itself.
+    assert sc_props["also"]["type"] == "array" and sc_props["also"]["items"]["required"] == ["pattern"], sc_props
+    assert {"modified_since", "changed_this_session"} <= set(sc_props), sc_props
+    failed, doc = search(47, json=True, budget=1500, also=[{"pattern": "spoor_needle", "ignore_case": True}, {"pattern": "spoorNeedle"}, {"pattern": "ab(?=c)"}, "SPOOR_NEEDLE"])
+    doc = json.loads(doc)
+    assert not failed and [q["query"] for q in doc["queries"]] == [1, 2, 3, 4, 5], doc
+    assert doc["usage"]["tokens"] <= 1500 and doc["freshness"] == {"index": "none"}, doc
+    assert doc["queries"][0]["total_matches"] == again["total_matches"] <= doc["queries"][1]["total_matches"], doc
+    assert doc["queries"][2]["diagnostics"]["skipped"]["ignored"] == 2 and "error" in doc["queries"][3], doc
+    assert all(f["matches"] == [] for f in doc["queries"][4]["files"]) and doc["queries"][4]["shown_matches"] > 0, doc
+    failed, text = search(48, also=[{"pattern": "ab(?=c)"}, {"pattern": "main", "path": os.path.join(fixture, "no-such-dir")}])
+    assert not failed and "query 2: ab(?=c)\n  error: " in text and "query 3: main\n  error: no folder" in text and "\nstats: " in text, text
+    for bad in ({"also": []}, {"also": "x"}, {"also": [{}]}, {"also": [{"pattern": "x"}] * 10}, {"also": [{"pattern": "x"}], "cursor": "y"}, {"modified_since": "soon"}):
+        failed, text = search(49, **bad)
+        assert failed and text.startswith("search_code: "), (bad, text)
+    assert search(49, pattern="ab(?=c)", also=[{"pattern": "a(?=b)"}])[0]
+    print("ok   a batch goes through search_code, with one budget and a result for each")
+
+    failed, doc = search(50, json=True, changed_this_session=True)
+    doc = json.loads(doc)
+    assert not failed and doc["total_matches"] == 0 and doc["window"]["left_out_matches"] == again["total_matches"], doc
+    assert doc["window"]["session"]["complete"] is False, doc  # nobody watched: by modification time
+    fresh = os.path.join(fixture, "just_now.rs")
+    with open(fresh, "w") as f:
+        f.write("SPOOR_NEEDLE\n")
+    try:
+        doc = json.loads(search(50, json=True, changed_this_session=True)[1])
+        assert [os.path.basename(f["path"]) for f in doc["files"]] == ["just_now.rs"], doc
+        assert doc["usage"]["ruled_out_files"] == 0 and doc["usage"]["search_ms"] >= 0, doc
+        text = search(50, modified_since="2020-01-01", order="recent")[1]
+        assert "just_now.rs" in text.split("\n")[0] and "\nstats: " in text and "index none" in text, text
+    finally:
+        os.remove(fresh)
+    print("ok   windows, and a stamp on every result")
+
+    # find_symbol: definition lookup, file outline, and error validation.
+    send({"jsonrpc": "2.0", "id": 51, "method": "tools/call",
+          "params": {"name": "find_symbol", "arguments": {"name": "main", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is False and "main.rs" in r["content"][0]["text"] and "fn main" in r["content"][0]["text"], r
+    send({"jsonrpc": "2.0", "id": 52, "method": "tools/call",
+          "params": {"name": "find_symbol", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+    r = recv()["result"]
+    fdoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and fdoc["schema"] == "spoor.symbols/v1" and fdoc["total_definitions"] == 1, fdoc
+    main_rs = os.path.join(fixture, "src", "main.rs")
+    send({"jsonrpc": "2.0", "id": 53, "method": "tools/call",
+          "params": {"name": "find_symbol", "arguments": {"outline": True, "path": main_rs, "json": True}}})
+    r = recv()["result"]
+    odoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and odoc["outline"] is True and odoc["total_definitions"] >= 1, odoc
+    for bad in ({}, {"name": "main", "outline": True, "path": main_rs}, {"outline": True}, {"outline": True, "path": fixture}):
+        send({"jsonrpc": "2.0", "id": 54, "method": "tools/call",
+              "params": {"name": "find_symbol", "arguments": bad}})
+        r = recv()["result"]
+        assert r["isError"] is True and r["content"][0]["text"].startswith("find_symbol: "), (bad, r)
+    print("ok   find_symbol finds definitions, outlines files, and rejects bad arguments")
+
+    # find_references: refs, callers, callees, and error validation.
+    send({"jsonrpc": "2.0", "id": 55, "method": "tools/call",
+          "params": {"name": "find_references", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+    r = recv()["result"]
+    rdoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and rdoc["schema"] == "spoor.refs/v1" and rdoc["approximate"] is True, rdoc
+    for mode in ("callers", "callees"):
+        send({"jsonrpc": "2.0", "id": 56, "method": "tools/call",
+              "params": {"name": "find_references", "arguments": {"name": "helper", "path": fixture, "mode": mode, "json": True}}})
+        r = recv()["result"]
+        assert r["isError"] is False and json.loads(r["content"][0]["text"])["mode"] == mode, (mode, r)
+    send({"jsonrpc": "2.0", "id": 57, "method": "tools/call",
+          "params": {"name": "find_references", "arguments": {"name": "helper", "path": fixture, "mode": "bad"}}})
+    r = recv()["result"]
+    assert r["isError"] is True and r["content"][0]["text"].startswith("find_references: "), r
+    print("ok   find_references handles refs, callers, callees, and rejects bad arguments")
+
+    # explore: single-call definitions + callers + callees + refs within 1,000 tokens.
+    send({"jsonrpc": "2.0", "id": 58, "method": "tools/call",
+          "params": {"name": "explore", "arguments": {"name": "helper", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is False and "explore helper:" in r["content"][0]["text"] and len(r["content"][0]["text"].encode()) <= 4000, r
+    send({"jsonrpc": "2.0", "id": 59, "method": "tools/call",
+          "params": {"name": "explore", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+    r = recv()["result"]
+    edoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and edoc["schema"] == "spoor.explore/v1" and edoc["usage"]["tokens"] <= 1000, edoc
+    send({"jsonrpc": "2.0", "id": 60, "method": "tools/call",
+          "params": {"name": "explore", "arguments": {"path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is True and r["content"][0]["text"].startswith("explore: "), r
+    print("ok   explore combines symbol context within 1000 tokens and rejects missing name")
 
     # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",

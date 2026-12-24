@@ -1,0 +1,47 @@
+namespace spoor.daemon
+
+// Which files of a repo changed while the daemon watched it (ADR-0005 §9).
+// Only what the watcher saw is in here, so an entry is a fact; what happened
+// before `since_ms` may be missing, and whoever reads it is told so.
+
+/// Entries kept. A checkout can touch every file of a repo.
+priv const JOURNAL_MAX: u64 = 10000
+
+pub struct Journal {
+    /// When the first entry can be from, in milliseconds since 1970.
+    pub began_ms: u64,
+    /// From here on, every change is in `changes`.
+    pub since_ms: u64,
+    /// When it was set aside, or 0 while it is kept up.
+    pub closed_ms: u64 = 0,
+    /// Path in the repo and when the change was seen.
+    pub changes: Map<str, u64>,
+}
+
+/// Begin to note changes at `now`, going on from the journal of `before` the
+/// index was replaced. No one watched in between.
+pub fn Journal.start(before: Option<Journal>, now: u64) -> Journal {
+    if before is .Some(j) { return Journal { began_ms: j.began_ms, since_ms: now, changes: j.changes.clone() } }
+    Journal { began_ms: now, since_ms: now, changes: Map.new() }
+}
+
+/// A copy to keep while no one watches.
+pub fn Journal.set_aside(j: Journal, now: u64) -> Journal {
+    let out: Journal = j.clone()
+    out.closed_ms = now
+    out
+}
+
+/// False if older entries had to be forgotten for it.
+pub fn Journal.note(mut j: Journal, rel: str, now: u64) -> bool {
+    j.changes.insert(rel.clone(), now)
+    if j.changes.len() <= JOURNAL_MAX { return true }
+    // Forget the older half, and own up to it.
+    let times: Vec<u64> = []
+    for p in j.changes.keys() { times.push(j.changes.lookup(p) ?? 0) }
+    times.sort()
+    let cut: u64 = times[times.len() / 2]
+    for p in j.changes.keys() { if (j.changes.lookup(p) ?? 0) <= cut { let _ = j.changes.remove(p) } }
+    j.since_ms = std.num.max(j.since_ms, cut + 1)
+    false
+}

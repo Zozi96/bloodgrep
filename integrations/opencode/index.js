@@ -31,8 +31,14 @@ function runHook(event, payload, timeoutMs) {
 
 function checkPreTool(tool, args, directory) {
   const name = String(tool || "").toLowerCase();
-  if (name !== "grep" && name !== "bash" && name !== "shell") {
-    return;
+  if (
+    name !== "grep" &&
+    name !== "bash" &&
+    name !== "shell" &&
+    name !== "edit" &&
+    name !== "multiedit"
+  ) {
+    return null;
   }
   const decision = runHook(
     "pre-tool",
@@ -46,14 +52,15 @@ function checkPreTool(tool, args, directory) {
   if (decision && decision.decision === "deny" && decision.reason) {
     throw new Error(decision.reason);
   }
+  return decision;
 }
 
-function notifySessionStart(directory) {
-  return runHook(
-    "session-start",
-    { cwd: directory || process.cwd() },
-    SESSION_TIMEOUT_MS,
-  );
+function notifySessionStart(directory, sessionID) {
+  const payload = { cwd: directory || process.cwd() };
+  if (sessionID) {
+    payload.sessionID = sessionID;
+  }
+  return runHook("session-start", payload, SESSION_TIMEOUT_MS);
 }
 
 // OpenCode V1 function plugin export (`plugin: [...]` / `.opencode/plugins/*.js`).
@@ -71,7 +78,7 @@ export const SpoorPlugin = async (input) => {
         const sid = event?.properties?.info?.id || "default";
         if (seenSessions.has(sid)) return;
         seenSessions.add(sid);
-        notifySessionStart(directory);
+        notifySessionStart(directory, event?.properties?.info?.id);
       }
     },
   };
@@ -87,13 +94,37 @@ const plugin = {
 
     if (typeof ctx?.hooks?.on === "function") {
       ctx.hooks.on("tool.execute.before", async (event) => {
-        checkPreTool(event?.tool, event?.args, event?.directory || directory);
+        const decision = checkPreTool(
+          event?.tool,
+          event?.args,
+          event?.directory || directory,
+        );
+        if (
+          decision?.decision === "allow" &&
+          decision?.additionalContext &&
+          event?.sessionID &&
+          typeof ctx?.session?.instructions?.entry?.put === "function"
+        ) {
+          try {
+            await ctx.session.instructions.entry.put({
+              sessionID: event.sessionID,
+              key: "spoor-fanout",
+              value: decision.additionalContext,
+            });
+          } catch {
+            // Fail open if instructions API is unavailable.
+          }
+        }
       });
       ctx.hooks.on("session.created", async (event) => {
         const sid = event?.sessionID || event?.properties?.info?.id || "default";
         if (seenSessions.has(sid)) return;
         seenSessions.add(sid);
-        const note = notifySessionStart(event?.directory || directory) || startup;
+        const note =
+          notifySessionStart(
+            event?.directory || directory,
+            event?.sessionID || event?.properties?.info?.id,
+          ) || startup;
         if (
           note?.additionalContext &&
           event?.sessionID &&

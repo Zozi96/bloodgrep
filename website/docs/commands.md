@@ -10,6 +10,12 @@ spoor index <repo> [--rebuild] [--no-daemon]
     build or incrementally update the index
 spoor search <pattern> <repo> [options]
     search (indexed, via daemon by default)
+spoor def <name> [path] [options] | --outline <file>
+    where a name is defined, or what one file defines (computed at query time)
+spoor refs|callers|callees <name> [path] [options]
+    classified references and approximate callers/callees by name (ambiguity noted)
+spoor explore <name> [path] [options]
+    definitions, callers, callees, and key references in one budgeted call (1,000 tok default)
 spoor status <repo>
     index state + pending changes + daemon status
 spoor drop <repo>
@@ -19,8 +25,9 @@ spoor setup [--agent LIST|all] [--scope user|project]
                 [--dir PATH] [--dry-run] [--remove]
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
+    grep redirect, advisory pre-edit fan-out check, scoped compact forget, and <250-token hot map
 spoor mcp [--timeout 30]
-    MCP server on stdio (4 tools)
+    MCP server on stdio (7 tools)
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 ```
 
@@ -35,7 +42,17 @@ spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 | `--max-per-file N` | Cap matches shown per file |
 | `--max-files N` | Cap files shown |
 | `--max-line-chars N` | Truncate long lines |
-| `--json` | Stable JSON output |
+| `--json` | Versioned JSON output (`spoor.search/v1`), best matches first |
+| `--order ranked\|walk\|recent` | Best matches first, by path, or newest files first (default: `ranked` for `--json` and MCP, `walk` for text) |
+| `--cursor TOKEN` | Continue a ranked result, or open one group of its rollup; repeat the same pattern, path and options |
+| `--overview`, `--no-overview` | Always or never add counts by folder, extension and top files |
+| `--also PATTERN` | One more search in the same call and budget, up to 10 in all |
+| `--timeout S` | Time limit for a call with `--also` |
+| `--modified-since AGE\|TIME` | Only files changed since then, such as `2h` |
+| `--changed-this-session` | Only files changed since the daemon began to watch the repo |
+| `--session NAME` | With `--json`: do not repeat lines that `NAME` was already sent and that are proven unchanged |
+| `--seen refs\|delta\|full` | Name those lines, only count them, or send them again (default: `refs`) |
+| `--stats` | What the response cost, on stderr |
 | `--files-only` | File paths with counts and an omitted-matches notice |
 | `-l`, `--files-with-matches` | Plain path per line, early exit |
 | `--scan` | Force a plain parallel scan |
@@ -54,10 +71,14 @@ together with `--index` is a usage error (exit 2), and so is a missing
 search path: a nonexistent root is never silently treated as an empty
 result.
 
+When nothing matches, notes on stderr (with `--json`, the keys `diagnostics`
+and `suggestions`) say how many files were skipped and why, and which
+similar names do match.
+
 Exit codes: search `0` = matches found, `1` = no matches, `2` = error.
 Other commands: `0` = ok, `1` = failed / nothing to report, `2` = usage error.
 
-Daemon and installer environment variables:
+Environment variables:
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -65,6 +86,8 @@ Daemon and installer environment variables:
 | `SPOOR_CACHE_MB` | Daemon cache cap (MiB) | `256` |
 | `SPOOR_REPO_IDLE_S` | Detach a repo after this idle time (s) | `1800` |
 | `SPOOR_DAEMON_IDLE_S` | Daemon exits after this idle time (s) | `900` |
+| `SPOOR_SESSION` | Name of the MCP server's session; on the CLI, used only with `--seen` | random per MCP server |
+| `SPOOR_SEEN` | MCP: default for `seen` (`refs`, `delta` or `full`) | `refs` |
 | `SPOOR_STATE_DIR` | Integration state directory | OS state dir |
 | `SPOOR_NO_SETUP` | Installer: skip agent auto-setup when `1` | unset |
 

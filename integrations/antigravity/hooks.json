@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|grep_search",
+        "matcher": "run_command|grep_search|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",

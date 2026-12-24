@@ -1,0 +1,96 @@
+namespace spoor.cli
+
+/// `spoor def`: where a name is defined, or what a file defines.
+pub fn def(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let w: spoor.define.Wanted = spoor.define.Wanted { version: version.clone(), name: "", root: ".", options: spoor.search.Options {}, shape: spoor.budget.Shape {} }
+    let names: Vec<str> = []
+    let outline: bool = false
+    let scan: bool = false
+    let index: bool = false
+    let end_opts: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if end_opts || !a.starts_with("-") || a.len() == 1 {
+            names.push(a)
+        } else if a == "--" {
+            end_opts = true
+        } else if a == "--outline" {
+            outline = true
+        } else if a == "--json" {
+            w.shape.json = true
+        } else if a == "--hidden" {
+            w.options.filters.hidden = true
+        } else if a == "--no-ignore" {
+            w.options.filters.no_ignore = true
+        } else if a == "--include-noise" {
+            w.options.filters.include_noise = true
+        } else if a == "--scan" {
+            scan = true
+        } else if a == "--index" {
+            index = true
+        } else if a == "--no-daemon" {
+            w.no_daemon = true
+        } else if a == "--fresh" {
+            w.options.fresh = true
+        } else if a == "--overview" {
+            w.overview = .On
+        } else if a == "--no-overview" {
+            w.overview = .Off
+        } else if a == "--cursor" || a == "--budget" || a == "--max-tokens" || a == "--max-per-file" || a == "--max-files" || a == "--max-line-chars" {
+            if i + 1 >= args.len() {
+                complain("spoor def: $a needs a value")
+                return 2
+            }
+            i += 1
+            if a == "--cursor" {
+                w.cursor = .Some(args[i].clone())
+            } else {
+                let v: u64 = std.num.parse_u64(args[i]) ?? {
+                    complain("spoor def: $a needs a whole number, not ${args[i]}")
+                    return 2
+                }
+                if a == "--budget" || a == "--max-tokens" { w.shape.max_tokens = v }
+                if a == "--max-per-file" { w.options.max_per_file = v }
+                if a == "--max-files" { w.shape.max_files = v }
+                if a == "--max-line-chars" { w.options.max_line_chars = v }
+            }
+        } else {
+            complain("spoor def: unknown option $a")
+            return 2
+        }
+        i += 1
+    }
+    if names.len() == 0 {
+        complain(if outline { "spoor def: --outline needs a file" } else { "spoor def: missing NAME; usage: spoor def NAME [path], or spoor def --outline FILE" })
+        return 2
+    }
+    if names.len() > (if outline { 1 } else { 2 }) {
+        complain("spoor def: unexpected argument ${names[names.len() - 1]}")
+        return 2
+    }
+    if scan && index {
+        complain("spoor def: --scan and --index conflict; pass only one")
+        return 2
+    }
+    if scan { w.options.use_index = .Never }
+    if index { w.options.use_index = .Always }
+    if outline {
+        w.root = names[0].clone()
+    } else {
+        if names[0].len() == 0 {
+            complain("spoor def: NAME is empty")
+            return 2
+        }
+        w.name = names[0].clone()
+        if names.len() == 2 { w.root = names[1].clone() }
+    }
+    let a: spoor.define.Answer = try { spoor.define.run(w)? } catch { spoor.define.Refused { why } => {
+        complain("spoor def: $why")
+        return 2
+    } }
+    for n in a.notes { complain(n) }
+    if a.page.stats.len() > 0 { complain("spoor: ${a.page.stats}") }
+    put_out(a.page.text, [])
+    if a.page.total > 0 { 0 } else { 1 }
+}

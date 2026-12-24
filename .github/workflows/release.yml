@@ -9,7 +9,7 @@ on:
       version:
         description: 'Version to package for dry-run builds (without leading v)'
         required: false
-        default: '0.1.0'
+        default: '0.2.0'
         type: string
 
 permissions:
@@ -53,7 +53,7 @@ jobs:
           if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
             ver="${GITHUB_REF_NAME#v}"
           else
-            ver="${INPUT_VERSION:-0.1.0}"
+            ver="${INPUT_VERSION:-0.2.0}"
             ver="${ver#v}"
           fi
           case "$ver" in
@@ -147,6 +147,11 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           python3 tests/gen_fixture.py "$tmp/small" >/dev/null
           python3 tests/mcp_client.py ./spoor "$tmp/small"
+          python3 tests/test_symbols.py ./spoor
+          python3 tests/test_refs.py ./spoor
+          python3 tests/test_explore.py ./spoor
+          # Not tried on macOS yet, where file events arrive in another way.
+          if [ "$(uname)" = Linux ]; then python3 tests/test_session.py ./spoor; fi
           sh tests/test_install.sh ./spoor
           python3 tests/test_integrations.py ./spoor
 

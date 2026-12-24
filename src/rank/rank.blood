@@ -1,0 +1,317 @@
+namespace spoor.rank
+
+// In which order a result is worth showing (ADR-0005). Ranking decides
+// only what a page shows first: it never drops a match and never changes
+// a count. It is a function of the result alone, not of how the result was
+// found, so that the index, the daemon and a scan all give the same order,
+// and a cursor made by one works with the others. All integers, and every
+// tie is broken, for the same reason.
+
+@derive(Copy, Eq)
+pub enum Order {
+    /// Most useful first.
+    Ranked
+    /// As the files were walked.
+    Walk
+    /// Files modified lately first, and ranked among those of about the
+    /// same age.
+    Recent
+}
+
+/// What a page shows or leaves out as a whole: neighbouring matching
+/// lines of one file or, when files are what is asked for, one file.
+pub struct Piece {
+    /// Index into `Found.files`.
+    pub file: u64,
+    /// In line order. Empty for a file as a whole.
+    pub lines: Vec<Line>,
+}
+
+@derive(Copy)
+pub struct Line {
+    /// Index into the file's `shown`.
+    pub at: u64,
+    /// Other lines in the result with the same text, all ranked lower.
+    pub repeats: u64 = 0,
+}
+
+/// More neighbouring lines than this make another piece, so that a piece
+/// fits any reasonable budget.
+priv const PIECE_LINES: u64 = 5
+
+/// How many lines per file to collect to show the best `max_per_file` of
+/// them (0 = all). The rest are counted, but no cursor reaches them.
+pub fn collect(max_per_file: u64) -> u64 {
+    if max_per_file == 0 || max_per_file > std.u64.MAX / 4 { return 0 }
+    std.num.max(max_per_file * 4, 20)
+}
+
+/// The pieces of `found`, all of them, in the order to show them.
+///
+/// They come in rounds: the first has the best `max_per_file` lines of
+/// every file, the next has the next best. Within a round, a line whose
+/// text was already shown goes after all that are new.
+pub fn rank(found: spoor.search.Found, required: Vec<str>, order: Order, max_per_file: u64, by_file: bool) -> Vec<Piece> {
+    let per_round: u64 = if max_per_file == 0 { std.u64.MAX } else { max_per_file }
+    if order == .Walk { return walked(found, per_round, by_file) }
+    let files: Vec<i64> = file_scores(found)
+    let place: Vec<u64> = path_order(found)
+    let hits: Vec<Hit> = []
+    let slots: Vec<Slot> = []
+    let bonus: Vec<Vec<u64>> = rarity(found, required)
+    let ages: Vec<u64> = if order == .Recent { age_steps(found) } else { zeros(found.files.len()) }
+    for i in 0..found.files.len() {
+        let best: i64 = files[i]
+        let first: bool = true
+        for k in 0..found.files[i].shown.len() {
+            let score: i64 = line_score(found.files[i], k, files[i], if bonus.len() > 0 { bonus[i][k] } else { 0 })
+            if first || score > best { best = score }
+            first = false
+            if !by_file { hits.push(Hit { down: down(score) + ages[i], place: place[i], line: found.files[i].shown[k].line, file: i, at: k }) }
+        }
+        if by_file || first {
+            slots.push(Slot { round: 0, repeated: false, down: down(best) + ages[i], place: place[i], line: 0, file: i, from: 0, to: 0 })
+        }
+    }
+    hits.sort()
+    // The best of several equal lines stands for them all.
+    let seen: Map<str, u64> = Map.new()
+    let repeats: Vec<u64> = Vec.with_capacity(hits.len())
+    let repeated: Vec<bool> = Vec.with_capacity(hits.len())
+    for h in hits {
+        let text: str = found.files[h.file].shown[h.at].text.trim()
+        // Definitions that read the same still define different things.
+        let before: Option<u64> = if found.files[h.file].shown[h.at].symbol is .Some(_) { .None } else { seen.lookup(text) }
+        repeated.push(before.is_some())
+        match before {
+            .Some(b) => { repeats[b] += 1 },
+            .None => seen.insert(move text, repeats.len()),
+        }
+        repeats.push(0)
+    }
+    // Deal each file's lines into rounds, new ones first.
+    let dealt: Vec<u64> = zeros(found.files.len())
+    let rows: Vec<Row> = Vec.with_capacity(hits.len())
+    for again in [false, true] {
+        for i in 0..hits.len() {
+            if repeated[i] != again { continue }
+            let f: u64 = hits[i].file
+            rows.push(Row { file: f, round: dealt[f] / per_round, repeated: again, line: hits[i].line, hit: i })
+            dealt[f] += 1
+        }
+    }
+    rows.sort()
+    let from: u64 = 0
+    while from < rows.len() {
+        let to: u64 = from + 1
+        let best: u64 = hits[rows[from].hit].down
+        while to < rows.len() && to - from < PIECE_LINES && rows[to].follows(rows[to - 1]) {
+            best = std.num.min(best, hits[rows[to].hit].down)
+            to += 1
+        }
+        let h: Hit = hits[rows[from].hit]
+        // A few points for neighbours: more to see in one place.
+        slots.push(Slot { round: rows[from].round, repeated: rows[from].repeated, down: best - std.num.min(to - from - 1, 3), place: h.place, line: h.line, file: h.file, from: from, to: to })
+        from = to
+    }
+    slots.sort()
+    let out: Vec<Piece> = Vec.with_capacity(slots.len())
+    for s in slots {
+        let lines: Vec<Line> = []
+        for r in s.from..s.to { lines.push(Line { at: hits[rows[r].hit].at, repeats: repeats[rows[r].hit] }) }
+        out.push(Piece { file: s.file, lines: move lines })
+    }
+    out
+}
+
+/// What the reader of the first `n` pieces has seen, as one number.
+pub fn served(found: spoor.search.Found, pieces: Vec<Piece>, n: u64) -> u64 {
+    let h: u64 = spoor.contract.HASH_START
+    for i in 0..std.num.min(n, pieces.len()) {
+        h = spoor.contract.hash_text(h, found.files[pieces[i].file].path)
+        for l in pieces[i].lines {
+            h = spoor.contract.hash_u64(h, found.files[pieces[i].file].shown[l.at].line)
+            h = spoor.contract.hash_text(h, found.files[pieces[i].file].shown[l.at].text)
+        }
+    }
+    h
+}
+
+// ---------------- walk order ----------------
+
+priv fn walked(found: spoor.search.Found, per_round: u64, by_file: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let round: u64 = 0
+    let more: bool = true
+    while more {
+        more = false
+        for i in 0..found.files.len() {
+            let n: u64 = found.files[i].shown.len()
+            if by_file || n == 0 {
+                if round == 0 { out.push(Piece { file: i, lines: [] }) }
+                continue
+            }
+            // `per_round` can be the largest number there is.
+            let from: u64 = if round == 0 { 0 } else { round * per_round }
+            if from >= n { continue }
+            let to: u64 = if n - from > per_round { from + per_round } else { n }
+            for k in from..to { out.push(Piece { file: i, lines: [Line { at: k }] }) }
+            if to < n { more = true }
+        }
+        round += 1
+    }
+    out
+}
+
+// ---------------- sort keys ----------------
+
+@derive(Copy, Eq, Ord)
+priv struct Hit { down: u64, place: u64, line: u64, file: u64, at: u64 }
+
+@derive(Copy, Eq, Ord)
+priv struct Row { file: u64, round: u64, repeated: bool, line: u64, hit: u64 }
+
+priv fn Row.follows(r: Row, before: Row) -> bool {
+    r.file == before.file && r.round == before.round && r.repeated == before.repeated && r.line == before.line + 1
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Slot { round: u64, repeated: bool, down: u64, place: u64, line: u64, file: u64, from: u64, to: u64 }
+
+/// A score as a key that sorts the highest first. Scores stay far below.
+priv fn down(score: i64) -> u64 { (1000000 - score).to_u64() }
+
+priv fn zeros(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0..n { out.push(0) }
+    out
+}
+
+/// The place of each file among all of them by path.
+priv fn path_order(found: spoor.search.Found) -> Vec<u64> {
+    let paths: Vec<(str, u64)> = Vec.with_capacity(found.files.len())
+    for i in 0..found.files.len() { paths.push((found.files[i].path.clone(), i)) }
+    paths.sort()
+    let place: Vec<u64> = zeros(paths.len())
+    for p in 0..paths.len() { place[paths[p].1] = p }
+    place
+}
+
+// ---------------- scores ----------------
+
+// One class outweighs everything within it together: less than a third of
+// one for rarity, a quarter against prose, and a few points for how recent
+// the file is and how short its path. A definition is a class of its own;
+// one in a test, or of a longer name than was asked for, comes half a
+// class before what it would otherwise be equal to.
+priv const CLASS: i64 = 256
+pub const VENDORED: i64 = 0
+pub const TEST: i64 = 1
+pub const CODE: i64 = 2
+priv const DEFINITION: i64 = 3
+
+priv const DAY_NS: i64 = 86400000000000
+priv const MINUTE_NS: i64 = 60000000000
+
+/// What every line of a file starts from.
+priv fn file_scores(found: spoor.search.Found) -> Vec<i64> {
+    let newest: i64 = 0
+    for f in found.files { newest = std.num.max(newest, f.mtime_ns) }
+    let out: Vec<i64> = Vec.with_capacity(found.files.len())
+    for f in found.files {
+        let rel: str = spoor.search.relative_path(found.root, f.path)
+        let score: i64 = path_class(rel) * CLASS
+        if spoor.search.is_prose(rel) { score -= CLASS / 4 }
+        // 4 points if changed within a day of the newest, 0 after a week.
+        if f.mtime_ns > 0 { score += std.num.max(4 - bit_length(((newest - f.mtime_ns) / DAY_NS).to_u64()), 0) }
+        let depth: u64 = rel.split("/").len()
+        score -= std.num.min(depth + rel.len() / 16, 32).to_i64()
+        out.push(score)
+    }
+    out
+}
+
+/// For each file, how much later its age puts it: more than any score could
+/// make up for with every doubling, from one minute behind the newest file.
+/// Relative to that one, so that the order does not change with the clock.
+priv fn age_steps(found: spoor.search.Found) -> Vec<u64> {
+    let newest: i64 = 0
+    for f in found.files { newest = std.num.max(newest, f.mtime_ns) }
+    let out: Vec<u64> = Vec.with_capacity(found.files.len())
+    for f in found.files { out.push(bit_length(((newest - f.mtime_ns) / MINUTE_NS).to_u64()).to_u64() * 10000000) }
+    out
+}
+
+priv fn line_score(f: spoor.search.FileRec, k: u64, base: i64, rare: u64) -> i64 {
+    let score: i64 = base + 4 * std.num.min(rare, 20).to_i64()
+    // Which class the path gave, as `file_scores` stays within half of one.
+    let class: i64 = (base + CLASS / 2) / CLASS
+    if f.shown[k].machine { return score - class * CLASS }
+    let defines: u8 = f.shown[k].defines
+    if defines == spoor.search.DEFINES_NOTHING { return score }
+    if defines == spoor.search.DEFINES_NAME {
+        if class == CODE { return score + CLASS * (DEFINITION - CODE) }
+        if class == TEST { return score + CLASS * (CODE - TEST) + CLASS / 2 }
+    }
+    score + CLASS / 2
+}
+
+priv fn bit_length(x: u64) -> i64 { 64 - x.leading_zeros().to_i64() }
+
+/// How rare the rarest **Required Text** in each kept line is: about the
+/// binary logarithm of how many files were examined for each that has it.
+/// Empty when there are not several texts to compare.
+priv fn rarity(found: spoor.search.Found, required: Vec<str>) -> Vec<Vec<u64>> {
+    if required.len() < 2 || required.len() > 32 { return [] }
+    let needles: Vec<str> = []
+    for r in required { needles.push(std.text.ascii_lower_str(r)) }
+    let files_with: Vec<u64> = zeros(needles.len())
+    let holds: Vec<Vec<u64>> = Vec.with_capacity(found.files.len())
+    for f in found.files {
+        let lines: Vec<u64> = Vec.with_capacity(f.shown.len())
+        let any: u64 = 0
+        for m in f.shown {
+            let low: str = std.text.ascii_lower_str(m.text)
+            let bits: u64 = 0
+            for j in 0..needles.len() { if low.contains(needles[j]) { bits = bits | (1u64 << j) } }
+            any = any | bits
+            lines.push(bits)
+        }
+        for j in 0..needles.len() { if any & (1u64 << j) != 0 { files_with[j] += 1 } }
+        holds.push(move lines)
+    }
+    let rare: Vec<u64> = []
+    for n in files_with { rare.push(std.num.max(bit_length(found.examined + 1) - bit_length(n + 1), 0).to_u64()) }
+    for lines in mut holds {
+        for i in 0..lines.len() {
+            let best: u64 = 0
+            for j in 0..rare.len() { if lines[i] & (1u64 << j) != 0 { best = std.num.max(best, rare[j]) } }
+            lines[i] = best
+        }
+    }
+    holds
+}
+
+// ---------------- what a path says about its file ----------------
+
+priv const VENDORED_DIRS: [str; 6] = ["vendor", "third_party", "node_modules", "bower_components", "site-packages", "generated"]
+/// Build output at the top of a repo, but often source deeper down.
+priv const VENDORED_TOP_DIRS: [str; 4] = ["build", "dist", "out", "target"]
+priv const TEST_DIRS: [str; 8] = ["test", "tests", "__tests__", "spec", "specs", "testdata", "fixtures", "e2e"]
+
+/// VENDORED, TEST or CODE, from a path relative to the search root.
+pub fn path_class(rel: str) -> i64 {
+    let parts: Vec<str> = rel.split("/")
+    let dirs: u64 = parts.len() - 1
+    let name: str = parts[dirs].clone()
+    for i in 0..dirs {
+        for d in VENDORED_DIRS { if parts[i] == d { return VENDORED } }
+        if i == 0 { for d in VENDORED_TOP_DIRS { if parts[i] == d { return VENDORED } } }
+    }
+    for mark in [".min.", ".pb.", "_generated.", ".generated.", "_pb2."] { if name.contains(mark) { return VENDORED } }
+    if name.ends_with(".lock") { return VENDORED }
+    for i in 0..dirs { for d in TEST_DIRS { if parts[i] == d { return TEST } } }
+    if name.starts_with("test_") || name == "conftest.py" { return TEST }
+    for mark in ["_test.", "_tests.", "_spec.", ".test.", ".spec."] { if name.contains(mark) { return TEST } }
+    CODE
+}

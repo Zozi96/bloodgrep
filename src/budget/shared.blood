@@ -1,0 +1,229 @@
+namespace spoor.budget
+
+// The results of a batch on one page (ADR-0005 §8). The queries share the
+// budget: each may have an equal part of it, and what one leaves goes to
+// those that need more. A line that several of them match is paid for once.
+
+/// One query and its result, or why there is none.
+pub struct Part {
+    pub pattern: str,
+    pub found: Option<spoor.search.Found>,
+    pub error: str = "",
+    /// Its telemetry has no share in `Paged.stats`; that is about the whole.
+    pub request: Request,
+}
+
+priv struct Sheet {
+    book: Option<Book>,
+    request: Request,
+    /// In front of the page: the query and, in text, its error.
+    head: str,
+    /// The end of the page: what the query cost, and in text the notice.
+    tail: str,
+}
+
+/// Room kept for what one query cost.
+priv const COST_BYTES: u64 = 90
+
+/// The shares have settled by then; every round keeps to the budget.
+priv const ROUNDS: u64 = 4
+
+/// `shape` and `telemetry` are for the whole. `total` counts the matches of
+/// every query, so a line can count more than once.
+pub fn present_batch(move parts: Vec<Part>, shape: Shape, whole: Telemetry) -> Paged {
+    let budget: u64 = budget_bytes(shape.max_tokens)
+    let same_scope: bool = one_scope(parts)
+    let telemetry: Telemetry = whole.clone()
+    let fresh: bool = one_freshness(parts)
+    telemetry.mixed = !fresh
+    let scope: str = if shape.json && same_scope { scope_keys(parts) } else { "" }
+    let sheets: Vec<Sheet> = []
+    let paged: Paged = Paged { text: "", total: 0, drifted: false }
+    for i in 0..parts.len() {
+        let r: Request = parts[i].request.clone()
+        r.query = i + 1
+        r.pattern = parts[i].pattern.clone()
+        r.bare = same_scope
+        let s: Sheet = Sheet { book: .None, request: r, head: "", tail: "" }
+        if parts[i].error.len() > 0 {
+            s.head = if shape.json { error_json(i + 1, parts[i].pattern, parts[i].error) } else { "query ${i + 1}: ${one_line(parts[i].pattern)}\n  error: ${one_line(parts[i].error)}\n" }
+        } else if !shape.json {
+            s.head = "query ${i + 1}: ${one_line(parts[i].pattern)}\n"
+            if !fresh && parts[i].request.telemetry is .Some(t) { s.head.push("  index ${age(t.fresh)}\n") }
+        } else if parts[i].request.telemetry is .Some(t) {
+            s.tail = "${if fresh { "" } else { json_fresh(t.fresh) }},\"usage\":{${json_cost(t)}}"
+        }
+        if parts[i].found.clone() is .Some(f) {
+            paged.total += f.total
+            s.book = .Some(open_book(move f, s.request))
+        }
+        sheets.push(move s)
+    }
+    // Everything that is there whatever the shares are.
+    let stamp: u64 = stamp_room(.Some(telemetry.clone()), shape.json, budget)
+    let fixed: u64 = stamp + scope.len() + 70 + sheets.len()
+    for s in sheets { fixed += s.head.len() + if s.tail.len() > 0 { std.num.max(COST_BYTES, s.tail.len()) } else { 0 } }
+    let left: u64 = if budget == std.u64.MAX { budget } else { budget - std.num.min(fixed, budget) }
+    let wants: Vec<u64> = []
+    for s in sheets { wants.push(if s.book is .Some(_) { std.u64.MAX } else { 0 }) }
+    let pages: Vec<Fitted> = []
+    let given: Vec<u64> = []
+    for _round in 0..ROUNDS {
+        let next: Vec<u64> = share(left, wants)
+        if next == given { break }
+        given = move next
+        pages = lay_out(mut sheets, given)
+        let content: bool = true
+        for i in 0..sheets.len() {
+            let full: bool = if sheets[i].book is .Some(b) { pages[i].n >= b.most && !pages[i].trimmed } else { true }
+            if full { wants[i] = tokens(pages[i].text.len()) * 4 } else { content = false }
+        }
+        if content || budget == std.u64.MAX { break }
+    }
+    let texts: Vec<str> = []
+    let truncated: bool = false
+    for i in 0..sheets.len() {
+        if sheets[i].book is .None {
+            texts.push(sheets[i].head.clone())
+            continue
+        }
+        if pages[i].left_out { truncated = true }
+        paged.context.add(pages[i].context)
+        if !pages[i].cut && sheets[i].book.clone() is .Some(b) && served(b, pages[i].n) is .Some(s) { paged.served.push(move s) }
+        texts.push(if shape.json { join_json(pages[i].text, sheets[i].tail).trim() } else { "${sheets[i].head}${pages[i].text}" })
+    }
+    if shape.json {
+        let doc: str = "{\"schema\":\"${spoor.contract.SCHEMA}\",\"queries\":[${std.text.join(texts, ",")}],\"truncated\":$truncated$scope}\n"
+        paged.text = stamped(doc, "", telemetry, true, "")
+        return paged
+    }
+    for n in context_notes(paged.context, shape) { telemetry.beside += n.len() }
+    let whole: str = std.text.join(texts, "")
+    let text: str = finish_text(whole, if budget == std.u64.MAX { budget } else { budget - std.num.min(stamp, budget) }, "")
+    // Some lines are gone, and nobody knows which.
+    if text.len() != whole.len() { paged.served = [] }
+    if telemetry.inline && (stamp > 0 || budget == std.u64.MAX) {
+        paged.text = stamped(text, "", telemetry, false, "")
+    } else {
+        paged.stats = stats_of(telemetry, text)
+        paged.text = text
+    }
+    paged
+}
+
+/// Divide `whole` so that nobody gets more than they want, and nobody less
+/// than an equal part unless they want less.
+pub fn share(whole: u64, wants: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open: Vec<u64> = []
+    for i in 0..wants.len() {
+        out.push(0)
+        open.push(i)
+    }
+    if whole == std.u64.MAX { return wants.clone() }
+    let left: u64 = whole
+    while open.len() > 0 {
+        let each: u64 = left / open.len()
+        let more: Vec<u64> = []
+        for i in open {
+            if wants[i] > each { more.push(i) } else {
+                out[i] = wants[i]
+                left -= wants[i]
+            }
+        }
+        if more.len() == open.len() {
+            for i in more { out[i] = each }
+            break
+        }
+        open = move more
+    }
+    out
+}
+
+/// A page for every sheet with its share. What a page leaves of its share,
+/// because the next piece is larger, is there for the pages after it.
+priv fn lay_out(mut sheets: Vec<Sheet>, given: Vec<u64>) -> Vec<Fitted> {
+    let out: Vec<Fitted> = []
+    let shown: Map<str, u64> = Map.new()
+    let spare: u64 = 0
+    for i in 0..sheets.len() {
+        let empty: Fitted = Fitted { text: "", notice: "", n: 0, files: 0 }
+        let .Some(b) = sheets[i].book.clone() else {
+            out.push(move empty)
+            continue
+        }
+        for f in mut b.found.files {
+            for m in mut f.shown { m.same_as = if m.clipped || m.in_context { 0 } else { shown.lookup(spoor.contract.handle(f.path, m.line)) ?? 0 } }
+        }
+        let r: Request = sheets[i].request.clone()
+        // Only the whole budget can be without limit, and 0 would be.
+        let bytes: u64 = if given[i] == std.u64.MAX { 0 } else { std.num.max(given[i] + spare, 4) }
+        r.shape.max_tokens = bytes / 4
+        let page: Fitted = if b.found.total == 0 && !r.shape.json {
+            Fitted { text: present(b.found, r.shape), notice: "", n: 0, files: 0 }
+        } else {
+            best_page(b, r)
+        }
+        for p in b.from..b.from + page.n {
+            let f: u64 = b.pieces[p].file
+            for l in b.pieces[p].lines {
+                let m: spoor.search.MatchRec = b.found.files[f].shown[l.at].clone()
+                if m.same_as == 0 && !m.clipped && !m.in_context { shown.insert(spoor.contract.handle(b.found.files[f].path, m.line), i + 1) }
+            }
+        }
+        if bytes > 0 { spare = bytes - std.num.min(page.text.len(), bytes) }
+        out.push(move page)
+    }
+    out
+}
+
+priv fn one_scope(parts: Vec<Part>) -> bool {
+    let first: Option<spoor.search.Found> = .None
+    for p in parts {
+        let .Some(f) = p.found.clone() else { continue }
+        if first is .Some(a) {
+            if a.root != f.root || a.filters.hidden != f.filters.hidden || a.filters.no_ignore != f.filters.no_ignore || a.filters.include_noise != f.filters.include_noise { return false }
+        } else {
+            first = .Some(f)
+        }
+    }
+    first is .Some(_)
+}
+
+/// `,"roots":[...],"filters":{...}` of the first part that has a result.
+priv fn scope_keys(parts: Vec<Part>) -> str {
+    for p in parts {
+        let .Some(f) = p.found.clone() else { continue }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        json_scope(mut w, f.root, f.filters)
+        w.end_object()
+        let doc: str = std.json.Writer.finish(move w)
+        return ",${doc[1..doc.len() - 1]}"
+    }
+    ""
+}
+
+/// Whether the telemetry of the whole can speak for every query.
+priv fn one_freshness(parts: Vec<Part>) -> bool {
+    let first: Option<spoor.explain.Freshness> = .None
+    for p in parts {
+        let .Some(t) = p.request.telemetry.clone() else { continue }
+        if first is .Some(a) {
+            if a.index != t.fresh.index || a.generation != t.fresh.generation { return false }
+        } else {
+            first = .Some(t.fresh)
+        }
+    }
+    true
+}
+
+priv fn error_json(query: u64, pattern: str, error: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("query", query)
+    w.field_str("pattern", pattern)
+    w.field_str("error", error)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}

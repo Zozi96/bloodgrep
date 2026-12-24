@@ -1,0 +1,56 @@
+namespace spoor.contract
+
+priv fn sample() -> Search {
+    Search { pattern: "a", rules: spoor.query.Rules {}, filters: spoor.files.Filters {}, root: "r", ranked: true, by_file: false, max_per_file: 5, max_line_chars: 180 }
+}
+
+test "a cursor comes back as it was made" {
+    for offset in [0u64, 127, 128, 300, 4611686018427387904] {
+        for under in ["", "src/año #L3"] {
+            let c: Cursor = open_cursor(encode_cursor(Cursor { search: 7, offset: offset, stamp: std.u64.MAX, under: under.clone(), ext: ".rs" }), 7)?
+            assert c.offset == offset && c.stamp == std.u64.MAX && c.under == under && c.ext == ".rs"
+        }
+    }
+}
+
+test "a cursor that is damaged or from elsewhere is refused" {
+    let token: str = encode_cursor(Cursor { search: 7, offset: 300, under: "src" })
+    assert (try open_cursor(token, 8)) is .Err(e) && e.why.contains("another search")
+    for n in 0..token.len() - 6 { assert (try open_cursor(token[0..n].clone(), 7)).is_err() }
+    for bad in ["", "!!", "AAAA", "____________________________________"] { assert (try open_cursor(bad, 7)).is_err() }
+}
+
+test "whatever changes the order of a result changes its fingerprint" {
+    let base: u64 = fingerprint(sample())
+    assert base == fingerprint(sample())
+    let others: Vec<Search> = []
+    let s: Search = sample()
+    s.pattern = "ar"
+    s.root = ""
+    others.push(s.clone())
+    s = sample()
+    s.rules.icase = true
+    others.push(s.clone())
+    s = sample()
+    s.filters.hidden = true
+    others.push(s.clone())
+    s = sample()
+    s.ranked = false
+    others.push(s.clone())
+    s = sample()
+    s.by_file = true
+    others.push(s.clone())
+    s = sample()
+    s.max_per_file = 6
+    others.push(s.clone())
+    s = sample()
+    s.recent = true
+    others.push(s.clone())
+    s = sample()
+    s.since = "2h"
+    others.push(s.clone())
+    s = sample()
+    s.session = true
+    others.push(s.clone())
+    for o in others { assert fingerprint(o) != base }
+}

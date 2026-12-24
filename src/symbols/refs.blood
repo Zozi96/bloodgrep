@@ -1,0 +1,393 @@
+namespace spoor.symbols
+
+// Per-line reference classification, enclosing function attribution, and
+// approximate body callees (ADR-0005 §13). Built strictly on the lexical
+// scanner (`lex_of` + `layout`), without an AST or type resolution.
+
+@derive(Copy, Eq)
+pub enum RefKind {
+    Definition
+    Call
+    Reference
+    Import
+    Comment
+    StringLit
+    Text
+}
+
+pub fn RefKind.name(k: RefKind) -> str {
+    match k {
+        .Definition => "definition",
+        .Call => "call",
+        .Reference => "reference",
+        .Import => "import",
+        .Comment => "comment",
+        .StringLit => "string",
+        .Text => "text",
+    }
+}
+
+pub fn RefKind.rank(k: RefKind) -> u64 {
+    match k {
+        .Definition => 0,
+        .Call => 1,
+        .Reference => 2,
+        .Import => 3,
+        .Comment => 4,
+        .StringLit => 5,
+        .Text => 6,
+    }
+}
+
+pub struct RefHit {
+    pub line: u64,
+    pub from: u64,
+    pub to: u64,
+    pub kind: RefKind,
+    pub enclosing: str,
+    pub enclosing_line: u64,
+}
+
+pub struct Callee {
+    pub name: str,
+    pub line: u64,
+    pub count: u64,
+}
+
+pub struct DefCallees {
+    pub def: Definition,
+    pub callees: Vec<Callee>,
+}
+
+pub struct FileRefs {
+    pub defs: Vec<Definition>,
+    pub hits: Vec<RefHit>,
+    pub def_callees: Vec<DefCallees>,
+}
+
+/// Analyze one file for occurrences of `name` (whole-word, case-sensitive)
+/// and, when `want_callees` is true, approximate callees in matching bodies.
+pub fn analyze_file(d: [u8], lang: Language, name: str, want_callees: bool) -> FileRefs {
+    if !mentions(d, name) {
+        return FileRefs { defs: [], hits: [], def_callees: [] }
+    }
+    let needle: Vec<u8> = std.bytes.of_str(name)
+    if lang == .None {
+        return FileRefs { defs: [], hits: text_hits(d, needle), def_callees: [] }
+    }
+    let lay: FileLayout = layout(d, lang, name)
+    let def_lines: Set<u64> = Set.new()
+    let def_within: Map<u64, str> = Map.new()
+    for def in lay.defs {
+        let _ = def_lines.insert(def.line)
+        if def_within.lookup(def.line) is .None { def_within.insert(def.line, def.within.clone()) }
+    }
+    let c: [u8] = lay.code.view_of()
+    let tags: [u8] = lay.tags.view_of()
+    let hits: Vec<RefHit> = []
+    let n: u64 = d.len
+    let lineno: u64 = 1
+    let line_start: u64 = 0
+    let import_parens: u64 = 0
+    while line_start < n {
+        let line_end: u64 = std.bytes.find_byte(d, line_start, n, '\n')
+        let code_end: u64 = if line_end > line_start && d[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        let line_is_import: bool = import_parens > 0 || is_import_line(c, line_start, code_end, lang)
+        if line_is_import {
+            import_parens = update_import_parens(c, line_start, code_end, import_parens)
+        }
+        let best_pos: u64 = 0
+        let best_end: u64 = 0
+        let best_kind: RefKind = .Text
+        let have_best: bool = false
+        let search_at: u64 = line_start
+        while search_at < code_end {
+            let pos: u64 = std.bytes.find(d, search_at, code_end, needle)
+            if pos >= code_end { break }
+            let end: u64 = pos + needle.len()
+            let word_ok: bool = (pos == 0 || !is_name(d[pos - 1])) && (end == n || !is_name(d[end]) || !is_name(d[end - 1]))
+            if word_ok {
+                let tag: u8 = tags[pos]
+                let kind: RefKind = if tag == LEX_CODE {
+                    if def_lines.contains(lineno) {
+                        .Definition
+                    } else if line_is_import {
+                        .Import
+                    } else if is_call_at(c, pos, end, line_start, lang) {
+                        .Call
+                    } else {
+                        .Reference
+                    }
+                } else if tag == LEX_COMMENT {
+                    .Comment
+                } else {
+                    .StringLit
+                }
+                if !have_best || kind.rank() < best_kind.rank() {
+                    best_pos = pos
+                    best_end = end
+                    best_kind = kind
+                    have_best = true
+                }
+            }
+            search_at = pos + 1
+        }
+        if have_best {
+            let enc: str = ""
+            let enc_line: u64 = 0
+            if best_kind == .Definition {
+                enc = def_within.lookup(lineno) ?? ""
+            } else {
+                let (e_name, e_line) = enclosing_at(lay.scopes, best_pos)
+                enc = e_name
+                enc_line = e_line
+            }
+            hits.push(RefHit {
+                line: lineno,
+                from: best_pos,
+                to: best_end,
+                kind: best_kind,
+                enclosing: enc,
+                enclosing_line: enc_line,
+            })
+        }
+        line_start = if line_end < n { line_end + 1 } else { n }
+        lineno += 1
+    }
+    let def_callees: Vec<DefCallees> = []
+    if want_callees {
+        for def in lay.defs {
+            let callees: Vec<Callee> = if def.body_to > def.body_from {
+                extract_callees(d, c, def.body_from, def.body_to, lang)
+            } else {
+                []
+            }
+            def_callees.push(DefCallees { def: def.clone(), callees: move callees })
+        }
+    }
+    FileRefs { defs: move lay.defs, hits: move hits, def_callees: move def_callees }
+}
+
+priv fn text_hits(d: [u8], needle: Vec<u8>) -> Vec<RefHit> {
+    let out: Vec<RefHit> = []
+    let n: u64 = d.len
+    let lineno: u64 = 1
+    let line_start: u64 = 0
+    while line_start < n {
+        let line_end: u64 = std.bytes.find_byte(d, line_start, n, '\n')
+        let code_end: u64 = if line_end > line_start && d[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        let search_at: u64 = line_start
+        while search_at < code_end {
+            let pos: u64 = std.bytes.find(d, search_at, code_end, needle)
+            if pos >= code_end { break }
+            let end: u64 = pos + needle.len()
+            if (pos == 0 || !is_name(d[pos - 1])) && (end == n || !is_name(d[end]) || !is_name(d[end - 1])) {
+                out.push(RefHit { line: lineno, from: pos, to: end, kind: .Text, enclosing: "", enclosing_line: 0 })
+                break
+            }
+            search_at = pos + 1
+        }
+        line_start = if line_end < n { line_end + 1 } else { n }
+        lineno += 1
+    }
+    out
+}
+
+priv fn is_import_line(c: [u8], from: u64, to: u64, lang: Language) -> bool {
+    let i: u64 = skip_blanks(c, from)
+    if i >= to { return false }
+    if c[i] == '#' {
+        let j: u64 = skip_blanks(c, i + 1)
+        let w: u64 = word_end_in(c, j)
+        return w > j && std.bytes.eq(c[j..w], "include")
+    }
+    let e: u64 = word_end_in(c, i)
+    if e == i { return false }
+    let first: [u8] = c[i..e]
+    if one_of(first, ["import", "use", "require", "require_relative", "require_once", "include", "include_once", "using"]) {
+        // Avoid classifying JS `import(` dynamic calls or Python `foo` vars.
+        if std.bytes.eq(first, "import") && lang == .Script && skip_blanks(c, e) < to && c[skip_blanks(c, e)] == '(' {
+            return false
+        }
+        return true
+    }
+    if std.bytes.eq(first, "from") && (lang == .Python || lang == .Script) {
+        return std.bytes.find(c, e, to, std.bytes.of_str("import")) < to
+    }
+    if std.bytes.eq(first, "pub") || std.bytes.eq(first, "extern") {
+        let j: u64 = skip_blanks(c, e)
+        if j < to && c[j] == '(' {
+            let p: u64 = past_group_in(c, j)
+            if p > j { j = skip_blanks(c, p) }
+        }
+        let w: u64 = word_end_in(c, j)
+        if w > j && (std.bytes.eq(c[j..w], "use") || (std.bytes.eq(first, "extern") && std.bytes.eq(c[j..w], "crate"))) {
+            return true
+        }
+    }
+    if std.bytes.eq(first, "export") && lang == .Script {
+        return std.bytes.find(c, e, to, std.bytes.of_str("from")) < to
+    }
+    false
+}
+
+priv fn update_import_parens(c: [u8], from: u64, to: u64, depth: u64) -> u64 {
+    let d: u64 = depth
+    for k in from..to {
+        if c[k] == '(' { d += 1 }
+        if c[k] == ')' && d > 0 { d -= 1 }
+    }
+    d
+}
+
+priv fn is_call_at(c: [u8], pos: u64, end: u64, line_start: u64, lang: Language) -> bool {
+    let i: u64 = skip_blanks(c, end)
+    // Rust turbofish `foo::<T>(` or generic call `foo<T>(` / `foo[T](`
+    if i + 1 < c.len() && c[i] == ':' && c[i + 1] == ':' && i + 2 < c.len() && c[i + 2] == '<' {
+        let p: u64 = past_angles_in(c, i + 2)
+        if p > i + 2 { i = skip_blanks(c, p) }
+    } else if i < c.len() && c[i] == '<' {
+        let p: u64 = past_angles_in(c, i)
+        if p > i { i = skip_blanks(c, p) }
+    } else if i < c.len() && c[i] == '[' && (lang == .Go || lang == .Python) {
+        let p: u64 = past_group_in(c, i)
+        if p > i { i = skip_blanks(c, p) }
+    }
+    if i < c.len() && c[i] == '(' { return true }
+    // Constructor call `new Foo` (even without parens in JS/PHP/Ruby-like).
+    let b: u64 = pos
+    while b > line_start && (c[b - 1] == ' ' || c[b - 1] == '\t') { b -= 1 }
+    if b >= line_start + 3 && std.bytes.eq(c[b - 3..b], "new") {
+        if b - 3 == line_start || !is_name(c[b - 4]) { return true }
+    }
+    false
+}
+
+priv fn enclosing_at(scopes: Vec<ScopeSpan>, pos: u64) -> (str, u64) {
+    let best_name: str = ""
+    let best_line: u64 = 0
+    let best_code: bool = false
+    let best_len: u64 = std.u64.MAX
+    let found: bool = false
+    for sp in scopes {
+        if pos < sp.start || pos >= sp.end { continue }
+        let span_len: u64 = sp.end - sp.start
+        let better: bool = !found
+            || (sp.is_code && !best_code)
+            || (sp.is_code == best_code && span_len < best_len)
+        if better {
+            best_name = if sp.within.len() > 0 { "${sp.within}.${sp.name}" } else { sp.name.clone() }
+            best_line = sp.line
+            best_code = sp.is_code
+            best_len = span_len
+            found = true
+        }
+    }
+    (best_name, best_line)
+}
+
+priv const CALL_KEYWORDS: [str; 49] = [
+    "if", "elif", "else", "for", "while", "loop", "switch", "match", "case", "catch", "except",
+    "with", "return", "yield", "await", "throw", "raise", "assert", "sizeof", "typeof",
+    "instanceof", "delete", "new", "def", "fn", "func", "function", "fun", "class", "struct",
+    "enum", "trait", "impl", "interface", "type", "let", "const", "var", "pub", "priv",
+    "import", "from", "use", "require", "in", "not", "and", "or", "as",
+]
+
+priv const CALL_KEYWORDS_2: [str; 10] = [
+    "is", "try", "do", "go", "defer", "select", "where", "when", "guard", "repeat",
+]
+
+priv const CALL_KEYWORDS_3: [str; 2] = ["until", "unless"]
+
+priv fn is_call_keyword(word: [u8]) -> bool {
+    one_of(word, CALL_KEYWORDS) || one_of(word, CALL_KEYWORDS_2) || one_of(word, CALL_KEYWORDS_3)
+}
+
+priv fn extract_callees(d: [u8], c: [u8], from: u64, to: u64, lang: Language) -> Vec<Callee> {
+    let out: Vec<Callee> = []
+    let index: Map<str, u64> = Map.new()
+    let line: u64 = 1 + std.bytes.count_byte(d[0..from], '\n')
+    let i: u64 = from
+    while i < to {
+        let ch: u8 = c[i]
+        if ch == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        if !is_name(ch) || (ch >= '0' && ch <= '9') {
+            i += 1
+            continue
+        }
+        let end: u64 = word_end_in(c, i)
+        if end > to { end = to }
+        let word: [u8] = c[i..end]
+        let has_dot: bool = dot_before(c, i, from)
+        if (has_dot || !is_call_keyword(word)) && is_call_after(c, end, to, lang) {
+            let line_start: u64 = i
+            while line_start > from && c[line_start - 1] != '\n' { line_start -= 1 }
+            // Skip nested function/method definition headers inside the body.
+            let prev_w: [u8] = prev_word(c, i, line_start)
+            if !one_of(prev_w, ["def", "fn", "func", "function", "fun", "class", "struct", "enum", "trait"]) {
+                let raw_name: str = std.text.from_utf8_lossy(word)
+                let qual: str = if has_dot { qualifier_before(c, i, from) } else { "" }
+                let full: str = if qual.len() > 0 { "$qual.$raw_name" } else { raw_name }
+                match index.lookup(full) {
+                    .Some(idx) => { out[idx].count += 1 },
+                    .None => {
+                        index.insert(full.clone(), out.len())
+                        out.push(Callee { name: full, line: line, count: 1 })
+                    },
+                }
+            }
+        }
+        i = end
+    }
+    out
+}
+
+priv fn is_call_after(c: [u8], end: u64, limit: u64, lang: Language) -> bool {
+    let i: u64 = skip_blanks(c, end)
+    if i >= limit { return false }
+    if i + 2 < limit && c[i] == ':' && c[i + 1] == ':' && c[i + 2] == '<' {
+        let p: u64 = past_angles_in(c, i + 2)
+        if p > i + 2 && p <= limit { i = skip_blanks(c, p) }
+    } else if c[i] == '<' {
+        let p: u64 = past_angles_in(c, i)
+        if p > i && p <= limit { i = skip_blanks(c, p) }
+    } else if c[i] == '[' && (lang == .Go || lang == .Python) {
+        let p: u64 = past_group_in(c, i)
+        if p > i && p <= limit { i = skip_blanks(c, p) }
+    }
+    i < limit && c[i] == '('
+}
+
+priv fn prev_word(c: [u8], pos: u64, line_start: u64) -> [u8] {
+    let e: u64 = pos
+    while e > line_start && (c[e - 1] == ' ' || c[e - 1] == '\t') { e -= 1 }
+    let s: u64 = e
+    while s > line_start && is_name(c[s - 1]) { s -= 1 }
+    c[s..e]
+}
+
+priv fn dot_before(c: [u8], pos: u64, limit_from: u64) -> bool {
+    let k: u64 = pos
+    while k > limit_from && (c[k - 1] == ' ' || c[k - 1] == '\t') { k -= 1 }
+    k > limit_from && c[k - 1] == '.'
+}
+
+priv fn qualifier_before(c: [u8], pos: u64, limit_from: u64) -> str {
+    let k: u64 = pos
+    while k > limit_from && (c[k - 1] == ' ' || c[k - 1] == '\t') { k -= 1 }
+    if k <= limit_from || c[k - 1] != '.' { return "" }
+    k -= 1
+    while k > limit_from && (c[k - 1] == ' ' || c[k - 1] == '\t') { k -= 1 }
+    let e: u64 = k
+    while k > limit_from && is_name(c[k - 1]) { k -= 1 }
+    if e == k { return "" }
+    let q: [u8] = c[k..e]
+    if q[0] >= '0' && q[0] <= '9' { return "" }
+    if one_of(q, ["self", "this", "cls", "super", "Self"]) { return "" }
+    std.text.from_utf8_lossy(q)
+}

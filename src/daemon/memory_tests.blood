@@ -1,0 +1,169 @@
+namespace spoor.daemon
+
+// ---------- tests ----------
+
+priv fn ident() -> Ident { Ident { status_ns: 50, modified_ns: 40, len: 9, inode: 3, dev: 1 } }
+
+priv fn some_file(version: u64, at_ms: u64, lines: Vec<(u64, u64)>) -> SentFile {
+    SentFile { version: version, watch: 7, ident: .Some(ident()), at_ms: at_ms, lines: lines.clone() }
+}
+
+test "only what is proven twice is the same" {
+    let f: SentFile = some_file(5, 0, [])
+    assert judge(f, 5, 7, .Some(ident()), true) == .Same
+    // The watcher saw a change.
+    assert judge(f, 6, 7, .Some(ident()), true) == .Changed
+    // A gap in the watch, folders that are not watched, an index that is
+    // behind, or a file that cannot be told.
+    assert judge(f, 5, 8, .Some(ident()), true) == .Unproven
+    assert judge(f, 5, 0, .Some(ident()), true) == .Unproven
+    assert judge(f, 5, 7, .Some(ident()), false) == .Unproven
+    assert judge(f, 5, 7, .None, true) == .Unproven
+    let blind: SentFile = some_file(5, 0, [])
+    blind.watch = 0
+    assert judge(blind, 5, 0, .Some(ident()), true) == .Unproven
+    let unsure: SentFile = some_file(5, 0, [])
+    unsure.ident = .None
+    assert judge(unsure, 5, 7, .Some(ident()), true) == .Unproven
+    // Written to or replaced, with the size and the time as they were.
+    let now: Ident = ident()
+    now.status_ns = 51
+    assert judge(f, 5, 7, .Some(now), true) == .Unproven
+    now = ident()
+    now.inode = 4
+    assert judge(f, 5, 7, .Some(now), true) == .Unproven
+    // The disk alone can prove a change, also after a gap.
+    now = ident()
+    now.modified_ns = 41
+    assert judge(f, 5, 7, .Some(now), true) == .Changed && judge(f, 5, 8, .Some(now), true) == .Changed
+}
+
+test "a file that changed during the search is not taken for what was sent" {
+    let st: std.sys.Stat = std.sys.Stat { kind: .File, len: 9, modified: std.time.Timestamp { ns: 1 }, inode: 3, changed: std.time.Timestamp { ns: 1000000000 } }
+    assert ident_since(st, 1000 + TICK_MS + 1) is .Some(i) && i.status_ns == 1000000000
+    assert ident_since(st, 1000 + TICK_MS) is .None && ident_since(st, 900) is .None
+    st.changed = std.time.Timestamp { ns: 0 }
+    assert ident_since(st, 5000) is .None
+}
+
+test "sessions and repos are kept apart, and forgetting is complete" {
+    let m: Memory = Memory.new(1)
+    m.note("a", "/r", "x.rs", some_file(5, 1, [(1, 10)]), 1)
+    assert m.of("a", "/r", 1).len() == 1 && m.of("b", "/r", 1).len() == 0 && m.of("a", "/s", 1).len() == 0
+    // More lines of the same file add up; of another content they do not.
+    m.note("a", "/r", "x.rs", some_file(5, 2, [(2, 20), (1, 10)]), 2)
+    assert m.of("a", "/r", 2).lookup("x.rs") is .Some(f) && f.lines.len() == 2
+    m.note("a", "/r", "x.rs", some_file(6, 3, [(3, 30)]), 3)
+    assert m.of("a", "/r", 3).lookup("x.rs") is .Some(g) && g.lines == [(3, 30)]
+    m.note("a", "/s", "y.rs", some_file(5, 3, [(1, 10)]), 3)
+    m.forget_repo("/r")
+    assert m.of("a", "/r", 3).len() == 0 && m.of("a", "/s", 3).len() == 1
+    m.expire(12, 10)
+    assert m.of("a", "/s", 12).len() == 1
+    m.expire(22, 10)
+    assert m.of("a", "/s", 22).len() == 0
+    m.note("a", "/s", "y.rs", some_file(5, 3, [(1, 10)]), 3)
+    m.forget()
+    assert m.era != 1 && m.of("a", "/s", 3).len() == 0
+}
+
+test "the memory is bounded, and the oldest goes first" {
+    let m: Memory = Memory.new(1)
+    for i in 0..SEATS_MAX + 1 { m.note("s$i", "/r", "x.rs", some_file(5, i, [(1, 10)]), i) }
+    assert m.of("s0", "/r", 100).len() == 0 && m.of("s1", "/r", 100).len() == 1 && m.of("s$SEATS_MAX", "/r", 100).len() == 1
+    for i in 0..SENT_FILES_MAX + 1 { m.note("s1", "/r", "f$i", some_file(5, 10 + i, [(1, 10)]), 200) }
+    let files: Map<str, SentFile> = m.of("s1", "/r", 200)
+    assert files.len() <= SENT_FILES_MAX && files.contains("f$SENT_FILES_MAX") && !files.contains("f0")
+}
+
+priv fn found() -> spoor.search.Found {
+    let f: spoor.search.FileRec = spoor.search.FileRec { path: "a.rs", total: 2, version: 5, shown: [
+        spoor.search.MatchRec { line: 1, text: "one", clipped: false },
+        spoor.search.MatchRec { line: 2, text: "two", clipped: false },
+    ] }
+    spoor.search.Found { root: ".", filters: spoor.files.Filters {}, files: [f], total: 2, examined: 1, route: .Index, watched: spoor.search.Watched { watch: 7 } }
+}
+
+test "a line is in context only if it reads as it did" {
+    let f: spoor.search.Found = found()
+    let one: u64 = f.files[0].shown[0].fingerprint()
+    let reply: RecallReply = RecallReply { era: 1, watch: 7, files: [Recalled { version: 5, state: .Same, lines: [(1, one), (2, one)] }] }
+    mark(mut f, "s", "/r", reply)
+    assert f.files[0].shown[0].in_context && !f.files[0].shown[1].in_context && f.files[0].sent == .Same
+    assert f.memory is .Some(m) && m.watch == 7 && m.era == 1
+    // A gap between the search and the question: what was judged counts as
+    // unproven, never as the same, and the page itself is not remembered.
+    reply.watch = 8
+    let g: spoor.search.Found = found()
+    mark(mut g, "s", "/r", reply)
+    assert !g.files[0].shown[0].in_context && g.files[0].sent == .Unproven && g.memory is .Some(n) && n.watch == 0
+    // And what the daemon could not prove across the gap is told as such.
+    let h: spoor.search.Found = found()
+    let unproven: RecallReply = RecallReply { era: 1, watch: 8, files: [Recalled { version: 5, state: .Unproven, lines: [] }] }
+    mark(mut h, "s", "/r", unproven)
+    assert h.files[0].sent == .Unproven && !h.files[0].shown[0].in_context
+}
+
+test "what is asked and told about the memory arrives as it was sent" {
+    let tok: Vec<u8> = Vec.filled(32, 1u8)
+    let a: Cursor = Cursor.new(encode_recall_req(tok, RecallRequest { repo_root: "/r", session: "año", versions: [5, 6] }), 33)
+    let q: RecallRequest = decode_recall_req(mut a)?
+    assert q.repo_root == "/r" && q.session == "año" && q.versions == [5, 6]
+    let states: [spoor.search.Sent; 4] = [.Never, .Same, .Changed, .Unproven]
+    let reply: RecallReply = RecallReply { era: 3, watch: 7, files: [] }
+    for s in states { reply.files.push(Recalled { version: 5, state: s, lines: [(1, std.u64.MAX)] }) }
+    let b: Cursor = Cursor.new(encode_recalled(reply), 1)
+    let r: RecallReply = decode_recalled(mut b)?
+    assert r.era == 3 && r.watch == 7 && r.files.len() == 4 && r.files[2].lines == [(1, std.u64.MAX)]
+    for i in 0..4 { assert r.files[i].state == states[i] }
+    let served: spoor.search.Served = spoor.search.Served { memory: spoor.search.Memory { session: "s", repo: "/r", era: 3, watch: 7 }, asked_ms: 9, files: [(5, [(1, 10), (2, 20)])] }
+    let raw: Vec<u8> = encode_remember_req(tok, served)
+    let c: Cursor = Cursor.new(raw.clone(), 33)
+    let t: spoor.search.Served = decode_remember_req(mut c)?
+    assert t.memory.session == "s" && t.memory.era == 3 && t.memory.watch == 7 && t.asked_ms == 9 && t.files.len() == 1 && t.files[0].1 == [(1, 10), (2, 20)]
+    let short: Cursor = Cursor.new(raw.slice(0, raw.len() - 1), 33)
+    assert (try decode_remember_req(mut short)).is_err()
+}
+
+test "forget_scoped links exact session first, then repo, then global" {
+    let m: Memory = Memory.new(10)
+    m.note("s1", "/repo-a", "a.py", some_file(1, 1, [(1, 11)]), 1)
+    m.note("s2", "/repo-a", "a.py", some_file(1, 1, [(1, 11)]), 1)
+    m.note("s1", "/repo-b", "b.py", some_file(1, 1, [(1, 11)]), 1)
+    m.note("anon-b", "/repo-b", "b.py", some_file(1, 1, [(1, 11)]), 1)
+
+    // Tier 1: exact session match forgets s1 in both repos, leaves s2 and anon-b intact.
+    let e0: u64 = m.era
+    m.forget_scoped("s1", "/repo-a")
+    assert m.era != e0
+    assert m.of("s1", "/repo-a", 2).len() == 0
+    assert m.of("s1", "/repo-b", 2).len() == 0
+    assert m.of("s2", "/repo-a", 2).len() == 1
+    assert m.of("anon-b", "/repo-b", 2).len() == 1
+
+    // Tier 2: unknown session falls back to canonical repo, leaves other repos intact.
+    let e1: u64 = m.era
+    m.forget_scoped("unmatched-hook-id", "/repo-a")
+    assert m.era != e1
+    assert m.of("s2", "/repo-a", 3).len() == 0
+    assert m.of("anon-b", "/repo-b", 3).len() == 1
+
+    // Tier 3: empty session and empty repo clears globally.
+    let e2: u64 = m.era
+    m.forget_scoped("", "")
+    assert m.era != e2
+    assert m.of("anon-b", "/repo-b", 4).len() == 0
+
+    // Protocol roundtrip for empty and scoped OP_FORGET payloads.
+    let tok: Vec<u8> = Vec.filled(32, 2u8)
+    let raw_empty: Vec<u8> = encode_forget_scoped_req(tok.clone(), "", "")
+    assert raw_empty.len() == 33u64
+    let ce: Cursor = Cursor.new(raw_empty, 33)
+    let (es, er) = decode_forget_req(mut ce)?
+    assert es == "" && er == ""
+    let raw_scoped: Vec<u8> = encode_forget_scoped_req(tok, "sess-1", "/repo-a")
+    let cs: Cursor = Cursor.new(raw_scoped, 33)
+    let (ss, sr) = decode_forget_req(mut cs)?
+    assert ss == "sess-1" && sr == "/repo-a"
+}
+

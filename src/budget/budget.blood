@@ -1,8 +1,12 @@
 namespace spoor.budget
 
 // What a search shows: its result as text or JSON, cut to fit the
-// caller's token budget. Implements the exact formula of the Prometheus
-// core (budget.rs, ADR-0017 D5/D6):
+// caller's token budget. This file is the plain text of the CLI, files as
+// they were walked; page.blood is what agents get, best matches first and
+// with a cursor to the rest (ADR-0005).
+//
+// It implements the exact formula of the Prometheus core (budget.rs,
+// ADR-0017 D5/D6):
 //
 //   budget_bytes = max_tokens * 4 (saturating); max_tokens == 0 means
 //   UNLIMITED. Measurement is always over the RENDERED output in the
@@ -32,11 +36,46 @@ pub struct Shape {
     /// 0 = unlimited, for both.
     pub max_files: u64 = 30,
     pub max_tokens: u64 = 2000,
+    /// What to do with lines that the session has.
+    pub seen: Seen = .Refs,
+    /// The caller named the session or said what to do, and gets an answer.
+    pub session: bool = false,
+}
+
+priv fn is_clean_ascii_path(path: str) -> bool {
+    let raw: [u8] = std.bytes.of_str(path)
+    if raw.len == 0u64 { return false }
+    let first: u8 = raw[0u64]
+    if first <= 32u8 || first >= 127u8 { return false }
+    for b in raw {
+        if (b < 32u8 && b != 9u8) || b >= 127u8 { return false }
+    }
+    !(path.starts_with("scope:") || path.starts_with("..."))
 }
 
 /// The output for `found`, ready to print.
 pub fn present(found: spoor.search.Found, shape: Shape) -> str {
     let budget: u64 = budget_bytes(shape.max_tokens)
+    if !shape.json && shape.files_with_matches {
+        if found.total == 0 { return "" }
+        let cap: u64 = if shape.max_files == 0 { found.files.len() } else { std.num.min(shape.max_files, found.files.len()) }
+        let est: u64 = if cap > 65536u64 { 4_194_304u64 } else { cap * 64u64 }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+        for i in 0u64..cap {
+            if is_clean_ascii_path(found.files[i].path) {
+                let p: str = found.files[i].path
+                if out.len() + p.len() + 1u64 > budget { break }
+                out.push_str(p)
+                out.push_byte('\n')
+            } else {
+                let line: str = path_line(found.files[i].path)
+                if out.len() + line.len() + 1u64 > budget { break }
+                out.push_str(line)
+                out.push_byte('\n')
+            }
+        }
+        return out.to_str() ?? ""
+    }
     let best: Page = fit(found, shape, budget, !shape.files_with_matches)
     if shape.json { return best.text }
     if shape.files_with_matches && found.total == 0 { return "" }
@@ -53,7 +92,7 @@ pub fn present(found: spoor.search.Found, shape: Shape) -> str {
     finish_text(best.text, budget, best.notice)
 }
 
-priv fn budget_bytes(max_tokens: u64) -> u64 {
+pub fn budget_bytes(max_tokens: u64) -> u64 {
     if max_tokens == 0 || max_tokens > std.u64.MAX / 4 { std.u64.MAX } else { max_tokens * 4 }
 }
 
@@ -99,7 +138,7 @@ priv fn trim_step(mut work: Vec<spoor.search.FileRec>, files_only: bool) -> bool
 /// budget, keep whole lines from the top while they fit alongside the
 /// reserved notice; the notice always survives (alone if the budget
 /// cannot even hold it plus one line).
-priv fn finish_text(rendered: str, budget: u64, notice: str) -> str {
+pub fn finish_text(rendered: str, budget: u64, notice: str) -> str {
     if rendered.len() <= budget { return rendered.clone() }
     let last: str = if notice.len() > 0 { "$notice\n" } else { "" }
     let out: str = ""
@@ -158,51 +197,8 @@ priv fn render(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, shape
     let omitted_files: u64 = found.files.len() - work.len()
     let truncated: bool = omitted_matches > 0 || omitted_files > 0
     if shape.json {
-        let w: std.json.Writer = std.json.Writer.new()
-        w.begin_object()
-        w.key("files")
-        w.begin_array()
-        for f in work {
-            w.begin_object()
-            w.field_str("path", f.path)
-            w.field_u64("total_matches", f.total)
-            w.key("matches")
-            w.begin_array()
-            for m in f.shown {
-                w.begin_object()
-                w.field_u64("line", m.line)
-                w.field_str("text", m.text)
-                if m.clipped { w.field_bool("clipped", true) }
-                w.end_object()
-            }
-            w.end_array()
-            w.end_object()
-        }
-        w.end_array()
-        w.field_u64("total_matches", found.total)
-        w.field_u64("total_files", found.files.len())
-        w.field_u64("examined_files", found.examined)
-        w.field_u64("shown_matches", shown_matches)
-        w.field_u64("shown_files", work.len())
-        w.field_u64("omitted_matches", omitted_matches)
-        w.field_u64("omitted_files", omitted_files)
-        w.field_bool("truncated", truncated)
-        w.key("roots")
-        w.begin_array()
-        w.str(found.root)
-        w.end_array()
-        w.key("filters")
-        w.begin_object()
-        w.field_bool("hidden", found.filters.hidden)
-        w.field_bool("no_ignore", found.filters.no_ignore)
-        w.field_bool("include_noise", found.filters.include_noise)
-        w.key("globs")
-        w.begin_array()
-        w.end_array()
-        w.end_object()
-        w.end_object()
-        w.newline()
-        return Page { text: std.json.Writer.finish(move w), files: work.len(), notice: "" }
+        let c: Counts = Counts { shown_matches: shown_matches, omitted_matches: omitted_matches, omitted_files: omitted_files }
+        return Page { text: json_document(found, work, c, Extras {}), files: work.len(), notice: "" }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for f in work {
@@ -239,4 +235,212 @@ priv fn render(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, shape
     let notice: str = if truncated && !shape.files_with_matches { "... (+$omitted_matches omitted matches across $omitted_files files; narrow with --max-tokens)" } else { "" }
     if notice.len() > 0 { out.push_str("$notice\n") }
     Page { text: out.to_str() ?? "", files: work.len(), notice: notice }
+}
+
+priv struct Counts {
+    shown_matches: u64,
+    omitted_matches: u64,
+    omitted_files: u64,
+}
+
+/// What a page adds to the JSON document. Left out where it says nothing.
+priv struct Extras {
+    /// Each line names itself (`id`).
+    handles: bool = false,
+    earlier_matches: u64 = 0,
+    uncollected_matches: u64 = 0,
+    drifted: bool = false,
+    rollup: spoor.rank.Rollup = spoor.rank.Rollup { dirs: [], exts: [], files: [] },
+    /// The search that the cursors of `rollup` belong to.
+    search: u64 = 0,
+    ext: str = "",
+    under: str = "",
+    next: str = "",
+    explained: spoor.explain.Explained = spoor.explain.Explained {},
+    window: spoor.search.Window = spoor.search.Window {},
+    /// The number of the query in a batch, or 0 outside of one.
+    query: u64 = 0,
+    pattern: str = "",
+    /// The batch says what was searched and with which filters.
+    bare: bool = false,
+    context: Context = Context {},
+    shape: Shape = Shape {},
+}
+
+/// The JSON output contract (ADR-0005): `spoor.contract.SCHEMA` says which.
+priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, c: Counts, x: Extras) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if x.query > 0 {
+        w.field_u64("query", x.query)
+        w.field_str("pattern", x.pattern)
+    } else {
+        w.field_str("schema", spoor.contract.SCHEMA)
+    }
+    w.key("files")
+    w.begin_array()
+    for f in work {
+        w.begin_object()
+        w.field_str("path", f.path)
+        w.field_u64("total_matches", f.total)
+        if f.sent == .Changed { w.field_bool("changed_since_sent", true) }
+        w.key("matches")
+        w.begin_array()
+        let elsewhere: bool = false
+        let known: Vec<u64> = []
+        for m in f.shown {
+            if m.in_context {
+                known.push(m.line)
+                continue
+            }
+            if m.same_as > 0 {
+                elsewhere = true
+                continue
+            }
+            w.begin_object()
+            w.field_u64("line", m.line)
+            w.field_str("text", m.text)
+            if m.clipped { w.field_bool("clipped", true) }
+            if x.handles { w.field_str("id", spoor.contract.handle(f.path, m.line)) }
+            if m.repeats > 0 { w.field_u64("repeats", m.repeats) }
+            w.end_object()
+        }
+        w.end_array()
+        if known.len() > 0 {
+            w.key("in_context")
+            w.begin_array()
+            for s in spans(known) { w.str(s) }
+            w.end_array()
+        }
+        if elsewhere {
+            w.key("shown_elsewhere")
+            w.begin_array()
+            for m in f.shown {
+                if m.same_as == 0 || m.in_context { continue }
+                w.begin_object()
+                w.field_u64("line", m.line)
+                w.field_u64("query", m.same_as)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("total_matches", found.total)
+    w.field_u64("total_files", found.files.len())
+    w.field_u64("examined_files", found.examined)
+    w.field_u64("shown_matches", c.shown_matches)
+    w.field_u64("shown_files", work.len())
+    w.field_u64("omitted_matches", c.omitted_matches)
+    w.field_u64("omitted_files", c.omitted_files)
+    w.field_bool("truncated", c.omitted_matches > 0 || c.omitted_files > 0)
+    if !x.bare { json_scope(mut w, found.root, found.filters) }
+    if x.window.active() { json_window(mut w, found, x.window) }
+    if x.earlier_matches > 0 { w.field_u64("earlier_matches", x.earlier_matches) }
+    if x.uncollected_matches > 0 { w.field_u64("uncollected_matches", x.uncollected_matches) }
+    if x.drifted { w.field_bool("cursor_drift", true) }
+    if has_groups(x.rollup) {
+        w.key("rollup")
+        w.begin_object()
+        json_groups(mut w, "by_dir", "dir", x.rollup.dirs, x, "matches")
+        json_groups(mut w, "by_ext", "ext", x.rollup.exts, x, "matches")
+        json_groups(mut w, "top_files", "path", x.rollup.files, x, "matches")
+        w.end_object()
+    }
+    if x.explained.diagnostics is .Some(d) { json_diagnostics(mut w, d) }
+    json_suggestions(mut w, x.explained.suggestions, "pattern", "matches")
+    if x.context.tells(x.shape) { json_context(mut w, x.context, x.shape) }
+    if x.next.len() > 0 { w.field_str("next", x.next) }
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+priv fn json_suggestions(mut w: std.json.Writer, suggestions: Vec<spoor.explain.Suggestion>, name: str, what: str) {
+    if suggestions.len() == 0 { return }
+    w.key("suggestions")
+    w.begin_array()
+    for s in suggestions {
+        w.begin_object()
+        w.field_str(name, s.pattern)
+        w.field_str("kind", s.kind.name())
+        w.field_u64(what, s.matches)
+        w.field_u64("files", s.files)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+pub fn json_scope(mut w: std.json.Writer, root: str, filters: spoor.files.Filters) {
+    w.key("roots")
+    w.begin_array()
+    w.str(root)
+    w.end_array()
+    w.key("filters")
+    w.begin_object()
+    w.field_bool("hidden", filters.hidden)
+    w.field_bool("no_ignore", filters.no_ignore)
+    w.field_bool("include_noise", filters.include_noise)
+    w.key("globs")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn json_window(mut w: std.json.Writer, found: spoor.search.Found, window: spoor.search.Window) {
+    w.key("window")
+    w.begin_object()
+    if window.since_ns > 0 { w.field_u64("modified_since_ms", (window.since_ns / 1000000).to_u64()) }
+    if window.session {
+        w.key("session")
+        w.begin_object()
+        w.field_u64("since_ms", spoor.search.session_start(found, window))
+        if found.watched.since_ms > 0 { w.field_u64("watched_since_ms", found.watched.since_ms) }
+        w.field_bool("complete", spoor.search.session_complete(found, window))
+        w.end_object()
+    }
+    w.field_u64("left_out_files", found.older.files)
+    w.field_u64("left_out_matches", found.older.matches)
+    w.end_object()
+}
+
+/// A count that is not there is zero, unless `partial` is.
+priv fn json_diagnostics(mut w: std.json.Writer, d: spoor.explain.Diagnostics) {
+    w.key("diagnostics")
+    w.begin_object()
+    w.field_str("route", if d.by_index { "index" } else { "scan" })
+    if d.why.len() > 0 { w.field_str("why", d.why) }
+    w.field_str("index", d.index.name())
+    if d.index == .Stale {
+        w.key("behind")
+        w.begin_object()
+        w.field_u64("added", d.behind.added)
+        w.field_u64("changed", d.behind.changed)
+        w.field_u64("gone", d.behind.gone)
+        w.end_object()
+    }
+    w.key("skipped")
+    w.begin_object()
+    for (reason, n) in [("ignored", d.left_out.ignored), ("hidden", d.left_out.hidden), ("noise", d.left_out.noise), ("binary", d.binary), ("unreadable", d.unreadable), ("outside_path", d.outside)] {
+        if n > 0 { w.field_u64(reason, n) }
+    }
+    w.end_object()
+    if d.partial { w.field_bool("partial", true) }
+    w.end_object()
+}
+
+priv fn json_groups(mut w: std.json.Writer, key: str, label: str, groups: Vec<spoor.rank.Group>, x: Extras, what: str) {
+    w.key(key)
+    w.begin_array()
+    for g in groups {
+        w.begin_object()
+        w.field_str(label, g.label)
+        w.field_u64("files", g.files)
+        w.field_u64(what, g.matches)
+        let cursor: str = group_cursor(g, x)
+        if cursor.len() > 0 { w.field_str("cursor", cursor) }
+        w.end_object()
+    }
+    w.end_array()
 }

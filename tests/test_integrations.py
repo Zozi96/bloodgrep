@@ -414,9 +414,40 @@ console.log("OPENCODE_OK");
             res = hooks["pre_tool_call"](tool_name="search_files", args={"pattern": "NEEDLE_HOOK"}, cwd=str(small))
             assert isinstance(res, dict) and res.get("action") == "block", res
             assert hooks["pre_tool_call"](tool_name="search_files", args={"pattern": "*.txt", "target": "files"}, cwd=str(small)) is None
+
+            # C6 E2E: SessionStart hot map (<250 tokens) and pre-edit fan-out advisory warning.
+            c6 = tmp / "c6repo"
+            (c6 / "src").mkdir(parents=True)
+            (c6 / "src/core.py").write_text("def broadcast_event(ev):\n    return ev\n\ndef solo_fn(x):\n    return x\n")
+            for i in range(20):
+                (c6 / f"src/consumer_{i}.py").write_text(f"broadcast_event({i})\n")
+            assert run([bin_path, "index", str(c6)], env=env).returncode == 0
+            sr = run([bin_path, "hook", "session-start", "--agent", "claude"], env=env, stdin_text=json.dumps({"cwd": str(c6)}))
+            assert sr.returncode == 0, sr.stderr
+            sobj = json.loads(sr.stdout)
+            ctx = sobj["hookSpecificOutput"]["additionalContext"]
+            assert "spoor index is active" in ctx and "hot map:" in ctx and "src (" in ctx, ctx
+            assert len(ctx.encode("utf-8")) <= 960, len(ctx.encode("utf-8"))
+
+            er_hi = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(c6 / "src/core.py"), "old_string": "def broadcast_event(ev):", "new_string": "def broadcast_event(ev, flag=False):"},
+                "cwd": str(c6),
+            }))
+            assert er_hi.returncode == 0, er_hi.stderr
+            eobj = json.loads(er_hi.stdout)
+            assert eobj["hookSpecificOutput"]["permissionDecision"] == "allow", eobj
+            assert "broadcast_event" in eobj["hookSpecificOutput"]["additionalContext"], eobj
+
+            er_lo = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(c6 / "src/core.py"), "old_string": "def solo_fn(x):", "new_string": "def solo_fn(x, y=0):"},
+                "cwd": str(c6),
+            }))
+            assert er_lo.returncode == 0 and er_lo.stdout.strip() == "", er_lo.stdout
         finally:
             run([bin_path, "daemon", "stop"], env=env)
-        print("ok   hooks (all 6 agents, threshold, dedup, live OpenCode JS & Hermes Python plugins) work")
+        print("ok   hooks (all 6 agents, threshold, dedup, C6 hot map/fan-out, live OpenCode JS & Hermes Python plugins) work")
 
 
 def test_hermes_flow_style_yaml(bin_path):

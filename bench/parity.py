@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Parity battery for bloodgrep: indexed vs scan (bloodgrep's own oracle).
+"""Parity battery for spoor: indexed vs scan (spoor's own oracle).
 
 Compares the JSON result sets of the two modes (examined files, totals,
 per-file lines+text) with budgets effectively disabled, so the comparison
 isolates WHAT is found, not how much is shown. The index stores facts,
 never verdicts, so indexed and scan must agree exactly on every query.
 
-Usage: parity.py <repo> <queryfile> [bloodgrep_bin]
+Usage: parity.py <repo> <queryfile> [spoor_bin]
 Queryfile lines are TAB-separated: label, then argv (pattern first).
-bloodgrep_bin defaults to the ./bloodgrep at the repo root.
+spoor_bin defaults to the ./spoor at the repo root.
 """
 import json
 import os
@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRI = sys.argv[3] if len(sys.argv) > 3 else os.path.join(REPO, "bloodgrep")
+TRI = sys.argv[3] if len(sys.argv) > 3 else os.path.join(REPO, "spoor")
 UNLIMITED = ["--json", "--max-files", "0", "--max-per-file", "0", "--budget", "0"]
 
 

@@ -1,6 +1,0 @@
-schema_version: "1.1"
-name: triggers-on-repo-with-bloodgrep-index
-expected_outcome: |
-  Without mentioning bloodgrep in the prompt, the agent notices ./service/.bloodgrep/, activates the bloodgrep skill, searches with bloodgrep, and lists both handler files in result.txt.
-context:
-  scaffold_script: place-files.sh

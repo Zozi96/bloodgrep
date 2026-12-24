@@ -16,7 +16,7 @@ function Hero() {
             <img
               className={styles.wordmark}
               src={useBaseUrl('/img/logo.svg')}
-              alt="bloodgrep"
+              alt="spoor"
               width={320}
               height={85}
             />
@@ -24,7 +24,7 @@ function Hero() {
               Code search your agent<br />can <em>afford</em>.
             </h1>
             <p className={styles.heroSub}>
-              bloodgrep is indexed code search built for coding agents, written in{' '}
+              spoor is indexed code search built for coding agents, written in{' '}
               <a href="https://github.com/anomalyco/blood">Blood</a>. A compact mmap
               trigram index and a resident daemon answer searches in milliseconds,
               and every result is shaped to a token budget before it reaches the
@@ -33,28 +33,28 @@ function Hero() {
             </p>
             <div className={styles.buttons}>
               <Link className={styles.btnPrimary} to="/docs/install">
-                Install bloodgrep
+                Install spoor
               </Link>
               <Link className={styles.btnGhost} to="/docs/how-it-works">
                 How it works
               </Link>
             </div>
             <p className={styles.heroMeta}>
-              v0.2.2 · MIT · Blood 0.0.22 · Linux x64/arm64 &amp; macOS arm64
+              v0.1.0 · MIT · Blood 0.0.22 · Linux x64/arm64 &amp; macOS arm64
             </p>
           </div>
 
           <div
             className={styles.terminal}
             role="img"
-            aria-label="Real bloodgrep session on a generated 2,502-file repository: indexing takes 44 milliseconds; a search for refund_handler lists both matching files completely, with a scope line reading 2502 examined, 2 matched. Timings in the index line are milliseconds per phase.">
+            aria-label="Real spoor session on a generated 2,502-file repository: indexing takes 44 milliseconds; a search for refund_handler lists both matching files completely, with a scope line reading 2502 examined, 2 matched. Timings in the index line are milliseconds per phase.">
             <div className={styles.terminalBar}>
               <div className={styles.terminalDots} aria-hidden="true">
                 <span />
                 <span />
                 <span />
               </div>
-              <span className={styles.terminalTitle}>bloodgrep — 2,502 files</span>
+              <span className={styles.terminalTitle}>spoor — 2,502 files</span>
               <span className={styles.terminalBadge}>44 ms</span>
             </div>
             {/* One block span per output line so narrow screens get a hanging
@@ -62,7 +62,7 @@ function Hero() {
                 pairs together; <wbr /> lets long paths break only at a slash. */}
             <pre>
               <span className={styles.termLine}>
-                <span className={styles.prompt}>$</span> bloodgrep index /tmp/hero/repo
+                <span className={styles.prompt}>$</span> spoor index /tmp/hero/repo
               </span>
               <span className={clsx(styles.termLine, styles.dim)}>
                 indexed 2502&nbsp;files, 1770&nbsp;trigrams, 143991&nbsp;postings
@@ -71,7 +71,7 @@ function Hero() {
                 index: 194603&nbsp;bytes in 44&nbsp;ms (collect+sort&nbsp;11, files&nbsp;9, postings&nbsp;0)
               </span>
               <span className={styles.termLine}>
-                <span className={styles.prompt}>$</span> bloodgrep search refund_handler /tmp/hero/repo
+                <span className={styles.prompt}>$</span> spoor search refund_handler /tmp/hero/repo
               </span>
               <span className={clsx(styles.termLine, styles.hit)}>
                 /tmp/hero/repo/<wbr />src/<wbr />payments/<wbr />api.py (2&nbsp;matches)
@@ -147,7 +147,7 @@ const features = [
       </svg>
     ),
     title: 'MCP + 6 native integrations',
-    body: <>An MCP server with <code>search_code</code>, <code>index_repo</code>, <code>index_status</code> and <code>drop_index</code>, plus hooks, skills and setup tooling for the agents below. One command wires them all: <code>bloodgrep setup</code>.</>,
+    body: <>An MCP server with <code>search_code</code>, <code>index_repo</code>, <code>index_status</code> and <code>drop_index</code>, plus hooks, skills and setup tooling for the agents below. One command wires them all: <code>spoor setup</code>.</>,
   },
 ];
 
@@ -182,7 +182,7 @@ export default function Home(): ReactNode {
   return (
     <Layout
       title="Indexed code search for agents"
-      description="bloodgrep is indexed code search built for coding agents, written in Blood. Mmap trigram index, global daemon, token-budgeted output, MCP server.">
+      description="spoor is indexed code search built for coding agents, written in Blood. Mmap trigram index, global daemon, token-budgeted output, MCP server.">
       <Hero />
       <main className={styles.main}>
         <section className={styles.section}>
@@ -191,7 +191,7 @@ export default function Home(): ReactNode {
             <p className={styles.sectionSub}>
               Agents search constantly and pay twice: in wall-clock time when every
               query re-scans the tree, and in context window when results arrive
-              unbounded. bloodgrep attacks both.
+              unbounded. spoor attacks both.
             </p>
           </div>
           <div className={styles.grid}>
@@ -237,7 +237,7 @@ export default function Home(): ReactNode {
             <h2 className={styles.sectionTitle}>Native in your agent</h2>
             <p className={styles.sectionSub}>
               Hooks redirect compatible grep calls to the index, session-start
-              warms the daemon, and <code>bloodgrep doctor</code> verifies the
+              warms the daemon, and <code>spoor doctor</code> verifies the
               binary, the daemon, and the configs setup recorded. All of it is
               idempotent and removable.
             </p>
@@ -262,14 +262,14 @@ export default function Home(): ReactNode {
             <h2 className={styles.sectionTitle}>One line to install</h2>
           </div>
           <CodeBlock language="bash">
-            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh
+            curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh
           </CodeBlock>
           <div className={styles.installLinks}>
             <Link to="/docs/install">
               Checksums, flags &amp; source builds <span aria-hidden="true">→</span>
             </Link>
             <Link to="/docs/commands">
-              Verify setup with <code>bloodgrep doctor</code> <span aria-hidden="true">→</span>
+              Verify setup with <code>spoor doctor</code> <span aria-hidden="true">→</span>
             </Link>
           </div>
         </section>

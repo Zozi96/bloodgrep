@@ -1,11 +1,11 @@
 ---
 sidebar_position: 10
-description: "bloodgrep FAQ: ripgrep scope, stale indexes, the daemon, platforms, the Blood pre-alpha pin, and full removal."
+description: "spoor FAQ: ripgrep scope, stale indexes, the daemon, platforms, the Blood pre-alpha pin, and full removal."
 ---
 
 # FAQ
 
-## Is bloodgrep a ripgrep replacement?
+## Is spoor a ripgrep replacement?
 
 For agent-driven search in indexed or large repositories, that is the
 point. It is not a full `rg` replacement: no context lines
@@ -20,18 +20,18 @@ No. The index only nominates candidates from stored facts (paths, mtimes,
 sizes, trigrams); every reported match is verified against current file
 content, and in daemon mode watch events drain before every query. The
 one honest exception class is an edit that preserves both mtime and size;
-`bloodgrep index --rebuild` covers it.
+`spoor index --rebuild` covers it.
 
 ## What happens to my v0.1.x index?
 The SQLite `index.db` format was replaced in 0.2.0 by `base.bgi` +
 `delta.bgi`. The old file is detected, search falls back to a declared
-scan, and the next `bloodgrep index` rebuilds in the new format.
+scan, and the next `spoor index` rebuilds in the new format.
 
 ## Is the daemon safe to leave running?
 It binds only `127.0.0.1` on an ephemeral port, requires a 256-bit token
 on every RPC (stored in a `0600` file inside a `0700` runtime directory),
 detaches repos after 30 idle minutes, and exits after 15 idle minutes
-with nothing attached. `bloodgrep daemon stop` flushes all pending
+with nothing attached. `spoor daemon stop` flushes all pending
 changes before exiting.
 
 ## Which platforms are supported?
@@ -39,13 +39,13 @@ Prebuilt binaries: macOS arm64, Linux x86-64, Linux arm64. Windows uses
 the same portable Blood APIs but has no prebuilt binary yet and is
 untested in CI.
 
-## Blood is pre-alpha. Does that make bloodgrep risky?
-bloodgrep pins Blood 0.0.22 exactly, ships as a single prebuilt binary
+## Blood is pre-alpha. Does that make spoor risky?
+spoor pins Blood 0.0.22 exactly, ships as a single prebuilt binary
 (nothing to compile for end users), and its entire behavior is covered by
 unit, CLI, MCP, installer, integration, and parity suites that run on
 three OS targets for every release.
 
-## How do I remove everything bloodgrep installed?
-`bloodgrep setup --remove` undoes agent integrations;
-`bloodgrep uninstall` additionally stops the daemon and removes the
-binary. `bloodgrep drop <repo>` removes one repo's index.
+## How do I remove everything spoor installed?
+`spoor setup --remove` undoes agent integrations;
+`spoor uninstall` additionally stops the daemon and removes the
+binary. `spoor drop <repo>` removes one repo's index.

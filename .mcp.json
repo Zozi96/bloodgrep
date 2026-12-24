@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "bloodgrep": {
-      "command": "bloodgrep",
+    "spoor": {
+      "command": "spoor",
       "args": ["mcp"]
     }
   }

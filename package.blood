@@ -1,8 +1,8 @@
 Package {
-    name: "bloodgrep"
-    version: "0.2.2"
+    name: "spoor"
+    version: "0.1.0"
     src: "src"
-    entry: "bloodgrep.main"
+    entry: "spoor.main"
     ffi: Ffi {
         symbols: ["setsockopt"]
     }

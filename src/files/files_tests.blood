@@ -1,4 +1,4 @@
-namespace bloodgrep.files
+namespace spoor.files
 
 test "noise paths mirror the kit" {
     assert is_noise_path("core/Cargo.lock")

@@ -1,4 +1,4 @@
-namespace bloodgrep.query
+namespace spoor.query
 
 // ---------- tests, all through compile / find / required_text ----------
 

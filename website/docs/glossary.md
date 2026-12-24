@@ -1,6 +1,6 @@
 ---
 sidebar_position: 9
-description: "bloodgrep's domain vocabulary: Query, Required Text, Index, Nomination, Scan, Budget."
+description: "spoor's domain vocabulary: Query, Required Text, Index, Nomination, Scan, Budget."
 ---
 
 # Glossary
@@ -9,7 +9,7 @@ description: "bloodgrep's domain vocabulary: Query, Required Text, Index, Nomina
   (case sensitivity, whole word).
 - **Required Text**: the literal runs of 3+ bytes that must appear in
   every match of a Query. Their trigrams are what the Index can look up.
-- **Index**: the pair of binary segments in `<repo>/.bloodgrep/`
+- **Index**: the pair of binary segments in `<repo>/.spoor/`
   (`base.bgi` + `delta.bgi`) storing paths, mtimes, sizes, and trigram
   postings. It stores facts, never verdicts.
 - **Nomination**: the candidate set the Index produces for a Query.
@@ -23,6 +23,6 @@ description: "bloodgrep's domain vocabulary: Query, Required Text, Index, Nomina
   line-length (180 chars) caps. `0` means unlimited for each.
 
 Architecture decisions are recorded in the repo's ADRs:
-[ADR-0001 modular layout](https://github.com/Zozi96/bloodgrep/blob/main/docs/adr/0001-modular-layout.md),
-[ADR-0002 binary index and daemon](https://github.com/Zozi96/bloodgrep/blob/main/docs/adr/0002-binary-index-and-global-daemon.md),
-[ADR-0003 agent integrations](https://github.com/Zozi96/bloodgrep/blob/main/docs/adr/0003-agent-integrations.md).
+[ADR-0001 modular layout](https://github.com/Zozi96/spoor/blob/main/docs/adr/0001-modular-layout.md),
+[ADR-0002 binary index and daemon](https://github.com/Zozi96/spoor/blob/main/docs/adr/0002-binary-index-and-global-daemon.md),
+[ADR-0003 agent integrations](https://github.com/Zozi96/spoor/blob/main/docs/adr/0003-agent-integrations.md).

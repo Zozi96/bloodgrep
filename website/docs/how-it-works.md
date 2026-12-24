@@ -1,5 +1,5 @@
 ---
-description: "How bloodgrep works: binary mmap trigram index (base.bgi + delta.bgi), nomination and exact verification, the global daemon, freshness, and the token budget."
+description: "How spoor works: binary mmap trigram index (base.bgi + delta.bgi), nomination and exact verification, the global daemon, freshness, and the token budget."
 sidebar_position: 5
 ---
 
@@ -17,7 +17,7 @@ sidebar_position: 5
     <span className="archBadge" aria-hidden="true">02</span>
     <div className="archStepBody">
       <div className="archStepTitle">CLI or MCP server</div>
-      <p><code>bloodgrep search</code>, hooks, or the <code>search_code</code> MCP tool. Same engine underneath.</p>
+      <p><code>spoor search</code>, hooks, or the <code>search_code</code> MCP tool. Same engine underneath.</p>
     </div>
   </li>
   <li className="archStep">
@@ -45,7 +45,7 @@ sidebar_position: 5
 
 ## The index stores facts, never verdicts
 
-A repository index lives in `<repo>/.bloodgrep/` as two binary segments:
+A repository index lives in `<repo>/.spoor/` as two binary segments:
 
 - **`base.bgi`**: the immutable base segment. Header (magic `BGIDX001`,
   format version, FNV-1a header hash), file records (path, mtime, size,
@@ -56,7 +56,7 @@ A repository index lives in `<repo>/.bloodgrep/` as two binary segments:
   It compacts back into a new base when stale IDs exceed 15% or overlay
   files exceed 2,000.
 
-For a query, bloodgrep extracts the pattern's *required text*: literal runs
+For a query, spoor extracts the pattern's *required text*: literal runs
 of 3+ bytes that must appear in every match. Their trigrams intersect in
 the index to **nominate** a small candidate set. Every candidate is then
 verified exactly, in parallel (with SIMD fast paths), against current file
@@ -65,15 +65,15 @@ and the index can only over-include, indexed, daemon, and `--scan` results
 are identical; the parity suite proves this on every release.
 
 An index only serves the folder and format version it was built for. A
-legacy SQLite `index.db` from bloodgrep 0.1.x, a moved/copied tree, or a
+legacy SQLite `index.db` from spoor 0.1.x, a moved/copied tree, or a
 format mismatch makes search fall back to a declared scan until the next
-`bloodgrep index` rebuilds it.
+`spoor index` rebuilds it.
 
 ## The global daemon
 
 One daemon per user serves all attached repos:
 
-- **Discovery & auth**: the runtime directory (from `BLOODGREP_RUNTIME_DIR`
+- **Discovery & auth**: the runtime directory (from `SPOOR_RUNTIME_DIR`
   or the OS user cache/runtime dir) is `0700`; `daemon.info` is `0600` and
   holds the loopback TCP port (`127.0.0.1`, ephemeral) and a 256-bit random
   token. Every RPC validates the token in constant time.
@@ -83,17 +83,17 @@ One daemon per user serves all attached repos:
   trigger a reconcile. Dirty overlays auto-persist to `delta.bgi` after
   2 s or 100 edits, and on detach/shutdown.
 - **Shared cache**: a 16-shard LRU cache of file contents (default
-  256 MiB, `--cache-mb` / `BLOODGREP_CACHE_MB`) is shared across repos, so
+  256 MiB, `--cache-mb` / `SPOOR_CACHE_MB`) is shared across repos, so
   repeat searches often never touch disk.
 - **Lifecycle**: repos idle for 30 minutes detach; the daemon exits after
-  15 idle minutes with no repos (`BLOODGREP_REPO_IDLE_S` /
-  `BLOODGREP_DAEMON_IDLE_S`). `bloodgrep daemon stop` flushes everything
+  15 idle minutes with no repos (`SPOOR_REPO_IDLE_S` /
+  `SPOOR_DAEMON_IDLE_S`). `spoor daemon stop` flushes everything
   before exiting, and shutdown only removes `daemon.info` if it still
   names that daemon's own pid.
 
 ## When it scans instead
 
-bloodgrep degrades transparently, and always says so on stderr, when:
+spoor degrades transparently, and always says so on stderr, when:
 
 - no index exists and the repo is below 2,000 examinable files,
 - broadened filters (`--hidden`, `--no-ignore`, `--include-noise`) exceed

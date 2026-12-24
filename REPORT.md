@@ -1,5 +1,9 @@
 # bloodgrep v0.1 — internal report
 
+> **Rename note (2026-12-24):** this tool is now called **spoor** (see
+> docs/adr/0004-rename-to-spoor.md). This report is a historical record
+> of v0.1 and keeps the name in use at the time.
+
 > **Note (2026-12-23):** the benchmarks in this report have been
 > superseded by [BENCHMARKS.md](BENCHMARKS.md), which measures
 > bloodgrep against the popular search tools (ripgrep, grep, git

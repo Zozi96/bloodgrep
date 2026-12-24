@@ -1,10 +1,10 @@
-namespace bloodgrep.hook
+namespace spoor.hook
 
 // Pure POSIX-ish tokenizer and analyzer for shell search commands
 // (`rg`, `grep`, `egrep`, `fgrep`, `git grep`, `ag`, `ack`).
 // Conservatively returns `.None` (pass-through) whenever a command uses
 // pipelines, redirections, command substitution, complex chains, or
-// flags/patterns that bloodgrep does not replicate.
+// flags/patterns that spoor does not replicate.
 
 pub struct ParsedSearch {
     pub pattern: str,
@@ -165,7 +165,7 @@ priv fn split_leading_cd(cmd: str) -> (str, str) {
 }
 
 /// Returns true if a regex pattern contains PCRE-only constructs that
-/// bloodgrep's linear-time regex engine does not support.
+/// spoor's linear-time regex engine does not support.
 pub fn has_pcre_feature(pattern: str) -> bool {
     if pattern.contains("(?<=") || pattern.contains("(?<!") || pattern.contains("(?=") || pattern.contains("(?!") {
         return true
@@ -223,7 +223,7 @@ priv fn is_benign_long(flag: str) -> bool {
 }
 
 /// Analyze a shell command string. Returns `Some(ParsedSearch)` only for
-/// standalone search commands that bloodgrep can faithfully replace.
+/// standalone search commands that spoor can faithfully replace.
 pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
     let trimmed: str = raw_cmd.trim()
     if trimmed.len() == 0u64 { return .None }
@@ -235,7 +235,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
     }
     if idx >= tokens.len() { return .None }
     let prog: str = base_name(tokens[idx])
-    if prog == "bloodgrep" { return .None }
+    if prog == "spoor" { return .None }
     let is_rg: bool = prog == "rg"
     let is_grep: bool = prog == "grep" || prog == "egrep" || prog == "fgrep"
     let is_ag_ack: bool = prog == "ag" || prog == "ack"

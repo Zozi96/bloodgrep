@@ -22,7 +22,7 @@ QUERIES = [
     ("Q4-no-literal", "[0-9]{4}", False),
     ("Q5-fixed-half", "// def fake(", True),
 ]
-EXCL = ["--exclude-dir=.git", "--exclude-dir=.bloodgrep", "--exclude-dir=.tgrep", "--exclude-dir=gen_ignored"]
+EXCL = ["--exclude-dir=.git", "--exclude-dir=.spoor", "--exclude-dir=.tgrep", "--exclude-dir=gen_ignored"]
 
 def run(cmd):
     t0 = time.perf_counter()

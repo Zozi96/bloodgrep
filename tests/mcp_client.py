@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""MCP smoke client for `bloodgrep mcp`: real handshake over stdio,
+"""MCP smoke client for `spoor mcp`: real handshake over stdio,
 tools/list, a tools/call search against the small fixture, and the time
 limit on slow patterns.
-Usage: mcp_client.py <bloodgrep_bin> <fixture_dir>
+Usage: mcp_client.py <spoor_bin> <fixture_dir>
 """
 import json
 import os
@@ -40,7 +40,7 @@ def check_time_limit(tri, fixture, slow_dir):
     assert r["id"] == 2 and r["result"] == {}, r
     print("ok   ping after a stopped search is answered")
 
-    proc.stdin.write(search_request(3, "BLOODGREP_NEEDLE", fixture))
+    proc.stdin.write(search_request(3, "SPOOR_NEEDLE", fixture))
     proc.stdin.flush()
     r = json.loads(proc.stdout.readline())
     assert r["id"] == 3 and r["result"]["isError"] is False, r
@@ -55,7 +55,7 @@ def check_no_orphan(tri, fixture, slow_dir):
     proc = subprocess.Popen([tri, "mcp", "--timeout", "600"], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     # The first reply shows that the search process is up.
-    proc.stdin.write(search_request(1, "BLOODGREP_NEEDLE", fixture))
+    proc.stdin.write(search_request(1, "SPOOR_NEEDLE", fixture))
     proc.stdin.write(search_request(2, SLOW_PATTERN, slow_dir))
     proc.stdin.flush()
     assert json.loads(proc.stdout.readline())["id"] == 1
@@ -71,7 +71,7 @@ def check_scan_note(tri, repo):
     """A search that had to do without the index says so to the agent."""
     for i in range(2000):
         with open(os.path.join(repo, f"f{i}.txt"), "w") as f:
-            f.write("BLOODGREP_NOTE_NEEDLE\n" if i == 7 else "hay\n")
+            f.write("SPOOR_NOTE_NEEDLE\n" if i == 7 else "hay\n")
     proc = subprocess.Popen([tri, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
 
@@ -85,11 +85,11 @@ def check_scan_note(tri, repo):
         assert json.loads(r["content"][0]["text"])["examined_files"] == 2000, r
         return [c["text"] for c in r["content"]]
 
-    note = texts("BLOODGREP_NOTE_NEEDLE")
-    assert len(note) == 2 and "without the index" in note[1] and "bloodgrep index" in note[1], note
+    note = texts("SPOOR_NOTE_NEEDLE")
+    assert len(note) == 2 and "without the index" in note[1] and "spoor index" in note[1], note
     assert "\n" not in note[1] and "repo\\u{a}note: forged" in note[1], note
     subprocess.run([tri, "index", repo], check=True, stdout=subprocess.DEVNULL)
-    assert len(texts("BLOODGREP_NOTE_NEEDLE")) == 1
+    assert len(texts("SPOOR_NOTE_NEEDLE")) == 1
     note = texts("[0-9]{4}")
     assert len(note) == 2 and "no literal run" in note[1], note
     print("ok   a search without the index tells the agent why")
@@ -112,9 +112,9 @@ def main():
 
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
           "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                     "clientInfo": {"name": "bloodgrep-test", "version": "0"}}})
+                     "clientInfo": {"name": "spoor-test", "version": "0"}}})
     r = recv()
-    assert r["id"] == 1 and r["result"]["serverInfo"]["name"] == "bloodgrep", r
+    assert r["id"] == 1 and r["result"]["serverInfo"]["name"] == "spoor", r
     assert r["result"]["protocolVersion"] == "2024-11-05", r
     assert "search_code" in r["result"].get("instructions", ""), r
     print("ok   initialize handshake and instructions")
@@ -147,7 +147,7 @@ def main():
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture}}})
+                     "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture}}})
     r = recv()
     assert r["id"] == 3, r
     content = r["result"]["content"][0]["text"]
@@ -159,27 +159,27 @@ def main():
     # Expanded search_code options and conflict/missing-path errors.
     send({"jsonrpc": "2.0", "id": 31, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "files_with_matches": True}}})
+                     "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture, "files_with_matches": True}}})
     r = recv()
     assert r["result"]["isError"] is False and "main.rs" in r["result"]["content"][0]["text"]
     assert "matches" not in r["result"]["content"][0]["text"]
 
     send({"jsonrpc": "2.0", "id": 32, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "files_only": True, "no_ignore": True, "hidden": True, "include_noise": True, "max_per_file": 0, "max_files": 0, "max_line_chars": 0, "scan": True}}})
+                     "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture, "files_only": True, "no_ignore": True, "hidden": True, "include_noise": True, "max_per_file": 0, "max_files": 0, "max_line_chars": 0, "scan": True}}})
     r = recv()
     assert r["result"]["isError"] is False and "main.rs" in r["result"]["content"][0]["text"]
     assert "secret.rs" in r["result"]["content"][0]["text"], r
 
     send({"jsonrpc": "2.0", "id": 33, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "scan": True, "index": True}}})
+                     "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture, "scan": True, "index": True}}})
     r = recv()
     assert r["result"]["isError"] is True and "conflict" in r["result"]["content"][0]["text"], r
 
     send({"jsonrpc": "2.0", "id": 34, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": os.path.join(fixture, "no-such-dir")}}})
+                     "arguments": {"pattern": "SPOOR_NEEDLE", "path": os.path.join(fixture, "no-such-dir")}}})
     r = recv()
     assert r["result"]["isError"] is True and "no folder" in r["result"]["content"][0]["text"], r
     print("ok   expanded search_code flags and error handling work")
@@ -197,7 +197,7 @@ def main():
 
     send({"jsonrpc": "2.0", "id": 43, "method": "tools/call",
           "params": {"name": "search_code",
-                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "index": True, "no_daemon": True, "fresh": True}}})
+                     "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture, "index": True, "no_daemon": True, "fresh": True}}})
     r = recv()
     assert r["result"]["isError"] is False and len(r["result"]["content"]) == 1, r
 

@@ -1,4 +1,4 @@
-# bloodgrep
+# spoor
 
 Code search for agents: an index suggests which files could match, and every reported match is checked against current file content.
 

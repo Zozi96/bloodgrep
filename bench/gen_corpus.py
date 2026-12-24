@@ -16,7 +16,7 @@ import os, sys
 root = sys.argv[1]; n = int(sys.argv[2]) if len(sys.argv) > 2 else 51006
 os.makedirs(os.path.join(root, ".git"), exist_ok=True)
 with open(os.path.join(root, ".gitignore"), "w") as fh:
-    fh.write("gen_ignored/\n*.log\n.bloodgrep/\n.tgrep/\n")
+    fh.write("gen_ignored/\n*.log\n.spoor/\n.tgrep/\n")
 tmpl = """// module {i} - copyright 2024, revision 1234
 use std::collections::HashMap;
 

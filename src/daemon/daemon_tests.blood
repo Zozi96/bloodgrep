@@ -1,4 +1,4 @@
-namespace bloodgrep.daemon
+namespace spoor.daemon
 
 test "protocol codecs round trip and token compare" {
     let tok: Vec<u8> = []
@@ -15,7 +15,7 @@ test "protocol codecs round trip and token compare" {
         rel_prefix: "src",
         display_root: "/tmp/repo/src",
         pattern: "foo.*bar",
-        rules: bloodgrep.query.Rules { fixed: false, icase: true, word: true },
+        rules: spoor.query.Rules { fixed: false, icase: true, word: true },
         files_with_matches: true,
         fresh: false,
         max_per_file: 5u64,
@@ -44,13 +44,13 @@ test "protocol codecs round trip and token compare" {
     assert ndec.targets.len() == 1u64
     assert ndec.targets[0u64].0 == "/tmp/repo/src/a.rs"
 
-    let found: bloodgrep.search.Found = bloodgrep.search.Found {
+    let found: spoor.search.Found = spoor.search.Found {
         root: ".",
-        filters: bloodgrep.files.Filters {},
-        files: [bloodgrep.search.FileRec {
+        filters: spoor.files.Filters {},
+        files: [spoor.search.FileRec {
             path: "a.rs",
             total: 1u64,
-            shown: [bloodgrep.search.MatchRec { line: 7u64, text: "hello", clipped: false }],
+            shown: [spoor.search.MatchRec { line: 7u64, text: "hello", clipped: false }],
         }],
         total: 1u64,
         examined: 10u64,
@@ -58,7 +58,7 @@ test "protocol codecs round trip and token compare" {
     }
     let fraw: Vec<u8> = encode_found(found)
     let fcur: Cursor = Cursor.new(move fraw, 1u64)
-    let fdec: bloodgrep.search.Found = decode_found(mut fcur, ".", bloodgrep.files.Filters {})?
+    let fdec: spoor.search.Found = decode_found(mut fcur, ".", spoor.files.Filters {})?
     assert fdec.total == 1u64 && fdec.examined == 10u64
     assert fdec.files.len() == 1u64 && fdec.files[0u64].shown[0u64].line == 7u64
     assert fdec.route is .NoIndex(_)
@@ -67,15 +67,15 @@ test "protocol codecs round trip and token compare" {
 test "sharded LRU cache searches in place, evicts tail, and invalidates" {
     let cache: GlobalCache = GlobalCache.new_bytes(16u64 * 1024u64) // 1024 bytes per shard
     defer GlobalCache.release(move cache)
-    let q: bloodgrep.query.Query = bloodgrep.query.compile("NEEDLE", bloodgrep.query.Rules {})?
+    let q: spoor.query.Query = spoor.query.compile("NEEDLE", spoor.query.Rules {})?
     let sc: regex.Scratch = regex.Scratch.new()
-    let opts: bloodgrep.search.Options = bloodgrep.search.Options {}
+    let opts: spoor.search.Options = spoor.search.Options {}
 
     let d1: Vec<u8> = std.bytes.of_str("hello NEEDLE world\n")
-    let f1: u8 = bloodgrep.search.compute_buf_flags(d1.view_of())
+    let f1: u8 = spoor.search.compute_buf_flags(d1.view_of())
     cache.put(1u64, 1u32, d1, f1)
     assert cache.contains(1u64, 1u32)
-    let hit: Option<(bool, Option<bloodgrep.search.FileRec>)> = cache.search_cached(1u64, 1u32, "a.txt", opts, q, mut sc)
+    let hit: Option<(bool, Option<spoor.search.FileRec>)> = cache.search_cached(1u64, 1u32, "a.txt", opts, q, mut sc)
     match move hit {
         .Some((ex, .Some(rec))) => {
             assert ex && rec.total == 1u64 && rec.path == "a.txt"
@@ -100,7 +100,7 @@ test "sharded LRU cache searches in place, evicts tail, and invalidates" {
 
 test "discovery write_info read_info remove_info round trip" {
     provide { std.sys.Host } {
-        let dir: str = "/tmp/bloodgrep-disc-test-${std.sys.Process.pid()}"
+        let dir: str = "/tmp/spoor-disc-test-${std.sys.Process.pid()}"
         let _ = try std.sys.Fs.remove_tree(dir)
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let tok: Vec<u8> = []
@@ -125,7 +125,7 @@ test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and de
     provide { std.sys.Host } {
         provide { std.os.Libc, SockTimeoutSys } {
             provide { std.tasks.PoolTasks } {
-            let base: str = "/tmp/bloodgrep-daemon-e2e-${std.sys.Process.pid()}"
+            let base: str = "/tmp/spoor-daemon-e2e-${std.sys.Process.pid()}"
             let rt: str = "$base/rt"
             let repo: str = "$base/repo"
             let _ = try std.sys.Fs.remove_tree(base)
@@ -136,7 +136,7 @@ test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and de
             for i in 0u64..20u64 {
                 std.sys.write_text("$repo/f$i.txt", "dummy filler line\n")?
             }
-            let _ = try bloodgrep.index.refresh(repo, bloodgrep.files.walked_parallel(repo, bloodgrep.files.Filters {}), true)
+            let _ = try spoor.index.refresh(repo, spoor.files.walked_parallel(repo, spoor.files.Filters {}), true)
 
         scope {
             let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -152,9 +152,9 @@ test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and de
 }
 
 priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
-    let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
+    let deadline: u64 = spoor.index.now_ms() + 3000u64
     let maybe_info: Option<DaemonInfo> = .None
-    while bloodgrep.index.now_ms() < deadline {
+    while spoor.index.now_ms() < deadline {
         if read_info(rt) is .Some(i) {
             if probe_ping(i) is .Some(_) {
                 maybe_info = .Some(i)
@@ -178,7 +178,7 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
     assert client_attach(info, repo, false) is .Ok(_)
     let r1: SearchRequest = SearchRequest {
         repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "NEEDLE_ONE",
-        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        rules: spoor.query.Rules {}, files_with_matches: true, fresh: false,
         max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
     }
     let resp1: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r1)) {
@@ -186,7 +186,7 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
         .Err(_) => { assert false; return },
     }
     assert resp1[0u64] == STATUS_OK
-    let f1: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp1, 1u64), repo, bloodgrep.files.Filters {})) {
+    let f1: spoor.search.Found = match (try decode_found(mut Cursor.new(move resp1, 1u64), repo, spoor.files.Filters {})) {
         .Ok(f) => move f,
         .Err(_) => { assert false; return },
     }
@@ -195,14 +195,14 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
     // No-literal pattern hits all live indexed files via RAM cache.
     let r2: SearchRequest = SearchRequest {
         repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "[0-9]{4}",
-        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        rules: spoor.query.Rules {}, files_with_matches: true, fresh: false,
         max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
     }
     let resp2: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r2)) {
         .Ok(r) => move r,
         .Err(_) => { assert false; return },
     }
-    let f2: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp2, 1u64), repo, bloodgrep.files.Filters {})) {
+    let f2: spoor.search.Found = match (try decode_found(mut Cursor.new(move resp2, 1u64), repo, spoor.files.Filters {})) {
         .Ok(f) => move f,
         .Err(_) => { assert false; return },
     }
@@ -216,14 +216,14 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
 
     let r3: SearchRequest = SearchRequest {
         repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "NEEDLE_LIVE",
-        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        rules: spoor.query.Rules {}, files_with_matches: true, fresh: false,
         max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
     }
     let resp3: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r3)) {
         .Ok(r) => move r,
         .Err(_) => { assert false; return },
     }
-    let f3: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp3, 1u64), repo, bloodgrep.files.Filters {})) {
+    let f3: spoor.search.Found = match (try decode_found(mut Cursor.new(move resp3, 1u64), repo, spoor.files.Filters {})) {
         .Ok(f) => move f,
         .Err(_) => { assert false; return },
     }
@@ -231,14 +231,14 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
 
     let r4: SearchRequest = SearchRequest {
         repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "NEEDLE_ONE",
-        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        rules: spoor.query.Rules {}, files_with_matches: true, fresh: false,
         max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
     }
     let resp4: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r4)) {
         .Ok(r) => move r,
         .Err(_) => { assert false; return },
     }
-    let f4: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp4, 1u64), repo, bloodgrep.files.Filters {})) {
+    let f4: spoor.search.Found = match (try decode_found(mut Cursor.new(move resp4, 1u64), repo, spoor.files.Filters {})) {
         .Ok(f) => move f,
         .Err(_) => { assert false; return },
     }
@@ -246,7 +246,7 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
 
     // Detach with flush=true persists delta.bgi.
     assert client_detach(info, repo, true) is .Ok(_)
-    assert (try std.sys.Fs.exists("$repo/.bloodgrep/delta.bgi")) is .Ok(true)
+    assert (try std.sys.Fs.exists("$repo/.spoor/delta.bgi")) is .Ok(true)
 
     // Shutdown removes daemon.info cleanly.
     let _ = send_rpc(info, encode_shutdown_req(info.token))
@@ -256,14 +256,14 @@ test "daemon resists idle connection flood and rejects oversized or unauthentica
     provide { std.sys.Host } {
         provide { std.os.Libc, SockTimeoutSys } {
             provide { std.tasks.PoolTasks } {
-                let base: str = "/tmp/bloodgrep-daemon-dos-${std.sys.Process.pid()}"
+                let base: str = "/tmp/spoor-daemon-dos-${std.sys.Process.pid()}"
                 let rt: str = "$base/rt"
                 let repo: str = "$base/repo"
                 let _ = try std.sys.Fs.remove_tree(base)
                 defer { let _ = try std.sys.Fs.remove_tree(base) }
                 std.sys.Fs.make_dir_all(repo)?
                 std.sys.write_text("$repo/a.txt", "alpha DOS_NEEDLE_OK\n")?
-                let _ = try bloodgrep.index.refresh(repo, bloodgrep.files.walked_parallel(repo, bloodgrep.files.Filters {}), true)
+                let _ = try spoor.index.refresh(repo, spoor.files.walked_parallel(repo, spoor.files.Filters {}), true)
 
                 scope {
                     let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -278,9 +278,9 @@ test "daemon resists idle connection flood and rejects oversized or unauthentica
 }
 
 priv fn run_dos_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
-    let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
+    let deadline: u64 = spoor.index.now_ms() + 3000u64
     let maybe_info: Option<DaemonInfo> = .None
-    while bloodgrep.index.now_ms() < deadline {
+    while spoor.index.now_ms() < deadline {
         if read_info(rt) is .Some(i) {
             if probe_ping(i) is .Some(_) {
                 maybe_info = .Some(i)
@@ -302,19 +302,19 @@ priv fn run_dos_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
     assert std.Vec.len_linear(idle) == 12u64
 
     // While all 12 idle sockets stay open, ping and search must still complete within 3s.
-    let t0: u64 = bloodgrep.index.now_ms()
+    let t0: u64 = spoor.index.now_ms()
     assert probe_ping_timeout(info, 3000u64) is .Some(_)
     let req: SearchRequest = SearchRequest {
         repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "DOS_NEEDLE_OK",
-        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        rules: spoor.query.Rules {}, files_with_matches: true, fresh: false,
         max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
     }
     assert send_rpc_timeout(info, encode_search_req(info.token, req), 3000u64) is .Ok(_)
-    assert (bloodgrep.index.now_ms() - t0) < 3000u64
+    assert (spoor.index.now_ms() - t0) < 3000u64
 
     // Oversized header (128 MiB, no body sent) must be refused immediately (< 500 ms).
     if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) is .Ok(fd_big) {
-        let t_big: u64 = bloodgrep.index.now_ms()
+        let t_big: u64 = spoor.index.now_ms()
         let hdr_big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
         hdr_big.push_u32_le((128u64 * 1024u64 * 1024u64).to_u32())
         let _ = try std.sys.Net.send_from(fd_big, hdr_big, 0u64)
@@ -324,14 +324,14 @@ priv fn run_dos_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
             .Ok(b) => assert b.len() > 0u64 && b[0u64] == STATUS_REFUSED,
             .Err(_) => assert false,
         }
-        assert (bloodgrep.index.now_ms() - t_big) < 500u64
+        assert (spoor.index.now_ms() - t_big) < 500u64
     } else {
         assert false
     }
 
     // Wrong token with declared 1 MiB body (no payload sent) must be refused immediately (< 500 ms).
     if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) is .Ok(fd_bad) {
-        let t_bad: u64 = bloodgrep.index.now_ms()
+        let t_bad: u64 = spoor.index.now_ms()
         let hdr_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(37u64)
         hdr_bad.push_u32_le((1024u64 * 1024u64).to_u32())
         for _j in 0u64..32u64 { hdr_bad.push_byte(0xAAu8) }
@@ -343,7 +343,7 @@ priv fn run_dos_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
             .Ok(b) => assert b.len() > 0u64 && b[0u64] == STATUS_REFUSED,
             .Err(_) => assert false,
         }
-        assert (bloodgrep.index.now_ms() - t_bad) < 500u64
+        assert (spoor.index.now_ms() - t_bad) < 500u64
     } else {
         assert false
     }
@@ -388,9 +388,9 @@ test "client RPC times out cleanly against a wedged server" {
                             std.sys.Net.close_quiet(move srv_listener)
                         }
                     }
-                    let t0: u64 = bloodgrep.index.now_ms()
+                    let t0: u64 = spoor.index.now_ms()
                     let res: std.Result<Vec<u8>, str> = send_rpc_timeout(info, encode_ping_req(tok), 250u64)
-                    let elapsed: u64 = bloodgrep.index.now_ms() - t0
+                    let elapsed: u64 = spoor.index.now_ms() - t0
                     assert res is .Err(_)
                     assert elapsed < 1500u64
                     std.tasks.Task.join_ok(move srv)

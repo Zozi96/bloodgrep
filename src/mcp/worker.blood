@@ -1,4 +1,4 @@
-namespace bloodgrep.mcp
+namespace spoor.mcp
 
 /// The process that runs searches, started by the first one and again
 /// after one is killed.
@@ -36,7 +36,7 @@ priv fn supervised_call(mut searcher: Searcher, request: str, id: std.json.Value
                 .Err(e) => {
                     std.sys.IoChild.abort(move c)
                     if e.kind == .TimedOut {
-                        tool_error(id, tool_name, "stopped after the ${limit_s} s time limit, no results; search a narrower path, simplify the pattern, or run `bloodgrep index` if a large repo has no index")
+                        tool_error(id, tool_name, "stopped after the ${limit_s} s time limit, no results; search a narrower path, simplify the pattern, or run `spoor index` if a large repo has no index")
                     } else {
                         tool_error(id, tool_name, "the search process ended unexpectedly (${e.kind}), no results")
                     }
@@ -84,7 +84,7 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
 /// Dispatch one tools/call request inside the worker process.
-priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
     let id: std.json.Value = id_of(v)
     let params: std.json.Value = member(v, "params")
@@ -98,7 +98,7 @@ priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Ho
 }
 
 /// Run one tools/call search_code request, in the worker.
-priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let pattern: str = member(args, "pattern").as_str() ?? ""
     if pattern.len() == 0 { return tool_error(id, "search_code", "argument 'pattern' is required") }
     let force_scan: bool = member(args, "scan").as_bool() ?? false
@@ -107,12 +107,12 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
         return tool_error(id, "search_code", "'scan' and 'index' conflict; pass only one")
     }
     let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
-    let rules: bloodgrep.query.Rules = bloodgrep.query.Rules {
+    let rules: spoor.query.Rules = spoor.query.Rules {
         fixed: member(args, "fixed").as_bool() ?? false,
         icase: member(args, "ignore_case").as_bool() ?? false,
         word: member(args, "word").as_bool() ?? false,
     }
-    let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape {
+    let shape: spoor.budget.Shape = spoor.budget.Shape {
         json: member(args, "json").as_bool() ?? false,
         files_only: member(args, "files_only").as_bool() ?? false,
         files_with_matches: member(args, "files_with_matches").as_bool() ?? false,
@@ -121,11 +121,11 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
     shape.max_files = member(args, "max_files").as_u64() ?? shape.max_files
     let path: str = member(args, "path").as_str() ?? ""
     let search_root: str = if path.len() > 0 { path } else { "." }
-    let q: bloodgrep.query.Query = try { bloodgrep.query.compile(pattern, rules)? } catch { bloodgrep.query.Refused { from: f, to: t, why: w } => {
+    let q: spoor.query.Query = try { spoor.query.compile(pattern, rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => {
         return tool_error(id, "search_code", "pattern refused at bytes $f..$t: $w")
     } }
-    let opts: bloodgrep.search.Options = bloodgrep.search.Options {
-        filters: bloodgrep.files.Filters {
+    let opts: spoor.search.Options = spoor.search.Options {
+        filters: spoor.files.Filters {
             include_noise: member(args, "include_noise").as_bool() ?? false,
             hidden: member(args, "hidden").as_bool() ?? false,
             no_ignore: member(args, "no_ignore").as_bool() ?? false,
@@ -150,50 +150,50 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
         .None => false,
     }
     if !root_ok {
-        return tool_error(id, "search_code", bloodgrep.budget.one_line("no folder at $search_root"))
+        return tool_error(id, "search_code", spoor.budget.one_line("no folder at $search_root"))
     }
     let can_use_daemon: bool = root_is_dir && !force_scan && !no_daemon && !opts.filters.hidden && !opts.filters.no_ignore && !opts.filters.include_noise
-    let found: bloodgrep.search.Found = if can_use_daemon {
-        if bloodgrep.index.find_index_root(search_root) is .Some((repo_root, rel_prefix)) {
-            if !bloodgrep.query.uses_pike(q) {
-                match bloodgrep.daemon.try_search(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
+    let found: spoor.search.Found = if can_use_daemon {
+        if spoor.index.find_index_root(search_root) is .Some((repo_root, rel_prefix)) {
+            if !spoor.query.uses_pike(q) {
+                match spoor.daemon.try_search(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
                     .Ok(f) => move f,
-                    .Err(_) => bloodgrep.search.run(search_root, q, opts),
+                    .Err(_) => spoor.search.run(search_root, q, opts),
                 }
             } else {
                 // Keep potentially slow PikeVM verification strictly inside this killable worker.
-                match bloodgrep.daemon.try_nominate(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
+                match spoor.daemon.try_nominate(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
                     .Ok(nom) => {
-                        let p: bloodgrep.search.Plan = bloodgrep.search.plan_from_targets(search_root, nom.targets, nom.ruled_out, nom.route, opts)
-                        bloodgrep.search.carry_out(move p, q)
+                        let p: spoor.search.Plan = spoor.search.plan_from_targets(search_root, nom.targets, nom.ruled_out, nom.route, opts)
+                        spoor.search.carry_out(move p, q)
                     },
-                    .Err(_) => bloodgrep.search.run(search_root, q, opts),
+                    .Err(_) => spoor.search.run(search_root, q, opts),
                 }
             }
         } else {
-            bloodgrep.search.run(search_root, q, opts)
+            spoor.search.run(search_root, q, opts)
         }
     } else {
-        bloodgrep.search.run(search_root, q, opts)
+        spoor.search.run(search_root, q, opts)
     }
-    let texts: Vec<str> = [bloodgrep.budget.present(found, shape)]
+    let texts: Vec<str> = [spoor.budget.present(found, shape)]
     // A repo too small for an index is no news; the rest can be acted on.
-    if found.route is .NoIndex(w) { texts.push(bloodgrep.budget.one_line("note: read every file, without the index ($w)")) }
+    if found.route is .NoIndex(w) { texts.push(spoor.budget.one_line("note: read every file, without the index ($w)")) }
     tool_result(id, texts, false)
 }
 
-priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
     let rebuild: bool = member(args, "rebuild").as_bool() ?? false
     let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
     let t0: u64 = std.sys.Clock.now() / 1000000
-    let r: bloodgrep.index.Refreshed = try {
-        bloodgrep.index.refresh(root, bloodgrep.files.walked_parallel(root, bloodgrep.files.Filters {}), rebuild)?
-    } catch { bloodgrep.index.Unusable { why: w } => {
-        return tool_error(id, "index_repo", bloodgrep.budget.one_line(w))
+    let r: spoor.index.Refreshed = try {
+        spoor.index.refresh(root, spoor.files.walked_parallel(root, spoor.files.Filters {}), rebuild)?
+    } catch { spoor.index.Unusable { why: w } => {
+        return tool_error(id, "index_repo", spoor.budget.one_line(w))
     } }
-    bloodgrep.daemon.notify_indexed(version, root, !no_daemon)
+    spoor.daemon.notify_indexed(version, root, !no_daemon)
     let ms: u64 = (std.sys.Clock.now() / 1000000) - t0
     let msg: str = if r.compacted {
         "compacted index for $root (added ${r.added}, changed ${r.changed}, gone ${r.gone}) in $ms ms"
@@ -206,31 +206,31 @@ priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     }
     let texts: Vec<str> = []
     if r.replaced.len() > 0 {
-        texts.push(bloodgrep.budget.one_line("rebuilt from scratch (${r.replaced})"))
+        texts.push(spoor.budget.one_line("rebuilt from scratch (${r.replaced})"))
     }
-    texts.push(bloodgrep.budget.one_line(msg))
+    texts.push(spoor.budget.one_line(msg))
     tool_result(id, texts, false)
 }
 
-priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
+priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
-    let d: bloodgrep.index.Described = try {
-        bloodgrep.index.describe(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}))?
-    } catch { bloodgrep.index.Unusable { why: w } => {
-        return tool_result(id, [bloodgrep.budget.one_line(w)], false)
+    let d: spoor.index.Described = try {
+        spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters {}))?
+    } catch { spoor.index.Unusable { why: w } => {
+        return tool_result(id, [spoor.budget.one_line(w)], false)
     } }
     let now: u64 = wall_ms()
     let age_s: u64 = if now > d.updated_ms { (now - d.updated_ms) / 1000 } else { 0 }
-    let out: str = bloodgrep.budget.one_line("index: ${d.path}")
+    let out: str = spoor.budget.one_line("index: ${d.path}")
     out.push("\n")
-    out.push(bloodgrep.budget.one_line("root: ${d.root}"))
+    out.push(spoor.budget.one_line("root: ${d.root}"))
     out.push("\n")
     out.push("files: ${d.files} (${d.binary} binary), ${d.stale} stale entries\n")
     out.push("size: ${d.bytes} bytes, created_ms: ${d.created_ms}, updated_ms: ${d.updated_ms} (age ${age_s}s)\n")
     out.push("pending: +${d.added} new, ~${d.changed} changed, -${d.gone} gone (${d.unchanged} unchanged)")
-    if bloodgrep.daemon.current_ping() is .Some(p) {
-        let canon: str = bloodgrep.index.resolved(root) ?? root
+    if spoor.daemon.current_ping() is .Some(p) {
+        let canon: str = spoor.index.resolved(root) ?? root
         let used_mb: u64 = p.cache_used_bytes / (1024u64 * 1024u64)
         let max_mb: u64 = p.cache_max_bytes / (1024u64 * 1024u64)
         for rep in p.repos {
@@ -243,21 +243,21 @@ priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { st
     tool_result(id, [out], false)
 }
 
-priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
+priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
-    bloodgrep.daemon.notify_dropped(root)
-    let had: bool = try { bloodgrep.index.drop(root)? } catch { bloodgrep.index.Unusable { why: w } => {
-        return tool_error(id, "drop_index", bloodgrep.budget.one_line(w))
+    spoor.daemon.notify_dropped(root)
+    let had: bool = try { spoor.index.drop(root)? } catch { spoor.index.Unusable { why: w } => {
+        return tool_error(id, "drop_index", spoor.budget.one_line(w))
     } }
     let msg: str = if had { "dropped index for $root" } else { "no index present for $root" }
-    tool_result(id, [bloodgrep.budget.one_line(msg)], false)
+    tool_result(id, [spoor.budget.one_line(msg)], false)
 }
 
 /// The worker's side: a reply line for every request line. Input is read
 /// by a second thread so that the end of input, which is also how the
 /// worker learns that the server died, stops it in the middle of a search.
-pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
+pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let requests: std.sync.Channel<str> = std.sync.Channel.new(0)
     scope {
         let reader: std.tasks.Task<(), std.tasks.NoError> = fork {

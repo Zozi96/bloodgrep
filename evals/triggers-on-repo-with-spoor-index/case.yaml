@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: triggers-on-repo-with-spoor-index
+expected_outcome: |
+  Without mentioning spoor in the prompt, the agent notices ./service/.spoor/, activates the spoor skill, searches with spoor, and lists both handler files in result.txt.
+context:
+  scaffold_script: place-files.sh

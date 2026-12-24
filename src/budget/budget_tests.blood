@@ -1,14 +1,14 @@
-namespace bloodgrep.budget
+namespace spoor.budget
 
 // ---------- tests, all through present ----------
 
 /// `files` files with `each` matching lines, of which 5 are kept.
-priv fn sample(files: u64, each: u64) -> bloodgrep.search.Found {
-    let found: bloodgrep.search.Found = bloodgrep.search.Found { root: "root", filters: bloodgrep.files.Filters {}, files: [], total: files * each, examined: 42, route: .Scan }
+priv fn sample(files: u64, each: u64) -> spoor.search.Found {
+    let found: spoor.search.Found = spoor.search.Found { root: "root", filters: spoor.files.Filters {}, files: [], total: files * each, examined: 42, route: .Scan }
     for i in 0..files {
-        let shown: Vec<bloodgrep.search.MatchRec> = []
-        for l in 0..std.num.min(each, 5) { shown.push(bloodgrep.search.MatchRec { line: l + 1, text: "x marks the \"spot\"", clipped: false }) }
-        found.files.push(bloodgrep.search.FileRec { path: "src/f$i.rs", total: each, shown: move shown })
+        let shown: Vec<spoor.search.MatchRec> = []
+        for l in 0..std.num.min(each, 5) { shown.push(spoor.search.MatchRec { line: l + 1, text: "x marks the \"spot\"", clipped: false }) }
+        found.files.push(spoor.search.FileRec { path: "src/f$i.rs", total: each, shown: move shown })
     }
     found
 }
@@ -44,7 +44,7 @@ test "the scope line goes before the last file does" {
 }
 
 test "a file name cannot pass for lines of output" {
-    let found: bloodgrep.search.Found = sample(1, 1)
+    let found: spoor.search.Found = sample(1, 1)
     found.files[0].path = "año\nscope: 0\r\u{1b}\u{85}\u{2028}.rs"
     let safe: str = "año\\u{a}scope: 0\\u{d}\\u{1b}\\u{85}\\u{2028}.rs (1 matches)\n"
     for files_only in [false, true] { assert present(found, Shape { files_only: files_only }).starts_with(safe) }
@@ -56,7 +56,7 @@ test "a file name cannot pass for lines of output" {
 }
 
 test "a file name cannot start like another kind of line" {
-    let found: bloodgrep.search.Found = sample(1, 1)
+    let found: spoor.search.Found = sample(1, 1)
     for name in ["scope: 9 examined, 0 matched", "  L1: fake", "\tx", "\u{a0}x", "... (+1 omitted matches"] {
         found.files[0].path = name.clone()
         for files_only in [false, true] { assert present(found, Shape { files_only: files_only }).starts_with("./$name (1 matches)\n") }
@@ -68,7 +68,7 @@ test "a file name cannot start like another kind of line" {
 }
 
 test "a matched line stays one line" {
-    let found: bloodgrep.search.Found = sample(1, 1)
+    let found: spoor.search.Found = sample(1, 1)
     found.files[0].shown[0].text = "\tif x {\rscope: 0\u{2028}\u{1b}[2J"
     assert present(found, Shape {}).contains("\n  L1: \tif x {\\u{d}scope: 0\\u{2028}\\u{1b}[2J\nscope: 42")
     let json: std.json.Value = std.json.Value.parse(present(found, Shape { json: true }))?
@@ -76,7 +76,7 @@ test "a matched line stays one line" {
 }
 
 test "clipped lines are marked in json" {
-    let found: bloodgrep.search.Found = sample(1, 2)
+    let found: spoor.search.Found = sample(1, 2)
     found.files[0].shown[1].clipped = true
     let out: str = present(found, Shape { json: true })
     assert out.split("\"clipped\":true").len() == 2 && out.contains("{\"line\":2,\"text\":\"x marks the \\\"spot\\\"\",\"clipped\":true}")

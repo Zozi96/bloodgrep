@@ -1,7 +1,7 @@
-"""Zero-dependency Hermes Agent plugin for bloodgrep.
+"""Zero-dependency Hermes Agent plugin for spoor.
 
 Delegates `pre_tool_call` (for `search_files` and `terminal`) and
-`on_session_start` to the native `bloodgrep hook` subcommand.
+`on_session_start` to the native `spoor hook` subcommand.
 Always fails open if the binary is absent, times out, or returns invalid JSON.
 """
 
@@ -9,7 +9,7 @@ import json
 import os
 import subprocess
 
-BLOODGREP_BIN = os.environ.get("BLOODGREP_BIN", "bloodgrep")
+SPOOR_BIN = os.environ.get("SPOOR_BIN", "spoor")
 _PRE_TOOL_TIMEOUT_S = 5
 _SESSION_TIMEOUT_S = 10
 
@@ -17,7 +17,7 @@ _SESSION_TIMEOUT_S = 10
 def _run_hook(event, payload, timeout_s):
     try:
         proc = subprocess.run(
-            [BLOODGREP_BIN, "hook", event, "--agent", "hermes"],
+            [SPOOR_BIN, "hook", event, "--agent", "hermes"],
             input=json.dumps(payload),
             capture_output=True,
             text=True,

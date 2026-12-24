@@ -1,4 +1,4 @@
-namespace bloodgrep.daemon
+namespace spoor.daemon
 
 // Client RPC helpers and detached daemon lifecycle management.
 // All RPC sockets use TCP loopback (127.0.0.1) with `TCP_NODELAY` and a
@@ -36,7 +36,7 @@ priv fn ensure_running_skip(version: str, cache_mb_opt: Option<u64>, skip_pid_in
         .Ok(fd) => move fd,
         .Err(_) => return .None,
     }
-    defer bloodgrep.index.release(move lock_fd)
+    defer spoor.index.release(move lock_fd)
     if (try std.sys.Fs.lock(lock_fd, .Exclusive)) is .Err(_) {
         return .None
     }
@@ -62,7 +62,7 @@ priv fn ensure_running_skip(version: str, cache_mb_opt: Option<u64>, skip_pid_in
         .Err(_) => return .None,
     }
     let cmd: std.sys.Command = std.sys.command(self_bin)
-    let cache_mb: u64 = cache_mb_opt ?? env_u64("BLOODGREP_CACHE_MB", DEFAULT_CACHE_MB)
+    let cache_mb: u64 = cache_mb_opt ?? env_u64("SPOOR_CACHE_MB", DEFAULT_CACHE_MB)
     cmd.args = ["daemon-run", "--runtime-dir", dir.clone(), "--cache-mb", "$cache_mb"]
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: .Null,
@@ -83,8 +83,8 @@ priv fn ensure_running_skip(version: str, cache_mb_opt: Option<u64>, skip_pid_in
             return .None
         },
     }
-    let deadline: u64 = bloodgrep.index.now_ms() + START_WAIT_MS
-    while bloodgrep.index.now_ms() < deadline {
+    let deadline: u64 = spoor.index.now_ms() + START_WAIT_MS
+    while spoor.index.now_ms() < deadline {
         if read_info(dir) is .Some(info) {
             if !is_skipped_daemon(info, skip_pid, skip_port) && info.version == version && probe_ping(info) is .Some(_) {
                 return .Some(info)
@@ -101,7 +101,7 @@ pub fn send_rpc(info: DaemonInfo, req_body: Vec<u8>) -> std.Result<Vec<u8>, str>
 
 pub fn send_rpc_timeout(info: DaemonInfo, req_body: Vec<u8>, timeout_ms: u64) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
     let eff_ms: u64 = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
-    let deadline_ms: u64 = bloodgrep.index.now_ms() + eff_ms
+    let deadline_ms: u64 = spoor.index.now_ms() + eff_ms
     let conn_ms: u64 = if eff_ms < 500u64 { eff_ms } else { 500u64 }
     let conn_ns: i64 = (conn_ms * 1_000_000u64).to_i64()
     let max_conn_ns: i64 = CONNECT_TIMEOUT_NS
@@ -183,9 +183,9 @@ pub fn try_search(
     rel_prefix: str,
     display_root: str,
     pattern: str,
-    rules: bloodgrep.query.Rules,
-    options: bloodgrep.search.Options,
-) -> std.Result<bloodgrep.search.Found, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    rules: spoor.query.Rules,
+    options: spoor.search.Options,
+) -> std.Result<spoor.search.Found, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let req: SearchRequest = SearchRequest {
         repo_root: repo_root.clone(),
         rel_prefix: rel_prefix.clone(),
@@ -212,8 +212,8 @@ pub fn try_nominate(
     rel_prefix: str,
     display_root: str,
     pattern: str,
-    rules: bloodgrep.query.Rules,
-    options: bloodgrep.search.Options,
+    rules: spoor.query.Rules,
+    options: spoor.search.Options,
 ) -> std.Result<NominateResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let req: SearchRequest = SearchRequest {
         repo_root: repo_root.clone(),
@@ -277,9 +277,9 @@ pub fn stop_running() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.
     let dir: str = runtime_dir()
     let info: DaemonInfo = read_info(dir) ?? return false
     let _ = send_rpc_timeout(info, encode_shutdown_req(info.token), CLIENT_CTRL_TIMEOUT_MS)
-    let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
-    while bloodgrep.index.now_ms() < deadline {
-        let now: u64 = bloodgrep.index.now_ms()
+    let deadline: u64 = spoor.index.now_ms() + 3000u64
+    while spoor.index.now_ms() < deadline {
+        let now: u64 = spoor.index.now_ms()
         if now >= deadline { break }
         let rem: u64 = deadline - now
         let ping_ms: u64 = if rem < 500u64 { rem } else { 500u64 }

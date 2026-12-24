@@ -1,14 +1,14 @@
-namespace bloodgrep.mcp
+namespace spoor.mcp
 
 // Minimal MCP server over stdio (newline-delimited JSON-RPC).
 // Implements initialize, ping, tools/list and tools/call for the
 // single tool `search_code`. This is the discovery path for agents:
-// any MCP host that launches `bloodgrep mcp` sees the tool on its own,
+// any MCP host that launches `spoor mcp` sees the tool on its own,
 // no role files or hooks required. Deliberately austere: no resources,
 // no prompts, no sampling.
 //
 // Patterns are untrusted and a match in progress cannot be interrupted,
-// so searches run in a worker process (`bloodgrep mcp-worker`) that the
+// so searches run in a worker process (`spoor mcp-worker`) that the
 // server kills when one outlives the time limit.
 
 /// The start of a reply up to its result or error, which the caller
@@ -70,7 +70,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.end_object()
     w.key("serverInfo")
     w.begin_object()
-    w.field_str("name", "bloodgrep")
+    w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
     w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
@@ -121,7 +121,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 1. search_code
     w.begin_object()
     w.field_str("name", "search_code")
-    w.field_str("description", "Search code in a repository with bloodgrep: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. When the index cannot be used, every file is read instead and a second text says why.")
+    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. When the index cannot be used, every file is read instead and a second text says why.")
     write_annotations(mut w, true, false, true)
     let search_props: Vec<(str, str, str)> = [
         ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
@@ -150,7 +150,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 2. index_repo
     w.begin_object()
     w.field_str("name", "index_repo")
-    w.field_str("description", "Build or incrementally update the bloodgrep trigram index (<repo>/.bloodgrep/) for a repository root and notify the global daemon.")
+    w.field_str("description", "Build or incrementally update the spoor trigram index (<repo>/.spoor/) for a repository root and notify the global daemon.")
     write_annotations(mut w, false, false, true)
     let index_props: Vec<(str, str, str)> = [
         ("path", "string", "Repository root to index (absolute path recommended; default: current directory)"),
@@ -163,7 +163,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 3. index_status
     w.begin_object()
     w.field_str("name", "index_status")
-    w.field_str("description", "Inspect the bloodgrep index state, pending changes, and daemon attachment status for a repository.")
+    w.field_str("description", "Inspect the spoor index state, pending changes, and daemon attachment status for a repository.")
     write_annotations(mut w, true, false, true)
     let status_props: Vec<(str, str, str)> = [
         ("path", "string", "Repository root to inspect (absolute path recommended; default: current directory)"),
@@ -174,7 +174,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 4. drop_index
     w.begin_object()
     w.field_str("name", "drop_index")
-    w.field_str("description", "Detach a repository from the global daemon and delete its <repo>/.bloodgrep/ index directory (idempotent).")
+    w.field_str("description", "Detach a repository from the global daemon and delete its <repo>/.spoor/ index directory (idempotent).")
     write_annotations(mut w, false, true, true)
     let drop_props: Vec<(str, str, str)> = [
         ("path", "string", "Repository root whose index should be deleted (absolute path recommended; default: current directory)"),

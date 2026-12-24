@@ -1,5 +1,11 @@
 # Benchmarks: bloodgrep vs the popular search tools
 
+> **Rename note (2026-12-24):** this tool is now called **spoor** (see
+> [docs/adr/0004-rename-to-spoor.md](docs/adr/0004-rename-to-spoor.md)).
+> The measurements below were taken before the rename, under the old
+> name `bloodgrep`; the name is kept in this file as the historical
+> record of what was measured.
+
 Measured 2026-12-24 on Linux x86-64 (remote VM), median of 7 runs with
 1 warmup run first, warm cache, `-l` mode (plain file names only).
 `bloodgrep` is compared against `ripgrep`, GNU `grep`, `git grep`, and

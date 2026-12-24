@@ -1,11 +1,11 @@
-namespace bloodgrep.integrate
+namespace spoor.integrate
 
 // Safe, non-destructive, idempotent editors for JSON/JSONC, TOML, YAML, and
 // Markdown managed blocks. Unrelated user keys, comments, and sections are
 // preserved verbatim wherever the format allows.
 
-pub const MD_START: str = "<!-- bloodgrep:start -->"
-pub const MD_END: str = "<!-- bloodgrep:end -->"
+pub const MD_START: str = "<!-- spoor:start -->"
+pub const MD_END: str = "<!-- spoor:end -->"
 
 // ---------------- JSON / JSONC ----------------
 
@@ -175,9 +175,9 @@ pub fn json_is_empty_obj(v: std.json.Value) -> bool {
     }
 }
 
-/// Remove any bloodgrep hook handlers from a Claude/Codex/Cursor `hooks` object
-/// (matcher groups whose handler `command` invokes `bloodgrep hook`).
-pub fn strip_bloodgrep_hook_groups(hooks_obj: std.json.Value) -> std.json.Value {
+/// Remove any spoor hook handlers from a Claude/Codex/Cursor `hooks` object
+/// (matcher groups whose handler `command` invokes `spoor hook`).
+pub fn strip_spoor_hook_groups(hooks_obj: std.json.Value) -> std.json.Value {
     let ob: std.json.ObjectBuilder = std.json.object()
     match hooks_obj {
         .Object { keys, values } => {
@@ -209,12 +209,12 @@ pub fn strip_bloodgrep_hook_groups(hooks_obj: std.json.Value) -> std.json.Value 
     ob.finish()
 }
 
-priv fn is_bloodgrep_hook_handler(h: std.json.Value) -> bool {
+priv fn is_spoor_hook_handler(h: std.json.Value) -> bool {
     let cmd: str = match json_get(h, "command") {
         .Some(v) => v.as_str() ?? "",
         .None => return false,
     }
-    cmd.contains("bloodgrep") && cmd.contains(" hook ")
+    cmd.contains("spoor") && cmd.contains(" hook ")
 }
 
 priv fn filter_hook_group(group: std.json.Value) -> Option<std.json.Value> {
@@ -225,7 +225,7 @@ priv fn filter_hook_group(group: std.json.Value) -> Option<std.json.Value> {
             let m: u64 = std.buf.len(items)
             for j in 0u64..m {
                 let h: std.json.Value = std.buf.get(items, j).clone()
-                if !is_bloodgrep_hook_handler(h) {
+                if !is_spoor_hook_handler(h) {
                     std.buf.push(mut kept, move h)
                 }
             }
@@ -233,13 +233,13 @@ priv fn filter_hook_group(group: std.json.Value) -> Option<std.json.Value> {
             .Some(json_obj_set(group, "hooks", std.json.Value.List { items: move kept }))
         },
         .None => {
-            if is_bloodgrep_hook_handler(group) { .None } else { .Some(group.clone()) }
+            if is_spoor_hook_handler(group) { .None } else { .Some(group.clone()) }
         },
         _ => .Some(group.clone()),
     }
 }
 
-/// Append `new_groups` into `hooks_obj[event]` after stripping prior bloodgrep groups.
+/// Append `new_groups` into `hooks_obj[event]` after stripping prior spoor groups.
 pub fn merge_hook_event(hooks_obj: std.json.Value, event: str, new_groups: Vec<std.json.Value>) -> std.json.Value {
     let existing: buf<std.json.Value> = std.buf.new<std.json.Value>()
     if json_get(hooks_obj, event) is .Some(.List { items }) {
@@ -257,7 +257,7 @@ pub fn merge_hook_event(hooks_obj: std.json.Value, event: str, new_groups: Vec<s
     json_obj_set(hooks_obj, event, std.json.Value.List { items: move existing })
 }
 
-// ---------------- TOML (`[mcp_servers.bloodgrep]`) ----------------
+// ---------------- TOML (`[mcp_servers.spoor]`) ----------------
 
 priv fn toml_escape_str(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -269,14 +269,14 @@ priv fn toml_escape_str(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-pub fn toml_remove_mcp_bloodgrep(raw: str) -> str {
+pub fn toml_remove_mcp_spoor(raw: str) -> str {
     let lines: Vec<str> = raw.split("\n")
     let out: Vec<str> = []
     let skipping: bool = false
     for line in lines {
         let trimmed: str = line.trim()
         if trimmed.starts_with("[") && trimmed.ends_with("]") {
-            if trimmed == "[mcp_servers.bloodgrep]" || trimmed.starts_with("[mcp_servers.bloodgrep.") {
+            if trimmed == "[mcp_servers.spoor]" || trimmed.starts_with("[mcp_servers.spoor.") {
                 skipping = true
                 continue
             } else {
@@ -300,10 +300,10 @@ pub fn toml_remove_mcp_bloodgrep(raw: str) -> str {
     res
 }
 
-pub fn toml_upsert_mcp_bloodgrep(raw: str, bin_path: str) -> str {
-    let base: str = toml_remove_mcp_bloodgrep(raw)
+pub fn toml_upsert_mcp_spoor(raw: str, bin_path: str) -> str {
+    let base: str = toml_remove_mcp_spoor(raw)
     let esc: str = toml_escape_str(bin_path)
-    let block: str = "[mcp_servers.bloodgrep]\ncommand = \"$esc\"\nargs = [\"mcp\"]\n"
+    let block: str = "[mcp_servers.spoor]\ncommand = \"$esc\"\nargs = [\"mcp\"]\n"
     if base.len() == 0u64 { return block }
     "$base\n$block"
 }
@@ -599,7 +599,7 @@ priv fn yaml_finalize_mcp_block(
     }
 }
 
-pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str fails { YamlError } {
+pub fn yaml_remove_hermes_spoor(raw: str) -> str fails { YamlError } {
     let lines: Vec<str> = raw.split("\n")
     let out: Vec<str> = []
     let section: str = ""
@@ -680,7 +680,7 @@ pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str fails { YamlError } {
                     mcp_child_indent = indent
                 }
                 if indent == mcp_child_indent {
-                    if yaml_after_key(trimmed, "bloodgrep:") is .Some(_) {
+                    if yaml_after_key(trimmed, "spoor:") is .Some(_) {
                         skipping_child = true
                         skip_indent = indent
                         mcp_removed = true
@@ -699,7 +699,7 @@ pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str fails { YamlError } {
                             fail YamlError { why: "'plugins.enabled' is not a YAML list" }
                         }
                         let (item_val, _item_comment) = yaml_split_comment(item_raw)
-                        if yaml_unquote_scalar(item_val) == .Some("bloodgrep") {
+                        if yaml_unquote_scalar(item_val) == .Some("spoor") {
                             enabled_removed = true
                             continue
                         }
@@ -731,7 +731,7 @@ pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str fails { YamlError } {
                             let items: Vec<(str, str)> = yaml_parse_flow_list(val)?
                             let kept: Vec<(str, str)> = []
                             for it in items {
-                                if it.1 != "bloodgrep" { kept.push(it.clone()) }
+                                if it.1 != "spoor" { kept.push(it.clone()) }
                             }
                             sub = ""
                             if kept.len() == items.len() {
@@ -780,13 +780,13 @@ priv fn yaml_next_seq_indent(lines: Vec<str>, from_idx: u64, min_indent: u64) ->
     min_indent + 2u64
 }
 
-pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { YamlError } {
-    let cleaned: str = yaml_remove_hermes_bloodgrep(raw)?
+pub fn yaml_upsert_hermes_spoor(raw: str, bin_path: str) -> str fails { YamlError } {
+    let cleaned: str = yaml_remove_hermes_spoor(raw)?
     let lines: Vec<str> = if cleaned.len() == 0u64 { [] } else { cleaned.split("\n") }
     if lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
         let _ = try lines.pop()
     }
-    let mcp_line: str = "  bloodgrep:\n    command: ${yaml_quote(bin_path)}\n    args:\n      - \"mcp\""
+    let mcp_line: str = "  spoor:\n    command: ${yaml_quote(bin_path)}\n    args:\n      - \"mcp\""
     let has_mcp: bool = false
     let has_plugins: bool = false
     let has_enabled: bool = false
@@ -804,7 +804,7 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { Yaml
             if section == "plugins" && !inserted_enabled && !has_enabled {
                 let ci: u64 = if plugins_child_indent > 0u64 { plugins_child_indent } else { 2u64 }
                 out.push("${yaml_spaces(ci)}enabled:")
-                out.push("${yaml_spaces(ci + 2u64)}- bloodgrep")
+                out.push("${yaml_spaces(ci + 2u64)}- spoor")
                 inserted_enabled = true
             }
             if yaml_after_key(trimmed, "mcp_servers:") is .Some(after) {
@@ -832,7 +832,7 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { Yaml
                     inserted_enabled = true
                     out.push("plugins:$csuf")
                     out.push("  enabled:")
-                    out.push("    - bloodgrep")
+                    out.push("    - spoor")
                     continue
                 }
                 section = "plugins"
@@ -856,11 +856,11 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { Yaml
                     if val.len() == 0u64 {
                         let item_ind: u64 = yaml_next_seq_indent(lines, i + 1u64, plugins_child_indent)
                         out.push(line)
-                        out.push("${yaml_spaces(item_ind)}- bloodgrep")
+                        out.push("${yaml_spaces(item_ind)}- spoor")
                         continue
                     } else if val.starts_with("[") && val.ends_with("]") {
                         let items: Vec<(str, str)> = yaml_parse_flow_list(val)?
-                        items.push(("bloodgrep", "bloodgrep"))
+                        items.push(("spoor", "spoor"))
                         out.push("${yaml_spaces(indent)}enabled: ${yaml_format_flow_list(items)}$csuf")
                         continue
                     } else {
@@ -874,7 +874,7 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { Yaml
     if section == "plugins" && !inserted_enabled && !has_enabled {
         let ci: u64 = if plugins_child_indent > 0u64 { plugins_child_indent } else { 2u64 }
         out.push("${yaml_spaces(ci)}enabled:")
-        out.push("${yaml_spaces(ci + 2u64)}- bloodgrep")
+        out.push("${yaml_spaces(ci + 2u64)}- spoor")
         inserted_enabled = true
     }
     if !has_mcp && !inserted_mcp {
@@ -886,7 +886,7 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { Yaml
         if out.len() > 0u64 { out.push("") }
         out.push("plugins:")
         out.push("  enabled:")
-        out.push("    - bloodgrep")
+        out.push("    - spoor")
     }
     let res: str = ""
     for l in out {

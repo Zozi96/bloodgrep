@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bloodgrep hook pre-tool --agent claude",
+            "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
           }
         ]
@@ -17,31 +17,31 @@
           {
             "type": "command",
             "if": "Bash(rg *)",
-            "command": "bloodgrep hook pre-tool --agent claude",
+            "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
           },
           {
             "type": "command",
             "if": "Bash(grep *)",
-            "command": "bloodgrep hook pre-tool --agent claude",
+            "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
           },
           {
             "type": "command",
             "if": "Bash(egrep *)",
-            "command": "bloodgrep hook pre-tool --agent claude",
+            "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
           },
           {
             "type": "command",
             "if": "Bash(fgrep *)",
-            "command": "bloodgrep hook pre-tool --agent claude",
+            "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
           },
           {
             "type": "command",
             "if": "Bash(git grep *)",
-            "command": "bloodgrep hook pre-tool --agent claude",
+            "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
           }
         ]
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bloodgrep hook session-start --agent claude",
+            "command": "spoor hook session-start --agent claude",
             "timeout": 10
           }
         ]

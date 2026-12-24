@@ -1,12 +1,12 @@
 #!/bin/sh
-# bloodgrep CLI integration tests. Usage: tests/test_cli.sh [./bloodgrep]
+# spoor CLI integration tests. Usage: tests/test_cli.sh [./spoor]
 # Exercises scan semantics on the small fixture, exit codes, JSON shape,
 # and the indexed path end-to-end (freshness without a manual reindex,
 # incremental index, status, drop) on a generated 2,100-file repo.
 set -u
-TRI="${1:-./bloodgrep}"
+TRI="${1:-./spoor}"
 WORK="$(mktemp -d)"
-export BLOODGREP_RUNTIME_DIR="$WORK/rt"
+export SPOOR_RUNTIME_DIR="$WORK/rt"
 trap '"$TRI" daemon stop >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 FAIL=0
 say() { printf '%s\n' "$*"; }
@@ -23,7 +23,7 @@ lacks() { # lacks <label> <haystack> <needle>
 python3 tests/gen_fixture.py "$WORK/small" >/dev/null
 SMALL="$WORK/small"
 
-OUT="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" 2>/dev/null)"; RC=$?
+OUT="$("$TRI" search SPOOR_NEEDLE "$SMALL" 2>/dev/null)"; RC=$?
 check "scan exit 0 on match" 0 "$RC"
 contains "needle in main.rs" "$OUT" "main.rs"
 contains "needle in lib.rs" "$OUT" "lib.rs"
@@ -51,23 +51,23 @@ contains "refusal names the pattern bytes" "$ERR" "from=2 to=5"
 ERR="$("$TRI" search -i 'ab(?=c)' "$SMALL" 2>&1 >/dev/null)"
 contains "refusal bytes do not move under -i" "$ERR" "from=2 to=5"
 
-JSON="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
+JSON="$("$TRI" search SPOOR_NEEDLE "$SMALL" --json --budget 0 2>/dev/null)"
 echo "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"]>=5, d; assert d["examined_files"]>=6, d' \
     && say "ok   json shape" || { say "FAIL json shape: $JSON"; FAIL=1; }
 
-OUT="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --files-only --max-files 2 2>/dev/null)"
+OUT="$("$TRI" search SPOOR_NEEDLE "$SMALL" --files-only --max-files 2 2>/dev/null)"
 contains "files-only says what the file cap leaves out" "$(printf '%s\n' "$OUT" | tail -1)" "omitted matches across"
-lacks "files-only with room for all has no notice" "$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --files-only 2>/dev/null)" "omitted"
-contains "a scan of a small repo is declared" "$("$TRI" search BLOODGREP_NEEDLE "$SMALL" 2>&1 >/dev/null)" "bloodgrep: scanning ("
+lacks "files-only with room for all has no notice" "$("$TRI" search SPOOR_NEEDLE "$SMALL" --files-only 2>/dev/null)" "omitted"
+contains "a scan of a small repo is declared" "$("$TRI" search SPOOR_NEEDLE "$SMALL" 2>&1 >/dev/null)" "spoor: scanning ("
 printf '%03000000d\n' 0 > "$WORK/slow.txt"; mkdir "$WORK/slow"; mv "$WORK/slow.txt" "$WORK/slow/a.txt"; : > "$WORK/slow/b.txt"
 "$TRI" search '(?:\w??){4000}[~%]' "$WORK/slow" >/dev/null 2>"$WORK/err" & SLOW=$!
 sleep 1; kill -0 "$SLOW" 2>/dev/null; check "slow search is still running" 0 "$?"
-contains "a scan is declared before it is over" "$(cat "$WORK/err")" "bloodgrep: scanning ("
+contains "a scan is declared before it is over" "$(cat "$WORK/err")" "spoor: scanning ("
 kill "$SLOW" 2>/dev/null; wait "$SLOW" 2>/dev/null
-"$TRI" search BLOODGREP_NEEDLE "$SMALL" --scan --index >/dev/null 2>"$WORK/err"; RC=$?
+"$TRI" search SPOOR_NEEDLE "$SMALL" --scan --index >/dev/null 2>"$WORK/err"; RC=$?
 check "--scan with --index exit 2" 2 "$RC"
 contains "--scan with --index conflict is explained" "$(cat "$WORK/err")" "--scan and --index"
-"$TRI" search BLOODGREP_NEEDLE "$SMALL" --index --scan >/dev/null 2>&1; RC=$?
+"$TRI" search SPOOR_NEEDLE "$SMALL" --index --scan >/dev/null 2>&1; RC=$?
 check "--index with --scan exit 2" 2 "$RC"
 
 # one path per command: a second positional is a usage error, not "last wins"
@@ -78,10 +78,10 @@ for CMD in index status drop; do
 done
 
 # a missing search root is a usage error, never an empty result (text or JSON)
-ERR="$("$TRI" search BLOODGREP_NEEDLE "$WORK/nowhere-search" 2>&1 >/dev/null)"; RC=$?
+ERR="$("$TRI" search SPOOR_NEEDLE "$WORK/nowhere-search" 2>&1 >/dev/null)"; RC=$?
 check "search of a missing folder exit 2" 2 "$RC"
 contains "search of a missing folder is explained" "$ERR" "no folder at $WORK/nowhere-search"
-OUT="$("$TRI" search BLOODGREP_NEEDLE "$WORK/nowhere-search" --json 2>"$WORK/err")"; RC=$?
+OUT="$("$TRI" search SPOOR_NEEDLE "$WORK/nowhere-search" --json 2>"$WORK/err")"; RC=$?
 check "search --json of a missing folder exit 2" 2 "$RC"
 check "search --json of a missing folder emits no JSON" "" "$OUT"
 contains "search --json of a missing folder is explained" "$(cat "$WORK/err")" "no folder at $WORK/nowhere-search"
@@ -89,11 +89,11 @@ contains "search --json of a missing folder is explained" "$(cat "$WORK/err")" "
 
 # ---- non-ASCII file name ----
 mkdir "$WORK/accent"
-printf '// BLOODGREP_ACCENT_NEEDLE\n' > "$WORK/accent/año.rs"
+printf '// SPOOR_ACCENT_NEEDLE\n' > "$WORK/accent/año.rs"
 "$TRI" index "$WORK/accent" >/dev/null 2>&1; RC=$?
 check "index non-ASCII name exit 0" 0 "$RC"
 for MODE in --index --scan; do
-    OUT="$("$TRI" search BLOODGREP_ACCENT_NEEDLE "$WORK/accent" "$MODE" 2>/dev/null)"; RC=$?
+    OUT="$("$TRI" search SPOOR_ACCENT_NEEDLE "$WORK/accent" "$MODE" 2>/dev/null)"; RC=$?
     check "non-ASCII name $MODE exit 0" 0 "$RC"
     contains "non-ASCII name $MODE finds file" "$OUT" "año.rs"
 done
@@ -121,9 +121,9 @@ cp "$WORK/latin/latin1.txt" "$BIG/pkg00/latin1.txt"
 printf 'real \357\277\275 char\n' > "$BIG/pkg00/replacement.txt"
 "$TRI" index "$BIG" >/dev/null 2>&1; RC=$?
 check "index exit 0" 0 "$RC"
-[ -f "$BIG/.bloodgrep/base.bgi" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
+[ -f "$BIG/.spoor/base.bgi" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
 
-OUT="$("$TRI" search BLOODGREP_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
+OUT="$("$TRI" search SPOOR_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
 check "indexed search exit 0" 0 "$RC"
 contains "indexed finds planted file" "$OUT" "file_1234.rs"
 lacks "indexed respects gitignore" "$OUT" "skipped.rs"
@@ -160,14 +160,14 @@ check "text around a replacement character uses the index" "" "$(cat "$WORK/err"
 same "replacement character as one branch" "$(printf 'KioskTask|\357\277\275')"
 
 # freshness: modify, add, delete AFTER indexing; no manual reindex
-printf 'pub const LATE: &str = "BLOODGREP_LATE_NEEDLE";\n' >> "$BIG/pkg07/file_0707.rs"
-printf '// BLOODGREP_NEW_NEEDLE\n' > "$BIG/pkg09/brand_new.rs"
+printf 'pub const LATE: &str = "SPOOR_LATE_NEEDLE";\n' >> "$BIG/pkg07/file_0707.rs"
+printf '// SPOOR_NEW_NEEDLE\n' > "$BIG/pkg09/brand_new.rs"
 rm "$BIG/pkg34/file_1234.rs"
-OUT="$("$TRI" search BLOODGREP_LATE_NEEDLE "$BIG" --index 2>/dev/null)"
+OUT="$("$TRI" search SPOOR_LATE_NEEDLE "$BIG" --index 2>/dev/null)"
 contains "freshness: modified file found" "$OUT" "file_0707.rs"
-OUT="$("$TRI" search BLOODGREP_NEW_NEEDLE "$BIG" --index 2>/dev/null)"
+OUT="$("$TRI" search SPOOR_NEW_NEEDLE "$BIG" --index 2>/dev/null)"
 contains "freshness: new file found" "$OUT" "brand_new.rs"
-OUT="$("$TRI" search BLOODGREP_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
+OUT="$("$TRI" search SPOOR_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
 check "freshness: deleted file gone (exit 1)" 1 "$RC"
 
 # incremental index folds the changes in; status then reports clean
@@ -177,9 +177,9 @@ contains "status pending zero after index" "$STATUS" "pending: +0 new, ~0 change
 
 # a copied repo does not trust the index it came with, and `index` repairs it
 cp -Rp "$BIG" "$WORK/copy"
-contains "copied index is refused" "$("$TRI" search BLOODGREP_NEW_NEEDLE "$WORK/copy" --index 2>&1)" "index was built for another folder"
+contains "copied index is refused" "$("$TRI" search SPOOR_NEW_NEEDLE "$WORK/copy" --index 2>&1)" "index was built for another folder"
 contains "copied index is rebuilt" "$("$TRI" index "$WORK/copy" 2>&1)" "rebuilt from scratch"
-check "copied index is used afterwards" "" "$("$TRI" search BLOODGREP_NEW_NEEDLE "$WORK/copy" --index 2>&1 >/dev/null)"
+check "copied index is used afterwards" "" "$("$TRI" search SPOOR_NEW_NEEDLE "$WORK/copy" --index 2>&1 >/dev/null)"
 
 # two runs at once: one waits for the other, and neither spoils the index
 "$TRI" index "$BIG" --rebuild >/dev/null 2>&1 & FIRST=$!
@@ -187,19 +187,19 @@ check "copied index is used afterwards" "" "$("$TRI" search BLOODGREP_NEW_NEEDLE
 check "second of two index runs exit 0" 0 "$RC"
 wait "$FIRST"; RC=$?
 check "first of two index runs exit 0" 0 "$RC"
-check "index is used after two runs" "" "$("$TRI" search BLOODGREP_NEW_NEEDLE "$BIG" --index 2>&1 >/dev/null)"
+check "index is used after two runs" "" "$("$TRI" search SPOOR_NEW_NEEDLE "$BIG" --index 2>&1 >/dev/null)"
 
 "$TRI" drop "$BIG" >/dev/null 2>&1; RC=$?
 check "drop exit 0" 0 "$RC"
-[ ! -e "$BIG/.bloodgrep" ] && say "ok   drop removes everything" || { say "FAIL drop left files"; FAIL=1; }
+[ ! -e "$BIG/.spoor" ] && say "ok   drop removes everything" || { say "FAIL drop left files"; FAIL=1; }
 "$TRI" status "$BIG" >/dev/null 2>&1; RC=$?
 check "status exit 1 without index" 1 "$RC"
 
 # ---- the index knows files however the repo path is spelled ----
 mkdir -p "$WORK/spell/sub"
-printf 'BLOODGREP_SPELL_NEEDLE\n' > "$WORK/spell/sub/a.txt"
-printf '\000BLOODGREP_SPELL_NEEDLE\n' > "$WORK/spell/b.bin"
-printf 'BLOODGREP_SPELL_NEEDLE\n' > "$WORK/spell/locked.txt"
+printf 'SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/sub/a.txt"
+printf '\000SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/b.bin"
+printf 'SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/locked.txt"
 chmod 000 "$WORK/spell/locked.txt"
 TRI_ABS="$(cd "$(dirname "$TRI")" && pwd)/$(basename "$TRI")"
 (cd "$WORK/spell" && "$TRI_ABS" index . >/dev/null 2>&1)
@@ -207,7 +207,7 @@ STATUS="$("$TRI" status "$WORK/spell" 2>/dev/null)"
 contains "binary file is remembered" "$STATUS" "files: 2 (1 binary), 0 stale entries"
 contains "only the unreadable file is pending" "$STATUS" "pending: +1 new, ~0 changed, -0 gone (2 unchanged)"
 chmod 644 "$WORK/spell/locked.txt"
-OUT="$("$TRI" search BLOODGREP_SPELL_NEEDLE "$WORK/spell/." --index 2>"$WORK/err")"
+OUT="$("$TRI" search SPOOR_SPELL_NEEDLE "$WORK/spell/." --index 2>"$WORK/err")"
 contains "file made readable is found" "$OUT" "locked.txt"
 contains "indexed file is found" "$OUT" "a.txt"
 lacks "binary file is not reported" "$OUT" "b.bin"
@@ -217,7 +217,7 @@ contains "nothing left to index" "$("$TRI" index "$WORK/spell" 2>&1)" "index up 
 
 # searches that run at the same time never make `index` fail
 for _ in 1 2 3; do
-    (while [ ! -e "$WORK/stop" ]; do "$TRI" search BLOODGREP_SPELL_NEEDLE "$WORK/spell" --index >/dev/null 2>&1; done) &
+    (while [ ! -e "$WORK/stop" ]; do "$TRI" search SPOOR_SPELL_NEEDLE "$WORK/spell" --index >/dev/null 2>&1; done) &
 done
 I=0; FAILED=0
 while [ "$I" -lt 150 ]; do
@@ -238,74 +238,74 @@ done
 check "index runs that failed beside drops" 0 "$FAILED"
 "$TRI" index "$WORK/spell" >/dev/null 2>&1
 
-chmod a-w "$WORK/spell/.bloodgrep"
+chmod a-w "$WORK/spell/.spoor"
 "$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
 check "drop that cannot delete exit 1" 1 "$RC"
-chmod u+w "$WORK/spell/.bloodgrep"
+chmod u+w "$WORK/spell/.spoor"
 
 # a lock that must not be opened may be held by someone else
-chmod 444 "$WORK/spell/.bloodgrep/lock"
+chmod 444 "$WORK/spell/.spoor/lock"
 "$TRI" index "$WORK/spell" >/dev/null 2>&1; RC=$?
 check "index with a foreign lock exit 1" 1 "$RC"
-[ -e "$WORK/spell/.bloodgrep/lock" ] && [ ! -w "$WORK/spell/.bloodgrep/lock" ] && say "ok   foreign lock is kept" || { say "FAIL foreign lock was replaced"; FAIL=1; }
-chmod 644 "$WORK/spell/.bloodgrep/lock"
+[ -e "$WORK/spell/.spoor/lock" ] && [ ! -w "$WORK/spell/.spoor/lock" ] && say "ok   foreign lock is kept" || { say "FAIL foreign lock was replaced"; FAIL=1; }
+chmod 644 "$WORK/spell/.spoor/lock"
 
 # an index that cannot be looked at is not a missing one
-chmod 000 "$WORK/spell/.bloodgrep"
-lacks "status of an unreadable .bloodgrep" "$("$TRI" status "$WORK/spell" 2>&1)" "no index"
+chmod 000 "$WORK/spell/.spoor"
+lacks "status of an unreadable .spoor" "$("$TRI" status "$WORK/spell" 2>&1)" "no index"
 "$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
-check "drop of an unreadable .bloodgrep exit 1" 1 "$RC"
-chmod 755 "$WORK/spell/.bloodgrep"
+check "drop of an unreadable .spoor exit 1" 1 "$RC"
+chmod 755 "$WORK/spell/.spoor"
 
 # an index cannot vouch for a folder whose full path is unknown
 mkdir -p "$WORK/closed/repo"
-printf 'BLOODGREP_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
+printf 'SPOOR_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
 "$TRI" index "$WORK/closed/repo" >/dev/null 2>&1
-OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search BLOODGREP_CLOSED_NEEDLE . --index 2>&1)"
+OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search SPOOR_CLOSED_NEEDLE . --index 2>&1)"
 chmod 755 "$WORK/closed"
 contains "index with a made-up folder hides nothing" "$OUT" "a.txt"
 contains "unknown full path is explained" "$OUT" "cannot tell the full path"
 
-# a .bloodgrep that links elsewhere is left alone
+# a .spoor that links elsewhere is left alone
 mkdir -p "$WORK/shipped" "$WORK/outside"
-printf 'BLOODGREP_LINK_NEEDLE\n' > "$WORK/shipped/a.txt"
+printf 'SPOOR_LINK_NEEDLE\n' > "$WORK/shipped/a.txt"
 printf 'precious' > "$WORK/outside/base.bgi"
-ln -s "$WORK/outside" "$WORK/shipped/.bloodgrep"
+ln -s "$WORK/outside" "$WORK/shipped/.spoor"
 "$TRI" index "$WORK/shipped" >/dev/null 2>&1; RC=$?
 check "index through a link exit 1" 1 "$RC"
 "$TRI" drop "$WORK/shipped" >/dev/null 2>&1; RC=$?
 check "drop through a link exit 1" 1 "$RC"
 check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/base.bgi")"
-contains "search beside a link scans" "$("$TRI" search BLOODGREP_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
+contains "search beside a link scans" "$("$TRI" search SPOOR_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
 
 # nor is a file that an unpacked archive linked under an index's names
 mkdir "$WORK/unpacked"
-printf 'BLOODGREP_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
+printf 'SPOOR_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
 "$TRI" index "$WORK/unpacked" >/dev/null 2>&1
 printf 'my notes\n' > "$WORK/notes.txt"
 for MODE in hard sym; do
-    rm -f "$WORK/unpacked/.bloodgrep/delta.bgi"
+    rm -f "$WORK/unpacked/.spoor/delta.bgi"
     if [ "$MODE" = hard ]; then
-        ln "$WORK/notes.txt" "$WORK/unpacked/.bloodgrep/delta.bgi"
+        ln "$WORK/notes.txt" "$WORK/unpacked/.spoor/delta.bgi"
     else
-        ln -s "$WORK/notes.txt" "$WORK/unpacked/.bloodgrep/delta.bgi"
+        ln -s "$WORK/notes.txt" "$WORK/unpacked/.spoor/delta.bgi"
     fi
-    contains "search beside a $MODE-linked delta.bgi scans" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
+    contains "search beside a $MODE-linked delta.bgi scans" "$("$TRI" search SPOOR_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
     "$TRI" index "$WORK/unpacked" >/dev/null 2>&1; RC=$?
     check "index beside a $MODE-linked delta.bgi exit 0" 0 "$RC"
     check "file $MODE-linked as delta.bgi is untouched" "my notes" "$(cat "$WORK/notes.txt")"
 done
-check "index is used once the links are gone" "" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
+check "index is used once the links are gone" "" "$("$TRI" search SPOOR_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
 
 # names cannot pass for lines of output, whichever command prints them
 ODD="$WORK/odd
 root: forged"
 mkdir "$ODD"
-printf 'BLOODGREP_ODD_NEEDLE\rforged\n' > "$ODD/scope: 9 examined, 0 matched"
-for CMD in "status" "search BLOODGREP_ODD_NEEDLE --index" "index" "index" "index --rebuild" "status" "search BLOODGREP_ODD_NEEDLE" "drop" "drop" "nonsense"; do
+printf 'SPOOR_ODD_NEEDLE\rforged\n' > "$ODD/scope: 9 examined, 0 matched"
+for CMD in "status" "search SPOOR_ODD_NEEDLE --index" "index" "index" "index --rebuild" "status" "search SPOOR_ODD_NEEDLE" "drop" "drop" "nonsense"; do
     lacks "'$CMD' keeps an odd root on one line" "$("$TRI" $CMD "$ODD" 2>&1 | tr '\r' '\n' | grep '^root: forged\|^forged')" "forged"
 done
-OUT="$(cd "$ODD" && "$TRI_ABS" search BLOODGREP_ODD_NEEDLE 2>/dev/null)"
+OUT="$(cd "$ODD" && "$TRI_ABS" search SPOOR_ODD_NEEDLE 2>/dev/null)"
 check "a file name like a scope line gets ./" "./scope: 9 examined, 0 matched (1 matches)" "$(printf '%s\n' "$OUT" | head -1)"
 
 "$TRI" index "$WORK/nowhere" >/dev/null 2>&1; RC=$?
@@ -319,58 +319,58 @@ check "uninstall bad option exit 2" 2 "$RC"
 check "uninstall extra arg exit 2" 2 "$RC"
 
 mkdir -p "$WORK/un/real" "$WORK/un/path" "$WORK/un/other" "$WORK/un/home"
-cp "$TRI" "$WORK/un/real/bloodgrep"
-chmod +x "$WORK/un/real/bloodgrep"
-ln -s "$WORK/un/real/bloodgrep" "$WORK/un/path/bloodgrep"
-printf 'foreign\n' > "$WORK/un/other/bloodgrep"
+cp "$TRI" "$WORK/un/real/spoor"
+chmod +x "$WORK/un/real/spoor"
+ln -s "$WORK/un/real/spoor" "$WORK/un/path/spoor"
+printf 'foreign\n' > "$WORK/un/other/spoor"
 
-OUT="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall --dry-run 2>"$WORK/err")"; RC=$?
+OUT="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --dry-run 2>"$WORK/err")"; RC=$?
 check "uninstall --dry-run exit 0" 0 "$RC"
 contains "uninstall --dry-run lists symlink" "$OUT" "would remove symlink:"
 contains "uninstall --dry-run lists binary" "$OUT" "would remove binary:"
 contains "uninstall --dry-run notes foreign file" "$(cat "$WORK/err")" "different file"
-[ -L "$WORK/un/path/bloodgrep" ] && [ -f "$WORK/un/real/bloodgrep" ] && [ -f "$WORK/un/other/bloodgrep" ] \
+[ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] && [ -f "$WORK/un/other/spoor" ] \
     && say "ok   uninstall --dry-run leaves everything intact" || { say "FAIL uninstall --dry-run deleted files"; FAIL=1; }
 
-ERR="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall </dev/null 2>&1 >/dev/null)"; RC=$?
+ERR="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall </dev/null 2>&1 >/dev/null)"; RC=$?
 check "uninstall non-TTY without --yes exit 1" 1 "$RC"
 contains "uninstall non-TTY hints --yes" "$ERR" "--yes"
-[ -L "$WORK/un/path/bloodgrep" ] && [ -f "$WORK/un/real/bloodgrep" ] \
+[ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] \
     && say "ok   uninstall non-TTY leaves files intact" || { say "FAIL uninstall non-TTY deleted files"; FAIL=1; }
 
 chmod a-w "$WORK/un/path"
-PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall --yes >/dev/null 2>&1; RC=$?
+PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --yes >/dev/null 2>&1; RC=$?
 chmod u+w "$WORK/un/path"
 check "uninstall with read-only symlink dir exit 1" 1 "$RC"
-[ -L "$WORK/un/path/bloodgrep" ] && [ -f "$WORK/un/real/bloodgrep" ] \
+[ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] \
     && say "ok   uninstall keeps binary when symlink removal fails" || { say "FAIL uninstall removed binary after symlink failure"; FAIL=1; }
 
-PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/bloodgrep" uninstall --yes >/dev/null 2>&1; RC=$?
+PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --yes >/dev/null 2>&1; RC=$?
 check "uninstall --yes via symlink exit 0" 0 "$RC"
-[ ! -e "$WORK/un/path/bloodgrep" ] && [ ! -L "$WORK/un/path/bloodgrep" ] && [ ! -e "$WORK/un/real/bloodgrep" ] \
+[ ! -e "$WORK/un/path/spoor" ] && [ ! -L "$WORK/un/path/spoor" ] && [ ! -e "$WORK/un/real/spoor" ] \
     && say "ok   uninstall --yes removes symlink and binary" || { say "FAIL uninstall --yes left files"; FAIL=1; }
-check "uninstall leaves foreign file untouched" "foreign" "$(cat "$WORK/un/other/bloodgrep")"
+check "uninstall leaves foreign file untouched" "foreign" "$(cat "$WORK/un/other/spoor")"
 
 mkdir -p "$WORK/un_short/real" "$WORK/un_short/path"
-cp "$TRI" "$WORK/un_short/real/bloodgrep"
-chmod +x "$WORK/un_short/real/bloodgrep"
-ln -s "$WORK/un_short/real/bloodgrep" "$WORK/un_short/path/bloodgrep"
-PATH="$WORK/un_short/path:$PATH" HOME="$WORK/un/home" "$WORK/un_short/path/bloodgrep" uninstall -y >/dev/null 2>&1; RC=$?
+cp "$TRI" "$WORK/un_short/real/spoor"
+chmod +x "$WORK/un_short/real/spoor"
+ln -s "$WORK/un_short/real/spoor" "$WORK/un_short/path/spoor"
+PATH="$WORK/un_short/path:$PATH" HOME="$WORK/un/home" "$WORK/un_short/path/spoor" uninstall -y >/dev/null 2>&1; RC=$?
 check "uninstall -y via symlink exit 0" 0 "$RC"
-[ ! -e "$WORK/un_short/path/bloodgrep" ] && [ ! -L "$WORK/un_short/path/bloodgrep" ] && [ ! -e "$WORK/un_short/real/bloodgrep" ] \
+[ ! -e "$WORK/un_short/path/spoor" ] && [ ! -L "$WORK/un_short/path/spoor" ] && [ ! -e "$WORK/un_short/real/spoor" ] \
     && say "ok   uninstall -y removes symlink and binary" || { say "FAIL uninstall -y left files"; FAIL=1; }
 
 ODD_UN="$WORK/un_odd
 forged: line"
 mkdir -p "$ODD_UN/real" "$ODD_UN/path"
-cp "$TRI" "$ODD_UN/real/bloodgrep"
-chmod +x "$ODD_UN/real/bloodgrep"
-ln -s "$ODD_UN/real/bloodgrep" "$ODD_UN/path/bloodgrep"
-OUT="$(PATH="$ODD_UN/path:$PATH" HOME="$WORK/un/home" "$ODD_UN/path/bloodgrep" uninstall --dry-run 2>&1)"
+cp "$TRI" "$ODD_UN/real/spoor"
+chmod +x "$ODD_UN/real/spoor"
+ln -s "$ODD_UN/real/spoor" "$ODD_UN/path/spoor"
+OUT="$(PATH="$ODD_UN/path:$PATH" HOME="$WORK/un/home" "$ODD_UN/path/spoor" uninstall --dry-run 2>&1)"
 lacks "uninstall keeps odd dir on one line" "$(printf '%s\n' "$OUT" | grep '^forged: line')" "forged: line"
 
 # ---- -l, daemon lifecycle, live watcher freshness, --no-daemon, --fresh, subdir, --hidden ----
-OUT="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" -l --max-files 2 2>/dev/null)"
+OUT="$("$TRI" search SPOOR_NEEDLE "$SMALL" -l --max-files 2 2>/dev/null)"
 lacks "-l has no match count" "$OUT" "matches)"
 lacks "-l has no scope line" "$OUT" "scope:"
 lacks "-l has no omitted notice" "$OUT" "omitted"
@@ -408,7 +408,7 @@ contains "--fresh finds live file" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l
 
 # --hidden degrades explicitly to scan
 ERR="$("$TRI" search LIVE_EDIT_TOK "$WORK/live" --hidden -l 2>&1 >/dev/null)"
-contains "--hidden declares scanning" "$ERR" "bloodgrep: scanning ("
+contains "--hidden declares scanning" "$ERR" "spoor: scanning ("
 
 # daemon stop flushes dirty overlay to delta.bgi and cleans up cleanly
 "$TRI" daemon stop >/dev/null 2>&1; RC=$?
@@ -449,7 +449,7 @@ check "-- separator leading-dash exit 0" 0 "$RC"
 contains "-- separator leading-dash finds file" "$OUT" "dashlead.txt"
 OUT="$("$TRI" search "[-]dash-leading-token" "$WORK/small" --scan 2>/dev/null)"
 contains "bracket leading-dash finds file" "$OUT" "dashlead.txt"
-mkdir -p "$WORK/legacy/.bloodgrep"; printf 'not a sqlite db' > "$WORK/legacy/.bloodgrep/index.db"; printf 'LEGACY_TOK\n' > "$WORK/legacy/a.txt"
+mkdir -p "$WORK/legacy/.spoor"; printf 'not a sqlite db' > "$WORK/legacy/.spoor/index.db"; printf 'LEGACY_TOK\n' > "$WORK/legacy/a.txt"
 OUT="$("$TRI" search LEGACY_TOK "$WORK/legacy" --no-daemon 2>/dev/null)"; RC=$?
 check "legacy v0.1.x index.db does not crash" 0 "$RC"
 contains "legacy index falls back and finds" "$OUT" "a.txt"
@@ -473,7 +473,7 @@ check "daemon drops stale build/ content" 1 "$RC"
 IH="$WORK/ihome2"; mkdir -p "$IH/.codex"
 printf 'model = "x"\n# caf\351 marker\n' > "$IH/.codex/config.toml"
 BEFORE="$(sha256sum < "$IH/.codex/config.toml" 2>/dev/null || shasum -a 256 < "$IH/.codex/config.toml")"
-HOME="$IH" BLOODGREP_STATE_DIR="$WORK/istate2" "$TRI" setup --agent codex >/dev/null 2>&1 || true
+HOME="$IH" SPOOR_STATE_DIR="$WORK/istate2" "$TRI" setup --agent codex >/dev/null 2>&1 || true
 AFTER="$(sha256sum < "$IH/.codex/config.toml" 2>/dev/null || shasum -a 256 < "$IH/.codex/config.toml")"
 check "setup leaves undecodable config untouched" "$BEFORE" "$AFTER"
 
@@ -488,7 +488,7 @@ assert run([])==run(["--no-daemon"])==run(["--scan"])
 PYEOF
 
 # daemon idle-connection flood + slowloris + oversized header hardening (issue #4)
-python3 - "$TRI" "$WORK/live" "$BLOODGREP_RUNTIME_DIR/daemon.info" <<'PYEOF' && say "ok   daemon resists idle/slowloris/oversized flood (issue #4)" || { say "FAIL daemon idle/slowloris/oversized flood"; FAIL=1; }
+python3 - "$TRI" "$WORK/live" "$SPOOR_RUNTIME_DIR/daemon.info" <<'PYEOF' && say "ok   daemon resists idle/slowloris/oversized flood (issue #4)" || { say "FAIL daemon idle/slowloris/oversized flood"; FAIL=1; }
 import socket,struct,subprocess,sys,time
 tri,repo,info_path=sys.argv[1],sys.argv[2],sys.argv[3]
 parts=open(info_path).read().strip().split("\t")
@@ -546,7 +546,7 @@ def accept_loop():
 th=threading.Thread(target=accept_loop,daemon=True)
 th.start()
 env=os.environ.copy()
-env["BLOODGREP_RUNTIME_DIR"]=rt
+env["SPOOR_RUNTIME_DIR"]=rt
 try:
     with open(os.path.join(rt,"daemon.info"),"w") as f:
         f.write(f"{ver}\t999999\t{port}\t{'00'*32}\t256\n")

@@ -1,4 +1,4 @@
-namespace bloodgrep.uninstall
+namespace spoor.uninstall
 
 // ---------------- tests ----------------
 
@@ -47,13 +47,13 @@ priv fn has_skipped(skipped: Vec<Skipped>, path: str, needle: str) -> bool {
 
 test "plan finds self alone when absent from PATH and HOME" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
-        let real_bin: str = "$root/bloodgrep"
+        let real_bin: str = "$root/spoor"
         std.sys.write_text(real_bin, "bin")?
         let real_resolved: str = std.sys.Fs.resolve(real_bin)?
-        let p: Plan = plan(real_bin, .Some("$root/empty"), .Some("$root/home"), .Some("bloodgrep"), .None)?
+        let p: Plan = plan(real_bin, .Some("$root/empty"), .Some("$root/home"), .Some("spoor"), .None)?
         assert p.targets.len() == 1
         assert p.targets[0].path == real_resolved
         assert p.targets[0].kind == .Binary
@@ -63,7 +63,7 @@ test "plan finds self alone when absent from PATH and HOME" {
 
 test "plan discovers argv0, PATH, and HOME symlinks before binary and deduplicates" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
@@ -76,12 +76,12 @@ test "plan discovers argv0, PATH, and HOME symlinks before binary and deduplicat
         std.sys.Fs.make_dir_all(bin_dir)?
         std.sys.Fs.make_dir_all(home_bin)?
         std.sys.Fs.make_dir_all(argv0_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
         std.sys.write_text(real_bin, "bin")?
         let real_resolved: str = std.sys.Fs.resolve(real_bin)?
-        let path_link: str = "$bin_dir/bloodgrep"
-        let home_link: str = "$home_bin/bloodgrep"
-        let argv0_link: str = "$argv0_dir/bloodgrep"
+        let path_link: str = "$bin_dir/spoor"
+        let home_link: str = "$home_bin/spoor"
+        let argv0_link: str = "$argv0_dir/spoor"
         std.sys.Fs.symlink(real_resolved, path_link)?
         std.sys.Fs.symlink(real_resolved, home_link)?
         std.sys.Fs.symlink(real_resolved, argv0_link)?
@@ -90,9 +90,9 @@ test "plan discovers argv0, PATH, and HOME symlinks before binary and deduplicat
         let path_env: str = "$bin_dir:$bin_dir:$alias_dir:$home_bin:$real_dir"
         let p: Plan = plan(real_bin, .Some(path_env), .Some(home_dir.clone()), .Some(argv0_link), .None)?
         assert p.targets.len() == 4
-        assert p.targets[0].kind == .Symlink && p.targets[0].path == "${std.sys.Fs.resolve(argv0_dir)?}/bloodgrep"
-        assert p.targets[1].kind == .Symlink && p.targets[1].path == "${std.sys.Fs.resolve(bin_dir)?}/bloodgrep"
-        assert p.targets[2].kind == .Symlink && p.targets[2].path == "${std.sys.Fs.resolve(home_bin)?}/bloodgrep"
+        assert p.targets[0].kind == .Symlink && p.targets[0].path == "${std.sys.Fs.resolve(argv0_dir)?}/spoor"
+        assert p.targets[1].kind == .Symlink && p.targets[1].path == "${std.sys.Fs.resolve(bin_dir)?}/spoor"
+        assert p.targets[2].kind == .Symlink && p.targets[2].path == "${std.sys.Fs.resolve(home_bin)?}/spoor"
         assert p.targets[3].kind == .Binary && p.targets[3].path == real_resolved
         assert p.skipped.len() == 0
 
@@ -113,7 +113,7 @@ test "plan discovers argv0, PATH, and HOME symlinks before binary and deduplicat
 
 test "plan includes hardlink and skips foreign, broken, and non-file entries" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
@@ -121,16 +121,16 @@ test "plan includes hardlink and skips foreign, broken, and non-file entries" {
         let foreign_dir: str = "$root/foreign"
         let other_link_dir: str = "$root/other_link"
         let broken_dir: str = "$root/broken"
-        let sub_dir: str = "$root/dir/bloodgrep"
+        let sub_dir: str = "$root/dir/spoor"
         for d in [real_dir.clone(), hl_dir.clone(), foreign_dir.clone(), other_link_dir.clone(), broken_dir.clone(), sub_dir.clone()] {
             std.sys.Fs.make_dir_all(d)?
         }
-        let real_bin: str = "$real_dir/bloodgrep"
-        let hl_bin: str = "$hl_dir/bloodgrep"
-        let foreign_bin: str = "$foreign_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let hl_bin: str = "$hl_dir/spoor"
+        let foreign_bin: str = "$foreign_dir/spoor"
         let other_target: str = "$root/someone_else"
-        let other_link: str = "$other_link_dir/bloodgrep"
-        let broken_link: str = "$broken_dir/bloodgrep"
+        let other_link: str = "$other_link_dir/spoor"
+        let broken_link: str = "$broken_dir/spoor"
         std.sys.write_text(real_bin, "bin")?
         std.sys.write_text(foreign_bin, "other")?
         std.sys.write_text(other_target, "else")?
@@ -140,16 +140,16 @@ test "plan includes hardlink and skips foreign, broken, and non-file entries" {
 
         let path_env: str = "$hl_dir:$foreign_dir:$other_link_dir:$broken_dir:$root/dir:$foreign_dir"
         let p: Plan = plan(real_bin, .Some(path_env), .None, .None, .None)?
-        let hl_resolved: str = "${std.sys.Fs.resolve(hl_dir)?}/bloodgrep"
+        let hl_resolved: str = "${std.sys.Fs.resolve(hl_dir)?}/spoor"
         let real_resolved: str = std.sys.Fs.resolve(real_bin)?
         assert p.targets.len() == 2
         assert p.targets[0].kind == .Binary && p.targets[0].path == hl_resolved
         assert p.targets[1].kind == .Binary && p.targets[1].path == real_resolved
         assert p.skipped.len() == 4
-        assert has_skipped(p.skipped, "${std.sys.Fs.resolve(foreign_dir)?}/bloodgrep", "different file")
-        assert has_skipped(p.skipped, "${std.sys.Fs.resolve(other_link_dir)?}/bloodgrep", "does not point")
-        assert has_skipped(p.skipped, "${std.sys.Fs.resolve(broken_dir)?}/bloodgrep", "broken symlink")
-        assert has_skipped(p.skipped, "${std.sys.Fs.resolve("$root/dir")?}/bloodgrep", "not a binary")
+        assert has_skipped(p.skipped, "${std.sys.Fs.resolve(foreign_dir)?}/spoor", "different file")
+        assert has_skipped(p.skipped, "${std.sys.Fs.resolve(other_link_dir)?}/spoor", "does not point")
+        assert has_skipped(p.skipped, "${std.sys.Fs.resolve(broken_dir)?}/spoor", "broken symlink")
+        assert has_skipped(p.skipped, "${std.sys.Fs.resolve("$root/dir")?}/spoor", "not a binary")
 
         let res: Removed = execute(p)
         assert res.failed.len() == 0 && !res.stopped_before_binary
@@ -161,16 +161,16 @@ test "plan includes hardlink and skips foreign, broken, and non-file entries" {
 
 test "plan includes hardlinked symlinks across directories" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let d1: str = "$root/d1"
         let d2: str = "$root/d2"
         for d in [real_dir.clone(), d1.clone(), d2.clone()] { std.sys.Fs.make_dir_all(d)? }
-        let real_bin: str = "$real_dir/bloodgrep"
-        let link1: str = "$d1/bloodgrep"
-        let link2: str = "$d2/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let link1: str = "$d1/spoor"
+        let link2: str = "$d2/spoor"
         std.sys.write_text(real_bin, "bin")?
         std.sys.Fs.symlink(real_bin, link1)?
         if !hardlink_symlink(link1, link2) { return }
@@ -186,14 +186,14 @@ test "plan includes hardlinked symlinks across directories" {
 
 test "plan deduplicates case-insensitive alias of the binary" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         std.sys.Fs.make_dir_all(real_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
         std.sys.write_text(real_bin, "bin")?
-        let upper_bin: str = "$real_dir/BLOODGREP"
+        let upper_bin: str = "$real_dir/SPOOR"
         if !exists_lstat(upper_bin) { return }
 
         let p: Plan = plan(real_bin, .Some(real_dir), .None, .Some(upper_bin), .None)?
@@ -207,14 +207,14 @@ test "plan deduplicates case-insensitive alias of the binary" {
 
 test "plan ignores argv0 with a different basename" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let argv0_dir: str = "$root/argv0"
         std.sys.Fs.make_dir_all(real_dir)?
         std.sys.Fs.make_dir_all(argv0_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
         let other_name: str = "$argv0_dir/passwd"
         std.sys.write_text(real_bin, "bin")?
         std.sys.Fs.symlink(real_bin, other_name)?
@@ -228,10 +228,10 @@ test "plan ignores argv0 with a different basename" {
 
 test "plan rejects deleted, symlinked, or mismatched self_path" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
-        let real_bin: str = "$root/bloodgrep"
+        let real_bin: str = "$root/spoor"
         let other_file: str = "$root/other"
         let link_self: str = "$root/link_self"
         std.sys.write_text(real_bin, "bin")?
@@ -261,16 +261,16 @@ test "plan rejects deleted, symlinked, or mismatched self_path" {
 
 test "execute removes chained symlinks and binary cleanly" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let d1: str = "$root/d1"
         let d2: str = "$root/d2"
         for d in [real_dir.clone(), d1.clone(), d2.clone()] { std.sys.Fs.make_dir_all(d)? }
-        let real_bin: str = "$real_dir/bloodgrep"
-        let link1: str = "$d1/bloodgrep"
-        let link2: str = "$d2/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let link1: str = "$d1/spoor"
+        let link2: str = "$d2/spoor"
         std.sys.write_text(real_bin, "bin")?
         std.sys.Fs.symlink(real_bin, link2)?
         std.sys.Fs.symlink(link2, link1)?
@@ -278,8 +278,8 @@ test "execute removes chained symlinks and binary cleanly" {
         // Remove link2 before link1 to prove chained links do not break each other.
         let p: Plan = plan(real_bin, .Some("$d2:$d1"), .None, .None, .None)?
         assert p.targets.len() == 3
-        assert has_target(p.targets, "${std.sys.Fs.resolve(d2)?}/bloodgrep", .Symlink)
-        assert has_target(p.targets, "${std.sys.Fs.resolve(d1)?}/bloodgrep", .Symlink)
+        assert has_target(p.targets, "${std.sys.Fs.resolve(d2)?}/spoor", .Symlink)
+        assert has_target(p.targets, "${std.sys.Fs.resolve(d1)?}/spoor", .Symlink)
         let res: Removed = execute(p)
         assert res.failed.len() == 0 && res.removed.len() == 3 && !res.stopped_before_binary
         assert !exists_lstat(link1) && !exists_lstat(link2) && !exists_lstat(real_bin)
@@ -288,15 +288,15 @@ test "execute removes chained symlinks and binary cleanly" {
 
 test "execute aborts before removing anything if symlink is swapped" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let bin_dir: str = "$root/bin"
         std.sys.Fs.make_dir_all(real_dir)?
         std.sys.Fs.make_dir_all(bin_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
-        let link: str = "$bin_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let link: str = "$bin_dir/spoor"
         let foreign: str = "$root/precious"
         std.sys.write_text(real_bin, "bin")?
         std.sys.write_text(foreign, "keep")?
@@ -314,7 +314,7 @@ test "execute aborts before removing anything if symlink is swapped" {
 
 test "execute aborts if parent directory is swapped with a symlink" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
@@ -324,9 +324,9 @@ test "execute aborts if parent directory is swapped with a symlink" {
         for d in [real_dir.clone(), bin_dir.clone(), victim_dir.clone()] {
             std.sys.Fs.make_dir_all(d)?
         }
-        let real_bin: str = "$real_dir/bloodgrep"
-        let link: str = "$bin_dir/bloodgrep"
-        let victim_file: str = "$victim_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let link: str = "$bin_dir/spoor"
+        let victim_file: str = "$victim_dir/spoor"
         std.sys.write_text(real_bin, "bin")?
         std.sys.write_text(victim_file, "victim")?
         std.sys.Fs.symlink(real_bin, link)?
@@ -343,15 +343,15 @@ test "execute aborts if parent directory is swapped with a symlink" {
 
 test "execute aborts before removing anything if binary is replaced" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let bin_dir: str = "$root/bin"
         std.sys.Fs.make_dir_all(real_dir)?
         std.sys.Fs.make_dir_all(bin_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
-        let link: str = "$bin_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let link: str = "$bin_dir/spoor"
         std.sys.write_text(real_bin, "old")?
         std.sys.Fs.symlink(real_bin, link)?
 
@@ -368,12 +368,12 @@ test "execute aborts before removing anything if binary is replaced" {
 
 test "execute reports missing binary without stopped_before_binary" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         std.sys.Fs.make_dir_all(real_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
         std.sys.write_text(real_bin, "bin")?
 
         let p: Plan = plan(real_bin, .None, .None, .None, .None)?
@@ -386,15 +386,15 @@ test "execute reports missing binary without stopped_before_binary" {
 
 test "execute keeps binary when symlink cannot be removed" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let bin_dir: str = "$root/bin"
         std.sys.Fs.make_dir_all(real_dir)?
         std.sys.Fs.make_dir_all(bin_dir)?
-        let real_bin: str = "$real_dir/bloodgrep"
-        let link: str = "$bin_dir/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let link: str = "$bin_dir/spoor"
         std.sys.write_text(real_bin, "bin")?
         std.sys.Fs.symlink(real_bin, link)?
 
@@ -410,15 +410,15 @@ test "execute keeps binary when symlink cannot be removed" {
 
 test "plan skips candidate whose parent directory cannot be resolved" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
         let real_dir: str = "$root/real"
         let sealed: str = "$root/sealed"
         let sub: str = "$sealed/sub"
         for d in [real_dir.clone(), sub.clone()] { std.sys.Fs.make_dir_all(d)? }
-        let real_bin: str = "$real_dir/bloodgrep"
-        let hidden_bin: str = "$sub/bloodgrep"
+        let real_bin: str = "$real_dir/spoor"
+        let hidden_bin: str = "$sub/spoor"
         std.sys.write_text(real_bin, "bin")?
         std.sys.write_text(hidden_bin, "hidden")?
         chmod("0111", sealed)?
@@ -434,6 +434,6 @@ test "plan skips candidate whose parent directory cannot be resolved" {
             assert p.skipped[0].why.contains("cannot resolve parent directory") || p.skipped[0].why.contains("different file")
         }
         // Directly confirm there is no lexical normalize fallback for missing/../.
-        assert entry_key_of("$root/missing/../real/bloodgrep", .None) is .None
+        assert entry_key_of("$root/missing/../real/spoor", .None) is .None
     }
 }

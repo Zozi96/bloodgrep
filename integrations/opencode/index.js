@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 
-const BLOODGREP_BIN = process.env.BLOODGREP_BIN || "bloodgrep";
+const SPOOR_BIN = process.env.SPOOR_BIN || "spoor";
 const PRE_TOOL_TIMEOUT_MS = 5000;
 const SESSION_TIMEOUT_MS = 10000;
 
 function runHook(event, payload, timeoutMs) {
   try {
     const res = spawnSync(
-      BLOODGREP_BIN,
+      SPOOR_BIN,
       ["hook", event, "--agent", "opencode"],
       {
         input: JSON.stringify(payload),
@@ -57,7 +57,7 @@ function notifySessionStart(directory) {
 }
 
 // OpenCode V1 function plugin export (`plugin: [...]` / `.opencode/plugins/*.js`).
-export const BloodgrepPlugin = async (input) => {
+export const SpoorPlugin = async (input) => {
   const directory = input?.directory || process.cwd();
   const seenSessions = new Set();
   return {
@@ -79,7 +79,7 @@ export const BloodgrepPlugin = async (input) => {
 
 // OpenCode V2 descriptor shape with `id` and `setup(ctx)` alongside V1 compatibility.
 const plugin = {
-  id: "bloodgrep",
+  id: "spoor",
   async setup(ctx) {
     const directory = ctx?.location?.directory || process.cwd();
     const startup = notifySessionStart(directory);
@@ -102,7 +102,7 @@ const plugin = {
           try {
             await ctx.session.instructions.entry.put({
               sessionID: event.sessionID,
-              key: "bloodgrep",
+              key: "spoor",
               value: note.additionalContext,
             });
           } catch {

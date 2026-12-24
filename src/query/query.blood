@@ -1,4 +1,4 @@
-namespace bloodgrep.query
+namespace spoor.query
 
 // What to look for: a pattern plus its matching rules. This is the only
 // module that knows regex syntax, and it learns it from the engine: one

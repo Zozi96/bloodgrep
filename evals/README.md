@@ -1,11 +1,11 @@
-# bloodgrep plugin eval suite
+# spoor plugin eval suite
 
-These cases evaluate the `bloodgrep` skill with `claude plugin eval` against a no-plugin baseline.
+These cases evaluate the `spoor` skill with `claude plugin eval` against a no-plugin baseline.
 
 ## Prerequisites
 
 - Claude Code **v2.1.269** or later (`claude --version`)
-- `bloodgrep` binary available on `PATH` (for cases that execute CLI searches or indexing)
+- `spoor` binary available on `PATH` (for cases that execute CLI searches or indexing)
 - On Linux, OS sandbox packages required when granting `Bash`: `bubblewrap` and `socat` (on Windows, run under WSL2)
 
 ## Validate offline

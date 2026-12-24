@@ -1,4 +1,4 @@
-namespace bloodgrep.daemon
+namespace spoor.daemon
 
 // Global 16-shard bounded intrusive doubly-linked slab LRU content cache shared
 // across all attached repos. Stores non-linear `Vec<u8>` inside each shard and
@@ -151,14 +151,14 @@ pub fn GlobalCache.search_cached(
     repo_id: u64,
     file_id: u32,
     display: str,
-    options: bloodgrep.search.Options,
-    q: bloodgrep.query.Query,
+    options: spoor.search.Options,
+    q: spoor.query.Query,
     mut sc: regex.Scratch,
-) -> Option<(bool, Option<bloodgrep.search.FileRec>)> {
+) -> Option<(bool, Option<spoor.search.FileRec>)> {
     if c.max_bytes == 0u64 { return .None }
     let idx: u64 = shard_idx(repo_id, file_id)
     let key: u64 = make_key(repo_id, file_id)
-    std.Vec.view_linear(c.shards)[idx].with_mutex({ (mut sh: ShardLru) -> Option<(bool, Option<bloodgrep.search.FileRec>)> =>
+    std.Vec.view_linear(c.shards)[idx].with_mutex({ (mut sh: ShardLru) -> Option<(bool, Option<spoor.search.FileRec>)> =>
         match sh.index.lookup(key) {
             .None => .None,
             .Some(slot) => {
@@ -168,7 +168,7 @@ pub fn GlobalCache.search_cached(
                 }
                 let si: u64 = slot.to_u64()
                 let flags: u8 = sh.slots[si].flags
-                let res: (bool, Option<bloodgrep.search.FileRec>) = bloodgrep.search.search_bytes(
+                let res: (bool, Option<spoor.search.FileRec>) = spoor.search.search_bytes(
                     sh.slots[si].bytes.view_of(),
                     display,
                     options,

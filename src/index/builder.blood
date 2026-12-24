@@ -1,4 +1,4 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 // Parallel cold builder for `base.bgi`.
 // Workers read files into reusable buffers, extract distinct trigrams with
@@ -40,7 +40,7 @@ priv fn new_shards() -> Vec<Vec<u64>> {
 pub fn build_base(
     home: str,
     root: str,
-    files: Vec<bloodgrep.files.WalkRow>,
+    files: Vec<spoor.files.WalkRow>,
 ) -> Built needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0: u64 = now_ms()
     let n: u64 = files.len()
@@ -52,7 +52,7 @@ pub fn build_base(
         let out: WorkerGather = gather_range(files, 0u64, n)
         worker_outputs.push(move out)
     } else {
-        let sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>> = std.sync.Shared.new(files.clone())
+        let sf: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(files.clone())
         let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
         let res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>> = std.sync.Shared.new_mutex([])
         let chunk: u64 = 64u64
@@ -253,7 +253,7 @@ pub fn build_base(
 
 priv fn spawn_gather_workers(
     rem: u64,
-    sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
+    sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>>,
     n: u64,
@@ -270,7 +270,7 @@ priv fn spawn_gather_workers(
 }
 
 priv fn gather_worker(
-    move sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
+    move sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>>,
     n: u64,
@@ -284,8 +284,8 @@ priv fn gather_worker(
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
         if start >= n { break }
         let end: u64 = std.num.min(start + chunk, n)
-        let batch: Vec<(u64, bloodgrep.files.WalkRow)> = sf.with({ (fs: Vec<bloodgrep.files.WalkRow>) -> Vec<(u64, bloodgrep.files.WalkRow)> =>
-            let b: Vec<(u64, bloodgrep.files.WalkRow)> = Vec.with_capacity(end - start)
+        let batch: Vec<(u64, spoor.files.WalkRow)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, spoor.files.WalkRow)> =>
+            let b: Vec<(u64, spoor.files.WalkRow)> = Vec.with_capacity(end - start)
             for idx in start..end {
                 b.push((idx, fs[idx].clone()))
             }
@@ -294,7 +294,7 @@ priv fn gather_worker(
         for (idx, f) in batch {
             if !read_unchanged_into(f, mut read_buf) { continue }
             let d: [u8] = read_buf.view_of()
-            let binary: bool = bloodgrep.files.is_binary(d)
+            let binary: bool = spoor.files.is_binary(d)
             local_files.push(GatheredFile {
                 orig_idx: idx,
                 rel: f.rel.clone(),
@@ -315,16 +315,16 @@ priv fn gather_worker(
     std.sync.Shared.release_mutex(move res)
 }
 
-priv fn gather_range(files: Vec<bloodgrep.files.WalkRow>, start: u64, end: u64) -> WorkerGather needs { std.sys.Fs } {
+priv fn gather_range(files: Vec<spoor.files.WalkRow>, start: u64, end: u64) -> WorkerGather needs { std.sys.Fs } {
     let tset: TrigramSet = TrigramSet.new()
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
     let local_files: Vec<GatheredFile> = Vec.with_capacity(end - start)
     let shards: Vec<Vec<u64>> = new_shards()
     for idx in start..end {
-        let f: bloodgrep.files.WalkRow = files[idx].clone()
+        let f: spoor.files.WalkRow = files[idx].clone()
         if !read_unchanged_into(f, mut read_buf) { continue }
         let d: [u8] = read_buf.view_of()
-        let binary: bool = bloodgrep.files.is_binary(d)
+        let binary: bool = spoor.files.is_binary(d)
         local_files.push(GatheredFile {
             orig_idx: idx,
             rel: f.rel.clone(),

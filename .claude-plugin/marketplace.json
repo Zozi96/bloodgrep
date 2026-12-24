@@ -1,24 +1,24 @@
 {
-  "name": "bloodgrep",
-  "description": "Plugins by Zozimo Fernandez: bloodgrep, indexed code search built for coding agents, written in Blood",
+  "name": "spoor",
+  "description": "Plugins by Zozimo Fernandez: spoor, indexed code search built for coding agents, written in Blood",
   "owner": {
     "name": "Zozimo Fernandez",
     "url": "https://github.com/Zozi96"
   },
   "plugins": [
     {
-      "name": "bloodgrep",
+      "name": "spoor",
       "source": "./",
-      "version": "0.2.2",
+      "version": "0.1.0",
       "description": "Indexed code search built for agents (MCP tools, lifecycle hooks, and skill) with token-budgeted output",
       "author": {
         "name": "Zozimo Fernandez",
         "url": "https://github.com/Zozi96"
       },
-      "homepage": "https://github.com/Zozi96/bloodgrep",
-      "repository": "https://github.com/Zozi96/bloodgrep",
+      "homepage": "https://github.com/Zozi96/spoor",
+      "repository": "https://github.com/Zozi96/spoor",
       "license": "MIT",
-      "keywords": ["bloodgrep", "code-search", "grep", "mcp", "hooks", "trigram-index"]
+      "keywords": ["spoor", "code-search", "grep", "mcp", "hooks", "trigram-index"]
     }
   ]
 }

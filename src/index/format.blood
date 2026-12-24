@@ -1,4 +1,4 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 // Binary mmap index format: `base.bgi` (immutable base segment) and
 // `delta.bgi` (incremental overlay segment bound to `base.header_hash`).
@@ -432,7 +432,7 @@ pub fn format_display(rel_prefix: str, display_root: str, rel: str) -> str {
 
 // ---------------- parent-index discovery ----------------
 
-/// Walk upward from `path` (resolved) looking for a `.bloodgrep/` directory containing
+/// Walk upward from `path` (resolved) looking for a `.spoor/` directory containing
 /// `base.bgi` or legacy `index.db`. Returns `(repo_root, rel_prefix)` or `.None`.
 pub fn find_index_root(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let .Some(abs_start) = resolved(path) else {
@@ -473,7 +473,8 @@ pub fn find_index_root(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
 }
 
 priv fn has_index_marker(dir: str) -> bool needs { std.sys.Fs } {
-    let bg_dir: str = if dir == "/" { "/.bloodgrep" } else { "$dir/.bloodgrep" }
+    migrate_legacy_dir(dir)
+    let bg_dir: str = if dir == "/" { "/.spoor" } else { "$dir/.spoor" }
     match (try { kind_of(bg_dir)? } catch { std.sys.IoError { .. } => .None }) {
         .Some(.Dir) => {},
         _ => return false,

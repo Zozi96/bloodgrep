@@ -1,9 +1,9 @@
 {
-  "bloodgrep": {
+  "spoor": {
     "SessionStart": [
       {
         "type": "command",
-        "command": "bloodgrep hook session-start --agent antigravity",
+        "command": "spoor hook session-start --agent antigravity",
         "timeout": 10
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bloodgrep hook pre-tool --agent antigravity",
+            "command": "spoor hook pre-tool --agent antigravity",
             "timeout": 5
           }
         ]

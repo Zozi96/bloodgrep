@@ -1,4 +1,4 @@
-namespace bloodgrep.search
+namespace spoor.search
 
 // One search of a repo: pick the files to read, read them, and report
 // what matched. The index only says which files can be skipped; every
@@ -7,7 +7,7 @@ namespace bloodgrep.search
 // their own words.
 
 pub struct Options {
-    pub filters: bloodgrep.files.Filters = bloodgrep.files.Filters {},
+    pub filters: spoor.files.Filters = spoor.files.Filters {},
     /// Matching lines kept per file (0 = all). The rest still count.
     pub max_per_file: u64 = 5,
     /// Longer lines are clipped around the match (0 = never).
@@ -53,7 +53,7 @@ pub struct FileRec {
 
 pub struct Found {
     pub root: str,
-    pub filters: bloodgrep.files.Filters,
+    pub filters: spoor.files.Filters,
     /// The files with a match, in walk order.
     pub files: Vec<FileRec>,
     /// Matching lines in all of them.
@@ -71,7 +71,7 @@ pub const FLAG_UTF8: u8 = 8u8
 
 /// Classify a file buffer once (binary check in first 8 KiB, ASCII SIMD check, UTF-8 check).
 pub fn compute_buf_flags(d: [u8]) -> u8 {
-    if bloodgrep.files.is_binary(d) { return FLAG_KNOWN | FLAG_BINARY }
+    if spoor.files.is_binary(d) { return FLAG_KNOWN | FLAG_BINARY }
     if std.bytes.find_non_ascii(d, 0u64, d.len) == d.len {
         return FLAG_KNOWN | FLAG_ASCII | FLAG_UTF8
     }
@@ -87,12 +87,12 @@ pub struct Plan {
     pub route: Route,
     priv root: str,
     priv options: Options,
-    priv files: bloodgrep.index.Nomination,
+    priv files: spoor.index.Nomination,
 }
 
 /// Pick the files. Reading them can take long, so whoever wants to tell
 /// the route first calls this and then `carry_out`; others call `run`.
-pub fn plan(root: str, q: bloodgrep.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn plan(root: str, q: spoor.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let (n, route) = files_to_read(root, q, options.filters, options.use_index, options.fresh)
     Plan { route: move route, root: root.clone(), options: options.clone(), files: move n }
 }
@@ -106,9 +106,9 @@ pub fn plan_from_targets(
     route: Route,
     options: Options,
 ) -> Plan {
-    let rows: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(targets.len())
+    let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(targets.len())
     for (abspath, display) in targets {
-        rows.push(bloodgrep.files.WalkRow {
+        rows.push(spoor.files.WalkRow {
             abspath: abspath.clone(),
             rel: display.clone(),
             display: display.clone(),
@@ -120,12 +120,12 @@ pub fn plan_from_targets(
         route: route.clone(),
         root: root.clone(),
         options: options.clone(),
-        files: bloodgrep.index.Nomination { read: move rows, ruled_out: ruled_out },
+        files: spoor.index.Nomination { read: move rows, ruled_out: ruled_out },
     }
 }
 
 /// Read the files of a plan made for the same query, using parallel workers when worthwhile.
-pub fn carry_out(move p: Plan, q: bloodgrep.query.Query) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
     let n: u64 = p.files.read.len()
     let options: Options = p.options
     let route: Route = p.route
@@ -164,8 +164,8 @@ pub fn carry_out(move p: Plan, q: bloodgrep.query.Query) -> Found needs { std.sy
         }
         return Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
     }
-    let shared_files: std.sync.Shared<Vec<bloodgrep.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
-    let shared_q: std.sync.Shared<bloodgrep.query.Query> = std.sync.Shared.new(q.clone())
+    let shared_files: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
+    let shared_q: std.sync.Shared<spoor.query.Query> = std.sync.Shared.new(q.clone())
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
     let results: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>> = std.sync.Shared.new_mutex((0u64, 0u64, []))
     let chunk: u64 = 16u64
@@ -197,8 +197,8 @@ pub fn carry_out(move p: Plan, q: bloodgrep.query.Query) -> Found needs { std.sy
 
 priv fn spawn_search_workers(
     rem: u64,
-    sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
-    sq: std.sync.Shared<bloodgrep.query.Query>,
+    sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
+    sq: std.sync.Shared<spoor.query.Query>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
@@ -216,8 +216,8 @@ priv fn spawn_search_workers(
 }
 
 priv fn search_worker(
-    move sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
-    move sq: std.sync.Shared<bloodgrep.query.Query>,
+    move sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
+    move sq: std.sync.Shared<spoor.query.Query>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
@@ -233,15 +233,15 @@ priv fn search_worker(
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
         if start >= n { break }
         let end: u64 = std.num.min(start + chunk, n)
-        let batch: Vec<(u64, str, str)> = sf.with({ (fs: Vec<bloodgrep.files.WalkRow>) -> Vec<(u64, str, str)> =>
+        let batch: Vec<(u64, str, str)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, str, str)> =>
             let b: Vec<(u64, str, str)> = Vec.with_capacity(end - start)
             for idx in start..end {
-                let row: bloodgrep.files.WalkRow = fs[idx].clone()
+                let row: spoor.files.WalkRow = fs[idx].clone()
                 b.push((idx, row.abspath.clone(), row.display.clone()))
             }
             b
         })
-        sq.with({ qv: bloodgrep.query.Query =>
+        sq.with({ qv: spoor.query.Query =>
             for (idx, abspath, display) in batch {
                 let (ex, maybe_rec) = read_and_search(abspath, display, options, qv, mut sc, mut buf)
                 if ex { local_ex += 1u64 }
@@ -268,81 +268,81 @@ priv fn search_worker(
     std.sync.Shared.release_mutex(move res)
 }
 
-pub fn run(root: str, q: bloodgrep.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn run(root: str, q: spoor.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     carry_out(plan(root, q, options), q)
 }
 
 /// What the index nominates, or every file when it cannot help.
-priv fn files_to_read(root: str, q: bloodgrep.query.Query, filters: bloodgrep.files.Filters, use_index: UseIndex, fresh: bool) -> (bloodgrep.index.Nomination, Route) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        let rows: Vec<bloodgrep.files.WalkRow> = []
-        if filters.include_noise || !bloodgrep.files.is_noise_path(root) {
-            rows.push(bloodgrep.files.WalkRow { abspath: root.clone(), rel: bloodgrep.files.normalize_sep(root), display: root.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        let rows: Vec<spoor.files.WalkRow> = []
+        if filters.include_noise || !spoor.files.is_noise_path(root) {
+            rows.push(spoor.files.WalkRow { abspath: root.clone(), rel: spoor.files.normalize_sep(root), display: root.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
         }
-        return (bloodgrep.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
+        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
     }
     if use_index is .Never {
-        let scan_rows: Vec<bloodgrep.files.ScanRow> = bloodgrep.files.walk_paths_parallel(root, filters)
-        let rows: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(scan_rows.len())
+        let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
+        let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(scan_rows.len())
         for sr in scan_rows {
-            rows.push(bloodgrep.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+            rows.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
         }
-        return (bloodgrep.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
+        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
     }
     if !filters.hidden && !filters.no_ignore && !filters.include_noise {
-        if bloodgrep.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+        if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             let route: Route = .Index
-            let required: Vec<str> = bloodgrep.query.required_text(q)
-            if !fresh && !bloodgrep.index.can_nominate(required.clone()) {
+            let required: Vec<str> = spoor.query.required_text(q)
+            if !fresh && !spoor.index.can_nominate(required.clone()) {
                 try {
-                    let nom: bloodgrep.index.Nomination = bloodgrep.index.all_live_mmap(repo_root, rel_prefix, root)?
+                    let nom: spoor.index.Nomination = spoor.index.all_live_mmap(repo_root, rel_prefix, root)?
                     return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"))
                 } catch {
-                    bloodgrep.index.Unusable { why: w } => {
+                    spoor.index.Unusable { why: w } => {
                         route = .NoIndex(w.clone())
                     }
                 }
             } else {
                 try {
-                    let nom: bloodgrep.index.Nomination = if fresh {
-                        let walked: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked_parallel(root, filters)
-                        bloodgrep.index.nominate_fresh_scoped(repo_root, rel_prefix, walked, required)?
+                    let nom: spoor.index.Nomination = if fresh {
+                        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, filters)
+                        spoor.index.nominate_fresh_scoped(repo_root, rel_prefix, walked, required)?
                     } else {
-                        bloodgrep.index.nominate_mmap(repo_root, rel_prefix, root, required)?
+                        spoor.index.nominate_mmap(repo_root, rel_prefix, root, required)?
                     }
                     return (move nom, .Index)
                 } catch {
-                    bloodgrep.index.Unusable { why: w } => {
+                    spoor.index.Unusable { why: w } => {
                         route = .NoIndex(w.clone())
                     }
                 }
             }
-            let scan_rows: Vec<bloodgrep.files.ScanRow> = bloodgrep.files.walk_paths_parallel(root, filters)
-            let rows: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(scan_rows.len())
+            let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
+            let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(scan_rows.len())
             for sr in scan_rows {
-                rows.push(bloodgrep.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+                rows.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
             }
-            return (bloodgrep.index.Nomination { read: move rows, ruled_out: 0u64 }, move route)
+            return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, move route)
         }
     }
-    let scan_rows: Vec<bloodgrep.files.ScanRow> = bloodgrep.files.walk_paths_parallel(root, filters)
-    let all: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(scan_rows.len())
+    let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
+    let all: Vec<spoor.files.WalkRow> = Vec.with_capacity(scan_rows.len())
     for sr in scan_rows {
-        all.push(bloodgrep.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+        all.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
     }
     let route: Route = if filters.hidden || filters.no_ignore || filters.include_noise {
         .NoIndex("filters (--hidden/--no-ignore/--include-noise) exceed index scope")
     } else if use_index is .WhenWorthIt && all.len() < INDEX_THRESHOLD {
         .FewFiles("${all.len()} examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
     } else {
-        .NoIndex("no index at $root/.bloodgrep/base.bgi; run `bloodgrep index` to build it")
+        .NoIndex("no index at $root/.spoor/base.bgi; run `spoor index` to build it")
     }
-    (bloodgrep.index.Nomination { read: move all, ruled_out: 0u64 }, move route)
+    (spoor.index.Nomination { read: move all, ruled_out: 0u64 }, move route)
 }
 
 /// Read one file into reusable `buf` and search its bytes.
-pub fn read_and_search(path: str, display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (bool, Option<FileRec>) needs { std.sys.Fs } {
+pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (bool, Option<FileRec>) needs { std.sys.Fs } {
     buf.clear()
     let ok: bool = try {
         std.sys.Fs.read_into(path, mut buf)?
@@ -354,7 +354,7 @@ pub fn read_and_search(path: str, display: str, options: Options, q: bloodgrep.q
 
 /// Search one file's bytes in memory. Returns `(examined, optional FileRec)`.
 /// Binary files (NUL in the first 8 KiB) return `(false, .None)`.
-pub fn search_bytes(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch, known_flags: u8) -> (bool, Option<FileRec>) {
+pub fn search_bytes(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, known_flags: u8) -> (bool, Option<FileRec>) {
     let flags: u8 = if (known_flags & FLAG_KNOWN) != 0u8 { known_flags } else { compute_buf_flags(d) }
     if (flags & FLAG_BINARY) != 0u8 { return (false, .None) }
     let is_ascii: bool = (flags & FLAG_ASCII) != 0u8
@@ -363,9 +363,9 @@ pub fn search_bytes(d: [u8], display: str, options: Options, q: bloodgrep.query.
     if !is_ascii && !valid_utf8 {
         return (true, search_bytes_lossy(d, display, options, q, mut sc))
     }
-    if bloodgrep.query.is_whole_buf_safe(q) {
+    if spoor.query.is_whole_buf_safe(q) {
         if options.files_with_matches {
-            return match bloodgrep.query.find_in_buf_from(q, d, 0u64, is_ascii, mut sc) {
+            return match spoor.query.find_in_buf_from(q, d, 0u64, is_ascii, mut sc) {
                 .Some(_) => (true, .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })),
                 .None => (true, .None),
             }
@@ -382,14 +382,14 @@ priv struct CrBoundary {}
 
 /// Fast whole-buffer scan for queries that cannot cross newlines or match line anchors.
 /// Returns `Err(CrBoundary)` if a rare regex matched `\r` right before `\n`, signaling line fallback.
-priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, is_ascii: bool, mut sc: regex.Scratch) -> Option<FileRec> fails { CrBoundary } {
+priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: spoor.query.Query, is_ascii: bool, mut sc: regex.Scratch) -> Option<FileRec> fails { CrBoundary } {
     let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
     let need_lines: bool = options.max_per_file == 0u64
     let pos: u64 = 0u64
     let counted_off: u64 = 0u64
     let cur_lineno: u64 = 1u64
     while pos < d.len {
-        let .Some((m_start, m_end)) = bloodgrep.query.find_in_buf_from(q, d, pos, is_ascii, mut sc) else { break }
+        let .Some((m_start, m_end)) = spoor.query.find_in_buf_from(q, d, pos, is_ascii, mut sc) else { break }
         let nl: u64 = find_nl(d, m_end, d.len)
         let lend: u64 = if nl > 0u64 && d[nl - 1u64] == '\r' && (m_end <= nl - 1u64 || nl - 1u64 == 0u64) { nl - 1u64 } else { nl }
         if nl > 0u64 && d[nl - 1u64] == '\r' && m_end > nl - 1u64 {
@@ -413,7 +413,7 @@ priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: blood
 }
 
 /// Zero-copy line-by-line scan for valid UTF-8 / ASCII buffers (anchors or multiline-safe fallback).
-priv fn search_bytes_lines(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch) -> Option<FileRec> {
+priv fn search_bytes_lines(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch) -> Option<FileRec> {
     let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
     let start: u64 = 0u64
     let lineno: u64 = 0u64
@@ -423,7 +423,7 @@ priv fn search_bytes_lines(d: [u8], display: str, options: Options, q: bloodgrep
         lineno += 1u64
         if lend > start || nl < d.len {
             let line_bytes: [u8] = d[start..lend]
-            if bloodgrep.query.find_bytes_scratch(q, line_bytes, mut sc) is .Some(at) {
+            if spoor.query.find_bytes_scratch(q, line_bytes, mut sc) is .Some(at) {
                 if options.files_with_matches {
                     return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
                 }
@@ -443,7 +443,7 @@ priv fn search_bytes_lines(d: [u8], display: str, options: Options, q: bloodgrep
 }
 
 /// Fallback line-by-line scan for buffers containing invalid UTF-8 bytes.
-priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch) -> Option<FileRec> {
+priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch) -> Option<FileRec> {
     let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
     let start: u64 = 0u64
     let lineno: u64 = 0u64
@@ -454,7 +454,7 @@ priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: bloodgrep
         if lend > start || nl < d.len {
             let line: str = std.text.from_utf8_lossy(d[start..lend])
             if line.len() > 0u64 || lend > start {
-                if bloodgrep.query.find_bytes_scratch(q, std.bytes.of_str(line), mut sc) is .Some(at) {
+                if spoor.query.find_bytes_scratch(q, std.bytes.of_str(line), mut sc) is .Some(at) {
                     if options.files_with_matches {
                         return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
                     }
@@ -474,7 +474,7 @@ priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: bloodgrep
 }
 
 /// Legacy single-file helper kept for direct unit tests.
-priv fn search_file(path: str, display: str, options: Options, q: bloodgrep.query.Query, mut found: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
+priv fn search_file(path: str, display: str, options: Options, q: spoor.query.Query, mut found: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
     let sc: regex.Scratch = regex.Scratch.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let (ex, maybe_rec) = read_and_search(path, display, options, q, mut sc, mut buf)

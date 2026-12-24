@@ -1,6 +1,6 @@
 ---
 sidebar_position: 2
-description: "bloodgrep's current limits, stated upfront: Blood pre-alpha pin, no context lines or glob filters, regex caps, platform coverage."
+description: "spoor's current limits, stated upfront: Blood pre-alpha pin, no context lines or glob filters, regex caps, platform coverage."
 ---
 
 # Status and current limits
@@ -8,9 +8,9 @@ description: "bloodgrep's current limits, stated upfront: Blood pre-alpha pin, n
 Read this before adopting. These limits are also stated in the repo
 README, upfront, on purpose.
 
-- **Blood 0.0.22 is pre-alpha.** bloodgrep is written 100% in
+- **Blood 0.0.22 is pre-alpha.** spoor is written 100% in
   [Blood](https://github.com/anomalyco/blood), a young pre-alpha language
-  whose compiler and standard library evolve rapidly. bloodgrep pins
+  whose compiler and standard library evolve rapidly. spoor pins
   Blood **0.0.22** strictly; newer Blood releases may break source builds
   until updated. Use the prebuilt binary installer if you do not plan to
   build from source.
@@ -27,10 +27,10 @@ README, upfront, on purpose.
 - **Index, freshness, and cache boundaries.** Unindexed repos below
   2,000 examinable files scan directly; once indexed, the index is
   always used. Freshness relies on mtime + size, so an edit that
-  preserves both needs `bloodgrep index --rebuild`. Broadened filters
+  preserves both needs `spoor index --rebuild`. Broadened filters
   (`--hidden`, `--no-ignore`, `--include-noise`) and queries without
   required text degrade explicitly on stderr. The daemon's LRU cache
   skips individual files larger than 4 MiB.
 - **Fast-moving agent schemas.** External coding-agent hook and plugin
-  formats change quickly; run `bloodgrep doctor` anytime to verify
+  formats change quickly; run `spoor doctor` anytime to verify
   installed integrations.

@@ -1,4 +1,4 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 // Index primitives: trigrams over ASCII-lowercased content, reusable
 // open-addressed deduplicator, delta-varint/dense-bitset posting lists,

@@ -1,4 +1,4 @@
-namespace bloodgrep.search
+namespace spoor.search
 
 // ---------- tests ----------
 
@@ -13,11 +13,11 @@ test "a line with bad bytes is still searched" {
         data.push_str("LE\nplain NEEDLE\n")
         std.sys.Fs.write("latin1.txt", std.bytes.Bytes.into_vec(move data))?
         let found: Vec<FileRec> = []
-        let whole: (u64, u64) = search_file("latin1.txt", "latin1.txt", Options {}, bloodgrep.query.compile("NEEDLE", bloodgrep.query.Rules {})?, mut found)
+        let whole: (u64, u64) = search_file("latin1.txt", "latin1.txt", Options {}, spoor.query.compile("NEEDLE", spoor.query.Rules {})?, mut found)
         assert whole.0 == 1 && whole.1 == 2
         assert found[0].shown[0].line == 1 && found[0].shown[0].text == "caf\u{fffd} NEEDLE"
         assert found[0].shown[1].line == 3
-        let across: (u64, u64) = search_file("latin1.txt", "latin1.txt", Options {}, bloodgrep.query.compile("NEED.LE", bloodgrep.query.Rules {})?, mut found)
+        let across: (u64, u64) = search_file("latin1.txt", "latin1.txt", Options {}, spoor.query.compile("NEED.LE", spoor.query.Rules {})?, mut found)
         assert across.1 == 1 && found[1].shown[0].text == "NEED\u{fffd}LE"
     }
 }
@@ -25,20 +25,20 @@ test "a line with bad bytes is still searched" {
 test "a search tells how it picked its files" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-search")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-search")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.write_text("$root/a.txt", "needle")?
             std.sys.write_text("$root/b.txt", "thread")?
-            let q: bloodgrep.query.Query = bloodgrep.query.compile("needle", bloodgrep.query.Rules {})?
+            let q: spoor.query.Query = spoor.query.compile("needle", spoor.query.Rules {})?
             let always: Options = Options { use_index: .Always }
             assert run(root, q, Options {}).route is .FewFiles(few) && few.contains("2 examinable files")
             assert run(root, q, Options { use_index: .Never }).route is .Scan
             assert run("$root/a.txt", q, always).route is .Scan
             assert run(root, q, always).route is .NoIndex(none) && none.contains("no index at")
-            let _ = bloodgrep.index.refresh(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}), false)?
+            let _ = spoor.index.refresh(root, spoor.files.walked(root, spoor.files.Filters {}), false)?
             assert run(root, q, always).route is .Index
-            assert run(root, bloodgrep.query.compile("n|t", bloodgrep.query.Rules {})?, always).route is .NoIndex(short) && short.contains("no literal run")
+            assert run(root, spoor.query.compile("n|t", spoor.query.Rules {})?, always).route is .NoIndex(short) && short.contains("no literal run")
             // Whatever the route, the result is the same.
             for use_index in [UseIndex.WhenWorthIt, UseIndex.Always, UseIndex.Never] {
                 let f: Found = run(root, q, Options { use_index: use_index })
@@ -48,14 +48,14 @@ test "a search tells how it picked its files" {
     }
 }
 
-priv fn walk_all(root: str) -> Vec<bloodgrep.files.WalkRow> needs { std.sys.Fs } { bloodgrep.files.walked(root, bloodgrep.files.Filters {}) }
+priv fn walk_all(root: str) -> Vec<spoor.files.WalkRow> needs { std.sys.Fs } { spoor.files.walked(root, spoor.files.Filters {}) }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
 /// Does a search with the index find in `root` exactly what a scan finds?
-priv fn agrees(root: str, q: bloodgrep.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn agrees(root: str, q: spoor.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let indexed: Found = run(root, q, Options { use_index: .Always, fresh: true })
     let scanned: Found = run(root, q, Options { use_index: .Never })
     indexed.route is .Index && counts(indexed) == counts(scanned) && indexed.examined == scanned.examined
@@ -75,21 +75,21 @@ priv fn pick(mut seed: u64, below: u64) -> u64 {
 test "an indexed search finds what a scan finds, whatever happens to the files" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.Fs.make_dir_all("$root/sub dir")?
             let names: Vec<str> = ["a.txt", "b.rs", "it's.txt", "año.txt", "sub dir/c.txt", "sub dir/kiosk.md", "d", "e.txt"]
             let words: Vec<str> = ["alpha", "Kiosk", "needle_one", "AÑO", "task", "\n", " ", "ab", "\u{17f}et", "needle_two"]
-            let queries: Vec<bloodgrep.query.Query> = [
-                bloodgrep.query.compile("needle_one", bloodgrep.query.Rules {})?,
-                bloodgrep.query.compile("kiosk|set", bloodgrep.query.Rules { icase: true })?,
-                bloodgrep.query.compile("needle_[a-z]+", bloodgrep.query.Rules {})?,
-                bloodgrep.query.compile("taskaño", bloodgrep.query.Rules { fixed: true, icase: true })?,
+            let queries: Vec<spoor.query.Query> = [
+                spoor.query.compile("needle_one", spoor.query.Rules {})?,
+                spoor.query.compile("kiosk|set", spoor.query.Rules { icase: true })?,
+                spoor.query.compile("needle_[a-z]+", spoor.query.Rules {})?,
+                spoor.query.compile("taskaño", spoor.query.Rules { fixed: true, icase: true })?,
             ]
             let seed: u64 = 20261223
             let read: u64 = 0
-            let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
+            let _ = spoor.index.refresh(root, walk_all(root), false)?
             for _step in 0..250 {
                 let file: str = "$root/${names[pick(mut seed, names.len())]}"
                 let there: bool = exists(file)
@@ -108,14 +108,14 @@ test "an indexed search finds what a scan finds, whatever happens to the files" 
                         std.sys.write_text(file, text)?
                     },
                 }
-                if pick(mut seed, 3) == 0 { let _ = bloodgrep.index.refresh(root, walk_all(root), pick(mut seed, 8) == 0)? }
+                if pick(mut seed, 3) == 0 { let _ = spoor.index.refresh(root, walk_all(root), pick(mut seed, 8) == 0)? }
                 for q in queries { assert agrees(root, q) }
-                read += bloodgrep.index.nominate(root, walk_all(root), ["needle_one"])?.read.len()
+                read += spoor.index.nominate(root, walk_all(root), ["needle_one"])?.read.len()
             }
             // The index did rule files out: a scan would have read them all.
             assert read < 250 * 5
-            let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
-            let d: bloodgrep.index.Described = bloodgrep.index.describe(root, walk_all(root))?
+            let _ = spoor.index.refresh(root, walk_all(root), false)?
+            let d: spoor.index.Described = spoor.index.describe(root, walk_all(root))?
             assert d.added + d.changed + d.gone == 0
         }
     }
@@ -124,7 +124,7 @@ test "an indexed search finds what a scan finds, whatever happens to the files" 
 test "fresh indexed search from a subdirectory agrees with scan" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-fresh-sub")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-fresh-sub")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.Fs.make_dir_all("$root/sub/nested")?
@@ -134,7 +134,7 @@ test "fresh indexed search from a subdirectory agrees with scan" {
             std.sys.write_text("$root/sub/gone.txt", "GONE_SUB_TOK\n")?
             std.sys.write_text("$root/sub/nested/deep.txt", "DEEP_KEEP_TOK\n")?
             std.sys.Fs.write("$root/sub/bin.dat", [0u8, 1u8, 'K', 'E', 'P', 'T', '_', 'S', 'U', 'B', '_', 'T', 'O', 'K', 0u8])?
-            let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
+            let _ = spoor.index.refresh(root, walk_all(root), false)?
 
             // Mutate files under sub/ without reindexing.
             std.sys.write_text("$root/sub/brand_new.txt", "NEW_SUB_TOK\n")?
@@ -144,12 +144,12 @@ test "fresh indexed search from a subdirectory agrees with scan" {
 
             let sub_queries: Vec<str> = ["NEW_SUB_TOK", "UPDATED_SUB_TOK", "GONE_SUB_TOK", "KEPT_SUB_TOK", "NEW_NESTED_TOK", "TOP_ONLY_TOK"]
             for pat in sub_queries {
-                let q: bloodgrep.query.Query = bloodgrep.query.compile(pat, bloodgrep.query.Rules {})?
+                let q: spoor.query.Query = spoor.query.compile(pat, spoor.query.Rules {})?
                 assert agrees("$root/sub", q)
             }
             let nested_queries: Vec<str> = ["NEW_NESTED_TOK", "DEEP_KEEP_TOK", "NEW_SUB_TOK"]
             for pat in nested_queries {
-                let q: bloodgrep.query.Query = bloodgrep.query.compile(pat, bloodgrep.query.Rules {})?
+                let q: spoor.query.Query = spoor.query.compile(pat, spoor.query.Rules {})?
                 assert agrees("$root/sub/nested", q)
             }
         }

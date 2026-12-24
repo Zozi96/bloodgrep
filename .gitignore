@@ -1,10 +1,10 @@
 /.blood/
-/bloodgrep
+/spoor
 *.db
 *.db-wal
 *.db-shm
 __pycache__/
-.bloodgrep/
+.spoor/
 evals/results/
 website/node_modules/
 website/build/

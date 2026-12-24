@@ -1,4 +1,4 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 // ---------------- files & mmap on disk ----------------
 
@@ -6,17 +6,34 @@ priv const READ_TRIES: u64 = 5u64
 priv const WRITE_TRIES: u64 = 200u64
 priv const RETRY_MS: i64 = 10i64
 
-pub fn dir_of(root: str) -> str { "$root/.bloodgrep" }
+pub fn dir_of(root: str) -> str { "$root/.spoor" }
 
-pub fn base_path_of(root: str) -> str { "$root/.bloodgrep/base.bgi" }
+/// Pre-rename index directory (the tool was called "bloodgrep" before the rename to spoor).
+priv fn legacy_dir_of(root: str) -> str { "$root/.bloodgrep" }
 
-pub fn delta_path_of(root: str) -> str { "$root/.bloodgrep/delta.bgi" }
+/// One-time migration: if a repo still has a legacy `.bloodgrep/` index and
+/// no `.spoor/` yet, rename the directory in place. The index format did not
+/// change with the rename, so the migrated index is used as-is. Best effort:
+/// any failure (permissions, races, cross-device) leaves both directories
+/// untouched and the caller falls back to a rebuild.
+pub fn migrate_legacy_dir(root: str) needs { std.sys.Fs } {
+    let there: Option<std.sys.FileKind> = try { kind_of(dir_of(root))? } catch { std.sys.IoError { .. } => .Some(.File) }
+    if there is .Some(_) { return }
+    let legacy: Option<std.sys.FileKind> = try { kind_of(legacy_dir_of(root))? } catch { std.sys.IoError { .. } => .None }
+    if legacy is .Some(.Dir) {
+        try { std.sys.Fs.rename(legacy_dir_of(root), dir_of(root))? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+pub fn base_path_of(root: str) -> str { "$root/.spoor/base.bgi" }
+
+pub fn delta_path_of(root: str) -> str { "$root/.spoor/delta.bgi" }
 
 priv fn path_of(root: str) -> str { base_path_of(root) }
 
-priv fn lock_of(root: str) -> str { "$root/.bloodgrep/lock" }
+priv fn lock_of(root: str) -> str { "$root/.spoor/lock" }
 
-priv fn legacy_db_of(root: str) -> str { "$root/.bloodgrep/index.db" }
+priv fn legacy_db_of(root: str) -> str { "$root/.spoor/index.db" }
 
 pub struct IndexStamp {
     pub file_id: Option<std.sys.FileId>,
@@ -41,9 +58,10 @@ pub fn resolved(root: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.resolve(root)?) } catch { std.sys.IoError { .. } => .None }
 }
 
-/// Check `.bloodgrep/` directory and index file kinds before mapping.
+/// Check `.spoor/` directory and index file kinds before mapping.
 /// Rejects symlinks, non-directories, and legacy SQLite `index.db` cleanly.
 pub fn obstacle(root: str) -> Option<Fault> needs { std.sys.Fs } {
+    migrate_legacy_dir(root)
     try {
         match kind_of(dir_of(root))? {
             .None => return .Some(.Missing),
@@ -122,7 +140,7 @@ priv fn try_lock(path: str, mut said: bool) -> std.os.Fd needs { std.sys.Fs, std
     errdefer release(move fd)
     try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { std.sys.IoError { kind, path: at } => {
         if !(kind is .WouldBlock) { fail std.sys.IoError { kind: kind, path: at } }
-        if !said { std.sys.Stdio.eprintln("bloodgrep: waiting for another run on this index to finish") }
+        if !said { std.sys.Stdio.eprintln("spoor: waiting for another run on this index to finish") }
         said = true
         std.sys.Fs.lock(fd, .Exclusive)?
     } }

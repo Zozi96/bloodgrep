@@ -1,4 +1,4 @@
-namespace bloodgrep.integrate
+namespace spoor.integrate
 
 test "jsonc strip preserves strings and removes comments" {
     let raw: str = "{\n  // line comment\n  \"url\": \"https://example.com//keep\",\n  /* block comment */ \"a\": 1,\n}\n"
@@ -12,71 +12,71 @@ test "jsonc strip preserves strings and removes comments" {
 
 test "toml upsert and remove preserves neighbors" {
     let orig: str = "# user comment\nmodel = \"gpt\"\n\n[mcp_servers.other]\ncommand = \"other\"\n"
-    let added: str = toml_upsert_mcp_bloodgrep(orig, "/usr/local/bin/bloodgrep")
+    let added: str = toml_upsert_mcp_spoor(orig, "/usr/local/bin/spoor")
     assert added.contains("# user comment")
     assert added.contains("[mcp_servers.other]")
-    assert added.contains("[mcp_servers.bloodgrep]")
-    assert added.contains("/usr/local/bin/bloodgrep")
-    let again: str = toml_upsert_mcp_bloodgrep(added, "/opt/bin/bloodgrep")
-    assert again.contains("/opt/bin/bloodgrep")
-    assert !again.contains("/usr/local/bin/bloodgrep")
-    let removed: str = toml_remove_mcp_bloodgrep(again)
+    assert added.contains("[mcp_servers.spoor]")
+    assert added.contains("/usr/local/bin/spoor")
+    let again: str = toml_upsert_mcp_spoor(added, "/opt/bin/spoor")
+    assert again.contains("/opt/bin/spoor")
+    assert !again.contains("/usr/local/bin/spoor")
+    let removed: str = toml_remove_mcp_spoor(again)
     assert removed.contains("# user comment")
     assert removed.contains("[mcp_servers.other]")
-    assert !removed.contains("[mcp_servers.bloodgrep]")
+    assert !removed.contains("[mcp_servers.spoor]")
 }
 
 test "yaml upsert and remove preserves neighbors" {
     let orig: str = "# hermes config\nmcp_servers:\n  other:\n    command: \"foo\"\nplugins:\n  enabled:\n    - existing\n"
-    let added: str = yaml_upsert_hermes_bloodgrep(orig, "/bin/bloodgrep")?
+    let added: str = yaml_upsert_hermes_spoor(orig, "/bin/spoor")?
     assert added.contains("# hermes config")
     assert added.contains("other:")
-    assert added.contains("bloodgrep:")
+    assert added.contains("spoor:")
     assert added.contains("- existing")
-    assert added.contains("- bloodgrep")
-    let again: str = yaml_upsert_hermes_bloodgrep(added, "/usr/bin/bloodgrep")?
-    assert again.contains("/usr/bin/bloodgrep")
-    let removed: str = yaml_remove_hermes_bloodgrep(again)?
+    assert added.contains("- spoor")
+    let again: str = yaml_upsert_hermes_spoor(added, "/usr/bin/spoor")?
+    assert again.contains("/usr/bin/spoor")
+    let removed: str = yaml_remove_hermes_spoor(again)?
     assert removed.contains("# hermes config")
     assert removed.contains("other:")
     assert removed.contains("- existing")
-    assert !removed.contains("bloodgrep")
+    assert !removed.contains("spoor")
 }
 
 test "yaml flow-style enabled lists roundtrip cleanly without losing entries" {
     let orig: str = "# flow\nmcp_servers:\n  other:\n    command: \"other\"\nplugins:\n  enabled: [memory, web]\n"
-    let added: str = yaml_upsert_hermes_bloodgrep(orig, "/bin/bloodgrep")?
-    assert added.contains("enabled: [memory, web, bloodgrep]")
+    let added: str = yaml_upsert_hermes_spoor(orig, "/bin/spoor")?
+    assert added.contains("enabled: [memory, web, spoor]")
     assert added.count("enabled:") == 1u64
-    let again: str = yaml_upsert_hermes_bloodgrep(added, "/usr/bin/bloodgrep")?
-    assert again.contains("enabled: [memory, web, bloodgrep]")
-    assert again.count("bloodgrep") == 3u64
-    assert again.contains("/usr/bin/bloodgrep")
-    let removed: str = yaml_remove_hermes_bloodgrep(again)?
+    let again: str = yaml_upsert_hermes_spoor(added, "/usr/bin/spoor")?
+    assert again.contains("enabled: [memory, web, spoor]")
+    assert again.count("spoor") == 3u64
+    assert again.contains("/usr/bin/spoor")
+    let removed: str = yaml_remove_hermes_spoor(again)?
     assert removed.contains("enabled: [memory, web]")
-    assert !removed.contains("bloodgrep")
+    assert !removed.contains("spoor")
 
     let quoted: str = "plugins:\n  enabled: [\"memory\", 'web'] # user plugins\n"
-    let q_added: str = yaml_upsert_hermes_bloodgrep(quoted, "/bin/bloodgrep")?
-    assert q_added.contains("enabled: [\"memory\", 'web', bloodgrep] # user plugins")
-    let q_removed: str = yaml_remove_hermes_bloodgrep(q_added)?
+    let q_added: str = yaml_upsert_hermes_spoor(quoted, "/bin/spoor")?
+    assert q_added.contains("enabled: [\"memory\", 'web', spoor] # user plugins")
+    let q_removed: str = yaml_remove_hermes_spoor(q_added)?
     assert q_removed.contains("enabled: [\"memory\", 'web'] # user plugins")
 
-    let single_flow: str = "plugins:\n  enabled: [bloodgrep]\n"
-    let sf_removed: str = yaml_remove_hermes_bloodgrep(single_flow)?
+    let single_flow: str = "plugins:\n  enabled: [spoor]\n"
+    let sf_removed: str = yaml_remove_hermes_spoor(single_flow)?
     assert sf_removed.contains("enabled: []")
 
-    let single_block: str = "mcp_servers:\n  bloodgrep:\n    command: \"/bin/bg\"\nplugins:\n  enabled:\n    - bloodgrep\n"
-    let sb_removed: str = yaml_remove_hermes_bloodgrep(single_block)?
+    let single_block: str = "mcp_servers:\n  spoor:\n    command: \"/bin/bg\"\nplugins:\n  enabled:\n    - spoor\n"
+    let sb_removed: str = yaml_remove_hermes_spoor(single_block)?
     assert sb_removed.contains("mcp_servers: {}")
     assert sb_removed.contains("enabled: []")
 
     let two_space: str = "plugins:\n  enabled:\n  - existing\n"
-    let ts_added: str = yaml_upsert_hermes_bloodgrep(two_space, "/bin/bg")?
-    assert ts_added.contains("  - bloodgrep\n  - existing")
-    let ts_removed: str = yaml_remove_hermes_bloodgrep(ts_added)?
+    let ts_added: str = yaml_upsert_hermes_spoor(two_space, "/bin/bg")?
+    assert ts_added.contains("  - spoor\n  - existing")
+    let ts_removed: str = yaml_remove_hermes_spoor(ts_added)?
     assert ts_removed.contains("  - existing")
-    assert !ts_removed.contains("bloodgrep")
+    assert !ts_removed.contains("spoor")
 }
 
 test "yaml rejects unsupported config forms" {
@@ -91,41 +91,41 @@ test "yaml rejects unsupported config forms" {
         "mcp_servers: [a, b]\n",
     ]
     for raw in bad_cases {
-        assert (try yaml_upsert_hermes_bloodgrep(raw, "/bin/bg")) is .Err(_)
+        assert (try yaml_upsert_hermes_spoor(raw, "/bin/bg")) is .Err(_)
     }
 }
 
 test "opencode v2 and v1 roundtrip" {
     let v2_orig: str = "{\"theme\":\"dark\",\"mcp\":{\"servers\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}}}}"
-    let v2_added: str = merge_opencode_json(v2_orig, "/bin/bg", "/h/.config/opencode/plugins/bloodgrep")?
+    let v2_added: str = merge_opencode_json(v2_orig, "/bin/bg", "/h/.config/opencode/plugins/spoor")?
     assert v2_added.contains("\"theme\": \"dark\"")
     assert v2_added.contains("\"servers\"")
     assert v2_added.contains("\"codemode\": false")
     assert v2_added.contains("\"plugins\"")
     let v2_removed: str = remove_opencode_json(v2_added)?
     assert v2_removed.contains("\"other\"")
-    assert !v2_removed.contains("bloodgrep")
+    assert !v2_removed.contains("spoor")
 
     let v1_orig: str = "{\"plugin\":[\"other-plugin\"],\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}}}"
-    let v1_added: str = merge_opencode_json(v1_orig, "/bin/bg", "/h/.config/opencode/plugins/bloodgrep")?
+    let v1_added: str = merge_opencode_json(v1_orig, "/bin/bg", "/h/.config/opencode/plugins/spoor")?
     assert v1_added.contains("\"other-plugin\"")
     assert v1_added.contains("\"enabled\": true")
     assert !v1_added.contains("\"servers\"")
     let v1_removed: str = remove_opencode_json(v1_added)?
     assert v1_removed.contains("\"other-plugin\"")
-    assert !v1_removed.contains("bloodgrep")
+    assert !v1_removed.contains("spoor")
 }
 
 test "md managed block roundtrip" {
     let orig: str = "# Project rules\nKeep things simple.\n"
-    let added: str = md_upsert_block(orig, "Use bloodgrep.")
+    let added: str = md_upsert_block(orig, "Use spoor.")
     assert added.contains("# Project rules")
     assert added.contains(MD_START)
-    assert added.contains("Use bloodgrep.")
+    assert added.contains("Use spoor.")
     assert added.contains(MD_END)
     let updated: str = md_upsert_block(added, "Updated rule.")
     assert updated.contains("Updated rule.")
-    assert !updated.contains("Use bloodgrep.")
+    assert !updated.contains("Use spoor.")
     let removed: str = md_remove_block(updated)
     assert removed.contains("# Project rules")
     assert !removed.contains(MD_START)

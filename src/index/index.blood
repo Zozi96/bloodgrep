@@ -1,4 +1,4 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 // Binary mmap Index facade: `base.bgi` (immutable segment) + optional `delta.bgi`
 // (incremental overlay). Callers can nominate with zero filesystem walk
@@ -10,7 +10,7 @@ pub struct Unusable { pub why: str }
 
 /// The files a search still has to read.
 pub struct Nomination {
-    pub read: Vec<bloodgrep.files.WalkRow>,
+    pub read: Vec<spoor.files.WalkRow>,
     /// Text files ruled out without reading them.
     pub ruled_out: u64,
 }
@@ -63,7 +63,7 @@ priv const STALE_PERCENT: u64 = 15u64
 /// Rebuild when more files than this are new or changed.
 priv const FOLD_MAX: u64 = 2000u64
 
-priv const LAST_RESORT: str = "if that does not pass, `bloodgrep drop` deletes it"
+priv const LAST_RESORT: str = "if that does not pass, `spoor drop` deletes it"
 
 // ---------------- direct mmap opening (also used by daemon) ----------------
 
@@ -143,7 +143,7 @@ pub fn nominate_mmap(
 
     let tomb_set: Set<u32> = Set.new()
     let base_text_tombs: u64 = 0u64
-    let delta_read: Vec<bloodgrep.files.WalkRow> = []
+    let delta_read: Vec<spoor.files.WalkRow> = []
     let delta_live_text: u64 = 0u64
     let delta_text_matched: u64 = 0u64
     if move maybe_delta is .Some((dm, dh)) {
@@ -170,7 +170,7 @@ pub fn nominate_mmap(
         }
     }
 
-    let read: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(base_hits.len() + delta_read.len())
+    let read: Vec<spoor.files.WalkRow> = Vec.with_capacity(base_hits.len() + delta_read.len())
     let base_text_matched: u64 = 0u64
     for id in base_hits {
         if id >= base_hdr.file_count || tomb_set.contains(id) { continue }
@@ -189,7 +189,7 @@ pub fn nominate_mmap(
         }
     }
     if had_delta {
-        read.sort_by_key({ (r: bloodgrep.files.WalkRow) -> str => r.rel.clone() })
+        read.sort_by_key({ (r: spoor.files.WalkRow) -> str => r.rel.clone() })
     }
     // Exact live text count in O(1) when prefix is empty; scan only base headers when scoped to a subdir.
     let ruled_out: u64 = if prefix_empty {
@@ -227,7 +227,7 @@ pub fn all_live_mmap(
     let prefix_bytes: [u8] = std.bytes.of_str(rel_prefix)
     let prefix_empty: bool = prefix_bytes.len == 0u64
     let tomb_set: Set<u32> = Set.new()
-    let delta_read: Vec<bloodgrep.files.WalkRow> = []
+    let delta_read: Vec<spoor.files.WalkRow> = []
     if move maybe_delta is .Some((dm, dh)) {
         defer { let _ = try std.ReadMap.close(move dm) }
         let db: [u8] = dm.view_of()
@@ -241,7 +241,7 @@ pub fn all_live_mmap(
             }
         }
     }
-    let read: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(base_hdr.file_count.to_u64() + delta_read.len())
+    let read: Vec<spoor.files.WalkRow> = Vec.with_capacity(base_hdr.file_count.to_u64() + delta_read.len())
     for i in 0u32..base_hdr.file_count {
         if tomb_set.contains(i) || base_file_is_binary(base_bytes, base_hdr, i) { continue }
         if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
@@ -256,24 +256,24 @@ pub fn all_live_mmap(
         }
     }
     if had_delta {
-        read.sort_by_key({ (r: bloodgrep.files.WalkRow) -> str => r.rel.clone() })
+        read.sort_by_key({ (r: spoor.files.WalkRow) -> str => r.rel.clone() })
     }
     Nomination { read: move read, ruled_out: 0u64 }
 }
 
-priv fn make_row(repo_root: str, rel_prefix: str, display_root: str, rel: str, mtime_ns: i64, size: i64) -> bloodgrep.files.WalkRow {
+priv fn make_row(repo_root: str, rel_prefix: str, display_root: str, rel: str, mtime_ns: i64, size: i64) -> spoor.files.WalkRow {
     let abspath: str = if repo_root == "/" { "/$rel" } else { "$repo_root/$rel" }
     let display: str = format_display(rel_prefix, display_root, rel)
-    bloodgrep.files.WalkRow { abspath: abspath, rel: rel.clone(), display: display, mtime_ns: mtime_ns, size: size }
+    spoor.files.WalkRow { abspath: abspath, rel: rel.clone(), display: display, mtime_ns: mtime_ns, size: size }
 }
 
 /// Which of `files` a search for `required` has to read, performing full freshness check.
-pub fn nominate(root: str, files: Vec<bloodgrep.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn nominate(root: str, files: Vec<spoor.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     nominate_fresh(root, files, required)?
 }
 
 /// Full walk+stat freshness nomination against `base.bgi` + `delta.bgi` (used by `--fresh`).
-pub fn nominate_fresh(root: str, files: Vec<bloodgrep.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn nominate_fresh(root: str, files: Vec<spoor.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     nominate_fresh_scoped(root, "", files, required)?
 }
 
@@ -283,7 +283,7 @@ pub fn nominate_fresh(root: str, files: Vec<bloodgrep.files.WalkRow>, required: 
 pub fn nominate_fresh_scoped(
     repo_root: str,
     rel_prefix: str,
-    files: Vec<bloodgrep.files.WalkRow>,
+    files: Vec<spoor.files.WalkRow>,
     required: Vec<str>,
 ) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     if !can_nominate(required) {
@@ -362,7 +362,7 @@ priv fn load_all_live_rows(
 }
 
 /// Bring the index up to date with `files`, or write it from scratch.
-pub fn refresh(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
+pub fn refresh(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
     if !exists(root) { fail Unusable { why: "no folder at $root" } }
     let lock: std.os.Fd = take_lock(root)?
     defer release(move lock)
@@ -370,7 +370,7 @@ pub fn refresh(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) ->
 }
 
 /// The state of the index, and how far `files` have moved on from it.
-pub fn describe(root: str, files: Vec<bloodgrep.files.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     let (base_map, base_hdr) = try { open_base_map(root)? } catch { f => fail Unusable { why: advice(f, root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
     let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(root, base_hdr.header_hash)
@@ -415,7 +415,7 @@ pub fn drop(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Unusa
 
 // ---------------- refreshing ----------------
 
-priv fn refresh_locked(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
+priv fn refresh_locked(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
     let out: Refreshed = Refreshed { added: 0u64, changed: 0u64, gone: 0u64, unchanged: 0u64, built: .None, compacted: false, replaced: "" }
     let have_base: bool = false
     let base_tag: u64 = 0u64
@@ -454,7 +454,7 @@ priv fn refresh_locked(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: 
                 for f in d.fold {
                     if !read_unchanged_into(f, mut buf) { continue }
                     let data: [u8] = buf.view_of()
-                    let binary: bool = bloodgrep.files.is_binary(data)
+                    let binary: bool = spoor.files.is_binary(data)
                     let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                     if !known.contains(f.rel) { out.added += 1u64 }
                     let _ = ov.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now)
@@ -482,14 +482,14 @@ pub enum Fault { Missing, OtherVersion, OtherFolder, Damaged, Busy, Closed, Seal
 pub fn reason(f: Fault, root: str) -> str {
     match f {
         .Missing => "no index at ${base_path_of(root)}",
-        .OtherVersion => "the index was not written by this version of bloodgrep",
+        .OtherVersion => "the index was not written by this version of spoor",
         .OtherFolder => "the index was built for another folder",
         .Damaged => "the index is damaged",
         .Busy => "the index is in use by another program",
         .Closed => "cannot open the index at ${base_path_of(root)}",
         .NotAFolder => "${dir_of(root)} is not a folder of its own; remove it to use an index",
         .Sealed => "cannot look into ${dir_of(root)}; check its path and permissions",
-        .Foreign => "the index comes with a file that bloodgrep did not make",
+        .Foreign => "the index comes with a file that spoor did not make",
         .NoPath => "cannot tell the full path of $root, which an index depends on",
     }
 }
@@ -497,8 +497,8 @@ pub fn reason(f: Fault, root: str) -> str {
 priv fn advice(f: Fault, root: str) -> str {
     let what: str = reason(f, root)
     match f {
-        .Missing => "$what; run `bloodgrep index` to build it",
-        .OtherVersion | .OtherFolder | .Damaged | .Foreign => "$what; run `bloodgrep index` to rebuild it",
+        .Missing => "$what; run `spoor index` to build it",
+        .OtherVersion | .OtherFolder | .Damaged | .Foreign => "$what; run `spoor index` to rebuild it",
         .Busy | .Closed => "$what; $LAST_RESORT",
         _ => what,
     }

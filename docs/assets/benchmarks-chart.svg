@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 530" width="920" height="530" role="img" aria-labelledby="title desc">
-  <title id="title">bloodgrep Benchmark Highlights</title>
-  <desc id="desc">Comparison of bloodgrep daemon against tgrep-serve and ripgrep on 51,006-file synthetic and real Django corpora, plus index cold build and disk footprint.</desc>
+  <title id="title">spoor Benchmark Highlights</title>
+  <desc id="desc">Comparison of spoor daemon against tgrep-serve and ripgrep on 51,006-file synthetic and real Django corpora, plus index cold build and disk footprint.</desc>
   <defs>
     <linearGradient id="topAccent" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#dc1f3a"/>
@@ -22,7 +22,7 @@
 
     <!-- Header -->
     <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-      <text x="26" y="38" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.3">bloodgrep Benchmark Highlights</text>
+      <text x="26" y="38" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.3">spoor Benchmark Highlights</text>
       <text x="26" y="57" fill="#8b949e" font-size="11.5">Linux x86-64 · median of 7 runs · warm cache · -l mode · v0.1.2 (Blood 0.0.21) · lower is better</text>
 
       <!-- Legend -->
@@ -160,7 +160,7 @@
 
       <line x1="486" y1="327" x2="486" y2="351" stroke="#30363d" stroke-width="1"/>
       <rect x="486" y="328" width="44.5" height="10" rx="3" fill="#dc1f3a"/>
-      <text x="536.5" y="336.5" fill="#f0f6fc" font-size="10.5" font-weight="700">935 ms (bloodgrep)</text>
+      <text x="536.5" y="336.5" fill="#f0f6fc" font-size="10.5" font-weight="700">935 ms (spoor)</text>
       <rect x="486" y="341" width="283.8" height="10" rx="3" fill="#06b6d4"/>
       <text x="775.8" y="349.5" fill="#8b949e" font-size="10">5,964 ms (tgrep)</text>
 
@@ -171,7 +171,7 @@
 
       <line x1="486" y1="379" x2="486" y2="403" stroke="#30363d" stroke-width="1"/>
       <rect x="486" y="380" width="12.9" height="10" rx="3" fill="#10b981"/>
-      <text x="504.9" y="388.5" fill="#f0f6fc" font-size="10.5" font-weight="700">6.1 MB (bloodgrep)</text>
+      <text x="504.9" y="388.5" fill="#f0f6fc" font-size="10.5" font-weight="700">6.1 MB (spoor)</text>
       <rect x="486" y="393" width="282.1" height="10" rx="3" fill="#06b6d4"/>
       <text x="774.1" y="401.5" fill="#8b949e" font-size="10">133.9 MB (tgrep)</text>
     </g>

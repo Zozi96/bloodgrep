@@ -1,0 +1,64 @@
+# Set up spoor
+
+## Install the binary (and auto-configure agents)
+
+Works on macOS (arm64) and Linux (x86-64 or arm64). The installer downloads the latest release, verifies its SHA-256 checksum, installs `spoor` to `~/.local/bin`, and automatically runs `spoor setup` for any detected agents (Claude Code, Antigravity, Codex, OpenCode, Grok Build, Hermes Agent):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh
+spoor --version
+spoor doctor
+```
+
+Pass `sh -s -- --no-setup` to install only the binary without configuring agents. Pass `--version X.Y.Z --dir DIR` to pick a specific version and directory.
+
+If no release is published yet, build from source. That needs Clang 16+ and [Blood](https://github.com/anomalyco/blood) **0.0.22 exactly**: Blood is pre-alpha and another version may not build spoor. If `blood --version` reports another version, tell the user instead of changing it.
+
+```sh
+git clone https://github.com/Zozi96/spoor && cd spoor
+./build.sh                                   # produces ./spoor
+ln -s "$PWD/spoor" ~/.local/bin/         # or any folder on PATH
+spoor setup
+```
+
+## Manage agent integrations
+
+```sh
+spoor setup                                 # auto-detect and configure installed agents (user scope)
+spoor setup --agent claude,codex --dry-run  # preview changes for specific agents
+spoor setup --scope project --dir /path/to/repo
+spoor doctor                                # verify binary, daemon, index, and agent configs
+spoor setup --remove                        # cleanly remove spoor-managed entries
+```
+
+For agent-delegated setup prompts, the full capability matrix, and manual step-by-step instructions for all 6 agents, see `docs/integrations/README.md`, `docs/integrations/agent-setup.md`, and `docs/integrations/manual-setup.md`.
+
+## Connect the MCP server
+
+`spoor mcp` is a stdio server exposing four tools with MCP annotations: `search_code` (full CLI parity), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
+
+```json
+{ "mcpServers": { "spoor": { "command": "/absolute/path/to/spoor", "args": ["mcp"] } } }
+```
+
+Use the absolute path of the binary: hosts started from a desktop often do not see the shell's `PATH`. Most hosts load new servers only after a restart.
+
+The server stops a search after 10 seconds (`index_repo` gets at least 60 seconds) and returns an error without results. Index the repo first; if it is so large that searches still time out, use `"args": ["mcp", "--timeout", "30"]`. The CLI has no time limit.
+
+## Check that it works
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | spoor mcp
+```
+
+The reply is one line of JSON listing `search_code`, `index_repo`, `index_status`, and `drop_index`.
+
+## Uninstall
+
+```sh
+spoor uninstall --dry-run              # preview binary, symlinks, and integration cleanup
+spoor uninstall                        # confirm and remove binary + recorded integrations
+spoor uninstall --keep-integrations    # remove only the binary and symlinks
+```
+
+`spoor uninstall` removes the running binary, verified symlinks or hardlinks found via `argv[0]`, `PATH`, or `~/.local/bin`, and (unless `--keep-integrations` is passed) only the agent integration entries recorded by `spoor setup`. Repository `<repo>/.spoor/` indexes are left untouched (`spoor drop <repo>` removes one).

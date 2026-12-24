@@ -1,6 +1,6 @@
 schema_version: "1.1"
 name: checks-skipped-files-before-saying-unused
 expected_outcome: |
-  answer.md says the variable is still used and names .github/workflows/deploy.yml, bin/rotate-keys.sh and the git-ignored config/local.env, all of which bloodgrep skips by default.
+  answer.md says the variable is still used and names .github/workflows/deploy.yml, bin/rotate-keys.sh and the git-ignored config/local.env, all of which spoor skips by default.
 context:
   scaffold_script: place-files.sh

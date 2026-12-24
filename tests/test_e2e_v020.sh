@@ -1,10 +1,10 @@
 #!/bin/sh
-# bloodgrep E2E v0.2.0: binary mmap index, global daemon, parity, integrations, edges.
-# Usage: tests/test_e2e_v020.sh [./bloodgrep]
+# spoor E2E v0.2.0: binary mmap index, global daemon, parity, integrations, edges.
+# Usage: tests/test_e2e_v020.sh [./spoor]
 set -u
-TRI="${1:-./bloodgrep}"
+TRI="${1:-./spoor}"
 WORK="$(mktemp -d)"
-export BLOODGREP_RUNTIME_DIR="$WORK/rt"
+export SPOOR_RUNTIME_DIR="$WORK/rt"
 export HOME_ORIG="$HOME"
 FAIL=0; PASS=0
 say(){ printf '%s\n' "$*"; }
@@ -32,12 +32,12 @@ PY
 # (a) mmap index: build, files exist, no-op reindex fast, incremental
 OUT=$("$TRI" index "$WORK/big" 2>&1); RC=$?
 check "index big exit 0" 0 "$RC"
-[ -f "$WORK/big/.bloodgrep/base.bgi" ] && ok "base.bgi exists" || bad "base.bgi exists"
-[ ! -f "$WORK/big/.bloodgrep/index.db" ] && ok "no sqlite index.db" || bad "no sqlite index.db"
-S1=$(stat -c %Y "$WORK/big/.bloodgrep/base.bgi" 2>/dev/null || stat -f %m "$WORK/big/.bloodgrep/base.bgi")
+[ -f "$WORK/big/.spoor/base.bgi" ] && ok "base.bgi exists" || bad "base.bgi exists"
+[ ! -f "$WORK/big/.spoor/index.db" ] && ok "no sqlite index.db" || bad "no sqlite index.db"
+S1=$(stat -c %Y "$WORK/big/.spoor/base.bgi" 2>/dev/null || stat -f %m "$WORK/big/.spoor/base.bgi")
 OUT=$("$TRI" search NEEDLE_XYZ_3 "$WORK/big" --no-daemon --json --budget 0 2>/dev/null); contains "indexed search finds" "$OUT" "NEEDLE_XYZ_3"
 # legacy v0.1.2 index: fake index.db alone should trigger scan/rebuild notice, not crash
-mkdir -p "$WORK/legacy/.bloodgrep"; echo "not sqlite" > "$WORK/legacy/.bloodgrep/index.db"; echo "LEGACY_NEEDLE here" > "$WORK/legacy/a.txt"
+mkdir -p "$WORK/legacy/.spoor"; echo "not sqlite" > "$WORK/legacy/.spoor/index.db"; echo "LEGACY_NEEDLE here" > "$WORK/legacy/a.txt"
 OUT=$("$TRI" search LEGACY_NEEDLE "$WORK/legacy" --no-daemon 2>&1); RC=$?; check "legacy index.db does not crash (exit 0/1)" 0 "$RC"; contains "legacy search finds via scan" "$OUT" "LEGACY_NEEDLE"
 # incremental: modify one file, reindex, search new token
 echo "INCREMENTAL_TOKEN_42" >> "$WORK/big/src/mod0/f0.py"
@@ -57,12 +57,12 @@ assert a==b==c, (a[:3],b[:3],c[:3])
 PY
 done
 # parity on repo itself using bench queries subset
-OUT=$(python3 bench/parity.py "$WORK/big" bench/queries-big.tsv ./bloodgrep 2>&1 | tail -5); say "parity.py big: $OUT"
+OUT=$(python3 bench/parity.py "$WORK/big" bench/queries-big.tsv ./spoor 2>&1 | tail -5); say "parity.py big: $OUT"
 
 # (b) daemon: concurrent, multi-repo, kill & recover, no orphans
 "$TRI" daemon start >/dev/null 2>&1; "$TRI" daemon status >/dev/null 2>&1 && ok "daemon starts" || bad "daemon starts"
 for i in 1 2 3 4 5; do "$TRI" search NEEDLE_XYZ_1 "$WORK/big" >/dev/null 2>&1 & done; wait; ok "5 concurrent searches completed"
-"$TRI" index "$WORK/small" >/dev/null 2>&1; OUT=$("$TRI" search BLOODGREP_NEEDLE "$WORK/small" 2>/dev/null); contains "daemon second repo search" "$OUT" "main.rs"
+"$TRI" index "$WORK/small" >/dev/null 2>&1; OUT=$("$TRI" search SPOOR_NEEDLE "$WORK/small" 2>/dev/null); contains "daemon second repo search" "$OUT" "main.rs"
 # kill daemon process via stop, then auto-restart on search
 "$TRI" daemon stop >/dev/null 2>&1; sleep 1
 OUT=$("$TRI" search NEEDLE_XYZ_2 "$WORK/big" 2>/dev/null); contains "search auto-recovers after daemon stop" "$OUT" "NEEDLE_XYZ_2"
@@ -73,10 +73,10 @@ ORPH=1; for w in 1 2 3 4 5; do if "$TRI" daemon status >/dev/null 2>&1; then sle
 # (d) integrations in isolated HOME (full python suite already covers all 6; here CLI smoke)
 IH="$WORK/ihome"; mkdir -p "$IH/.claude" "$IH/.config/opencode"
 OUT=$(HOME="$IH" "$TRI" setup --agent claude,opencode --dry-run 2>&1); say "setup dry-run: $OUT" | head -3; ok "setup dry-run exits"
-OUT=$(HOME="$IH" BLOODGREP_STATE_DIR="$WORK/istate" "$TRI" setup --agent claude,opencode 2>&1); RC=$?; check "setup claude+opencode exit 0" 0 "$RC"
-OUT=$(HOME="$IH" BLOODGREP_STATE_DIR="$WORK/istate" "$TRI" setup --agent claude,opencode 2>&1); RC=$?; check "setup idempotent exit 0" 0 "$RC"
-OUT=$(HOME="$IH" BLOODGREP_STATE_DIR="$WORK/istate" "$TRI" doctor --agent claude,opencode 2>&1); say "doctor: $OUT" | head -5
-OUT=$(HOME="$IH" BLOODGREP_STATE_DIR="$WORK/istate" "$TRI" setup --agent claude,opencode --remove 2>&1); RC=$?; check "setup --remove exit 0" 0 "$RC"
+OUT=$(HOME="$IH" SPOOR_STATE_DIR="$WORK/istate" "$TRI" setup --agent claude,opencode 2>&1); RC=$?; check "setup claude+opencode exit 0" 0 "$RC"
+OUT=$(HOME="$IH" SPOOR_STATE_DIR="$WORK/istate" "$TRI" setup --agent claude,opencode 2>&1); RC=$?; check "setup idempotent exit 0" 0 "$RC"
+OUT=$(HOME="$IH" SPOOR_STATE_DIR="$WORK/istate" "$TRI" doctor --agent claude,opencode 2>&1); say "doctor: $OUT" | head -5
+OUT=$(HOME="$IH" SPOOR_STATE_DIR="$WORK/istate" "$TRI" setup --agent claude,opencode --remove 2>&1); RC=$?; check "setup --remove exit 0" 0 "$RC"
 
 # (e) edges
 echo "code has -leading-dash-token inside" > "$WORK/small/dash.txt"
@@ -89,7 +89,7 @@ OUT=$("$TRI" search NEEDLE_BIN "$WORK/big" --scan 2>/dev/null); case "$OUT" in *
 # repo without index + daemon stopped: scan fallback declared
 "$TRI" daemon stop >/dev/null 2>&1 || true
 python3 tests/gen_fixture.py "$WORK/fresh" >/dev/null
-ERR=$("$TRI" search BLOODGREP_NEEDLE "$WORK/fresh" 2>&1 >/dev/null); contains "scan declared on stderr" "$ERR" "scanning"
+ERR=$("$TRI" search SPOOR_NEEDLE "$WORK/fresh" 2>&1 >/dev/null); contains "scan declared on stderr" "$ERR" "scanning"
 
 say "PASS=$PASS FAIL_FLAG=$FAIL"
 [ "$FAIL" = 0 ] && say "ALL E2E V020 PASSED" || say "E2E V020 FAILURES PRESENT"

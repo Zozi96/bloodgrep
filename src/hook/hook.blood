@@ -1,4 +1,4 @@
-namespace bloodgrep.hook
+namespace spoor.hook
 
 // Native lifecycle and interception hook engine for all 6 supported agents:
 // Claude Code, Antigravity, Codex, Grok Build, OpenCode, and Hermes Agent.
@@ -6,10 +6,10 @@ namespace bloodgrep.hook
 // Policy:
 // - PreToolUse: intercept compatible built-in grep calls and standalone
 //   rg/grep/egrep/fgrep/git-grep/ag/ack shell calls ONLY when the target repo
-//   has `.bloodgrep/` or reaches >= 2,000 examinable files. Always fail open.
-// - SessionStart: never mutate repos. If `.bloodgrep/` exists, warm the daemon
+//   has `.spoor/` or reaches >= 2,000 examinable files. Always fail open.
+// - SessionStart: never mutate repos. If `.spoor/` exists, warm the daemon
 //   and emit a brief context note. If unindexed and >= 2,000 files, emit a hint
-//   suggesting `bloodgrep index` / `index_repo`.
+//   suggesting `spoor index` / `index_repo`.
 
 priv const FILE_THRESHOLD: u64 = 2000u64
 priv const PRE_TOOL_WALK_TIMEOUT_MS: u64 = 150u64
@@ -99,7 +99,7 @@ priv fn is_claude_deduped(agent: Agent) -> bool needs { std.sys.Env, std.sys.Fs 
             _ => return false,
         },
     }
-    let hook_file: str = "$grok_home/hooks/bloodgrep.json"
+    let hook_file: str = "$grok_home/hooks/spoor.json"
     try { std.sys.Fs.exists(hook_file)? } catch { std.sys.IoError { .. } => false }
 }
 
@@ -177,13 +177,13 @@ priv fn sh_quote(s: str) -> str {
 }
 
 priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) -> str {
-    let why: str = if indexed { "this repo has a bloodgrep index" } else { "this repo has 2,000+ searchable files" }
+    let why: str = if indexed { "this repo has a spoor index" } else { "this repo has 2,000+ searchable files" }
     // Build CLI equivalent. Leading '-' patterns go after a `--`
     // end-of-options separator (supported since the v0.2.0 CLI fix), in
     // both regex and -F modes; the old suggestion rejected such patterns.
     let dash_pat: bool = s.pattern.starts_with("-")
     let cli_pat: str = s.pattern.clone()
-    let cli: str = "bloodgrep search"
+    let cli: str = "spoor search"
     if s.fixed { cli.push(" -F") }
     if s.icase { cli.push(" -i") }
     if s.word { cli.push(" -w") }
@@ -210,7 +210,7 @@ priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) 
     if s.no_ignore { w.field_bool("no_ignore", true) }
     w.end_object()
     let mcp_args: str = std.json.Writer.finish(move w)
-    "Use bloodgrep instead ($why) for faster, token-budgeted search. Call MCP tool search_code with $mcp_args, or run: $cli"
+    "Use spoor instead ($why) for faster, token-budgeted search. Call MCP tool search_code with $mcp_args, or run: $cli"
 }
 
 priv fn emit_allow(agent: Agent) -> str {
@@ -293,12 +293,12 @@ priv fn target_dir_of(path: str) -> str needs { std.sys.Fs } {
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
     match st {
         .Some(s) if s.kind == std.sys.FileKind.Dir => {
-            bloodgrep.index.resolved(path) ?? path.clone()
+            spoor.index.resolved(path) ?? path.clone()
         },
         .Some(_) => {
             let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
             let p: str = if parent.len() == 0u64 { "." } else { parent }
-            bloodgrep.index.resolved(p) ?? p
+            spoor.index.resolved(p) ?? p
         },
         .None => path.clone(),
     }
@@ -356,9 +356,9 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
     }
     let .Some(s) = parsed_opt else { return emit_allow(agent) }
 
-    // Skip if bloodgrep itself would refuse the pattern.
-    let rules: bloodgrep.query.Rules = bloodgrep.query.Rules { fixed: s.fixed, icase: s.icase, word: s.word }
-    if (try bloodgrep.query.compile(s.pattern, rules)) is .Err(_) {
+    // Skip if spoor itself would refuse the pattern.
+    let rules: spoor.query.Rules = spoor.query.Rules { fixed: s.fixed, icase: s.icase, word: s.word }
+    if (try spoor.query.compile(s.pattern, rules)) is .Err(_) {
         return emit_allow(agent)
     }
     // Single-file searches are already fast; only redirect directory searches.
@@ -368,26 +368,26 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
         _ => return emit_allow(agent),
     }
     let target_dir: str = target_dir_of(s.path)
-    let indexed: bool = bloodgrep.index.find_index_root(target_dir) is .Some(_)
-    let eligible: bool = indexed || bloodgrep.files.reaches_file_threshold(target_dir, FILE_THRESHOLD, PRE_TOOL_WALK_TIMEOUT_MS)
+    let indexed: bool = spoor.index.find_index_root(target_dir) is .Some(_)
+    let eligible: bool = indexed || spoor.files.reaches_file_threshold(target_dir, FILE_THRESHOLD, PRE_TOOL_WALK_TIMEOUT_MS)
     if !eligible { return emit_allow(agent) }
     emit_pre_tool_deny(agent, format_redirect_reason(s, target_dir, indexed))
 }
 
 /// Core `session-start` evaluation: never mutates the repository.
-pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
+pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => .Null }
     let agent: Agent = if payload.is_object() { resolve_agent(requested, payload) } else { requested }
     if is_claude_deduped(agent) { return "" }
     let cwd: str = if payload.is_object() { extract_cwd(payload) } else { "." }
-    let dir: str = bloodgrep.index.resolved(cwd) ?? cwd
-    if bloodgrep.index.find_index_root(dir) is .Some((repo_root, _)) {
-        let _ = bloodgrep.daemon.ensure_running(version, .None)
-        let clean: str = bloodgrep.budget.one_line(repo_root)
-        return emit_session_context(agent, "bloodgrep index is active for $clean. Prefer the search_code MCP tool (or bloodgrep search) for fast, token-budgeted code search.")
+    let dir: str = spoor.index.resolved(cwd) ?? cwd
+    if spoor.index.find_index_root(dir) is .Some((repo_root, _)) {
+        let _ = spoor.daemon.ensure_running(version, .None)
+        let clean: str = spoor.budget.one_line(repo_root)
+        return emit_session_context(agent, "spoor index is active for $clean. Prefer the search_code MCP tool (or spoor search) for fast, token-budgeted code search.")
     }
-    if bloodgrep.files.reaches_file_threshold(dir, FILE_THRESHOLD, SESSION_WALK_TIMEOUT_MS) {
-        return emit_session_context(agent, "This repository has 2,000+ searchable files and no bloodgrep index yet. Suggest or run `bloodgrep index` (or the index_repo MCP tool) for fast indexed searches.")
+    if spoor.files.reaches_file_threshold(dir, FILE_THRESHOLD, SESSION_WALK_TIMEOUT_MS) {
+        return emit_session_context(agent, "This repository has 2,000+ searchable files and no spoor index yet. Suggest or run `spoor index` (or the index_repo MCP tool) for fast indexed searches.")
     }
     emit_allow(agent)
 }
@@ -403,10 +403,10 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
 }
 
-/// CLI entrypoint: `bloodgrep hook <pre-tool|session-start> [--agent NAME]`
-pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
+/// CLI entrypoint: `spoor hook <pre-tool|session-start> [--agent NAME]`
+pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     if args.len() == 0u64 {
-        std.sys.Stdio.eprintln("usage: bloodgrep hook <pre-tool|session-start> [--agent auto|claude|antigravity|codex|grok|opencode|hermes]")
+        std.sys.Stdio.eprintln("usage: spoor hook <pre-tool|session-start> [--agent auto|claude|antigravity|codex|grok|opencode|hermes]")
         return 2u8
     }
     let event: str = args[0u64]
@@ -416,7 +416,7 @@ pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
         let a: str = args[i]
         if a == "--agent" && i + 1u64 < args.len() {
             let .Some(parsed) = parse_agent(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("bloodgrep hook: unknown agent ${args[i + 1u64]}")
+                std.sys.Stdio.eprintln("spoor hook: unknown agent ${args[i + 1u64]}")
                 return 2u8
             }
             agent = parsed
@@ -425,18 +425,18 @@ pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
             let bs: [u8] = std.bytes.of_str(a)
             let val: str = std.text.from_utf8_slice(bs[8u64..bs.len]) ?? ""
             let .Some(parsed) = parse_agent(val) else {
-                std.sys.Stdio.eprintln("bloodgrep hook: unknown agent $val")
+                std.sys.Stdio.eprintln("spoor hook: unknown agent $val")
                 return 2u8
             }
             agent = parsed
             i += 1u64
         } else {
-            std.sys.Stdio.eprintln("bloodgrep hook: unexpected argument $a")
+            std.sys.Stdio.eprintln("spoor hook: unexpected argument $a")
             return 2u8
         }
     }
     if event != "pre-tool" && event != "session-start" {
-        std.sys.Stdio.eprintln("bloodgrep hook: unknown event $event (expected pre-tool or session-start)")
+        std.sys.Stdio.eprintln("spoor hook: unknown event $event (expected pre-tool or session-start)")
         return 2u8
     }
     let input: str = read_stdin_bounded()

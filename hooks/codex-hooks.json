@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bloodgrep hook pre-tool --agent codex",
+            "command": "spoor hook pre-tool --agent codex",
             "timeout": 5
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bloodgrep hook session-start --agent codex",
+            "command": "spoor hook session-start --agent codex",
             "timeout": 10
           }
         ]

@@ -1,7 +1,7 @@
-namespace bloodgrep
+namespace spoor
 
-// bloodgrep: indexed code search built for agents. An optional
-// persistent binary mmap trigram index (in <repo>/.bloodgrep/)
+// spoor: indexed code search built for agents. An optional
+// persistent binary mmap trigram index (in <repo>/.spoor/)
 // paired with a global per-user daemon nominates candidate files;
 // every reported match is verified exactly over current file content
 // with a linear-time regex engine. Output is shaped for agent context
@@ -12,7 +12,7 @@ namespace bloodgrep
 // index/status/drop/uninstall/daemon/mcp: 0 = ok, 1 = failed, cancelled,
 // or no index/daemon running, 2 = usage error. See README.md.
 
-priv const VERSION: str = "0.2.2"
+priv const VERSION: str = "0.1.0"
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
@@ -45,14 +45,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // Not in usage: only the MCP server starts it.
     if cmd == "mcp-worker" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION) } } }
     if cmd == "--version" || cmd == "version" {
-        cli.say("bloodgrep $VERSION")
+        cli.say("spoor $VERSION")
         return 0
     }
     if cmd == "--help" || cmd == "help" || cmd == "-h" {
         cli.usage(VERSION)
         return 0
     }
-    cli.complain("bloodgrep: unknown command $cmd")
+    cli.complain("spoor: unknown command $cmd")
     cli.usage(VERSION)
     2
 }

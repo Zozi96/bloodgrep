@@ -1,8 +1,8 @@
-namespace bloodgrep.integrate
+namespace spoor.integrate
 
 // Tracks every file, directory, and config entry created or modified by
-// `bloodgrep setup` so `bloodgrep setup --remove` and `bloodgrep uninstall`
-// cleanly revert only bloodgrep-managed state without touching user settings.
+// `spoor setup` so `spoor setup --remove` and `spoor uninstall`
+// cleanly revert only spoor-managed state without touching user settings.
 
 pub struct ModifiedConfig {
     pub path: str,
@@ -28,16 +28,16 @@ pub struct State {
 }
 
 pub fn state_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BLOODGREP_STATE_DIR") is .Some(d) && d.len() > 0u64 {
+    if std.sys.Env.var("SPOOR_STATE_DIR") is .Some(d) && d.len() > 0u64 {
         return d
     }
     if std.sys.Env.var("XDG_STATE_HOME") is .Some(x) && x.len() > 0u64 {
-        return "$x/bloodgrep"
+        return "$x/spoor"
     }
     if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
-        return "$h/.local/state/bloodgrep"
+        return "$h/.local/state/spoor"
     }
-    ".bloodgrep-state"
+    ".spoor-state"
 }
 
 pub fn state_path() -> str needs { std.sys.Env } {

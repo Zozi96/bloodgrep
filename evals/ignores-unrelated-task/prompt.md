@@ -1,5 +1,5 @@
 ---
-tags: [bloodgrep, negative-trigger]
+tags: [spoor, negative-trigger]
 max_turns: 5
 timeout_seconds: 120
 allowed_tools: [Skill]

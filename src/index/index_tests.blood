@@ -1,13 +1,13 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 // ---------------- tests ----------------
 
-priv fn walk_all(root: str) -> Vec<bloodgrep.files.WalkRow> needs { std.sys.Fs } { bloodgrep.files.walked(root, bloodgrep.files.Filters {}) }
+priv fn walk_all(root: str) -> Vec<spoor.files.WalkRow> needs { std.sys.Fs } { spoor.files.walked(root, spoor.files.Filters {}) }
 
 test "every spelling of the root finds the same files" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.Fs.make_dir_all("$root/sub")?
@@ -27,10 +27,27 @@ test "every spelling of the root finds the same files" {
     }
 }
 
+test "legacy .bloodgrep index directory migrates to .spoor" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.bloodgrep")?
+        std.sys.write_text("$root/.bloodgrep/base.bgi", "stub")?
+        migrate_legacy_dir(root)
+        assert (try std.sys.Fs.exists("$root/.spoor/base.bgi")) is .Ok(true)
+        assert (try std.sys.Fs.exists("$root/.bloodgrep")) is .Ok(false)
+        // Idempotent: a second run with .spoor present changes nothing.
+        std.sys.Fs.make_dir_all("$root/.bloodgrep")?
+        migrate_legacy_dir(root)
+        assert (try std.sys.Fs.exists("$root/.spoor/base.bgi")) is .Ok(true)
+    }
+}
+
 test "binary files are remembered and not read again" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.write_text("$root/a.bin", "\0needle")?
@@ -49,11 +66,11 @@ test "binary files are remembered and not read again" {
 test "a file swapped after the walk stays pending" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.write_text("$root/a.txt", "needle")?
-            let walked: Vec<bloodgrep.files.WalkRow> = walk_all(root)
+            let walked: Vec<spoor.files.WalkRow> = walk_all(root)
             std.sys.Fs.rename("$root/a.txt", "$root/aside")?
             std.sys.write_text("$root/a.txt", "thread")?
             let _ = refresh(root, walked, false)?
@@ -67,7 +84,7 @@ test "a file swapped after the walk stays pending" {
 test "stale entries add up until they force a rebuild" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             for i in 0..40 { std.sys.write_text("$root/f$i.txt", "needle $i")? }
@@ -98,7 +115,7 @@ priv fn refusal(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
 test "a binary index that cannot be trusted is refused, then replaced" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.write_text("$root/a.txt", "needle")?
@@ -141,7 +158,7 @@ test "a binary index that cannot be trusted is refused, then replaced" {
             for path in [base_path_of(root), delta_path_of(root)] {
                 let _ = remove(path)
                 std.sys.Fs.symlink("$root/outside", path)?
-                assert refusal(root).contains("bloodgrep did not make")
+                assert refusal(root).contains("spoor did not make")
                 let _ = refresh(root, walk_all(root), false)?
                 assert refusal(root) == "" && std.sys.Fs.read_text("$root/outside")? == "precious"
             }
@@ -169,7 +186,7 @@ test "a binary index that cannot be trusted is refused, then replaced" {
 test "parent index discovery and subdirectory prefix filtering" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.Fs.make_dir_all("$root/a/b")?
@@ -188,7 +205,7 @@ test "parent index discovery and subdirectory prefix filtering" {
 test "a mapped base keeps its snapshot while rebuilt atomically" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-index")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.write_text("$root/b.txt", "needle")?

@@ -1,4 +1,4 @@
-namespace bloodgrep.files
+namespace spoor.files
 
 // Which files a repo has to search: the walk, what counts as noise, and
 // what counts as binary. Ported from prometheus-kit.
@@ -366,6 +366,7 @@ priv fn contains_icase_ascii(hay: [u8], needle: str) -> bool {
 
 priv fn is_noise_seg_bytes(seg: [u8]) -> bool {
     std.bytes.eq(seg, b".git")
+        || std.bytes.eq(seg, b".spoor")
         || std.bytes.eq(seg, b".bloodgrep")
         || std.bytes.eq(seg, b"node_modules")
         || std.bytes.eq(seg, b"target")

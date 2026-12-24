@@ -1,8 +1,8 @@
 #!/bin/sh
-# POSIX installer for prebuilt bloodgrep binaries.
+# POSIX installer for prebuilt spoor binaries.
 #
 # Usage:
-#   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh
+#   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh
 #   sh install.sh [--version VER] [--dir DIR] [--repo OWNER/REPO]
 #   sh install.sh --archive FILE --checksums FILE [--dir DIR]
 #
@@ -15,23 +15,23 @@
 #     hashes and tarballs are passed via stdin so `-` and `:` cannot trigger
 #     option parsing or GNU tar remote-host execution.
 #   - Pre-extraction archive inspection via temp files (no globbing, preserves
-#     newlines): allows only a single regular file named `bloodgrep` (or
-#     `./bloodgrep`) with no setuid/setgid/sticky bits, symlinks, hardlinks,
+#     newlines): allows only a single regular file named `spoor` (or
+#     `./spoor`) with no setuid/setgid/sticky bits, symlinks, hardlinks,
 #     directories, extra members, absolute paths, or `..` segments.
 #   - Same-directory atomic replacement via mktemp + mv; refuses to overwrite
 #     an existing directory.
 set -eu
 
 say() { printf '%s\n' "$*"; }
-err() { printf 'bloodgrep-install: %s\n' "$*" >&2; }
+err() { printf 'spoor-install: %s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
 
 usage() {
   cat <<'EOF'
 usage: install.sh [options]
-  --version VER      Install exact X.Y.Z (or vX.Y.Z / "latest"; default: BLOODGREP_VERSION or latest)
-  --dir DIR          Install directory (default: BLOODGREP_INSTALL_DIR or $HOME/.local/bin)
-  --repo OWNER/REPO  GitHub repository (default: BLOODGREP_REPO or Zozi96/bloodgrep)
+  --version VER      Install exact X.Y.Z (or vX.Y.Z / "latest"; default: SPOOR_VERSION or latest)
+  --dir DIR          Install directory (default: SPOOR_INSTALL_DIR or $HOME/.local/bin)
+  --repo OWNER/REPO  GitHub repository (default: SPOOR_REPO or Zozi96/spoor)
   --archive FILE     Install from a local .tar.gz archive instead of downloading
   --checksums FILE   Local SHA256SUMS.txt to verify --archive against
   --no-setup         Install only the binary without auto-configuring agents
@@ -186,9 +186,9 @@ inspect_archive() {
   while IFS= read -r entry || [ -n "$entry" ]; do
     count=$((count + 1))
     case "$entry" in
-      bloodgrep|./bloodgrep) ;;
+      spoor|./spoor) ;;
       *)
-        die "unexpected or unsafe entry in archive: $entry (expected only bloodgrep)"
+        die "unexpected or unsafe entry in archive: $entry (expected only spoor)"
         ;;
     esac
   done < "$names_file"
@@ -218,18 +218,18 @@ inspect_archive() {
 }
 
 main() {
-  VERSION=${BLOODGREP_VERSION:-latest}
-  if [ -n "${BLOODGREP_INSTALL_DIR:-}" ]; then
-    INSTALL_DIR=$BLOODGREP_INSTALL_DIR
+  VERSION=${SPOOR_VERSION:-latest}
+  if [ -n "${SPOOR_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR=$SPOOR_INSTALL_DIR
   elif [ -n "${HOME:-}" ]; then
     INSTALL_DIR="$HOME/.local/bin"
   else
     INSTALL_DIR=""
   fi
-  REPO=${BLOODGREP_REPO:-Zozi96/bloodgrep}
+  REPO=${SPOOR_REPO:-Zozi96/spoor}
   LOCAL_ARCHIVE=""
   LOCAL_CHECKSUMS=""
-  NO_SETUP=${BLOODGREP_NO_SETUP:-0}
+  NO_SETUP=${SPOOR_NO_SETUP:-0}
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -292,7 +292,7 @@ main() {
     esac
   done
 
-  [ -n "$INSTALL_DIR" ] || die "install directory is empty (set --dir, BLOODGREP_INSTALL_DIR, or HOME)"
+  [ -n "$INSTALL_DIR" ] || die "install directory is empty (set --dir, SPOOR_INSTALL_DIR, or HOME)"
   is_repo_slug "$REPO" || die "invalid repository slug: $REPO"
 
   if [ -n "$LOCAL_ARCHIVE" ] && [ -z "$LOCAL_CHECKSUMS" ]; then
@@ -307,12 +307,12 @@ main() {
     is_semver "$VERSION" || die "invalid version: $VERSION (expected X.Y.Z, vX.Y.Z, or latest)"
   fi
 
-  DEST="$INSTALL_DIR/bloodgrep"
+  DEST="$INSTALL_DIR/spoor"
   if [ -d "$DEST" ]; then
     die "destination $DEST is an existing directory; refusing to overwrite"
   fi
 
-  TMP=$(mktemp -d "${TMPDIR:-/tmp}/bloodgrep-install.XXXXXX")
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/spoor-install.XXXXXX")
   case "$TMP" in
     /*|./*) ;;
     *) TMP="./$TMP" ;;
@@ -350,12 +350,12 @@ main() {
       VERSION=$(resolve_latest_version "$REPO")
     fi
     TAG="v$VERSION"
-    ARCHIVE_NAME="bloodgrep-${VERSION}-${TARGET}.tar.gz"
+    ARCHIVE_NAME="spoor-${VERSION}-${TARGET}.tar.gz"
     BASE_URL="https://github.com/$REPO/releases/download/$TAG"
     ARCHIVE_PATH="$TMP/$ARCHIVE_NAME"
     CHECKSUMS_PATH="$TMP/SHA256SUMS.txt"
 
-    say "Downloading bloodgrep $TAG ($TARGET)..."
+    say "Downloading spoor $TAG ($TARGET)..."
     download_file "$BASE_URL/$ARCHIVE_NAME" "$ARCHIVE_PATH" "$REPO" "$TAG" "$ARCHIVE_NAME"
     download_file "$BASE_URL/SHA256SUMS.txt" "$CHECKSUMS_PATH" "$REPO" "$TAG" "SHA256SUMS.txt"
   fi
@@ -367,10 +367,10 @@ main() {
   mkdir -p -- "$TMP/extract"
   tar -xzf - -C "$TMP/extract" < "$ARCHIVE_PATH"
 
-  EXTRACTED="$TMP/extract/bloodgrep"
-  [ -f "$EXTRACTED" ] && [ ! -L "$EXTRACTED" ] || die "extracted bloodgrep is not a regular file"
+  EXTRACTED="$TMP/extract/spoor"
+  [ -f "$EXTRACTED" ] && [ ! -L "$EXTRACTED" ] || die "extracted spoor is not a regular file"
 
-  TMP_DEST=$(mktemp "$INSTALL_DIR/.bloodgrep.XXXXXX")
+  TMP_DEST=$(mktemp "$INSTALL_DIR/.spoor.XXXXXX")
   case "$TMP_DEST" in
     /*|./*) ;;
     *) TMP_DEST="./$TMP_DEST" ;;

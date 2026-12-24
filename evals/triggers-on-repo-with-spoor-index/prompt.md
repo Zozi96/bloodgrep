@@ -1,5 +1,5 @@
 ---
-tags: [bloodgrep, trigger]
+tags: [spoor, trigger]
 max_turns: 15
 timeout_seconds: 300
 allowed_tools: [Read, Glob, Grep, Skill, Write, Bash]

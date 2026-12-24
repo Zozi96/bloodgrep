@@ -1,14 +1,14 @@
 {
-  "name": "bloodgrep",
+  "name": "spoor",
   "owner": {
     "name": "Zozimo Fernandez",
     "url": "https://github.com/Zozi96"
   },
   "plugins": [
     {
-      "name": "bloodgrep",
+      "name": "spoor",
       "source": "./",
-      "version": "0.2.2",
+      "version": "0.1.0",
       "description": "Indexed code search built for agents (MCP tools, lifecycle hooks, and skill) with token-budgeted output"
     }
   ]

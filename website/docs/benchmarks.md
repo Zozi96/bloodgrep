@@ -1,5 +1,5 @@
 ---
-description: "bloodgrep benchmarks vs ripgrep, grep, git grep, and tgrep on a 51k synthetic corpus and Django: daemon, disk index, and scan timings, index size, parity."
+description: "spoor benchmarks vs ripgrep, grep, git grep, and tgrep on a 51k synthetic corpus and Django: daemon, disk index, and scan timings, index size, parity."
 sidebar_position: 8
 ---
 
@@ -11,7 +11,7 @@ released as v0.2.0 (it still reported version 0.1.2 at measurement time;
 the version bump was the only later change), with Blood 0.0.21, against
 ripgrep 14.1.0, GNU grep 3.11, git 2.56.1, and tgrep 1.3.3. Full
 methodology, historical SQLite-era numbers, and parity detail live in
-[BENCHMARKS.md](https://github.com/Zozi96/bloodgrep/blob/main/BENCHMARKS.md)
+[BENCHMARKS.md](https://github.com/Zozi96/spoor/blob/main/BENCHMARKS.md)
 in the repo.
 
 <figure className="benchCard">
@@ -75,7 +75,7 @@ in the repo.
 
 ## Index build and size
 
-| Metric | bloodgrep synthetic | tgrep synthetic | bloodgrep Django | tgrep Django |
+| Metric | spoor synthetic | tgrep synthetic | spoor Django | tgrep Django |
 |---|---|---|---|---|
 | Cold build | **935 ms** | 5,964 ms | **401 ms** | 2,131 ms |
 | Re-index, no changes | **205 ms** | 7,020 ms | **92 ms** | 2,185 ms |
@@ -101,9 +101,9 @@ re-index is 34.2× and 23.8× faster.
 | Django Q4 no literal | **6.9× faster** (14.3 vs 98.1 ms) | **13.3× faster** (48.5 vs 646.9 ms) |
 | Django Q5 fixed | **3.5× faster** (6.1 vs 21.1 ms) | **5.2× faster** (11.9 vs 61.9 ms) |
 
-## Full output (median of 5; bloodgrep JSON via daemon vs `rg` text)
+## Full output (median of 5; spoor JSON via daemon vs `rg` text)
 
-| Corpus / Query | bloodgrep JSON | rg text |
+| Corpus / Query | spoor JSON | rg text |
 |---|---|---|
 | synthetic Q1 | **4.2 ms** / 1,171 B | 222.0 ms / 516 B |
 | synthetic Q2 | **8.8 ms** / 147,307 B | 208.8 ms / 83,722 B |
@@ -120,9 +120,9 @@ with ripgrep/tgrep on every query except documented scope differences
 (for example the default noise filter excludes `*.min.*` files;
 `--include-noise` closes that gap).
 
-About the full-output sizes: the comparison above runs bloodgrep with an
+About the full-output sizes: the comparison above runs spoor with an
 unlimited budget to measure raw engine speed, so its structured JSON
 (metadata per file and match) can be larger than ripgrep's plain text.
-In agent use the default 2,000-token budget caps what bloodgrep returns;
+In agent use the default 2,000-token budget caps what spoor returns;
 that cap is the product feature, and this table deliberately disables
 it.

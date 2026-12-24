@@ -1,4 +1,4 @@
-namespace bloodgrep.daemon
+namespace spoor.daemon
 
 // Global multi-repo daemon server.
 // Architecture:
@@ -7,7 +7,7 @@ namespace bloodgrep.daemon
 //     to the actor over a channel; once `PlanResult` comes back, workers verify files in
 //     parallel via `PoolTasks` + zero-copy `GlobalCache.search_cached`.
 //   - 1s maintenance task drains watchers, persists/compacts dirty overlays, evicts idle
-//     repos (`BLOODGREP_REPO_IDLE_S`), and triggers self-exit (`BLOODGREP_DAEMON_IDLE_S`).
+//     repos (`SPOOR_REPO_IDLE_S`), and triggers self-exit (`SPOOR_DAEMON_IDLE_S`).
 //   - Signal watcher catches SIGINT/SIGTERM and wakes `accept` cleanly via loopback connect.
 
 priv const DEFAULT_CACHE_MB: u64 = 256u64
@@ -25,7 +25,7 @@ priv linear enum RepoCmd {
     Attach { repo_root: str, skip_reconcile: bool, reply: std.sync.Sink<std.Result<(), str>> },
     Reload { repo_root: str, reply: std.sync.Sink<std.Result<(), str>> },
     Detach { repo_root: str, flush: bool, reply: std.sync.Sink<()> },
-    PlanSearch { req: SearchRequest, q: bloodgrep.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
+    PlanSearch { req: SearchRequest, q: spoor.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
     Ping { reply: std.sync.Sink<Vec<RepoSummary>> },
     Maintenance { reply: std.sync.Sink<bool> },
     FlushAll { reply: std.sync.Sink<()> },
@@ -62,12 +62,12 @@ priv fn wake_listener(port: u16) needs { std.sys.Net } {
     }
 }
 
-/// CLI entrypoint for hidden `bloodgrep daemon-run [--runtime-dir DIR] [--cache-mb N]`.
+/// CLI entrypoint for hidden `spoor daemon-run [--runtime-dir DIR] [--cache-mb N]`.
 pub fn run_daemon_args(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, SockTimeoutSys, std.tasks.Tasks } {
     let dir: str = runtime_dir()
-    let cache_mb: u64 = env_u64("BLOODGREP_CACHE_MB", DEFAULT_CACHE_MB)
-    let repo_idle_ms: u64 = env_u64("BLOODGREP_REPO_IDLE_S", DEFAULT_REPO_IDLE_S).saturating_mul(1000u64)
-    let daemon_idle_ms: u64 = env_u64("BLOODGREP_DAEMON_IDLE_S", DEFAULT_DAEMON_IDLE_S).saturating_mul(1000u64)
+    let cache_mb: u64 = env_u64("SPOOR_CACHE_MB", DEFAULT_CACHE_MB)
+    let repo_idle_ms: u64 = env_u64("SPOOR_REPO_IDLE_S", DEFAULT_REPO_IDLE_S).saturating_mul(1000u64)
+    let daemon_idle_ms: u64 = env_u64("SPOOR_DAEMON_IDLE_S", DEFAULT_DAEMON_IDLE_S).saturating_mul(1000u64)
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -110,7 +110,7 @@ pub fn run_server_cfg(
         },
     }
     let pid: u32 = std.sys.Process.pid()
-    let started_ms: u64 = bloodgrep.index.now_ms()
+    let started_ms: u64 = spoor.index.now_ms()
     let info: DaemonInfo = DaemonInfo {
         version: version.clone(),
         pid: pid,
@@ -291,18 +291,18 @@ priv fn handle_connection(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.os.Libc, SockTimeoutSys, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
     set_tcp_nodelay(fd)
-    let auth_deadline: u64 = bloodgrep.index.now_ms() + SERVER_AUTH_TIMEOUT_MS
+    let auth_deadline: u64 = spoor.index.now_ms() + SERVER_AUTH_TIMEOUT_MS
     let hdr4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
     if (try read_exact_deadline(fd, mut hdr4, 4u64, auth_deadline)) is .Err(_) {
         return
     }
     let body_len: u64 = std.bytes.load_u32_le(hdr4.view_of(), 0u64).to_u64()
     if body_len < 33u64 {
-        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), bloodgrep.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
+        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
     if body_len > MAX_REQ_FRAME_BYTES {
-        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "request too large").view_of(), bloodgrep.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
+        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "request too large").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
     let hdr33: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33u64)
@@ -313,29 +313,29 @@ priv fn handle_connection(
         tokens_equal(hdr33.view_of()[0u64..32u64], expected.view_of())
     })
     if !authed {
-        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "unauthorized").view_of(), bloodgrep.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
+        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "unauthorized").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
     let op: u8 = hdr33.view_of()[32u64]
     let payload_len: u64 = body_len - 33u64
     if (op == OP_PING || op == OP_SHUTDOWN) && payload_len != 0u64 {
-        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), bloodgrep.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
+        let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
     if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH {
-        let _ = try write_frame_deadline(fd, encode_err(STATUS_ERR, "unknown op").view_of(), bloodgrep.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
+        let _ = try write_frame_deadline(fd, encode_err(STATUS_ERR, "unknown op").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
     let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
     if payload_len > 0u64 {
-        let body_deadline: u64 = bloodgrep.index.now_ms() + SERVER_BODY_TIMEOUT_MS
+        let body_deadline: u64 = spoor.index.now_ms() + SERVER_BODY_TIMEOUT_MS
         if (try read_exact_deadline(fd, mut payload, payload_len, body_deadline)) is .Err(_) {
             return
         }
     }
     let cur: Cursor = Cursor.new(std.bytes.Bytes.into_vec(move payload), 0u64)
     let resp: Vec<u8> = dispatch_op(op, mut cur, cmd_sink, cache, shut, version, pid, port, started_ms)
-    let _ = try write_frame_deadline(fd, resp.view_of(), bloodgrep.index.now_ms() + SERVER_SEND_TIMEOUT_MS)
+    let _ = try write_frame_deadline(fd, resp.view_of(), spoor.index.now_ms() + SERVER_SEND_TIMEOUT_MS)
 }
 
 priv fn dispatch_op(
@@ -357,7 +357,7 @@ priv fn dispatch_op(
             .Err(_) => [],
         }
         std.sync.Channel.release(move rch)
-        let now: u64 = bloodgrep.index.now_ms()
+        let now: u64 = spoor.index.now_ms()
         let uptime_s: u64 = if now > started_ms { (now - started_ms) / 1000u64 } else { 0u64 }
         return encode_ping(PingResponse {
             version: version.clone(),
@@ -427,7 +427,7 @@ priv fn dispatch_op(
             .Ok(v) => v,
             .Err(e) => return encode_err(STATUS_ERR, e.why),
         }
-        let q: bloodgrep.query.Query = match (try bloodgrep.query.compile(req.pattern, req.rules)) {
+        let q: spoor.query.Query = match (try spoor.query.compile(req.pattern, req.rules)) {
             .Ok(compiled) => compiled,
             .Err(refused) => return encode_err(STATUS_ERR, refused.why),
         }
@@ -449,7 +449,7 @@ priv fn dispatch_op(
             }
             return encode_nominate(NominateResponse { targets: move targets, ruled_out: plan.ruled_out, route: move plan.route })
         }
-        let found: bloodgrep.search.Found = execute_plan(move plan, req, q, cache)
+        let found: spoor.search.Found = execute_plan(move plan, req, q, cache)
         return encode_found(found)
     }
     encode_err(STATUS_ERR, "unknown op")
@@ -520,7 +520,7 @@ priv fn repo_actor(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
     let repos: Vec<RepoState> = std.Vec.new_linear()
     let next_repo_id: u64 = 1u64
-    let last_nonempty_ms: u64 = bloodgrep.index.now_ms()
+    let last_nonempty_ms: u64 = spoor.index.now_ms()
     loop {
         let cmd: RepoCmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move cmd {
@@ -528,29 +528,29 @@ priv fn repo_actor(
                 let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut next_repo_id, repo_root, skip_reconcile, false, cache)
                 let _ = std.sync.Sink.send(reply, res)
                 std.sync.Sink.release(move reply)
-                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = bloodgrep.index.now_ms() }
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
             },
             .Reload { repo_root, reply } => {
                 let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut next_repo_id, repo_root, true, true, cache)
                 let _ = std.sync.Sink.send(reply, res)
                 std.sync.Sink.release(move reply)
-                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = bloodgrep.index.now_ms() }
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
             },
             .Detach { repo_root, flush, reply } => {
-                let canon: str = bloodgrep.index.resolved(repo_root) ?? repo_root
+                let canon: str = spoor.index.resolved(repo_root) ?? repo_root
                 actor_detach(mut repos, canon, flush, cache, pid)
                 let _ = std.sync.Sink.send(reply, ())
                 std.sync.Sink.release(move reply)
             },
             .PlanSearch { req, q, reply } => {
-                let canon: str = bloodgrep.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
                 let res: std.Result<PlanResult, str> = actor_plan_search(mut repos, mut next_repo_id, canon, req, q, cache)
                 let _ = std.sync.Sink.send(reply, move res)
                 std.sync.Sink.release(move reply)
-                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = bloodgrep.index.now_ms() }
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
             },
             .Ping { reply } => {
-                let now: u64 = bloodgrep.index.now_ms()
+                let now: u64 = spoor.index.now_ms()
                 let out: Vec<RepoSummary> = []
                 let view = std.Vec.view_linear(repos)
                 for i in 0u64..view.len {
@@ -560,7 +560,7 @@ priv fn repo_actor(
                 std.sync.Sink.release(move reply)
             },
             .Maintenance { reply } => {
-                let now: u64 = bloodgrep.index.now_ms()
+                let now: u64 = spoor.index.now_ms()
                 actor_maintain(mut repos, cache, repo_idle_ms, now, pid)
                 let should_exit: bool = if std.Vec.len_linear(repos) > 0u64 {
                     last_nonempty_ms = now
@@ -597,8 +597,8 @@ priv fn actor_ensure_attached(
     force_reload: bool,
     cache: GlobalCache,
 ) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    let .Some(canon) = bloodgrep.index.resolved(repo_root) else {
-        return .Err(bloodgrep.index.reason(.NoPath, repo_root))
+    let .Some(canon) = spoor.index.resolved(repo_root) else {
+        return .Err(spoor.index.reason(.NoPath, repo_root))
     }
     let found_idx: Option<u64> = find_repo_idx(repos, canon)
     if found_idx is .Some(_) {
@@ -621,7 +621,7 @@ priv fn actor_plan_search(
     mut next_repo_id: u64,
     canon: str,
     req: SearchRequest,
-    q: bloodgrep.query.Query,
+    q: spoor.query.Query,
     cache: GlobalCache,
 ) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     if find_repo_idx(repos, canon) is .Some(idx) {

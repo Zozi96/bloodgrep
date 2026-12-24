@@ -1,4 +1,4 @@
-namespace bloodgrep.hook
+namespace spoor.hook
 
 test "shell_parse handles basic rg and flags" {
     let .Some(s) = parse_shell_search("rg -i -w -l 'fn main' src") else { assert false }
@@ -34,7 +34,7 @@ test "shell_parse rejects unsupported flags, pipes, and non-recursive grep" {
     assert parse_shell_search("echo hi && rg foo src") is .None
     assert parse_shell_search("grep foo file.txt") is .None
     assert parse_shell_search("grep foo-r file.txt") is .None
-    assert parse_shell_search("bloodgrep search foo .") is .None
+    assert parse_shell_search("spoor search foo .") is .None
 }
 
 test "hook allows malformed json" {
@@ -51,39 +51,39 @@ test "hook redirects indexed repo per agent schema and skips incompatible args" 
             let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-test")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
-            std.sys.write_text("$root/a.txt", "BLOODGREP_TEST_NEEDLE\n")?
-            let files: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked(root, bloodgrep.files.Filters {})
-            let _ = bloodgrep.index.refresh(root, files, true)?
+            std.sys.write_text("$root/a.txt", "SPOOR_TEST_NEEDLE\n")?
+            let files: Vec<spoor.files.WalkRow> = spoor.files.walked(root, spoor.files.Filters {})
+            let _ = spoor.index.refresh(root, files, true)?
 
-            let claude_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let claude_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
             let claude_out: str = eval_pre_tool(.Claude, claude_in)
             assert claude_out.contains("\"permissionDecision\":\"deny\"")
             assert claude_out.contains("search_code")
 
-            let agy_in: str = "{\"toolCall\":{\"name\":\"grep_search\",\"args\":{\"Query\":\"BLOODGREP_TEST_NEEDLE\",\"SearchPath\":\"$root\"}},\"cwd\":\"$root\"}"
+            let agy_in: str = "{\"toolCall\":{\"name\":\"grep_search\",\"args\":{\"Query\":\"SPOOR_TEST_NEEDLE\",\"SearchPath\":\"$root\"}},\"cwd\":\"$root\"}"
             let agy_out: str = eval_pre_tool(.Antigravity, agy_in)
             assert agy_out.contains("\"decision\":\"deny\"")
 
-            let codex_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rg BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let codex_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rg SPOOR_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
             let codex_out: str = eval_pre_tool(.Codex, codex_in)
             assert codex_out.contains("\"permissionDecision\":\"deny\"")
 
-            let grok_in: str = "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"rg BLOODGREP_TEST_NEEDLE\"},\"workspaceRoot\":\"$root\"}"
+            let grok_in: str = "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"rg SPOOR_TEST_NEEDLE\"},\"workspaceRoot\":\"$root\"}"
             let grok_out: str = eval_pre_tool(.Grok, grok_in)
             assert grok_out.contains("\"decision\":\"deny\"")
 
-            let hermes_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let hermes_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
             let hermes_out: str = eval_pre_tool(.Hermes, hermes_in)
             assert hermes_out.contains("\"action\":\"block\"")
 
             let hermes_files_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"*.txt\",\"target\":\"files\"},\"cwd\":\"$root\"}"
             assert eval_pre_tool(.Hermes, hermes_files_in) == "{}"
 
-            let oc_in: str = "{\"tool\":\"grep\",\"args\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let oc_in: str = "{\"tool\":\"grep\",\"args\":{\"pattern\":\"SPOOR_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
             let oc_out: str = eval_pre_tool(.OpenCode, oc_in)
             assert oc_out.contains("\"decision\":\"deny\"")
 
-            let glob_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\",\"glob\":\"*.txt\"},\"cwd\":\"$root\"}"
+            let glob_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\",\"glob\":\"*.txt\"},\"cwd\":\"$root\"}"
             assert eval_pre_tool(.Claude, glob_in) == ""
         }
     }

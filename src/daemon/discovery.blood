@@ -1,10 +1,10 @@
-namespace bloodgrep.daemon
+namespace spoor.daemon
 
 // Global per-user daemon discovery and runtime directory management.
-// Files live under `BLOODGREP_RUNTIME_DIR` (if set) or the OS user cache/runtime dir:
-//   Linux:   $XDG_RUNTIME_DIR/bloodgrep or $HOME/.cache/bloodgrep
-//   macOS:   $HOME/Library/Caches/bloodgrep
-//   Windows: %LOCALAPPDATA%\bloodgrep or %USERPROFILE%\.bloodgrep-runtime
+// Files live under `SPOOR_RUNTIME_DIR` (if set) or the OS user cache/runtime dir:
+//   Linux:   $XDG_RUNTIME_DIR/spoor or $HOME/.cache/spoor
+//   macOS:   $HOME/Library/Caches/spoor
+//   Windows: %LOCALAPPDATA%\spoor or %USERPROFILE%\.spoor-runtime
 // `daemon.info` is written atomically with mode 0600 on Unix.
 
 pub struct DaemonInfo {
@@ -16,33 +16,33 @@ pub struct DaemonInfo {
 }
 
 pub fn runtime_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BLOODGREP_RUNTIME_DIR") is .Some(d) && d.len() > 0u64 {
+    if std.sys.Env.var("SPOOR_RUNTIME_DIR") is .Some(d) && d.len() > 0u64 {
         return d
     }
     match std.os.target() {
         .Windows => {
             if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && la.len() > 0u64 {
-                return "$la\\bloodgrep"
+                return "$la\\spoor"
             }
             if std.sys.Env.var("USERPROFILE") is .Some(up) && up.len() > 0u64 {
-                return "$up\\.bloodgrep-runtime"
+                return "$up\\.spoor-runtime"
             }
-            ".bloodgrep-runtime"
+            ".spoor-runtime"
         },
         .MacOs => {
             if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
-                return "$h/Library/Caches/bloodgrep"
+                return "$h/Library/Caches/spoor"
             }
-            "/tmp/bloodgrep-runtime"
+            "/tmp/spoor-runtime"
         },
         _ => {
             if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) && xdg.len() > 0u64 {
-                return "$xdg/bloodgrep"
+                return "$xdg/spoor"
             }
             if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
-                return "$h/.cache/bloodgrep"
+                return "$h/.cache/spoor"
             }
-            "/tmp/bloodgrep-runtime"
+            "/tmp/spoor-runtime"
         },
     }
 }

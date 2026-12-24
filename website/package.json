@@ -1,6 +1,6 @@
 {
-  "name": "bloodgrep-website",
-  "version": "0.2.2",
+  "name": "spoor-website",
+  "version": "0.1.0",
   "private": true,
   "scripts": {
     "docusaurus": "docusaurus",

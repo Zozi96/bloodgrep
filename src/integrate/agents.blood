@@ -1,10 +1,10 @@
-namespace bloodgrep.integrate
+namespace spoor.integrate
 
 // Unified integration manager for all 6 agents:
 //   claude, antigravity, codex, opencode, grok (TUI + Desktop ~/.cursor/), hermes.
 //
 // Materializes offline embedded templates parameterized with the resolved
-// `bloodgrep` binary path, merges shared configs non-destructively, records
+// `spoor` binary path, merges shared configs non-destructively, records
 // owned state in `integrations.json`, and supports setup/remove/doctor/uninstall.
 
 pub fn all_agents() -> Vec<str> { ["claude", "antigravity", "codex", "opencode", "grok", "hermes"] }
@@ -214,7 +214,7 @@ priv fn make_agy_hooks_json(bin_path: str) -> str {
     bg.push("PreToolUse", json_list_from([
         make_matcher_group("run_command|grep_search", [make_cmd_handler(cmd_hook(bin_path, "pre-tool", "antigravity"), 5u64, "")]),
     ]))
-    ob.push("bloodgrep", bg.finish())
+    ob.push("spoor", bg.finish())
     pretty_json(ob.finish())
 }
 
@@ -263,7 +263,7 @@ priv fn merge_mcp_servers_json(raw: str, bin_path: str) -> str fails { std.json.
         .Some(s) if s.is_object() => s,
         _ => std.json.object().finish(),
     }
-    servers = json_obj_set(servers, "bloodgrep", make_mcp_server_obj(bin_path))
+    servers = json_obj_set(servers, "spoor", make_mcp_server_obj(bin_path))
     pretty_json(json_obj_set(root, "mcpServers", servers))
 }
 
@@ -298,7 +298,7 @@ priv fn opencode_plugin_contains(list_val: std.json.Value, target: str) -> bool 
             for i in 0u64..n {
                 let it: std.json.Value = std.buf.get(items, i).clone()
                 if it.as_str() is .Some(s) {
-                    if s == target || s.ends_with("/plugins/bloodgrep") || s.contains("opencode-bloodgrep") {
+                    if s == target || s.ends_with("/plugins/spoor") || s.contains("opencode-spoor") {
                         return true
                     }
                 }
@@ -317,7 +317,7 @@ priv fn opencode_plugin_remove(list_val: std.json.Value, target: str) -> std.jso
             for i in 0u64..n {
                 let it: std.json.Value = std.buf.get(items, i).clone()
                 if it.as_str() is .Some(s) {
-                    if (target.len() > 0u64 && s == target) || s.ends_with("/plugins/bloodgrep") || s == "./plugins/bloodgrep" {
+                    if (target.len() > 0u64 && s == target) || s.ends_with("/plugins/spoor") || s == "./plugins/spoor" {
                         continue
                     }
                 }
@@ -345,13 +345,13 @@ pub fn merge_opencode_json(raw: str, bin_path: str, plugin_dir: str) -> str fail
         _ => std.json.object().finish(),
     }
     if v1 {
-        mcp_obj = json_obj_set(mcp_obj, "bloodgrep", mcp_entry.finish())
+        mcp_obj = json_obj_set(mcp_obj, "spoor", mcp_entry.finish())
     } else {
         let servers: std.json.Value = match json_get(mcp_obj, "servers") {
             .Some(s) if s.is_object() => s,
             _ => std.json.object().finish(),
         }
-        servers = json_obj_set(servers, "bloodgrep", mcp_entry.finish())
+        servers = json_obj_set(servers, "spoor", mcp_entry.finish())
         mcp_obj = json_obj_set(mcp_obj, "servers", servers)
     }
     root = json_obj_set(root, "mcp", mcp_obj)
@@ -373,9 +373,9 @@ pub fn merge_opencode_json(raw: str, bin_path: str, plugin_dir: str) -> str fail
 pub fn remove_opencode_json(raw: str) -> str fails { std.json.Bad } {
     let root: std.json.Value = parse_json_obj(raw)?
     if json_get(root, "mcp") is .Some(mcp) && mcp.is_object() {
-        let next_mcp: std.json.Value = json_obj_remove(mcp, "bloodgrep")
+        let next_mcp: std.json.Value = json_obj_remove(mcp, "spoor")
         if json_get(next_mcp, "servers") is .Some(servers) && servers.is_object() {
-            let next_servers: std.json.Value = json_obj_remove(servers, "bloodgrep")
+            let next_servers: std.json.Value = json_obj_remove(servers, "spoor")
             if json_is_empty_obj(next_servers) {
                 next_mcp = json_obj_remove(next_mcp, "servers")
             } else {
@@ -410,21 +410,21 @@ pub fn remove_opencode_json(raw: str) -> str fails { std.json.Bad } {
 priv fn opencode_js_with_bin(bin_path: str) -> str {
     let esc: str = js_or_py_escape(bin_path)
     OPENCODE_INDEX_JS.replace(
-        "const BLOODGREP_BIN = process.env.BLOODGREP_BIN || \"bloodgrep\";",
-        "const BLOODGREP_BIN = process.env.BLOODGREP_BIN || \"$esc\";",
+        "const SPOOR_BIN = process.env.SPOOR_BIN || \"spoor\";",
+        "const SPOOR_BIN = process.env.SPOOR_BIN || \"$esc\";",
     )
 }
 
 priv fn hermes_py_with_bin(bin_path: str) -> str {
     let esc: str = js_or_py_escape(bin_path)
     HERMES_INIT_PY.replace(
-        "BLOODGREP_BIN = os.environ.get(\"BLOODGREP_BIN\", \"bloodgrep\")",
-        "BLOODGREP_BIN = os.environ.get(\"BLOODGREP_BIN\", \"$esc\")",
+        "SPOOR_BIN = os.environ.get(\"SPOOR_BIN\", \"spoor\")",
+        "SPOOR_BIN = os.environ.get(\"SPOOR_BIN\", \"$esc\")",
     )
 }
 
 priv fn write_skill(base_dir: str, mut entry: StateEntry, dry_run: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let skill_dir: str = "$base_dir/bloodgrep"
+    let skill_dir: str = "$base_dir/spoor"
     let ref_dir: str = "$skill_dir/references"
     let skill_file: str = "$skill_dir/SKILL.md"
     let ref_file: str = "$ref_dir/setup.md"
@@ -472,7 +472,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         let mcp_path: str = if scope == "project" { "$project_dir/.mcp.json" } else { "$h/.claude.json" }
         let settings_path: str = if scope == "project" { "$project_dir/.claude/settings.json" } else { "$h/.claude/settings.json" }
         let skills_dir: str = if scope == "project" { "$project_dir/.claude/skills" } else { "$h/.claude/skills" }
-        let rule_path: str = if scope == "project" { "$project_dir/.claude/rules/bloodgrep.md" } else { "$h/.claude/rules/bloodgrep.md" }
+        let rule_path: str = if scope == "project" { "$project_dir/.claude/rules/spoor.md" } else { "$h/.claude/rules/spoor.md" }
 
         let next_mcp: str = merge_mcp_servers_json(read_text_strict(mcp_path)?, bin_path)?
         write_file(mcp_path, next_mcp, dry_run)?
@@ -485,13 +485,13 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         actions.push("claude: hooks -> $settings_path")
 
         write_skill(skills_dir, mut entry, dry_run)?
-        actions.push("claude: skill -> $skills_dir/bloodgrep")
+        actions.push("claude: skill -> $skills_dir/spoor")
 
         write_file(rule_path, RULE_MD, dry_run)?
         record_unique(mut entry.files, rule_path.clone())
         actions.push("claude: rule -> $rule_path")
     } else if agent == "antigravity" {
-        let plugin_dir: str = if scope == "project" { "$project_dir/.agents/plugins/bloodgrep" } else { "$h/.gemini/config/plugins/bloodgrep" }
+        let plugin_dir: str = if scope == "project" { "$project_dir/.agents/plugins/spoor" } else { "$h/.gemini/config/plugins/spoor" }
         let pjson: str = "$plugin_dir/plugin.json"
         let mjson: str = "$plugin_dir/mcp_config.json"
         let hjson: str = "$plugin_dir/hooks.json"
@@ -516,7 +516,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         let skills_dir: str = if scope == "project" { "$project_dir/.agents/skills" } else { "$ch/skills" }
         let agents_md: str = if scope == "project" { "$project_dir/AGENTS.md" } else { "$ch/AGENTS.md" }
 
-        write_file(toml_path, toml_upsert_mcp_bloodgrep(read_text_strict(toml_path)?, bin_path), dry_run)?
+        write_file(toml_path, toml_upsert_mcp_spoor(read_text_strict(toml_path)?, bin_path), dry_run)?
         record_cfg(mut entry.configs, toml_path.clone(), "codex_toml")
         actions.push("codex: mcp -> $toml_path")
 
@@ -525,7 +525,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         actions.push("codex: hooks -> $hooks_path")
 
         write_skill(skills_dir, mut entry, dry_run)?
-        actions.push("codex: skill -> $skills_dir/bloodgrep")
+        actions.push("codex: skill -> $skills_dir/spoor")
 
         write_file(agents_md, md_upsert_block(read_text_strict(agents_md)?, RULE_MD), dry_run)?
         record_cfg(mut entry.configs, agents_md.clone(), "md_block")
@@ -533,7 +533,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
     } else if agent == "opencode" {
         let cfg_dir: str = if scope == "project" { "$project_dir/.opencode" } else { opencode_config_dir() }
         let cfg_path: str = if scope == "project" { "$project_dir/opencode.json" } else { opencode_config_path(cfg_dir) }
-        let plugin_dir: str = "$cfg_dir/plugins/bloodgrep"
+        let plugin_dir: str = "$cfg_dir/plugins/spoor"
         let pkg_file: str = "$plugin_dir/package.json"
         let js_file: str = "$plugin_dir/index.js"
         let skills_dir: str = "$cfg_dir/skills"
@@ -551,15 +551,15 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         actions.push("opencode: config -> $cfg_path")
 
         write_skill(skills_dir, mut entry, dry_run)?
-        actions.push("opencode: skill -> $skills_dir/bloodgrep")
+        actions.push("opencode: skill -> $skills_dir/spoor")
     } else if agent == "grok" {
         let gh: str = if scope == "project" { "$project_dir/.grok" } else { grok_home() }
         let toml_path: str = "$gh/config.toml"
-        let hooks_path: str = "$gh/hooks/bloodgrep.json"
+        let hooks_path: str = "$gh/hooks/spoor.json"
         let skills_dir: str = "$gh/skills"
-        let rule_path: str = "$gh/rules/bloodgrep.md"
+        let rule_path: str = "$gh/rules/spoor.md"
 
-        write_file(toml_path, toml_upsert_mcp_bloodgrep(read_text_strict(toml_path)?, bin_path), dry_run)?
+        write_file(toml_path, toml_upsert_mcp_spoor(read_text_strict(toml_path)?, bin_path), dry_run)?
         record_cfg(mut entry.configs, toml_path.clone(), "grok_toml")
         actions.push("grok: mcp -> $toml_path")
 
@@ -568,7 +568,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         actions.push("grok: hooks -> $hooks_path")
 
         write_skill(skills_dir, mut entry, dry_run)?
-        actions.push("grok: skill -> $skills_dir/bloodgrep")
+        actions.push("grok: skill -> $skills_dir/spoor")
 
         write_file(rule_path, RULE_MD, dry_run)?
         record_unique(mut entry.files, rule_path.clone())
@@ -578,7 +578,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         if scope == "user" && is_dir("$h/.cursor") {
             let cmcp: str = "$h/.cursor/mcp.json"
             let chooks: str = "$h/.cursor/hooks.json"
-            let cplugin: str = "$h/.cursor/plugins/local/bloodgrep"
+            let cplugin: str = "$h/.cursor/plugins/local/spoor"
             write_file(cmcp, merge_mcp_servers_json(read_text_strict(cmcp)?, bin_path)?, dry_run)?
             record_cfg(mut entry.configs, cmcp.clone(), "mcp_servers")
             write_file(chooks, merge_simple_hooks_json(read_text_strict(chooks)?, bin_path, "grok", "Bash|Grep")?, dry_run)?
@@ -586,7 +586,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             let cmanifest: str = "$cplugin/.cursor-plugin/plugin.json"
             let cmcp_p: str = "$cplugin/.mcp.json"
             let chook_p: str = "$cplugin/hooks/hooks.json"
-            let cplugin_json: str = "{\n  \"name\": \"bloodgrep\",\n  \"version\": \"0.2.2\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
+            let cplugin_json: str = "{\n  \"name\": \"spoor\",\n  \"version\": \"0.1.0\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
             write_file(cmanifest, cplugin_json, dry_run)?
             write_file(cmcp_p, merge_mcp_servers_json("", bin_path)?, dry_run)?
             write_file(chook_p, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep")?, dry_run)?
@@ -601,23 +601,23 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             actions.push("grok-desktop: mcp/hooks/plugin -> $h/.cursor")
         } else if scope == "project" && is_dir("$project_dir/.cursor") {
             let cmcp: str = "$project_dir/.cursor/mcp.json"
-            let crule: str = "$project_dir/.cursor/rules/bloodgrep.mdc"
+            let crule: str = "$project_dir/.cursor/rules/spoor.mdc"
             write_file(cmcp, merge_mcp_servers_json(read_text_strict(cmcp)?, bin_path)?, dry_run)?
             record_cfg(mut entry.configs, cmcp.clone(), "mcp_servers")
-            write_file(crule, "---\ndescription: Prefer bloodgrep for indexed or large repo code searches\nalwaysApply: true\n---\n\n$RULE_MD", dry_run)?
+            write_file(crule, "---\ndescription: Prefer spoor for indexed or large repo code searches\nalwaysApply: true\n---\n\n$RULE_MD", dry_run)?
             record_unique(mut entry.files, crule.clone())
             actions.push("grok-desktop: project mcp/rule -> $project_dir/.cursor")
         }
     } else if agent == "hermes" {
         let hh: str = if scope == "project" { "$project_dir/.hermes" } else { hermes_home() }
         let yaml_path: str = "$hh/config.yaml"
-        let plugin_dir: str = "$hh/plugins/bloodgrep"
+        let plugin_dir: str = "$hh/plugins/spoor"
         let pyaml: str = "$plugin_dir/plugin.yaml"
         let pinit: str = "$plugin_dir/__init__.py"
         let skills_dir: str = "$hh/skills"
 
         let raw_yaml: str = read_text_strict(yaml_path)?
-        let next_yaml: str = yaml_upsert_hermes_bloodgrep(raw_yaml, bin_path)?
+        let next_yaml: str = yaml_upsert_hermes_spoor(raw_yaml, bin_path)?
 
         write_file(pyaml, HERMES_PLUGIN_YAML, dry_run)?
         write_file(pinit, hermes_py_with_bin(bin_path), dry_run)?
@@ -631,7 +631,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         actions.push("hermes: config -> $yaml_path")
 
         write_skill(skills_dir, mut entry, dry_run)?
-        actions.push("hermes: skill -> $skills_dir/bloodgrep")
+        actions.push("hermes: skill -> $skills_dir/spoor")
 
         if scope == "project" {
             let agents_md: str = "$project_dir/AGENTS.md"
@@ -654,7 +654,7 @@ priv fn revert_config(cfg: ModifiedConfig, dry_run: bool) -> Option<str> needs {
             match (try parse_json_obj(raw)) {
                 .Ok(root) => {
                     if json_get(root, "mcpServers") is .Some(s) && s.is_object() {
-                        let ns: std.json.Value = json_obj_remove(s, "bloodgrep")
+                        let ns: std.json.Value = json_obj_remove(s, "spoor")
                         let nr: std.json.Value = if json_is_empty_obj(ns) {
                             json_obj_remove(root, "mcpServers")
                         } else {
@@ -670,7 +670,7 @@ priv fn revert_config(cfg: ModifiedConfig, dry_run: bool) -> Option<str> needs {
             match (try parse_json_obj(raw)) {
                 .Ok(root) => {
                     if json_get(root, "hooks") is .Some(h) && h.is_object() {
-                        let nh: std.json.Value = strip_bloodgrep_hook_groups(h)
+                        let nh: std.json.Value = strip_spoor_hook_groups(h)
                         let nr: std.json.Value = if json_is_empty_obj(nh) {
                             json_obj_remove(root, "hooks")
                         } else {
@@ -688,9 +688,9 @@ priv fn revert_config(cfg: ModifiedConfig, dry_run: bool) -> Option<str> needs {
                 .Err(_) => .None,
             }
         },
-        "codex_toml" | "grok_toml" => .Some(toml_remove_mcp_bloodgrep(raw)),
+        "codex_toml" | "grok_toml" => .Some(toml_remove_mcp_spoor(raw)),
         "hermes_yaml" => {
-            match (try yaml_remove_hermes_bloodgrep(raw)) {
+            match (try yaml_remove_hermes_spoor(raw)) {
                 .Ok(s) => .Some(s),
                 .Err(e) => return .Some("cannot edit ${cfg.path} (${e.why}); leaving it untouched"),
             }
@@ -707,7 +707,7 @@ priv fn revert_config(cfg: ModifiedConfig, dry_run: bool) -> Option<str> needs {
     if !dry_run {
         let _ = try std.sys.Fs.write_atomic(cfg.path, std.bytes.of_str(updated))
     }
-    .Some("cleaned bloodgrep entry from: ${cfg.path}")
+    .Some("cleaned spoor entry from: ${cfg.path}")
 }
 
 priv fn revert_entry(entry: StateEntry, dry_run: bool) -> CleanupSummary needs { std.sys.Fs } {
@@ -787,7 +787,7 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
                     opts.all_agents = true
                 } else {
                     let .Some(norm) = normalize_agent(p) else {
-                        std.sys.Stdio.eprintln("bloodgrep: unknown agent '$p' (expected claude, antigravity, codex, opencode, grok, hermes, or all)")
+                        std.sys.Stdio.eprintln("spoor: unknown agent '$p' (expected claude, antigravity, codex, opencode, grok, hermes, or all)")
                         return .None
                     }
                     record_unique(mut opts.agents, norm)
@@ -797,7 +797,7 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
         } else if a == "--scope" && i + 1u64 < args.len() {
             let sc: str = std.text.ascii_lower_str(args[i + 1u64].trim())
             if sc != "user" && sc != "project" {
-                std.sys.Stdio.eprintln("bloodgrep: invalid --scope '$sc' (expected user or project)")
+                std.sys.Stdio.eprintln("spoor: invalid --scope '$sc' (expected user or project)")
                 return .None
             }
             opts.scope = sc
@@ -806,10 +806,10 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
             opts.dir = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--help" || a == "-h" {
-            std.sys.Stdio.eprintln("usage: bloodgrep setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]")
+            std.sys.Stdio.eprintln("usage: spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]")
             return .None
         } else {
-            std.sys.Stdio.eprintln("bloodgrep: unknown option '$a'")
+            std.sys.Stdio.eprintln("spoor: unknown option '$a'")
             return .None
         }
         i += 1u64
@@ -818,15 +818,15 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
 }
 
 priv fn println(s: str) needs { std.sys.Stdio } {
-    let clean: str = bloodgrep.budget.one_line(s)
+    let clean: str = spoor.budget.one_line(s)
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$clean\n"))? } catch { std.sys.IoError { .. } => () }
 }
 
-/// CLI entrypoint: `bloodgrep setup ...`
+/// CLI entrypoint: `spoor setup ...`
 pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
     let .Some(opts) = parse_setup_args(args, true) else { return 2u8 }
     let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("bloodgrep setup: cannot determine running binary path")
+        std.sys.Stdio.eprintln("spoor setup: cannot determine running binary path")
         return 1u8
     } }
     let targets: Vec<str> = if opts.all_agents {
@@ -839,7 +839,7 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
         detect_agents()
     }
     let project_dir: str = if opts.scope == "project" {
-        bloodgrep.index.resolved(opts.dir) ?? opts.dir.clone()
+        spoor.index.resolved(opts.dir) ?? opts.dir.clone()
     } else {
         home_dir()
     }
@@ -865,7 +865,7 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
                 let summary: CleanupSummary = revert_entry(entry, opts.dry_run)
                 for l in summary.lines { println(l) }
                 for f in summary.failures {
-                    std.sys.Stdio.eprintln("bloodgrep setup --remove: $f")
+                    std.sys.Stdio.eprintln("spoor setup --remove: $f")
                     failed = true
                 }
             }
@@ -874,7 +874,7 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
             let _ = try save_state(st)
         }
         if !removed_any {
-            println("no recorded bloodgrep integrations to remove for scope ${opts.scope}")
+            println("no recorded spoor integrations to remove for scope ${opts.scope}")
         }
         return if failed { 1u8 } else { 0u8 }
     }
@@ -884,7 +884,7 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
         return 0u8
     }
     if opts.scope == "user" && home_dir().len() == 0u64 {
-        std.sys.Stdio.eprintln("bloodgrep setup: HOME is not set")
+        std.sys.Stdio.eprintln("spoor setup: HOME is not set")
         return 1u8
     }
 
@@ -897,7 +897,7 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
                 for a in actions { println("$prefix$a") }
             },
             .Err(SetupError { why }) => {
-                std.sys.Stdio.eprintln("bloodgrep setup: failed configuring $agent ($why)")
+                std.sys.Stdio.eprintln("spoor setup: failed configuring $agent ($why)")
                 failed = true
             },
         }
@@ -906,17 +906,17 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
         match (try save_state(st)) {
             .Ok(_) => {},
             .Err(_) => {
-                std.sys.Stdio.eprintln("bloodgrep setup: warning: could not persist ${state_path()}")
+                std.sys.Stdio.eprintln("spoor setup: warning: could not persist ${state_path()}")
             },
         }
     }
     if failed { 1u8 } else { 0u8 }
 }
 
-/// CLI entrypoint: `bloodgrep doctor ...`
-pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
+/// CLI entrypoint: `spoor doctor ...`
+pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let .Some(opts) = parse_setup_args(args, false) else { return 2u8 }
-    let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "bloodgrep" }
+    let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "spoor" }
     let detected: Vec<str> = detect_agents()
     let st: State = load_state()
     let targets: Vec<str> = if opts.all_agents || opts.agents.len() == 0u64 {
@@ -925,15 +925,15 @@ pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std
         opts.agents.clone()
     }
     println("binary: $self_bin")
-    match bloodgrep.daemon.current_ping() {
+    match spoor.daemon.current_ping() {
         .Some(p) => println("daemon: running (pid ${p.pid}, repos ${p.repos.len()})"),
         .None => println("daemon: not running (starts automatically on indexed search)"),
     }
-    match bloodgrep.index.find_index_root(opts.dir) {
+    match spoor.index.find_index_root(opts.dir) {
         .Some((root, _)) => println("index: active at $root"),
         .None => println("index: none at ${opts.dir}"),
     }
-    let resolved_dir: str = bloodgrep.index.resolved(opts.dir) ?? opts.dir.clone()
+    let resolved_dir: str = spoor.index.resolved(opts.dir) ?? opts.dir.clone()
     let issues: u64 = 0u64
     for agent in targets {
         let is_det: bool = false
@@ -959,7 +959,7 @@ pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std
                 for c in entry.configs {
                     if !file_exists(c.path) {
                         missing_cfgs += 1u64
-                    } else if !read_text_or_empty(c.path).contains("bloodgrep") {
+                    } else if !read_text_or_empty(c.path).contains("spoor") {
                         stale_cfgs += 1u64
                     }
                 }
@@ -973,9 +973,9 @@ pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std
                     } else if missing_cfgs > 0u64 {
                         "$missing_cfgs missing config(s)"
                     } else {
-                        "$stale_cfgs config(s) missing bloodgrep entry"
+                        "$stale_cfgs config(s) missing spoor entry"
                     }
-                    println("$agent: ERROR ($reason) — re-run `bloodgrep setup --agent $agent`")
+                    println("$agent: ERROR ($reason) — re-run `spoor setup --agent $agent`")
                 } else {
                     println("$agent: ok (${entry.files.len()} files, ${entry.configs.len()} configs)")
                 }

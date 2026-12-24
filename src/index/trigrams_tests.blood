@@ -1,4 +1,4 @@
-namespace bloodgrep.index
+namespace spoor.index
 
 test "trigrams are distinct sorted and lowercased" {
     let t: Vec<u32> = distinct_trigrams(std.bytes.of_str("Abcabc"))

@@ -1,6 +1,6 @@
-namespace bloodgrep.uninstall
+namespace spoor.uninstall
 
-// Removes the running bloodgrep binary and any verified symlinks or
+// Removes the running spoor binary and any verified symlinks or
 // hardlinks pointing to it from argv[0], PATH, and $HOME/.local/bin.
 // Kept pure of Stdio, Env, and Process so callers pass the environment
 // in and tests exercise it safely inside a temporary directory.
@@ -25,7 +25,7 @@ pub struct Target {
     priv entry_id: std.sys.FileId,
 }
 
-/// A candidate named `bloodgrep` that will be left untouched.
+/// A candidate named `spoor` that will be left untouched.
 pub struct Skipped {
     pub path: str,
     pub why: str,
@@ -70,7 +70,7 @@ priv struct Discovery {
     seen_unresolved: Vec<str> = [],
 }
 
-priv const BINARY_NAME: str = "bloodgrep"
+priv const BINARY_NAME: str = "spoor"
 
 /// Discover and verify the running binary and any symlinks or hardlinks to it.
 /// `expected_self_id`, when supplied (e.g., from `/proc/self/exe` on Linux),
@@ -228,13 +228,13 @@ priv fn inspect(raw_path: str, mut state: Discovery) needs { std.sys.Fs } {
                 let why: str = if kind is .NotFound {
                     "broken symlink (not removed)"
                 } else {
-                    "symlink does not point to this bloodgrep binary"
+                    "symlink does not point to this spoor binary"
                 }
                 state.skipped.push(Skipped { path: canonical, why: why })
                 return
             } }
             if !(target_st.kind is .File) || target_st.file_id() != .Some(state.self_id) {
-                state.skipped.push(Skipped { path: canonical, why: "symlink does not point to this bloodgrep binary" })
+                state.skipped.push(Skipped { path: canonical, why: "symlink does not point to this spoor binary" })
                 return
             }
             let link_target: str = try { std.sys.Fs.read_link(canonical)? } catch { std.sys.IoError { kind, .. } => {

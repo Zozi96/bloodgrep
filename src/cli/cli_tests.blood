@@ -1,4 +1,4 @@
-namespace bloodgrep.cli
+namespace spoor.cli
 
 // ---------------- tests ----------------
 
@@ -11,8 +11,8 @@ priv struct FakeInstall {
 priv fn make_fake_install(root: str) -> FakeInstall needs { std.sys.Fs } fails { std.sys.IoError } {
     let real_dir: str = "$root/real"
     let bin_dir: str = "$root/bin"
-    let real_bin: str = "$real_dir/bloodgrep"
-    let link_path: str = "$bin_dir/bloodgrep"
+    let real_bin: str = "$real_dir/spoor"
+    let link_path: str = "$bin_dir/spoor"
     std.sys.Fs.make_dir_all(real_dir)?
     std.sys.Fs.make_dir_all(bin_dir)?
     std.sys.write_text(real_bin, "fake binary")?
@@ -42,8 +42,8 @@ test "parse_uninstall_args accepts valid combinations and rejects bad input" {
             assert parse_uninstall_args(["--bogus"]) is .None
             assert parse_uninstall_args(["extra"]) is .None
             assert parse_uninstall_args(["-z"]) is .None
-            assert provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall(["--bogus"]) } == 2
-            assert provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall(["extra"]) } == 2
+            assert provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall(["--bogus"]) } == 2
+            assert provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall(["extra"]) } == 2
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("unknown option --bogus")
             assert err.contains("unexpected argument extra")
@@ -55,10 +55,10 @@ test "parse_uninstall_args accepts valid combinations and rejects bad input" {
 test "uninstall --dry-run previews and leaves files intact even with --yes" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cli-un")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let f: FakeInstall = make_fake_install(tmp.path())?
-            let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(true, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
+            let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(true, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let out: str = std.sys.Stdio.Capture.stdout_text()?
             assert rc == 0
             assert out.contains("would remove symlink:")
@@ -71,11 +71,11 @@ test "uninstall --dry-run previews and leaves files intact even with --yes" {
 test "uninstall refuses non-TTY removal without --yes" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cli-un")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let f: FakeInstall = make_fake_install(tmp.path())?
             std.sys.Stdio.Capture.set_tty(false)
-            let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
+            let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert rc == 1
             assert err.contains("--yes")
@@ -86,7 +86,7 @@ test "uninstall refuses non-TTY removal without --yes" {
 
 test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cli-un")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
 
@@ -96,11 +96,11 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(true)
                 std.sys.Stdio.Capture.feed_text(good)
-                let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
+                let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
                 let err: str = std.sys.Stdio.Capture.stderr_text()?
                 assert rc == 0
                 assert err.contains("will remove:")
-                assert err.contains("remove bloodgrep? [y/N]")
+                assert err.contains("remove spoor? [y/N]")
             }
             assert !exists(f.link_path) && !exists(f.real_bin)
         }
@@ -114,7 +114,7 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(true)
                 std.sys.Stdio.Capture.feed_text(bad_replies[idx])
-                let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
+                let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
                 let err: str = std.sys.Stdio.Capture.stderr_text()?
                 assert rc == 1
                 assert err.contains("will remove:")
@@ -128,7 +128,7 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
             std.sys.Stdio.Capture.set_tty(true)
             let raw: Vec<u8> = [0xFFu8, 0xFEu8, '\n']
             std.sys.Stdio.Capture.feed(raw)
-            let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(false, false, true, bad_utf8.real_bin, .Some(bad_utf8.bin_dir), .None, .None, .None) }
+            let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(false, false, true, bad_utf8.real_bin, .Some(bad_utf8.bin_dir), .None, .None, .None) }
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert rc == 1
             assert err.contains("cancelled")
@@ -140,11 +140,11 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
 test "uninstall with --yes removes symlink and binary on non-TTY" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cli-un")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let f: FakeInstall = make_fake_install(tmp.path())?
             std.sys.Stdio.Capture.set_tty(false)
-            let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(false, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
+            let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(false, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let out: str = std.sys.Stdio.Capture.stdout_text()?
             assert rc == 0
             assert out.contains("removed symlink:")
@@ -157,11 +157,11 @@ test "uninstall with --yes removes symlink and binary on non-TTY" {
 test "uninstall keeps control characters and newlines on one line" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cli-un")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let odd: str = "${tmp.path()}/odd\nforged line"
             let f: FakeInstall = make_fake_install(odd)?
-            let rc: u8 = provide { std.os.Libc, bloodgrep.daemon.SockTimeoutSys } { uninstall_run(true, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
+            let rc: u8 = provide { std.os.Libc, spoor.daemon.SockTimeoutSys } { uninstall_run(true, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let out: str = std.sys.Stdio.Capture.stdout_text()?
             assert rc == 0
             assert !out.contains("\nforged line")

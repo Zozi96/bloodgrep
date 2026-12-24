@@ -1,14 +1,14 @@
 {
-  "name": "bloodgrep",
-  "version": "0.2.2",
+  "name": "spoor",
+  "version": "0.1.0",
   "description": "Indexed code search built for agents (MCP tools, lifecycle hooks, and skill) with token-budgeted output",
   "author": {
     "name": "Zozimo Fernandez",
     "url": "https://github.com/Zozi96"
   },
-  "homepage": "https://github.com/Zozi96/bloodgrep",
-  "repository": "https://github.com/Zozi96/bloodgrep",
+  "homepage": "https://github.com/Zozi96/spoor",
+  "repository": "https://github.com/Zozi96/spoor",
   "license": "MIT",
-  "icon": "docs/assets/bloodgrep-icon-512.png",
-  "keywords": ["bloodgrep", "code-search", "grep", "mcp", "hooks", "trigram-index"]
+  "icon": "docs/assets/spoor-icon-512.png",
+  "keywords": ["spoor", "code-search", "grep", "mcp", "hooks", "trigram-index"]
 }

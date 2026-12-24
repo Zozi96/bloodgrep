@@ -1,7 +1,7 @@
-# bloodgrep documentation site
+# spoor documentation site
 
-Docusaurus site for [bloodgrep](https://github.com/Zozi96/bloodgrep), published
-to GitHub Pages at https://zozi96.github.io/bloodgrep/ by
+Docusaurus site for [spoor](https://github.com/Zozi96/spoor), published
+to GitHub Pages at https://zozi96.github.io/spoor/ by
 `.github/workflows/deploy-docs.yml` on every push to `main` that touches
 `website/`.
 

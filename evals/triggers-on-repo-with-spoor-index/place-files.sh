@@ -8,8 +8,8 @@ def w(p, t):
     with open(p, "w") as f:
         f.write(t)
 subprocess.run(["git", "init", "-q", "service"], check=True)
-os.makedirs("service/.bloodgrep", exist_ok=True)
-w("service/.gitignore", ".bloodgrep/\n")
+os.makedirs("service/.spoor", exist_ok=True)
+w("service/.gitignore", ".spoor/\n")
 for i in range(8):
     w(f"service/src/util_{i:02d}.ts", f"export function util{i}() {{ return {i}; }}\n")
 w("service/src/refund.ts", "export function handle_refund(id: string) { return id; }\n")

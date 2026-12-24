@@ -3,7 +3,7 @@ import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 
 const config: Config = {
-  title: 'bloodgrep',
+  title: 'spoor',
   tagline: 'Indexed code search built for coding agents. Written in Blood.',
   favicon: 'img/icon.svg',
 
@@ -12,10 +12,10 @@ const config: Config = {
   },
 
   url: 'https://zozi96.github.io',
-  baseUrl: '/bloodgrep/',
+  baseUrl: '/spoor/',
 
   organizationName: 'Zozi96',
-  projectName: 'bloodgrep',
+  projectName: 'spoor',
 
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',
@@ -67,7 +67,7 @@ const config: Config = {
       {
         docs: {
           sidebarPath: './sidebars.ts',
-          editUrl: 'https://github.com/Zozi96/bloodgrep/tree/main/website/',
+          editUrl: 'https://github.com/Zozi96/spoor/tree/main/website/',
         },
         blog: false,
         theme: {
@@ -85,7 +85,7 @@ const config: Config = {
       respectPrefersColorScheme: false,
     },
     navbar: {
-      title: 'bloodgrep',
+      title: 'spoor',
       logo: {
         alt: '',
         src: 'img/icon.svg',
@@ -95,13 +95,13 @@ const config: Config = {
         {to: '/docs/benchmarks', label: 'Benchmarks', position: 'left'},
         {to: '/docs/integrations', label: 'Integrations', position: 'left'},
         {
-          href: 'https://github.com/Zozi96/bloodgrep',
+          href: 'https://github.com/Zozi96/spoor',
           label: 'GitHub',
           position: 'right',
         },
         {
-          href: 'https://github.com/Zozi96/bloodgrep/releases/tag/v0.2.2',
-          label: 'v0.2.2',
+          href: 'https://github.com/Zozi96/spoor/releases/tag/v0.1.0',
+          label: 'v0.1.0',
           position: 'right',
           className: 'navbarVersionBadge',
         },
@@ -122,8 +122,8 @@ const config: Config = {
         {
           title: 'Project',
           items: [
-            {label: 'GitHub', href: 'https://github.com/Zozi96/bloodgrep'},
-            {label: 'Releases', href: 'https://github.com/Zozi96/bloodgrep/releases'},
+            {label: 'GitHub', href: 'https://github.com/Zozi96/spoor'},
+            {label: 'Releases', href: 'https://github.com/Zozi96/spoor/releases'},
             {label: 'Benchmarks', to: '/docs/benchmarks'},
           ],
         },
@@ -135,7 +135,7 @@ const config: Config = {
           ],
         },
       ],
-      copyright: `bloodgrep is MIT licensed. Built with Blood, a pre-alpha language by Anomaly.`,
+      copyright: `spoor is MIT licensed. Built with Blood, a pre-alpha language by Anomaly.`,
     },
     prism: {
       theme: prismThemes.github,

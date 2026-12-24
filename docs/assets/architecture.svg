@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="title desc">
-  <title id="title">bloodgrep Architecture</title>
+  <title id="title">spoor Architecture</title>
   <desc id="desc">Four-stage architecture diagram showing coding agents, global per-user daemon, binary mmap trigram index, and parallel SIMD verification with token budget output.</desc>
   <defs>
     <linearGradient id="topBar" x1="0%" y1="0%" x2="100%" y2="0%">
@@ -37,7 +37,7 @@
     <rect x="0" y="0" width="960" height="5" fill="url(#topBar)"/>
 
     <!-- Header -->
-    <text x="26" y="38" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.3">bloodgrep Architecture</text>
+    <text x="26" y="38" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.3">spoor Architecture</text>
     <text x="26" y="57" fill="#8b949e" font-size="11.5">Query path from coding agents through the zero-copy daemon, binary mmap index, and parallel SIMD verifier</text>
 
     <!-- Layout: margin=24, colW=198, gap=40 => x = 24, 262, 500, 738 (right edge = 936, margin=24) -->
@@ -106,7 +106,7 @@
     <line x1="500" y1="112" x2="698" y2="112" stroke="#dc1f3a" stroke-opacity="0.4" stroke-width="1"/>
     <text x="514" y="99" fill="#fda4af" font-size="12.5" font-weight="700">3. Binary mmap Index</text>
 
-    <text x="514" y="132" fill="#8b949e" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">&lt;repo&gt;/.bloodgrep/</text>
+    <text x="514" y="132" fill="#8b949e" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">&lt;repo&gt;/.spoor/</text>
 
     <rect x="512" y="143" width="174" height="48" rx="6" fill="#231217" stroke="#dc1f3a" stroke-opacity="0.5" stroke-width="0.9"/>
     <text x="524" y="161" fill="#fecdd3" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">base.bgi</text>

@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/spoor.svg" alt="spoor" width="460">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/spoor-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/spoor-light.svg">
+  <img src="docs/assets/spoor-light.svg" alt="spoor" width="460">
+</picture>
 
 <p><strong>Indexed code search built for coding agents, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
 

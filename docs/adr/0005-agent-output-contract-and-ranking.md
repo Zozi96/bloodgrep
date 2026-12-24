@@ -1,6 +1,6 @@
 # 0005: Agent output contract, ranked pages, and rollups
 
-- **Status:** Accepted for §1–§4 (v0.2 Wave 1) and §5 (Wave 2), implemented. §6 is a constraint on later work. §7 is direction, not decided.
+- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2) and §8–§10 (Wave 3), implemented. §6 is a constraint on later work. §7 is direction, not decided.
 - **Date:** 2026-12-24
 - **Extends:** [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md)
 - **Replaces:** the first draft of this ADR (commit `6791993`). See "What changed from the draft".
@@ -108,6 +108,40 @@ v0.3 plans symbol queries (`find_symbol`, approximate callers, `explore`) that w
 
 ## 7. Later waves (not decided)
 
-- **Batch queries** with one shared budget, **working set** from the daemon's watch events, and **cost per response**. New keys are additive in v1.
+- **Batch queries**, the **working set** and the **cost per response** are done: §8, §9 and §10.
 - **Expanding an id** to the lines around it.
 - **Session memory:** cursors and ids do not depend on a session, so it can be added without `v2`.
+
+## 8. Batches (v0.2 Wave 3)
+
+Several searches in one call: `--also PATTERN`, repeatable, on the CLI, and the array `also` in `search_code`. At most 10 in all. On the CLI they share every option. In MCP each item of `also` can have its own `path`, `fixed`, `ignore_case` and `word`; the rest comes from the call.
+
+- **Each query is the search it would be alone.** It has its own ranking, counts, explanation and `next`, and that cursor is used without `also`. A call with both a cursor and `also` is refused.
+- **One budget.** Fixed parts (headings, what each query cost, the stamp) are set aside first. The rest is divided so that no query gets more than it needs, and none less than an equal part unless it needs less. That is repeated up to 4 times, as it only shows on a page what a query needs. What a page leaves of its share goes to the pages after it.
+- **A line is paid for once.** If an earlier query of the batch shows the same line, a later one only refers to it: `shown_elsewhere` (`line` and `query`) in JSON, `(shown for query N)` in text. It counts as shown. Clipped lines are always sent, as they can be clipped in different places.
+- **One deadline.** Every query first gets an equal part of the time that is left. Those that did not finish are tried again with what the others left over, if that is more than they had. Explanations come last and get at most half of the time that is left. MCP uses 80% of its limit, because the process is killed at the limit itself. The CLI has `--timeout`, by default as long as the MCP limit; `0` is none.
+- **An error belongs to its query.** A refused pattern, a missing path or a query that ran out of time has `error` in its place, and the others are answered. Under a deadline a pattern that needs the PikeVM is refused, as nothing can stop it within a line. MCP reports `isError` only when every query failed. The CLI exits with 0 if anything matched, else 2 if a query failed, else 1.
+- **JSON:** `schema`, then `queries`, an array of result objects with `query` (its number, from 1) and `pattern` in place of `schema`, then `truncated` for the whole. `roots` and `filters` are said once when they are the same for all, otherwise by each query.
+
+New modules: `spoor.ask` -> `search`, `daemon`, `index`, `query` (one search by the best route), and `spoor.batch` -> `ask`, `budget`, `explain`, `rank`, `contract`. The page itself is in `src/budget/shared.blood`.
+
+## 9. Working set and freshness (v0.2 Wave 3)
+
+- **The journal** (`src/daemon/journal.blood`) holds, for each repo that the daemon has attached, which files were added or changed and when the daemon saw it. Deleted files are not in it. It is in memory only and holds at most 10,000 paths. When there are more, the older half is forgotten.
+- **It says how far it can be trusted.** `began_ms` is when the first entry can be from. From `since_ms` on, every change is in it. Forgetting entries moves `since_ms` forward. When the index is replaced, the journal is set aside and goes on when the repo is attached again, also with a later `since_ms`, because nobody watched in between. What a reconciliation finds when a repo is attached is not entered.
+- **Windows.** `--modified-since` (MCP `modified_since`) takes an age or a UTC time and goes by modification time, so it works on every route. `--changed-this-session` (`changed_this_session`) also takes files that the journal has, because a file that was moved into place can be new and yet have an old time.
+- **When the session began** is when the MCP server started or, on the CLI, when the daemon began to watch the repo. On the CLI it needs the daemon and is refused without it (exit 2). MCP then goes by modification time and says so.
+- **A window hides nothing in silence.** `window` in JSON, or a note, counts the files and matches left out. `session.complete` is false when the journal does not reach back to the start of the session.
+- **`--order recent`** ranks as before among files of about the same age, and puts newer files first. Age is relative to the newest matched file and doubles from one minute, so the order does not depend on the clock.
+- **`freshness`** is in every JSON document: the state of the `index` as in §5 and, if it was used, `age_s` since it last changed and its `generation`. The generation is another one after every file that is added, changed or removed, and is the same on disk, in memory and in `spoor status`.
+- The window and the order are part of the cursor's fingerprint, the window as it was typed: `2h` remains the same search on the next page.
+
+The search reply of the daemon carries the time each file changed and the state of the journal, so its opcode is new again (9).
+
+## 10. Cost of a response (v0.2 Wave 3)
+
+`usage` is the last key of a JSON document: `tokens`, counted as the budget counts them and including the stamp itself and the notes next to the page; `search_ms`; `explain_ms` if there was something to explain; and `ruled_out_files`, how many of `examined_files` the index ruled out so that nobody read them. In a batch it is there for the whole, and for each query without `tokens`.
+
+- **Every number was measured for that response.** There are no estimates of what was saved.
+- **The room for the stamp is fixed** (200 bytes), so that the same search is always cut at the same place, whatever the numbers are.
+- **Text:** in MCP the stamp is a line `stats: ...`, or a note after a list of paths or when the budget is under 1,000 bytes. On the CLI it goes to stderr: with `--stats` for plain text, always for pages. Plain text on stdout has not changed.

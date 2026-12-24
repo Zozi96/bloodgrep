@@ -305,9 +305,9 @@ priv fn files_to_read(root: str, q: bloodgrep.query.Query, filters: bloodgrep.fi
                 }
             } else {
                 try {
-                    let nom: bloodgrep.index.Nomination = if fresh && rel_prefix == "" {
-                        let walked: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked_parallel(repo_root, filters)
-                        bloodgrep.index.nominate_fresh(repo_root, walked, required)?
+                    let nom: bloodgrep.index.Nomination = if fresh {
+                        let walked: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked_parallel(root, filters)
+                        bloodgrep.index.nominate_fresh_scoped(repo_root, rel_prefix, walked, required)?
                     } else {
                         bloodgrep.index.nominate_mmap(repo_root, rel_prefix, root, required)?
                     }

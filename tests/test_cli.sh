@@ -379,6 +379,7 @@ mkdir -p "$WORK/live/sub"
 printf 'LIVE_INIT_TOK\n' > "$WORK/live/a.txt"
 printf 'LIVE_KEEP_TOK\n' > "$WORK/live/keep.txt"
 printf 'LIVE_SUB_TOK\n' > "$WORK/live/sub/s.txt"
+printf 'LIVE_SUB_EXISTING_TOK\n' > "$WORK/live/sub/existing.txt"
 "$TRI" index "$WORK/live" >/dev/null 2>&1; RC=$?
 check "live index exit 0" 0 "$RC"
 DSTAT="$("$TRI" daemon status 2>/dev/null)"; RC=$?
@@ -416,6 +417,30 @@ check "daemon stop exit 0" 0 "$RC"
 check "daemon status exit 1 after stop" 1 "$RC"
 contains "--no-daemon sees modified edit flushed on daemon stop" "$("$TRI" search LIVE_EDIT_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "a.txt"
 contains "--no-daemon sees created file flushed on daemon stop" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "b.txt"
+
+# --fresh from a subdirectory with --no-daemon finds unindexed new file (issue #2)
+printf 'LIVE_FRESH_SUB_TOK\nLIVE_KEEP_TOK\n' > "$WORK/live/sub/fresh_sub.txt"
+"$TRI" search LIVE_FRESH_SUB_TOK "$WORK/live/sub" -l --no-daemon >/dev/null 2>&1; RC=$?
+check "--no-daemon without --fresh misses unindexed subdir file" 1 "$RC"
+OUT="$("$TRI" search LIVE_FRESH_SUB_TOK "$WORK/live/sub" -l --no-daemon --fresh 2>"$WORK/err")"; RC=$?
+check "--no-daemon --fresh subdir exit 0" 0 "$RC"
+contains "--no-daemon --fresh subdir finds new file" "$OUT" "fresh_sub.txt"
+check "--no-daemon --fresh subdir uses the index" "" "$(cat "$WORK/err")"
+OUT="$(cd "$WORK/live/sub" && "$TRI_ABS" search LIVE_FRESH_SUB_TOK . -l --no-daemon --fresh 2>/dev/null)"; RC=$?
+check "--no-daemon --fresh dot-subdir exit 0" 0 "$RC"
+contains "--no-daemon --fresh dot-subdir finds new file" "$OUT" "fresh_sub.txt"
+python3 - "$TRI" "$WORK/live/sub" <<'PYEOF' && say "ok   parity daemon==no-daemon+fresh==scan (subdir)" || { say "FAIL parity daemon==no-daemon+fresh==scan (subdir)"; FAIL=1; }
+import subprocess,sys,json
+tri,sub=sys.argv[1],sys.argv[2]
+for pat in ("LIVE_FRESH_SUB_TOK", "LIVE_SUB_EXISTING_TOK"):
+    def run(extra):
+        p=subprocess.run([tri,"search",pat,sub,"--json","--budget","0"]+extra,capture_output=True,text=True)
+        d=json.loads(p.stdout)
+        return (sorted((f["path"],f["total_matches"]) for f in d["files"]), d["examined_files"])
+    assert run([])==run(["--no-daemon","--fresh"])==run(["--scan"]), pat
+PYEOF
+rm -f "$WORK/live/sub/fresh_sub.txt"
+"$TRI" daemon stop >/dev/null 2>&1 || true
 
 # ---- v0.2.0 harness additions: `--` separator, legacy index, parity ----
 printf 'code -dash-leading-token here\n' > "$WORK/small/dashlead.txt"

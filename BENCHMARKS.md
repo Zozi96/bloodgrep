@@ -189,6 +189,34 @@ exists only in spoor. CodeGraph's graph layer — callers/callees, impact
 analysis, call-path context across 30+ languages — has no equivalent in
 spoor today; that is a scope difference, not a search-speed result.
 
+## Agent-task eval: MCP against MCP (plan N1, 2026-12-24)
+
+`bench/agent_eval.py` runs six fixed agent tasks on Django through each
+tool's own MCP server — no model in the loop; a task passes when the
+gathered text contains the facts that answer it. CodeGraph 1.6.7's MCP
+server exposes a single tool (`codegraph_explore`), so its MCP arm
+answers everything with explore; its CLI (`query`/`callers`/`explore`,
+with the per-call Node startup included) is measured as a separate,
+labelled arm. Indexing the corpus: spoor 7,184,930 B in 687 ms;
+CodeGraph 185,872,613 B in 70,740 ms.
+
+| Task | spoor | CodeGraph MCP | CodeGraph CLI | both |
+|---|---|---|---|---|
+| def-class (QuerySet) | PASS 1 call, 837 B | PASS 1 call, 8,129 B | fail, 911 B | PASS |
+| def-function (get_wsgi_application) | PASS 1 call, 330 B | PASS 1 call, 1,256 B | PASS, 625 B | PASS |
+| callers (get_response) | PASS 1 call, 7,794 B | PASS 1 call, 4,149 B | PASS, 10,644 B | PASS |
+| explore (understand QuerySet) | fail, 2 calls, 8,729 B | PASS 1 call, 8,129 B | PASS, 8,130 B | PASS |
+| text-setting (SILENCED_SYSTEM_CHECKS) | PASS 1 call, 1,719 B | PASS 1 call, 513 B | PASS, 127 B | PASS |
+| refs-recall (every QuerySet file) | PASS, recall 1.0, 8,005 B | fail, recall 0.318 | fail, recall 0.045 | PASS |
+| **Total** | **5/6, 27,414 B, 7 calls** | **5/6, 30,305 B, 6 calls** | **4/6** | **6/6, 35,543 B** |
+
+What this fixes as targets: spoor's missing piece is the *explore* task —
+one call that joins a definition with its uses inside a budget. The bar
+from the graph plan: pass it in one call at ≤ 4,065 B (half of
+CodeGraph's explore bytes). Definition lookup already passes through
+plain search; `find_symbol` must keep that precision while returning
+the definition directly, and references must keep recall 1.0.
+
 ## Reproducing
 
 ```sh

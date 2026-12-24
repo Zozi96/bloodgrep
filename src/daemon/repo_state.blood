@@ -46,6 +46,10 @@ pub linear struct RepoState {
     updated_ms: u64,
     /// `Watched.watch`, as long as the watcher has no blind spot.
     watch: u64,
+    graph_overlay: spoor.graph.GraphOverlay,
+    graph_snap: Option<spoor.graph.GraphSnapshot>,
+    graph_dirty: bool,
+    base_def_snaps: Vec<spoor.graph.DiffDefSnap>,
 }
 
 priv fn watch_ignore_list() -> Vec<str> {
@@ -64,6 +68,7 @@ pub fn RepoState.close(move r: RepoState) needs { std.sys.Fs } {
         repo_id: _, root: _, idx_dir: _, cache_root: _, base_map, base_hdr: _, base_stamp: _,
         overlay: _, path_to_id: _, watcher, watch_root_id: _,
         last_used_ms: _, dirty_since_ms: _, journal: _, updated_ms: _, watch: _,
+        graph_overlay: _, graph_snap: _, graph_dirty: _, base_def_snaps: _,
     } = move r
     watch.Watch.close(move watcher)
     let _ = try std.ReadMap.close(move base_map)
@@ -91,6 +96,7 @@ pub fn RepoState.attach(
         f => fail spoor.index.Unusable { why: spoor.index.reason_in(f, idx_dir) }
     }
     let overlay: spoor.index.LiveOverlay = spoor.index.load_overlay_in(idx_dir, base_hdr.header_hash, base_hdr.next_id)
+    let graph_overlay: spoor.graph.GraphOverlay = spoor.graph.load_graph_overlay_in(idx_dir, base_hdr.header_hash)
     let cfg: watch.Config = watch.Config {
         ignore: watch_ignore_list(),
         coalesce_ms: 0u64,
@@ -129,9 +135,19 @@ pub fn RepoState.attach(
         journal: Journal.start(.None, 0),
         updated_ms: updated_ms,
         watch: watch_id,
+        graph_overlay: move graph_overlay,
+        graph_snap: .None,
+        graph_dirty: true,
+        base_def_snaps: [],
     }
     if !skip_reconcile {
         let _ = state.reconcile(cache)
+    }
+    // Capture attach-time definition snapshot baseline for `workspace_changes(mode="symbols")`.
+    if state.ensure_graph_snap() {
+        if state.graph_snap is .Some(snap) {
+            state.base_def_snaps = collect_def_snaps(snap)
+        }
     }
     // What changed before this is not news of the daemon's own.
     state.journal = Journal.start(before, spoor.index.wall_ms())
@@ -239,6 +255,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
             .Delete => {
                 if r.path_to_id.remove(rel) is .Some(old_id) {
                     r.overlay.tombstone(old_id, now_wall)
+                    r.graph_overlay.tombstone(old_id, now_wall)
+                    r.graph_dirty = true
                     if !r.journal.note_kind(rel, .Deleted, now_wall, old_id) { r.lose_track() }
                     cache.invalidate(r.repo_id, old_id)
                 }
@@ -250,6 +268,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                     .None => {
                         if r.path_to_id.remove(rel) is .Some(old_id) {
                             r.overlay.tombstone(old_id, now_wall)
+                            r.graph_overlay.tombstone(old_id, now_wall)
+                            r.graph_dirty = true
                             if !r.journal.note_kind(rel, .Deleted, now_wall, old_id) { r.lose_track() }
                             cache.invalidate(r.repo_id, old_id)
                         }
@@ -258,6 +278,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         if s.kind != std.sys.FileKind.File {
                             if r.path_to_id.remove(rel) is .Some(old_id) {
                                 r.overlay.tombstone(old_id, now_wall)
+                                r.graph_overlay.tombstone(old_id, now_wall)
+                                r.graph_dirty = true
                                 if !r.journal.note_kind(rel, .Deleted, now_wall, old_id) { r.lose_track() }
                                 cache.invalidate(r.repo_id, old_id)
                             }
@@ -274,6 +296,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                             existed = true
                             prev_id = old_id
                             r.overlay.tombstone(old_id, now_wall)
+                            r.graph_overlay.tombstone(old_id, now_wall)
+                            r.graph_dirty = true
                             cache.invalidate(r.repo_id, old_id)
                         }
                         let row: spoor.files.WalkRow = spoor.files.WalkRow {
@@ -294,6 +318,13 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         let binary: bool = spoor.files.is_binary(data)
                         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                         let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
+                        let facts: spoor.symbols.FileGraphFacts = if binary {
+                            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                        } else {
+                            spoor.symbols.extract_file_graph(rel, data)
+                        }
+                        r.graph_overlay.add_file(new_id, rel, spoor.index.raw_file_graph_from_facts(new_id, rel, move facts), now_wall)
+                        r.graph_dirty = true
                         let kind: ChangeKind = if existed { .Modified } else { .Added }
                         if !r.journal.note_kind(rel, kind, now_wall, prev_id) { r.lose_track() }
                         r.path_to_id.insert(rel, new_id)
@@ -331,6 +362,8 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { 
             existed = true
             prev_id = old_id
             r.overlay.tombstone(old_id, now_wall)
+            r.graph_overlay.tombstone(old_id, now_wall)
+            r.graph_dirty = true
             cache.invalidate(r.repo_id, old_id)
         }
         if !spoor.index.read_unchanged_into(f.clone(), mut buf) {
@@ -344,6 +377,13 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { 
         let binary: bool = spoor.files.is_binary(data)
         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
         let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
+        let facts: spoor.symbols.FileGraphFacts = if binary {
+            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+        } else {
+            spoor.symbols.extract_file_graph(f.rel, data)
+        }
+        r.graph_overlay.add_file(new_id, f.rel, spoor.index.raw_file_graph_from_facts(new_id, f.rel, move facts), now_wall)
+        r.graph_dirty = true
         let kind: ChangeKind = if existed { .Modified } else { .Added }
         if !r.journal.note_kind(f.rel, kind, now_wall, prev_id) { r.lose_track() }
         changes += 1
@@ -354,6 +394,8 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { 
         if !seen.contains(p) {
             if r.path_to_id.remove(p) is .Some(old_id) {
                 r.overlay.tombstone(old_id, now_wall)
+                r.graph_overlay.tombstone(old_id, now_wall)
+                r.graph_dirty = true
                 if r.stat_missing(p) {
                     if !r.journal.note_kind(p, .Deleted, now_wall, old_id) { r.lose_track() }
                 }
@@ -694,7 +736,7 @@ priv fn make_target(repo_root: str, rel_prefix: str, display_root: str, file_id:
 /// Persist dirty overlay atomically to `delta.bgi`, or compact into a fresh `base.bgi`
 /// when stale > 15% or overlay exceeds 2,000 files.
 pub fn RepoState.persist_or_compact(mut r: RepoState, cache: GlobalCache, pid: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
-    if r.overlay.dirty_count == 0u64 { return }
+    if r.overlay.dirty_count == 0u64 && r.graph_overlay.dirty_count == 0u64 { return }
     if spoor.index.needs_compaction(r.base_hdr.next_id, r.overlay.tombstones.len(), r.overlay.files.len(), 0u64) {
         let files: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(r.root, spoor.files.Filters { hidden: true })
         if (try spoor.index.refresh_in(r.root, r.idx_dir, files, true)) is .Ok(_) {
@@ -705,6 +747,9 @@ pub fn RepoState.persist_or_compact(mut r: RepoState, cache: GlobalCache, pid: u
                     r.base_hdr = new_hdr
                     r.base_stamp = new_stamp
                     r.overlay = spoor.index.LiveOverlay.new(r.base_hdr.header_hash, r.base_hdr.next_id)
+                    r.graph_overlay = spoor.graph.GraphOverlay.new(r.base_hdr.header_hash)
+                    r.graph_snap = .None
+                    r.graph_dirty = true
                     r.path_to_id = build_path_map(r.base_map.view_of(), r.base_hdr, r.overlay)
                     r.dirty_since_ms = 0u64
                     r.updated_ms = spoor.index.wall_ms()
@@ -721,11 +766,115 @@ pub fn RepoState.persist_or_compact(mut r: RepoState, cache: GlobalCache, pid: u
     let lock_res = try spoor.index.take_lock_in(r.root, r.idx_dir)
     if move lock_res is .Ok(lock) {
         defer spoor.index.release(move lock)
-        if (try r.overlay.persist_in(r.idx_dir, pid)) is .Ok(_) {
-            r.overlay.dirty_count = 0u64
-            r.dirty_since_ms = 0u64
+        if r.overlay.dirty_count > 0u64 {
+            if (try r.overlay.persist_in(r.idx_dir, pid)) is .Ok(_) {
+                r.overlay.dirty_count = 0u64
+                r.dirty_since_ms = 0u64
+            }
+        }
+        if r.graph_overlay.dirty_count > 0u64 {
+            if (try r.graph_overlay.persist_in(r.idx_dir, pid)) is .Ok(_) {
+                r.graph_overlay.dirty_count = 0u64
+            }
         }
     }
+}
+
+priv fn collect_def_snaps(snap: spoor.graph.GraphSnapshot) -> Vec<spoor.graph.DiffDefSnap> {
+    let out: Vec<spoor.graph.DiffDefSnap> = Vec.with_capacity(snap.defs.len())
+    for d in snap.defs {
+        out.push(spoor.graph.DiffDefSnap {
+            file: snap.file_path(d.file_id),
+            enclosing: d.enclosing.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            line: d.line,
+            sig_hash: d.sig_hash,
+            exported: d.exported,
+        })
+    }
+    out
+}
+
+priv fn RepoState.ensure_graph_snap(mut r: RepoState) -> bool needs { std.sys.Fs } {
+    if !r.graph_dirty && r.graph_snap is .Some(_) {
+        return true
+    }
+    let gmap_res = try spoor.graph.open_graph_map_in(r.idx_dir, r.base_hdr.header_hash)
+    match move gmap_res {
+        .Err(_) => {
+            r.graph_snap = .None
+            r.graph_dirty = false
+            false
+        },
+        .Ok((gmap, _hdr)) => {
+            defer { let _ = try std.ReadMap.close(move gmap) }
+            match (try spoor.graph.snapshot_from_bytes(gmap.view_of(), r.base_hdr.header_hash, .Some(r.graph_overlay.clone()))) {
+                .Ok(snap) => {
+                    r.graph_snap = .Some(move snap)
+                    r.graph_dirty = false
+                    true
+                },
+                .Err(_) => {
+                    r.graph_snap = .None
+                    r.graph_dirty = false
+                    false
+                },
+            }
+        },
+    }
+}
+
+/// Execute a warm Code Graph query after a synchronous watcher drain.
+pub fn RepoState.query_graph(
+    mut r: RepoState,
+    req: GraphRequest,
+    cache: GlobalCache,
+) -> GraphResponse needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    r.drain_watcher(cache)
+    r.last_used_ms = spoor.index.now_ms()
+    if !r.ensure_graph_snap() {
+        return GraphResponse { ok: false, body: "no Code Graph at ${r.root}; run `spoor index --rebuild`" }
+    }
+    let .Some(snap) = r.graph_snap else {
+        return GraphResponse { ok: false, body: "no Code Graph at ${r.root}; run `spoor index --rebuild`" }
+    }
+    let scoped_target: str = if req.rel_prefix.len() > 0u64 && req.target.len() > 0u64 && (req.mode == "file_deps" || req.mode == "dead_code") {
+        "${req.rel_prefix}/${req.target}"
+    } else if req.rel_prefix.len() > 0u64 && req.mode == "dead_code" {
+        req.rel_prefix.clone()
+    } else {
+        req.target.clone()
+    }
+    let body: str = if req.mode == "explore" {
+        spoor.graph.graph_explore(snap, req.target, req.budget_tokens, req.json)
+    } else if req.mode == "impact" {
+        let changed_rels: Vec<str> = []
+        if req.changed {
+            for e in r.journal.entries_since(0u64) {
+                changed_rels.push(e.rel.clone())
+            }
+        }
+        let hops: u64 = if req.param_u64 == 0u64 { 3u64 } else { req.param_u64 }
+        spoor.graph.graph_impact(snap, req.target, hops, changed_rels, req.budget_tokens, req.json)
+    } else if req.mode == "call_path" {
+        let max_d: u64 = if req.param_u64 == 0u64 { 8u64 } else { req.param_u64 }
+        spoor.graph.graph_call_path(snap, req.target, req.target2, max_d, req.budget_tokens, req.json)
+    } else if req.mode == "file_deps" {
+        let sub: str = if req.submode.len() > 0u64 { req.submode.clone() } else { "all" }
+        spoor.graph.graph_file_deps(snap, scoped_target, sub, req.budget_tokens, req.json)
+    } else if req.mode == "dead_code" {
+        spoor.graph.graph_dead_code(snap, scoped_target, req.budget_tokens, req.json)
+    } else if req.mode == "arch_map" {
+        let top_k: u64 = if req.param_u64 == 0u64 { 10u64 } else { req.param_u64 }
+        spoor.graph.graph_arch_map(snap, top_k, req.budget_tokens, req.json)
+    } else if req.mode == "symbols_diff" {
+        let cur: Vec<spoor.graph.DiffDefSnap> = collect_def_snaps(snap)
+        spoor.graph.graph_symbol_diff_snaps(r.base_def_snaps, cur, req.budget_tokens, req.json)
+    } else {
+        return GraphResponse { ok: false, body: "unknown graph mode: ${req.mode}" }
+    }
+    GraphResponse { ok: true, body: body }
 }
 
 priv fn join_repo_path(repo_root: str, rel: str) -> str {

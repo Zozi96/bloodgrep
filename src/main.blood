@@ -36,6 +36,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "files" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.files(rest, VERSION) } } }
     if cmd == "read" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.read(rest, VERSION) } }
     if cmd == "changes" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.changes(rest, VERSION) } } }
+    if cmd == "impact" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.impact(rest, VERSION) } }
+    if cmd == "path" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.path_cmd(rest, VERSION) } }
+    if cmd == "deps" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.deps(rest, VERSION) } }
+    if cmd == "dead" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.dead(rest, VERSION) } }
+    if cmd == "arch" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.arch(rest, VERSION) } }
     if cmd == "index" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
     if cmd == "status" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.status(rest) } } }
     if cmd == "drop" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.drop(rest) } }

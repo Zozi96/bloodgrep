@@ -121,6 +121,7 @@ priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms:
     if name == "find_files" { return files_reply(id, args, version) }
     if name == "read_code" { return read_reply(id, args, version, session, mut sent) }
     if name == "workspace_changes" { return changes_reply(id, args, version) }
+    if name == "graph" { return graph_reply(id, args, version) }
     if name == "find_symbol" { return symbol_reply(id, args, version, limit_s, session, mut sent) }
     if name == "find_references" { return refs_reply(id, args, version, limit_s, session, mut sent) }
     if name == "explore" { return explore_reply(id, args, version, limit_s, session, mut sent) }
@@ -509,11 +510,11 @@ priv fn read_reply(id: std.json.Value, args: std.json.Value, version: str, own_s
     tool_result(id, [out], !res.ok)
 }
 
-/// Run one tools/call workspace_changes request (`files` or `dangling`), in the worker.
+/// Run one tools/call workspace_changes request (`files`, `dangling`, or `symbols`), in the worker.
 priv fn changes_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let mode: str = member(args, "mode").as_str() ?? "files"
-    if mode != "files" && mode != "dangling" {
-        return tool_error(id, "workspace_changes", spoor.budget.one_line("'mode' is files or dangling, not $mode"))
+    if mode != "files" && mode != "dangling" && mode != "symbols" {
+        return tool_error(id, "workspace_changes", spoor.budget.one_line("'mode' is files, dangling, or symbols, not $mode"))
     }
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0u64 { path } else { "." }
@@ -525,6 +526,9 @@ priv fn changes_reply(id: std.json.Value, args: std.json.Value, version: str) ->
     let budget: u64 = member(args, "budget").as_u64() ?? 2000u64
     let json: bool = member(args, "json").as_bool() ?? false
     let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    if mode == "symbols" {
+        return run_mcp_graph(id, "workspace_changes", version, root, "symbols_diff", "", "", "", 0u64, false, budget, json, no_daemon)
+    }
     if mode == "files" {
         if !no_daemon {
             if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
@@ -632,6 +636,116 @@ priv fn changes_reply(id: std.json.Value, args: std.json.Value, version: str) ->
     res.source = source
     res.since_ms = since_ms
     tool_result(id, [spoor.changes.render_changes(res, json)], false)
+}
+
+priv fn run_mcp_graph(
+    id: std.json.Value,
+    tool_name: str,
+    version: str,
+    root: str,
+    mode: str,
+    target: str,
+    target2: str,
+    submode: str,
+    param_u64: u64,
+    changed: bool,
+    budget_tokens: u64,
+    json: bool,
+    no_daemon: bool,
+) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let .Some((repo_root, rel_prefix)) = spoor.index.find_index_root(root) else {
+        return tool_error(id, tool_name, spoor.budget.one_line("no Code Graph index at $root; run `spoor index` to build it"))
+    }
+    if !no_daemon {
+        let _ = spoor.daemon.ensure_running(version, .None)
+        let req: spoor.daemon.GraphRequest = spoor.daemon.GraphRequest {
+            repo_root: repo_root.clone(),
+            rel_prefix: rel_prefix.clone(),
+            mode: mode.clone(),
+            target: target.clone(),
+            target2: target2.clone(),
+            submode: submode.clone(),
+            param_u64: param_u64,
+            changed: changed,
+            budget_tokens: budget_tokens,
+            json: json,
+        }
+        if move spoor.daemon.try_graph(version, req) is .Ok(resp) {
+            return if resp.ok { tool_result(id, [resp.body], false) } else { tool_error(id, tool_name, spoor.budget.one_line(resp.body)) }
+        }
+    }
+    if changed {
+        return tool_error(id, tool_name, "'changed' requires a running daemon tracking live edits")
+    }
+    if mode == "symbols_diff" {
+        return tool_error(id, tool_name, "'mode=symbols' requires a running daemon holding the baseline symbol snapshot")
+    }
+    let idx_dir: str = spoor.index.dir_of(repo_root)
+    let (base_map, base_hdr) = try { spoor.index.open_base_map_in(repo_root, idx_dir)? } catch {
+        f => return tool_error(id, tool_name, spoor.budget.one_line(spoor.index.reason_in(f, idx_dir))),
+    }
+    let base_tag: u64 = base_hdr.header_hash
+    let _ = try std.ReadMap.close(move base_map)
+    let snap: spoor.graph.GraphSnapshot = spoor.graph.load_snapshot(idx_dir, base_tag)
+    if !snap.valid {
+        return tool_error(id, tool_name, spoor.budget.one_line("no Code Graph at $repo_root; run `spoor index --rebuild`"))
+    }
+    let scoped_target: str = if rel_prefix.len() > 0u64 && target.len() > 0u64 && (mode == "file_deps" || mode == "dead_code") {
+        "$rel_prefix/$target"
+    } else if rel_prefix.len() > 0u64 && mode == "dead_code" {
+        rel_prefix.clone()
+    } else {
+        target.clone()
+    }
+    let body: str = if mode == "explore" {
+        spoor.graph.graph_explore(snap, target, budget_tokens, json)
+    } else if mode == "impact" {
+        let hops: u64 = if param_u64 == 0u64 { 3u64 } else { param_u64 }
+        spoor.graph.graph_impact(snap, target, hops, [], budget_tokens, json)
+    } else if mode == "call_path" {
+        let max_d: u64 = if param_u64 == 0u64 { 8u64 } else { param_u64 }
+        spoor.graph.graph_call_path(snap, target, target2, max_d, budget_tokens, json)
+    } else if mode == "file_deps" {
+        let sub: str = if submode.len() > 0u64 { submode.clone() } else { "all" }
+        spoor.graph.graph_file_deps(snap, scoped_target, sub, budget_tokens, json)
+    } else if mode == "dead_code" {
+        spoor.graph.graph_dead_code(snap, scoped_target, budget_tokens, json)
+    } else if mode == "arch_map" {
+        let top_k: u64 = if param_u64 == 0u64 { 10u64 } else { param_u64 }
+        spoor.graph.graph_arch_map(snap, top_k, budget_tokens, json)
+    } else {
+        return tool_error(id, tool_name, spoor.budget.one_line("unknown graph mode: $mode"))
+    }
+    tool_result(id, [body], false)
+}
+
+/// Run one tools/call graph request (temporary 11th tool; consolidated in Wave 4).
+priv fn graph_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let mode: str = member(args, "mode").as_str() ?? ""
+    if mode != "explore" && mode != "impact" && mode != "call_path" && mode != "file_deps" && mode != "dead_code" && mode != "arch_map" {
+        return tool_error(id, "graph", spoor.budget.one_line("'mode' must be explore, impact, call_path, file_deps, dead_code, or arch_map, not '$mode'"))
+    }
+    let path: str = member(args, "path").as_str() ?? ""
+    let root: str = if path.len() > 0u64 { path } else { "." }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if !(st is .Some(s) && s.kind == std.sys.FileKind.Dir) {
+        return tool_error(id, "graph", spoor.budget.one_line("no folder at $root"))
+    }
+    let target: str = member(args, "target").as_str() ?? ""
+    let target2: str = member(args, "to").as_str() ?? ""
+    let submode: str = member(args, "deps_mode").as_str() ?? "all"
+    let param_u64: u64 = member(args, "hops").as_u64() ?? 0u64
+    let changed: bool = member(args, "changed").as_bool() ?? false
+    let budget: u64 = member(args, "budget").as_u64() ?? 2000u64
+    let json: bool = member(args, "json").as_bool() ?? false
+    let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    if (mode == "explore" || (mode == "impact" && !changed)) && target.len() == 0u64 {
+        return tool_error(id, "graph", "argument 'target' is required for mode '$mode'")
+    }
+    if mode == "call_path" && (target.len() == 0u64 || target2.len() == 0u64) {
+        return tool_error(id, "graph", "arguments 'target' and 'to' are required for mode 'call_path'")
+    }
+    run_mcp_graph(id, "graph", version, root, mode, target, target2, submode, param_u64, changed, budget, json, no_daemon)
 }
 
 /// Run one tools/call find_symbol request, in the worker.

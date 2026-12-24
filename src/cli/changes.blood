@@ -31,8 +31,8 @@ pub fn changes(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
             i += 1u64
             let v: str = args[i].clone()
             if a == "--mode" {
-                if v != "files" && v != "dangling" {
-                    complain("spoor changes: --mode is files or dangling, not $v")
+                if v != "files" && v != "dangling" && v != "symbols" {
+                    complain("spoor changes: --mode is files, dangling, or symbols, not $v")
                     return 2u8
                 }
                 mode = v
@@ -73,6 +73,12 @@ pub fn changes(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
         let res: spoor.changes.ChangesResult = run_files_mode(root, since_ms, budget, no_daemon, version)
         put_out(spoor.changes.render_changes(res, json), [])
         return if res.files.len() > 0u64 || res.complete { 0u8 } else { 1u8 }
+    }
+    if mode == "symbols" {
+        return match run_graph_query(version, root, "symbols_diff", "", "", "", 0u64, false, budget, json, no_daemon) {
+            .Ok(body) => { put_out(body, []); 0u8 },
+            .Err(why) => { complain("spoor changes: $why"); 1u8 },
+        }
     }
     let res: spoor.changes.ChangesResult = run_dangling_mode(root, since_ms, deleted, removed_defs, budget, no_daemon, version)
     put_out(spoor.changes.render_changes(res, json), [])

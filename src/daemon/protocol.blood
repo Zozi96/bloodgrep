@@ -28,6 +28,8 @@ pub const OP_READ_FILE: u8 = 14u8
 pub const OP_FIND_FILES: u8 = 15u8
 /// Return journaled added/modified/deleted changes after a synchronous watcher drain.
 pub const OP_CHANGES: u8 = 17u8
+/// Execute a warm `<5ms` Code Graph query against the daemon's cached CSR `GraphSnapshot`.
+pub const OP_GRAPH: u8 = 18u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -212,6 +214,25 @@ pub struct ChangesResponse {
     pub watched: spoor.search.Watched = spoor.search.Watched {},
     pub entries: Vec<ChangeEntry> = [],
     pub truncated: bool = false,
+}
+
+pub struct GraphRequest {
+    pub repo_root: str,
+    pub rel_prefix: str = "",
+    /// `"explore" | "impact" | "call_path" | "file_deps" | "dead_code" | "arch_map" | "symbols_diff"`.
+    pub mode: str,
+    pub target: str = "",
+    pub target2: str = "",
+    pub submode: str = "",
+    pub param_u64: u64 = 0,
+    pub changed: bool = false,
+    pub budget_tokens: u64 = 2000,
+    pub json: bool = false,
+}
+
+pub struct GraphResponse {
+    pub ok: bool,
+    pub body: str,
 }
 
 // ---------------- low-level framing ----------------
@@ -968,6 +989,59 @@ pub fn decode_changes_resp(mut c: Cursor) -> ChangesResponse fails { ProtoError 
         entries: move entries,
         truncated: truncated,
     }
+}
+
+pub fn encode_graph_req(token: Vec<u8>, req: GraphRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_GRAPH)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_prefix)
+    put_str(mut b, req.mode)
+    put_str(mut b, req.target)
+    put_str(mut b, req.target2)
+    put_str(mut b, req.submode)
+    b.push_u64_le(req.param_u64)
+    let flags: u8 = (if req.changed { 1u8 } else { 0u8 }) | (if req.json { 2u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_u64_le(req.budget_tokens)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_graph_req(mut c: Cursor) -> GraphRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let rel_prefix: str = c.str()?
+    let mode: str = c.str()?
+    let target: str = c.str()?
+    let target2: str = c.str()?
+    let submode: str = c.str()?
+    let param_u64: u64 = c.u64()?
+    let flags: u8 = c.u8()?
+    let budget_tokens: u64 = c.u64()?
+    GraphRequest {
+        repo_root: repo_root,
+        rel_prefix: rel_prefix,
+        mode: mode,
+        target: target,
+        target2: target2,
+        submode: submode,
+        param_u64: param_u64,
+        changed: (flags & 1u8) != 0u8,
+        budget_tokens: budget_tokens,
+        json: (flags & 2u8) != 0u8,
+    }
+}
+
+pub fn encode_graph_resp(resp: GraphResponse) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.body.len() + 16u64)
+    b.push_byte(STATUS_OK)
+    b.push_byte(if resp.ok { 1u8 } else { 0u8 })
+    put_str(mut b, resp.body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_graph_resp(mut c: Cursor) -> GraphResponse fails { ProtoError } {
+    let ok: bool = c.u8()? != 0u8
+    let body: str = c.str()?
+    GraphResponse { ok: ok, body: body }
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

@@ -751,21 +751,34 @@ priv fn refresh_locked(root: str, idx_dir: str, files: Vec<spoor.files.WalkRow>,
             let ov: LiveOverlay = load_overlay_in(idx_dir, base_tag, base_next_id)
             out.compacted = needs_compaction(base_next_id, ov.tombstones.len() + d.dropped.len(), ov.files.len(), d.fold.len())
             if !out.compacted {
+                let gov: spoor.graph.GraphOverlay = spoor.graph.load_graph_overlay_in(idx_dir, base_tag)
                 let known: Map<str, Row> = by_path(existing_rows)
                 let tset: TrigramSet = TrigramSet.new()
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
                 let now: u64 = wall_ms()
-                for id in d.dropped { ov.tombstone(id.to_u32(), now) }
+                for id in d.dropped {
+                    ov.tombstone(id.to_u32(), now)
+                    gov.tombstone(id.to_u32(), now)
+                }
                 for f in d.fold {
                     if !read_unchanged_into(f, mut buf) { continue }
                     let data: [u8] = buf.view_of()
                     let binary: bool = spoor.files.is_binary(data)
                     let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                     if !known.contains(f.rel) { out.added += 1u64 }
-                    let _ = ov.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now)
+                    let new_id: u32 = ov.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now)
+                    let facts: spoor.symbols.FileGraphFacts = if binary {
+                        spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                    } else {
+                        spoor.symbols.extract_file_graph(f.rel, data)
+                    }
+                    let raw: spoor.graph.RawFileGraph = raw_file_graph_from_facts(new_id, f.rel, move facts)
+                    gov.add_file(new_id, f.rel, raw, now)
                 }
                 try {
-                    ov.persist_in(idx_dir, std.sys.Process.pid())?
+                    let pid: u32 = std.sys.Process.pid()
+                    ov.persist_in(idx_dir, pid)?
+                    let _ = try gov.persist_in(idx_dir, pid)
                     return out
                 } catch { std.sys.IoError { .. } => fail Unusable { why: "cannot update delta at ${delta_path_in(idx_dir)}; $LAST_RESORT" } }
             }

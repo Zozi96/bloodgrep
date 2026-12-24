@@ -15,6 +15,7 @@ pub fn explore(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
     let names: Vec<str> = []
     let scan: bool = false
     let index: bool = false
+    let use_graph: bool = false
     let end_opts: bool = false
     let i: u64 = 0
     while i < args.len() {
@@ -25,6 +26,8 @@ pub fn explore(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
             end_opts = true
         } else if a == "--json" {
             w.shape.json = true
+        } else if a == "--graph" {
+            use_graph = true
         } else if a == "--hidden" {
             w.options.filters.hidden = true
         } else if a == "--no-ignore" {
@@ -80,6 +83,12 @@ pub fn explore(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
     }
     w.name = names[0].clone()
     if names.len() == 2 { w.root = names[1].clone() }
+    if use_graph {
+        return match run_graph_query(version, w.root, "explore", w.name, "", "", 0u64, false, w.shape.max_tokens, w.shape.json, w.no_daemon) {
+            .Ok(body) => { put_out(body, []); 0 },
+            .Err(why) => { complain("spoor explore: $why"); 1 },
+        }
+    }
     let a: spoor.explore.Answer = try { spoor.explore.run(w)? } catch { spoor.explore.Refused { why } => {
         complain("spoor explore: $why")
         return 2

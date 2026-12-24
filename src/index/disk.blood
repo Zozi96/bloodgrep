@@ -275,6 +275,7 @@ pub fn stored_bytes(root: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
 
 pub fn stored_bytes_in(dir: str) -> u64 needs { std.sys.Fs } {
     file_len(base_path_in(dir)) + file_len(delta_path_in(dir))
+        + file_len(spoor.graph.graph_path_in(dir)) + file_len(spoor.graph.graph_delta_path_in(dir))
 }
 
 priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
@@ -288,8 +289,10 @@ priv fn remove(path: str) -> bool needs { std.sys.Fs } {
 priv fn files_in(dir: str) -> Vec<str> {
     let base: str = base_path_in(dir)
     let delta: str = delta_path_in(dir)
+    let graph: str = spoor.graph.graph_path_in(dir)
+    let graph_delta: str = spoor.graph.graph_delta_path_in(dir)
     let db: str = legacy_db_in(dir)
-    [base, delta, db, "$db-journal", "$db-wal", "$db-shm"]
+    [base, delta, graph, graph_delta, db, "$db-journal", "$db-wal", "$db-shm"]
 }
 
 priv fn remove_legacy_sqlite_in(dir: str) needs { std.sys.Fs } {

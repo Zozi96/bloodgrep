@@ -1,0 +1,271 @@
+namespace spoor.cli
+
+/// Shared runner for warm Code Graph queries: hits daemon `OP_GRAPH = 18u8`
+/// (with synchronous watcher drain and live `GraphOverlay`), falling back to
+/// direct mmap `graph.bgi` + `graph_delta.bgi` when daemon is unavailable or
+/// `--no-daemon` is passed.
+pub fn run_graph_query(
+    version: str,
+    root: str,
+    mode: str,
+    target: str,
+    target2: str,
+    submode: str,
+    param_u64: u64,
+    changed: bool,
+    budget_tokens: u64,
+    json: bool,
+    no_daemon: bool,
+) -> std.Result<str, str> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let .Some((repo_root, rel_prefix)) = spoor.index.find_index_root(root) else {
+        return .Err("no Code Graph index at $root; run `spoor index` to build it")
+    }
+    if !no_daemon {
+        let _ = spoor.daemon.ensure_running(version, .None)
+        let req: spoor.daemon.GraphRequest = spoor.daemon.GraphRequest {
+            repo_root: repo_root.clone(),
+            rel_prefix: rel_prefix.clone(),
+            mode: mode.clone(),
+            target: target.clone(),
+            target2: target2.clone(),
+            submode: submode.clone(),
+            param_u64: param_u64,
+            changed: changed,
+            budget_tokens: budget_tokens,
+            json: json,
+        }
+        if move spoor.daemon.try_graph(version, req) is .Ok(resp) {
+            return if resp.ok { .Ok(resp.body) } else { .Err(resp.body) }
+        }
+    }
+    if changed {
+        return .Err("--changed requires a running daemon tracking live edits")
+    }
+    if mode == "symbols_diff" {
+        return .Err("--mode symbols requires a running daemon holding the baseline symbol snapshot")
+    }
+    // Direct disk fallback (`graph.bgi` + `graph_delta.bgi`).
+    let idx_dir: str = spoor.index.dir_of(repo_root)
+    let (base_map, base_hdr) = try { spoor.index.open_base_map_in(repo_root, idx_dir)? } catch {
+        f => return .Err(spoor.index.reason_in(f, idx_dir)),
+    }
+    let base_tag: u64 = base_hdr.header_hash
+    let _ = try std.ReadMap.close(move base_map)
+    let snap: spoor.graph.GraphSnapshot = spoor.graph.load_snapshot(idx_dir, base_tag)
+    if !snap.valid {
+        return .Err("no Code Graph at $repo_root; run `spoor index --rebuild`")
+    }
+    let scoped_target: str = if rel_prefix.len() > 0u64 && target.len() > 0u64 && (mode == "file_deps" || mode == "dead_code") {
+        "$rel_prefix/$target"
+    } else if rel_prefix.len() > 0u64 && mode == "dead_code" {
+        rel_prefix.clone()
+    } else {
+        target.clone()
+    }
+    let body: str = if mode == "explore" {
+        spoor.graph.graph_explore(snap, target, budget_tokens, json)
+    } else if mode == "impact" {
+        let hops: u64 = if param_u64 == 0u64 { 3u64 } else { param_u64 }
+        spoor.graph.graph_impact(snap, target, hops, [], budget_tokens, json)
+    } else if mode == "call_path" {
+        let max_d: u64 = if param_u64 == 0u64 { 8u64 } else { param_u64 }
+        spoor.graph.graph_call_path(snap, target, target2, max_d, budget_tokens, json)
+    } else if mode == "file_deps" {
+        let sub: str = if submode.len() > 0u64 { submode.clone() } else { "all" }
+        spoor.graph.graph_file_deps(snap, scoped_target, sub, budget_tokens, json)
+    } else if mode == "dead_code" {
+        spoor.graph.graph_dead_code(snap, scoped_target, budget_tokens, json)
+    } else if mode == "arch_map" {
+        let top_k: u64 = if param_u64 == 0u64 { 10u64 } else { param_u64 }
+        spoor.graph.graph_arch_map(snap, top_k, budget_tokens, json)
+    } else {
+        return .Err("unknown graph mode: $mode")
+    }
+    .Ok(body)
+}
+
+/// `spoor impact <target|--changed> [path] [--hops N] [--budget N] [--json] [--no-daemon]`
+pub fn impact(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let changed: bool = false
+    let hops: u64 = 3u64
+    let budget: u64 = 2000u64
+    let json: bool = false
+    let no_daemon: bool = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--changed" { changed = true }
+        else if a == "--json" { json = true }
+        else if a == "--no-daemon" { no_daemon = true }
+        else if a == "--hops" || a == "--budget" || a == "--max-tokens" {
+            if i + 1u64 >= args.len() { complain("spoor impact: $a needs a value"); return 2u8 }
+            i += 1u64
+            let v: u64 = std.num.parse_u64(args[i]) ?? { complain("spoor impact: $a needs a whole number"); return 2u8 }
+            if a == "--hops" { hops = v } else { budget = v }
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            complain("spoor impact: unknown option $a"); return 2u8
+        } else { pos.push(a) }
+        i += 1u64
+    }
+    let target: str = ""
+    let root: str = "."
+    if changed {
+        if pos.len() > 1u64 { complain("spoor impact: unexpected argument ${pos[pos.len() - 1u64]}"); return 2u8 }
+        if pos.len() == 1u64 { root = pos[0u64].clone() }
+    } else {
+        if pos.len() == 0u64 { complain("spoor impact: missing <target> or --changed"); return 2u8 }
+        if pos.len() > 2u64 { complain("spoor impact: unexpected argument ${pos[pos.len() - 1u64]}"); return 2u8 }
+        target = pos[0u64].clone()
+        if pos.len() == 2u64 { root = pos[1u64].clone() }
+    }
+    match run_graph_query(version, root, "impact", target, "", "", hops, changed, budget, json, no_daemon) {
+        .Ok(body) => { put_out(body, []); 0u8 },
+        .Err(why) => { complain("spoor impact: $why"); 1u8 },
+    }
+}
+
+/// `spoor path <from> <to> [path] [--max-depth N] [--budget N] [--json] [--no-daemon]`
+pub fn path_cmd(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let max_depth: u64 = 8u64
+    let budget: u64 = 2000u64
+    let json: bool = false
+    let no_daemon: bool = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" { json = true }
+        else if a == "--no-daemon" { no_daemon = true }
+        else if a == "--max-depth" || a == "--budget" || a == "--max-tokens" {
+            if i + 1u64 >= args.len() { complain("spoor path: $a needs a value"); return 2u8 }
+            i += 1u64
+            let v: u64 = std.num.parse_u64(args[i]) ?? { complain("spoor path: $a needs a whole number"); return 2u8 }
+            if a == "--max-depth" { max_depth = v } else { budget = v }
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            complain("spoor path: unknown option $a"); return 2u8
+        } else { pos.push(a) }
+        i += 1u64
+    }
+    if pos.len() < 2u64 || pos.len() > 3u64 {
+        complain("spoor path: usage: spoor path <from> <to> [path] [--max-depth N] [--budget N] [--json]")
+        return 2u8
+    }
+    let root: str = if pos.len() == 3u64 { pos[2u64].clone() } else { "." }
+    match run_graph_query(version, root, "call_path", pos[0u64], pos[1u64], "", max_depth, false, budget, json, no_daemon) {
+        .Ok(body) => { put_out(body, []); 0u8 },
+        .Err(why) => { complain("spoor path: $why"); 1u8 },
+    }
+}
+
+/// `spoor deps [file] [path] [--mode importers|dependencies|cycles|all] [--budget N] [--json] [--no-daemon]`
+pub fn deps(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let mode: str = "all"
+    let budget: u64 = 2000u64
+    let json: bool = false
+    let no_daemon: bool = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" { json = true }
+        else if a == "--no-daemon" { no_daemon = true }
+        else if a == "--mode" {
+            if i + 1u64 >= args.len() { complain("spoor deps: --mode needs a value"); return 2u8 }
+            i += 1u64
+            let v: str = args[i].clone()
+            if v != "importers" && v != "dependencies" && v != "cycles" && v != "all" {
+                complain("spoor deps: --mode is importers, dependencies, cycles, or all, not $v")
+                return 2u8
+            }
+            mode = v
+        } else if a == "--budget" || a == "--max-tokens" {
+            if i + 1u64 >= args.len() { complain("spoor deps: $a needs a value"); return 2u8 }
+            i += 1u64
+            budget = std.num.parse_u64(args[i]) ?? { complain("spoor deps: $a needs a whole number"); return 2u8 }
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            complain("spoor deps: unknown option $a"); return 2u8
+        } else { pos.push(a) }
+        i += 1u64
+    }
+    if pos.len() > 2u64 { complain("spoor deps: unexpected argument ${pos[pos.len() - 1u64]}"); return 2u8 }
+    let target: str = ""
+    let root: str = "."
+    if pos.len() == 1u64 {
+        if mode == "cycles" || looks_like_dir_arg(pos[0u64]) {
+            root = pos[0u64].clone()
+        } else {
+            target = pos[0u64].clone()
+        }
+    } else if pos.len() == 2u64 {
+        target = pos[0u64].clone()
+        root = pos[1u64].clone()
+    }
+    match run_graph_query(version, root, "file_deps", target, "", mode, 0u64, false, budget, json, no_daemon) {
+        .Ok(body) => { put_out(body, []); 0u8 },
+        .Err(why) => { complain("spoor deps: $why"); 1u8 },
+    }
+}
+
+/// `spoor dead [path] [--scope PREFIX] [--budget N] [--json] [--no-daemon]`
+pub fn dead(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let scope_prefix: str = ""
+    let budget: u64 = 2000u64
+    let json: bool = false
+    let no_daemon: bool = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" { json = true }
+        else if a == "--no-daemon" { no_daemon = true }
+        else if a == "--scope" {
+            if i + 1u64 >= args.len() { complain("spoor dead: --scope needs a value"); return 2u8 }
+            i += 1u64
+            scope_prefix = args[i].clone()
+        } else if a == "--budget" || a == "--max-tokens" {
+            if i + 1u64 >= args.len() { complain("spoor dead: $a needs a value"); return 2u8 }
+            i += 1u64
+            budget = std.num.parse_u64(args[i]) ?? { complain("spoor dead: $a needs a whole number"); return 2u8 }
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            complain("spoor dead: unknown option $a"); return 2u8
+        } else { pos.push(a) }
+        i += 1u64
+    }
+    if pos.len() > 1u64 { complain("spoor dead: unexpected argument ${pos[pos.len() - 1u64]}"); return 2u8 }
+    let root: str = if pos.len() == 1u64 { pos[0u64].clone() } else { "." }
+    match run_graph_query(version, root, "dead_code", scope_prefix, "", "", 0u64, false, budget, json, no_daemon) {
+        .Ok(body) => { put_out(body, []); 0u8 },
+        .Err(why) => { complain("spoor dead: $why"); 1u8 },
+    }
+}
+
+/// `spoor arch [path] [--top N] [--budget N] [--json] [--no-daemon]`
+pub fn arch(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let top_k: u64 = 10u64
+    let budget: u64 = 2000u64
+    let json: bool = false
+    let no_daemon: bool = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" { json = true }
+        else if a == "--no-daemon" { no_daemon = true }
+        else if a == "--top" || a == "--budget" || a == "--max-tokens" {
+            if i + 1u64 >= args.len() { complain("spoor arch: $a needs a value"); return 2u8 }
+            i += 1u64
+            let v: u64 = std.num.parse_u64(args[i]) ?? { complain("spoor arch: $a needs a whole number"); return 2u8 }
+            if a == "--top" { top_k = v } else { budget = v }
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            complain("spoor arch: unknown option $a"); return 2u8
+        } else { pos.push(a) }
+        i += 1u64
+    }
+    if pos.len() > 1u64 { complain("spoor arch: unexpected argument ${pos[pos.len() - 1u64]}"); return 2u8 }
+    let root: str = if pos.len() == 1u64 { pos[0u64].clone() } else { "." }
+    match run_graph_query(version, root, "arch_map", "", "", "", top_k, false, budget, json, no_daemon) {
+        .Ok(body) => { put_out(body, []); 0u8 },
+        .Err(why) => { complain("spoor arch: $why"); 1u8 },
+    }
+}

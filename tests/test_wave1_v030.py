@@ -234,7 +234,7 @@ def main():
             tl = mcp.call_raw("tools/list")["result"]["tools"]
             names = {t["name"] for t in tl}
             assert names == {
-                "search_code", "find_files", "read_code", "workspace_changes", "find_symbol",
+                "search_code", "find_files", "read_code", "workspace_changes", "graph", "find_symbol",
                 "find_references", "explore", "index_repo", "index_status", "drop_index",
             }, names
 
@@ -274,7 +274,7 @@ def main():
             assert not rc["isError"], rc
             rcd = json.loads(rc["content"][0]["text"])
             assert rcd.get("in_context") is True, rcd
-            print("ok   MCP 10 tools + default v2 + expr + find_files + cross-tool search_code->read_code Memory")
+            print("ok   MCP 11 tools + default v2 + expr + find_files + cross-tool search_code->read_code Memory")
 
             # Also verify find_symbol/find_references/explore accept session and share Memory changed_since_sent
             ex1 = mcp.tool("explore", name="pay", path=repo, json=True)

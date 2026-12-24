@@ -17,7 +17,12 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  spoor explore <name> [path] [options]")
     std.sys.Stdio.eprintln("  spoor files [query] [path] [options]")
     std.sys.Stdio.eprintln("  spoor read <file[#Lline|:start-end]> [options]")
-    std.sys.Stdio.eprintln("  spoor changes [--mode files|dangling] [path] [options]")
+    std.sys.Stdio.eprintln("  spoor changes [--mode files|dangling|symbols] [path] [options]")
+    std.sys.Stdio.eprintln("  spoor impact <target|--changed> [path] [--hops N] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor path <from> <to> [path] [--max-depth N] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor deps [file] [path] [--mode importers|dependencies|cycles|all] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor dead [path] [--scope PREFIX] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor arch [path] [--top N] [--budget N] [--json]")
     std.sys.Stdio.eprintln("  spoor index [path] [--rebuild] [--no-daemon]")
     std.sys.Stdio.eprintln("  spoor status [path]")
     std.sys.Stdio.eprintln("  spoor drop [path]")
@@ -45,11 +50,11 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
     std.sys.Stdio.eprintln("refs options:   --json --budget N --max-per-file N --max-files N --max-line-chars N")
     std.sys.Stdio.eprintln("                --hidden --no-ignore --include-noise --scan --index --no-daemon --fresh --stats")
-    std.sys.Stdio.eprintln("explore opts:   --json --budget N (default 1000) --max-files N --max-line-chars N")
+    std.sys.Stdio.eprintln("explore opts:   --graph --json --budget N (default 1000) --max-files N --max-line-chars N")
     std.sys.Stdio.eprintln("                --hidden --no-ignore --include-noise --scan --index --no-daemon --fresh --stats")
     std.sys.Stdio.eprintln("files options:  -g --glob GLOB, -t --type TYPE, -T --type-not TYPE, --hidden, --budget N, --max-files N, --json")
     std.sys.Stdio.eprintln("read options:   -C --context N, --enclosing, --symbol NAME, --outline, --budget N, --max-line-chars N, --json, --session NAME, --seen refs|delta|full")
-    std.sys.Stdio.eprintln("changes opts:   --mode files|dangling, --since MS, --deleted REL, --removed-def NAME, --budget N, --json, --no-daemon")
+    std.sys.Stdio.eprintln("changes opts:   --mode files|dangling|symbols, --since MS, --deleted REL, --removed-def NAME, --budget N, --json, --no-daemon")
 }
 
 pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {

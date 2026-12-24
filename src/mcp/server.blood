@@ -243,19 +243,39 @@ priv fn tools(id: std.json.Value) -> str {
     // 4. workspace_changes
     w.begin_object()
     w.field_str("name", "workspace_changes")
-    w.field_str("description", "Report added/modified/deleted files tracked by the daemon Journal (mode='files') or scan for Dangling References to deleted files and removed definitions (mode='dangling').")
+    w.field_str("description", "Report added/modified/deleted files tracked by the daemon Journal (mode='files'), Dangling References (mode='dangling'), or structural symbol diffs against daemon baseline (mode='symbols').")
     write_annotations(mut w, true, false, true)
     let changes_props: Vec<(str, str, str)> = [
-        ("mode", "string", "files (default): Journaled added/modified/deleted paths; dangling: Dangling References to deleted files or removed definitions"),
+        ("mode", "string", "files (default): Journaled added/modified/deleted paths; dangling: Dangling References to deleted files or removed definitions; symbols: added/signature-changed/deleted Definitions"),
         ("path", "string", "Repository root or subdirectory (absolute path recommended; default: current directory)"),
         ("since_ms", "integer", "Only return entries at or after this epoch millisecond timestamp (default 0 = all)"),
         ("deleted", "array", "Explicit deleted relative file paths to check in dangling mode (default: deleted entries from daemon Journal)"),
         ("removed_defs", "array", "Removed or renamed definition names to check in dangling mode"),
         ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
         ("no_daemon", "boolean", "Bypass the global daemon"),
-        ("json", "boolean", "Emit versioned JSON (spoor.changes/v1) instead of text"),
+        ("json", "boolean", "Emit versioned JSON (spoor.changes/v1 or spoor.graph/v1) instead of text"),
     ]
     write_props(mut w, changes_props, [])
+    w.end_object()
+
+    // 5. graph (temporary 11th tool; consolidated to 7 in Wave 4)
+    w.begin_object()
+    w.field_str("name", "graph")
+    w.field_str("description", "Query the live pure-Blood Code Graph (<5 ms warm, 0 LLM tokens) with explicit Edge Confidence: explore, impact, call_path, file_deps, dead_code, or arch_map.")
+    write_annotations(mut w, true, false, true)
+    let graph_props: Vec<(str, str, str)> = [
+        ("mode", "string", "explore | impact | call_path | file_deps | dead_code | arch_map"),
+        ("path", "string", "Repository root or subdirectory (absolute path recommended; default: current directory)"),
+        ("target", "string", "Symbol name, file path, or scope prefix depending on mode"),
+        ("to", "string", "Destination symbol name (for call_path mode)"),
+        ("deps_mode", "string", "importers | dependencies | cycles | all (for file_deps mode)"),
+        ("hops", "integer", "Max BFS hops for impact (default 3, cap 6) or max depth for call_path (default 8) or top_k for arch_map (default 10)"),
+        ("changed", "boolean", "Seed impact mode from Journaled workspace changes"),
+        ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
+        ("no_daemon", "boolean", "Bypass the global daemon"),
+        ("json", "boolean", "Emit versioned JSON (spoor.graph/v1) instead of text"),
+    ]
+    write_props(mut w, graph_props, ["mode"])
     w.end_object()
 
     // 5. find_symbol
@@ -420,7 +440,7 @@ priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<st
     if method == "tools/list" { return .Some(tools(id)) }
     if method == "tools/call" {
         let name: str = member(params, "name").as_str() ?? ""
-        if name == "search_code" || name == "find_files" || name == "read_code" || name == "workspace_changes" || name == "find_symbol" || name == "find_references" || name == "explore" || name == "index_status" || name == "drop_index" {
+        if name == "search_code" || name == "find_files" || name == "read_code" || name == "workspace_changes" || name == "graph" || name == "find_symbol" || name == "find_references" || name == "explore" || name == "index_status" || name == "drop_index" {
             return .Some(supervised_call(mut searcher, line, id, name, searcher.limit_s))
         }
         if name == "index_repo" {

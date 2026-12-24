@@ -107,7 +107,7 @@ def main():
             # Verify 10 temporary MCP tools exposed
             names = {t["name"] for t in mcp.call_raw("tools/list")["result"]["tools"]}
             assert names == {
-                "search_code", "find_files", "read_code", "workspace_changes",
+                "search_code", "find_files", "read_code", "workspace_changes", "graph",
                 "find_symbol", "find_references", "explore",
                 "index_repo", "index_status", "drop_index",
             }, names

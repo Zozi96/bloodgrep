@@ -75,10 +75,10 @@ test "sharded LRU cache searches in place, evicts tail, and invalidates" {
     let f1: u8 = spoor.search.compute_buf_flags(d1.view_of())
     cache.put(1u64, 1u32, d1, f1)
     assert cache.contains(1u64, 1u32)
-    let hit: Option<(bool, Option<spoor.search.FileRec>)> = cache.search_cached(1u64, 1u32, "a.txt", opts, q, mut sc)
+    let hit: Option<(spoor.search.Seen, Option<spoor.search.FileRec>)> = cache.search_cached(1u64, 1u32, "a.txt", opts, q, mut sc)
     match move hit {
-        .Some((ex, .Some(rec))) => {
-            assert ex && rec.total == 1u64 && rec.path == "a.txt"
+        .Some((seen, .Some(rec))) => {
+            assert seen == .Text && rec.total == 1u64 && rec.path == "a.txt"
         },
         _ => assert false,
     }

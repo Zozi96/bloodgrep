@@ -1,0 +1,94 @@
+namespace spoor.query
+
+// The names in a pattern: what somebody who mistyped or misremembered one
+// would want corrected.
+
+/// A name in a pattern, at `from..to`.
+pub struct Term {
+    pub text: str,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Shorter names resemble too many others.
+priv const MIN_TERM: u64 = 4
+
+/// The whole names that a match of `pattern` has to spell out. A name that
+/// the regex goes on from (`get\w+`, `user.*`, `(get|set)Name`) is only
+/// part of one, and is left out.
+pub fn terms(pattern: str, rules: Rules) -> Vec<Term> {
+    let d: [u8] = std.bytes.of_str(pattern)
+    let out: Vec<Term> = []
+    let i: u64 = 0
+    // Whether what stands before `i` can be part of the name there.
+    let open: bool = false
+    while i < d.len {
+        if is_term_byte(d[i]) {
+            let from: u64 = i
+            while i < d.len && is_term_byte(d[i]) { i += 1 }
+            if !open && i - from >= MIN_TERM && !(d[from] >= '0' && d[from] <= '9') && (rules.fixed || !goes_on(d, i)) {
+                out.push(Term { text: pattern[from..i].clone(), from: from, to: i })
+            }
+            open = false
+            continue
+        }
+        if rules.fixed {
+            open = d[i] >= 128
+            i += 1
+            continue
+        }
+        if d[i] == '\\' && i + 1 < d.len {
+            // An edge or an escaped sign ends a name; a class can be part of one.
+            open = is_term_byte(d[i + 1]) && !is_edge(d[i + 1])
+            i += 2
+            continue
+        }
+        if d[i] == '[' {
+            // Not worth reading the class: whatever it holds is no name.
+            while i < d.len && d[i] != ']' { i += if d[i] == '\\' { 2 } else { 1 } }
+            open = true
+            i += 1
+            continue
+        }
+        open = opens(d, i)
+        i += 1
+    }
+    out
+}
+
+/// Can the sign at `i` match part of a name that goes on after it? A dot
+/// alone most often means a dot.
+priv fn opens(d: [u8], i: u64) -> bool {
+    let c: u8 = d[i]
+    c == '*' || c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' || c == ']' || c >= 128
+}
+
+/// Can the regex go on with the name that ends before `i`?
+priv fn goes_on(d: [u8], i: u64) -> bool {
+    if i >= d.len { return false }
+    if d[i] == '\\' && i + 1 < d.len { return is_term_byte(d[i + 1]) && !is_edge(d[i + 1]) }
+    if d[i] == '.' && i + 1 < d.len { return d[i + 1] == '*' || d[i + 1] == '+' || d[i + 1] == '?' || d[i + 1] == '{' }
+    d[i] == '[' || opens(d, i)
+}
+
+/// `\b`, `\B`, `\A`, `\z`, `\s` and the like: no letter of a name.
+priv fn is_edge(c: u8) -> bool { c == 'b' || c == 'A' || c == 'z' || c == 'Z' || c == 's' || c == 'W' || c == 'n' || c == 't' || c == 'r' }
+
+priv fn is_term_byte(c: u8) -> bool { is_ascii_word(c) }
+
+test "terms are the whole names in a pattern" {
+    let cases: Vec<(str, str)> = [
+        ("getUserName", "getUserName"), ("def get_user\\(", "get_user"), ("\\bparseConf\\b", "parseConf"), ("fooBar|bazQux", "fooBar bazQux"),
+        ("os.path.jion", "path jion"), ("^class Widget:$", "class Widget"), ("get\\w+", ""), ("user.*", ""), ("[A-Z]etName", ""),
+        ("(get|set)Name", ""), ("names?", ""), ("foo", ""), ("1234abc", ""), ("load_it\\s+now", "load_it"), ("a{2}name", ""), ("éname", ""),
+    ]
+    for (pattern, want) in cases {
+        let got: Vec<str> = []
+        for t in terms(pattern, Rules {}) {
+            assert pattern[t.from..t.to] == t.text
+            got.push(t.text.clone())
+        }
+        assert std.text.join(got, " ") == want
+    }
+    assert terms("names?.*", Rules { fixed: true })[0].text == "names"
+}

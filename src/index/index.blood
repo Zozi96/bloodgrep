@@ -13,6 +13,8 @@ pub struct Nomination {
     pub read: Vec<spoor.files.WalkRow>,
     /// Text files ruled out without reading them.
     pub ruled_out: u64,
+    /// Files passed over because the index knows them to be binary.
+    pub binary: u64 = 0,
 }
 
 /// What a refresh did.
@@ -143,6 +145,8 @@ pub fn nominate_mmap(
 
     let tomb_set: Set<u32> = Set.new()
     let base_text_tombs: u64 = 0u64
+    let base_binary_tombs: u64 = 0u64
+    let delta_binary: u64 = 0u64
     let delta_read: Vec<spoor.files.WalkRow> = []
     let delta_live_text: u64 = 0u64
     let delta_text_matched: u64 = 0u64
@@ -151,15 +155,19 @@ pub fn nominate_mmap(
         let db: [u8] = dm.view_of()
         let tombs: Vec<u32> = delta_tombstones(db, dh)
         for tid in tombs {
-            if tomb_set.insert(tid) && tid < base_hdr.file_count && !base_file_is_binary(base_bytes, base_hdr, tid) {
-                base_text_tombs += 1u64
+            if tomb_set.insert(tid) && tid < base_hdr.file_count {
+                if base_file_is_binary(base_bytes, base_hdr, tid) { base_binary_tombs += 1u64 } else { base_text_tombs += 1u64 }
             }
         }
         let dhits: Vec<u32> = try { delta_hits_for(db, dh, required)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
-            if !tomb_set.contains(fe.id) && !fe.binary {
+            if !tomb_set.contains(fe.id) {
                 if prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes) {
+                    if fe.binary {
+                        delta_binary += 1u64
+                        continue
+                    }
                     delta_live_text += 1u64
                     if contains_sorted(dhits, fe.id) {
                         delta_text_matched += 1u64
@@ -192,7 +200,10 @@ pub fn nominate_mmap(
         read.sort_by_key({ (r: spoor.files.WalkRow) -> str => r.rel.clone() })
     }
     // Exact live text count in O(1) when prefix is empty; scan only base headers when scoped to a subdir.
+    let binary: u64 = delta_binary
     let ruled_out: u64 = if prefix_empty {
+        let base_binary: u64 = base_hdr.binary_count.to_u64()
+        if base_binary > base_binary_tombs { binary += base_binary - base_binary_tombs }
         let base_text_total: u64 = (base_hdr.file_count - base_hdr.binary_count).to_u64()
         let base_live_text: u64 = if base_text_total > base_text_tombs { base_text_total - base_text_tombs } else { 0u64 }
         let live_total: u64 = base_live_text + delta_live_text
@@ -201,16 +212,14 @@ pub fn nominate_mmap(
     } else {
         let base_live_prefix: u64 = 0u64
         for i in 0u32..base_hdr.file_count {
-            if tomb_set.contains(i) || base_file_is_binary(base_bytes, base_hdr, i) { continue }
-            if matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) {
-                base_live_prefix += 1u64
-            }
+            if tomb_set.contains(i) || !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
+            if base_file_is_binary(base_bytes, base_hdr, i) { binary += 1u64 } else { base_live_prefix += 1u64 }
         }
         let live_total: u64 = base_live_prefix + delta_live_text
         let matched: u64 = base_text_matched + delta_text_matched
         if live_total > matched { live_total - matched } else { 0u64 }
     }
-    Nomination { read: move read, ruled_out: ruled_out }
+    Nomination { read: move read, ruled_out: ruled_out, binary: binary }
 }
 
 /// List all live non-binary indexed files from `base.bgi` + `delta.bgi` matching `rel_prefix`.
@@ -227,6 +236,7 @@ pub fn all_live_mmap(
     let prefix_bytes: [u8] = std.bytes.of_str(rel_prefix)
     let prefix_empty: bool = prefix_bytes.len == 0u64
     let tomb_set: Set<u32> = Set.new()
+    let binary: u64 = 0u64
     let delta_read: Vec<spoor.files.WalkRow> = []
     if move maybe_delta is .Some((dm, dh)) {
         defer { let _ = try std.ReadMap.close(move dm) }
@@ -234,8 +244,12 @@ pub fn all_live_mmap(
         for tid in delta_tombstones(db, dh) { let _ = tomb_set.insert(tid) }
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
-            if !tomb_set.contains(fe.id) && !fe.binary {
+            if !tomb_set.contains(fe.id) {
                 if prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes) {
+                    if fe.binary {
+                        binary += 1u64
+                        continue
+                    }
                     delta_read.push(make_row(repo_root, rel_prefix, display_root, fe.path, fe.mtime_ns, fe.size))
                 }
             }
@@ -243,8 +257,12 @@ pub fn all_live_mmap(
     }
     let read: Vec<spoor.files.WalkRow> = Vec.with_capacity(base_hdr.file_count.to_u64() + delta_read.len())
     for i in 0u32..base_hdr.file_count {
-        if tomb_set.contains(i) || base_file_is_binary(base_bytes, base_hdr, i) { continue }
+        if tomb_set.contains(i) { continue }
         if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
+        if base_file_is_binary(base_bytes, base_hdr, i) {
+            binary += 1u64
+            continue
+        }
         let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
         read.push(make_row(repo_root, rel_prefix, display_root, fe.path, fe.mtime_ns, fe.size))
     }
@@ -258,7 +276,7 @@ pub fn all_live_mmap(
     if had_delta {
         read.sort_by_key({ (r: spoor.files.WalkRow) -> str => r.rel.clone() })
     }
-    Nomination { read: move read, ruled_out: 0u64 }
+    Nomination { read: move read, ruled_out: 0u64, binary: binary }
 }
 
 priv fn make_row(repo_root: str, rel_prefix: str, display_root: str, rel: str, mtime_ns: i64, size: i64) -> spoor.files.WalkRow {
@@ -306,7 +324,10 @@ pub fn nominate_fresh_scoped(
         let key: str = if prefix_empty { f.rel.clone() } else { "$rel_prefix/${f.rel}" }
         if known.lookup(key) is .Some(r) {
             if fresh(r, f) {
-                if r.binary { continue }
+                if r.binary {
+                    n.binary += 1u64
+                    continue
+                }
                 if !contains_sorted(hits, r.id.to_u32()) {
                     n.ruled_out += 1u64
                     continue
@@ -399,6 +420,88 @@ pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs {
         gone: d.dropped.len() - d.changed,
         unchanged: d.unchanged,
     }
+}
+
+/// How far the files under `rel_prefix` have moved on from the index.
+@derive(Copy)
+pub struct Behind {
+    /// On disk, but not in the index.
+    pub added: u64 = 0,
+    pub changed: u64 = 0,
+    pub gone: u64 = 0,
+}
+
+/// Compare the index with `files`, whose `rel` is under `rel_prefix`.
+pub fn behind(repo_root: str, rel_prefix: str, files: Vec<spoor.files.WalkRow>) -> Behind needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+    defer { let _ = try std.ReadMap.close(move base_map) }
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
+    let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], repo_root, rel_prefix)?
+    let d: Diff = if rel_prefix.len() == 0 {
+        compare(rows, files)
+    } else {
+        let full: Vec<spoor.files.WalkRow> = Vec.with_capacity(files.len())
+        for f in files {
+            let row: spoor.files.WalkRow = f.clone()
+            row.rel = "$rel_prefix/${f.rel}"
+            full.push(move row)
+        }
+        compare(rows, full)
+    }
+    Behind { added: d.fold.len() - d.changed, changed: d.changed, gone: d.dropped.len() - d.changed }
+}
+
+/// For every indexed file, how much of one of `texts` it can hold: the
+/// largest share of a text's trigrams that the file has, in thousandths.
+/// Binary files are left out.
+pub fn overlap(repo_root: str, texts: Vec<str>) -> Map<str, u64> needs { std.sys.Fs } fails { Unusable } {
+    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+    defer { let _ = try std.ReadMap.close(move base_map) }
+    let d: [u8] = base_map.view_of()
+    let n: u64 = base_hdr.file_count.to_u64()
+    let best: Vec<u64> = Vec.filled(n, 0u64)
+    let delta_best: Map<u32, u64> = Map.new()
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
+    let tombs: Set<u32> = Set.new()
+    let out: Map<str, u64> = Map.with_capacity(n)
+    for text in texts {
+        let tris: Vec<u32> = distinct_trigrams(std.bytes.of_str(text))
+        let have: Vec<u64> = Vec.filled(n, 0u64)
+        for t in tris {
+            let .Some(pr) = base_lookup_trigram(d, base_hdr, t) else { continue }
+            let blob: [u8] = d[pr.off..pr.off + pr.byte_len]
+            let ids: Vec<u32> = if pr.is_bitset { unpack_bitset_ids(blob, base_hdr.file_count) } else { unpack_ids_fast(blob) ?? [] }
+            for id in ids { if id < base_hdr.file_count { have[id.to_u64()] += 1 } }
+        }
+        for i in 0..n { best[i] = std.num.max(best[i], have[i] * 1000 / std.num.max(tris.len(), 1)) }
+    }
+    if move maybe_delta is .Some((dm, dh)) {
+        defer { let _ = try std.ReadMap.close(move dm) }
+        let db: [u8] = dm.view_of()
+        for tid in delta_tombstones(db, dh) { let _ = tombs.insert(tid) }
+        for text in texts {
+            let tris: Vec<u32> = distinct_trigrams(std.bytes.of_str(text))
+            let have: Map<u32, u64> = Map.new()
+            for t in tris {
+                let .Some(pr) = delta_lookup_trigram(db, dh, t) else { continue }
+                for id in unpack_ids_fast(db[pr.off..pr.off + pr.byte_len]) ?? [] { have.insert(id, (have.lookup(id) ?? 0) + 1) }
+            }
+            for id in have.keys() {
+                let share: u64 = (have.lookup(id) ?? 0) * 1000 / std.num.max(tris.len(), 1)
+                if share > (delta_best.lookup(id) ?? 0) { delta_best.insert(id, share) }
+            }
+        }
+        for i in 0u32..dh.file_count {
+            let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+            if !tombs.contains(fe.id) && !fe.binary { out.insert(fe.path, delta_best.lookup(fe.id) ?? 0) }
+        }
+    }
+    for i in 0u32..base_hdr.file_count {
+        if tombs.contains(i) || base_file_is_binary(d, base_hdr, i) { continue }
+        let fe: FileEntry = try { base_file_at(d, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        out.insert(fe.path, best[i.to_u64()])
+    }
+    out
 }
 
 /// Delete the index. False when there was none.

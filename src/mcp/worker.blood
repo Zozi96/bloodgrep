@@ -180,7 +180,7 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
                 // Keep potentially slow PikeVM verification strictly inside this killable worker.
                 match spoor.daemon.try_nominate(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
                     .Ok(nom) => {
-                        let p: spoor.search.Plan = spoor.search.plan_from_targets(search_root, nom.targets, nom.ruled_out, nom.route, opts)
+                        let p: spoor.search.Plan = spoor.search.plan_from_targets(search_root, nom.targets, nom.ruled_out, nom.binary, nom.route, .Daemon, opts)
                         spoor.search.carry_out(move p, q)
                     },
                     .Err(_) => spoor.search.run(search_root, q, opts),

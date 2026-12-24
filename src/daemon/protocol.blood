@@ -10,9 +10,10 @@ pub const OP_SHUTDOWN: u8 = 2u8
 pub const OP_ATTACH: u8 = 3u8
 pub const OP_RELOAD: u8 = 4u8
 pub const OP_DETACH: u8 = 5u8
-/// 6 was a search whose reply lacked the ranking signals. A client and a
+/// The number changes with the layout of the reply: 6 lacked the ranking
+/// signals, 7 the counts of binary and unreadable files. A client and a
 /// daemon that disagree get "unknown op", and the client searches itself.
-pub const OP_SEARCH: u8 = 7u8
+pub const OP_SEARCH: u8 = 8u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -125,6 +126,7 @@ pub struct PingResponse {
 pub struct NominateResponse {
     pub targets: Vec<(str, str)>, // (abspath, display)
     pub ruled_out: u64,
+    pub binary: u64 = 0,
     pub route: spoor.search.Route,
 }
 
@@ -399,6 +401,8 @@ pub fn encode_found(found: spoor.search.Found) -> Vec<u8> {
     encode_route(mut b, found.route)
     b.push_u64_le(found.total)
     b.push_u64_le(found.examined)
+    b.push_u64_le(found.binary)
+    b.push_u64_le(found.unreadable)
     b.push_u32_le(found.files.len().to_u32())
     for f in found.files {
         put_str(mut b, f.path)
@@ -420,6 +424,8 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
     let route: spoor.search.Route = decode_route(mut c)?
     let total: u64 = c.u64()?
     let examined: u64 = c.u64()?
+    let binary: u64 = c.u64()?
+    let unreadable: u64 = c.u64()?
     let fcount: u64 = c.u32()?.to_u64()
     let files: Vec<spoor.search.FileRec> = Vec.with_capacity(fcount)
     for _i in 0u64..fcount {
@@ -442,7 +448,10 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
         }
         files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown, mtime_ns: mtime_ns })
     }
-    spoor.search.Found { root: root.clone(), filters: filters, files: move files, total: total, examined: examined, route: move route }
+    spoor.search.Found {
+        root: root.clone(), filters: filters, files: move files, total: total,
+        examined: examined, binary: binary, unreadable: unreadable, route: move route, listing: .Daemon,
+    }
 }
 
 pub fn encode_nominate(resp: NominateResponse) -> Vec<u8> {
@@ -450,6 +459,7 @@ pub fn encode_nominate(resp: NominateResponse) -> Vec<u8> {
     b.push_byte(STATUS_OK)
     encode_route(mut b, resp.route)
     b.push_u64_le(resp.ruled_out)
+    b.push_u64_le(resp.binary)
     b.push_u32_le(resp.targets.len().to_u32())
     for (abspath, display) in resp.targets {
         put_str(mut b, abspath)
@@ -461,6 +471,7 @@ pub fn encode_nominate(resp: NominateResponse) -> Vec<u8> {
 pub fn decode_nominate(mut c: Cursor) -> NominateResponse fails { ProtoError } {
     let route: spoor.search.Route = decode_route(mut c)?
     let ruled_out: u64 = c.u64()?
+    let binary: u64 = c.u64()?
     let n: u64 = c.u32()?.to_u64()
     let targets: Vec<(str, str)> = Vec.with_capacity(n)
     for _i in 0u64..n {
@@ -468,7 +479,7 @@ pub fn decode_nominate(mut c: Cursor) -> NominateResponse fails { ProtoError } {
         let display: str = c.str()?
         targets.push((abspath, display))
     }
-    NominateResponse { targets: move targets, ruled_out: ruled_out, route: move route }
+    NominateResponse { targets: move targets, ruled_out: ruled_out, binary: binary, route: move route }
 }
 
 pub fn encode_ping(resp: PingResponse) -> Vec<u8> {

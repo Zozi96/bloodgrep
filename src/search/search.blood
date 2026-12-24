@@ -41,6 +41,47 @@ pub enum Route {
     NoIndex { why: str }
 }
 
+/// Where the list of files came from. It decides which files a search can
+/// have missed without knowing.
+@derive(Copy, Eq)
+pub enum Listing {
+    /// The disk, walked for this search.
+    Disk
+    /// The index, which does not know what changed since it was written.
+    Index
+    /// The daemon, which follows changes as they happen.
+    Daemon
+}
+
+/// What became of one file that a search went to read.
+@derive(Copy, Eq)
+pub enum Seen {
+    Text
+    Binary
+    Unreadable
+}
+
+@derive(Copy)
+pub struct Tally {
+    pub text: u64 = 0,
+    pub binary: u64 = 0,
+    pub unreadable: u64 = 0,
+}
+
+pub fn Tally.add(mut t: Tally, s: Seen) {
+    match s {
+        .Text => { t.text += 1 },
+        .Binary => { t.binary += 1 },
+        .Unreadable => { t.unreadable += 1 },
+    }
+}
+
+pub fn Tally.join(mut t: Tally, other: Tally) {
+    t.text += other.text
+    t.binary += other.binary
+    t.unreadable += other.unreadable
+}
+
 pub struct MatchRec {
     pub line: u64,
     pub text: str,
@@ -72,7 +113,12 @@ pub struct Found {
     pub total: u64,
     /// Text files whose content was read or ruled out by the index.
     pub examined: u64,
+    /// Files in scope that were passed over as binary.
+    pub binary: u64 = 0,
+    /// Files in scope that could not be read.
+    pub unreadable: u64 = 0,
     pub route: Route,
+    pub listing: Listing = .Disk,
 }
 
 /// Precomputed buffer classification flags stored in daemon LRU cache.
@@ -97,6 +143,7 @@ priv const INDEX_THRESHOLD: u64 = 2000
 /// A search whose files are picked but not read yet.
 pub struct Plan {
     pub route: Route,
+    priv listing: Listing,
     priv root: str,
     priv options: Options,
     priv files: spoor.index.Nomination,
@@ -105,17 +152,20 @@ pub struct Plan {
 /// Pick the files. Reading them can take long, so whoever wants to tell
 /// the route first calls this and then `carry_out`; others call `run`.
 pub fn plan(root: str, q: spoor.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let (n, route) = files_to_read(root, q, options.filters, options.use_index, options.fresh)
-    Plan { route: move route, root: root.clone(), options: options.clone(), files: move n }
+    let (n, route, listing) = files_to_read(root, q, options.filters, options.use_index, options.fresh)
+    Plan { route: move route, listing: listing, root: root.clone(), options: options.clone(), files: move n }
 }
 
-/// Build a search `Plan` from daemon-nominated `(abspath, display)` targets so
-/// PikeVM queries execute inside the killable MCP worker subprocess.
+/// Build a search `Plan` from `(abspath, display)` targets picked elsewhere,
+/// such as by the daemon, so that PikeVM queries execute inside the killable
+/// MCP worker subprocess. `binary` files were passed over already.
 pub fn plan_from_targets(
     root: str,
     targets: Vec<(str, str)>,
     ruled_out: u64,
+    binary: u64,
     route: Route,
+    listing: Listing,
     options: Options,
 ) -> Plan {
     let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(targets.len())
@@ -130,9 +180,10 @@ pub fn plan_from_targets(
     }
     Plan {
         route: route.clone(),
+        listing: listing,
         root: root.clone(),
         options: options.clone(),
-        files: spoor.index.Nomination { read: move rows, ruled_out: ruled_out },
+        files: spoor.index.Nomination { read: move rows, ruled_out: ruled_out, binary: binary },
     }
 }
 
@@ -141,54 +192,40 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
     let n: u64 = p.files.read.len()
     let options: Options = p.options
     let route: Route = p.route
+    let listing: Listing = p.listing
     let root: str = p.root
-    let ruled_out: u64 = p.files.ruled_out
-    if n <= 8u64 {
-        let found: Vec<FileRec> = []
-        let examined: u64 = ruled_out
-        let total: u64 = 0u64
-        let sc: regex.Scratch = regex.Scratch.new()
-        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-        for f in p.files.read {
-            let (ex, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
-            if ex { examined += 1u64 }
-            if move maybe_rec is .Some(rec) {
-                total += rec.total
-                found.push(move rec)
-            }
-        }
-        return Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
-    }
+    let tally: Tally = Tally { text: p.files.ruled_out, binary: p.files.binary }
     let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
-    if width <= 1u64 {
+    if n <= 8u64 || width <= 1u64 {
         let found: Vec<FileRec> = []
-        let examined: u64 = ruled_out
         let total: u64 = 0u64
         let sc: regex.Scratch = regex.Scratch.new()
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for f in p.files.read {
-            let (ex, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
-            if ex { examined += 1u64 }
+            let (seen, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
+            tally.add(seen)
             if move maybe_rec is .Some(rec) {
                 total += rec.total
                 found.push(move rec)
             }
         }
-        return Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
+        return Found {
+            root: root, filters: options.filters, files: move found, total: total,
+            examined: tally.text, binary: tally.binary, unreadable: tally.unreadable, route: move route, listing: listing,
+        }
     }
     let shared_files: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
     let shared_q: std.sync.Shared<spoor.query.Query> = std.sync.Shared.new(q.clone())
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-    let results: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>> = std.sync.Shared.new_mutex((0u64, 0u64, []))
+    let results: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>> = std.sync.Shared.new_mutex((Tally {}, 0u64, []))
     let chunk: u64 = 16u64
     scope {
         spawn_search_workers(width, shared_files, shared_q, cursor, results, n, chunk, options)
     }
-    let examined: u64 = ruled_out
     let total: u64 = 0u64
     let items: Vec<(u64, FileRec)> = []
-    results.with_mutex({ mut acc: (u64, u64, Vec<(u64, FileRec)>) =>
-        examined += acc.0
+    results.with_mutex({ mut acc: (Tally, u64, Vec<(u64, FileRec)>) =>
+        tally.join(acc.0)
         total = acc.1
         items = std.mem.take(mut acc.2)
     })
@@ -204,7 +241,10 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
             .Err(_) => break,
         }
     }
-    Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
+    Found {
+        root: root, filters: options.filters, files: move found, total: total,
+        examined: tally.text, binary: tally.binary, unreadable: tally.unreadable, route: move route, listing: listing,
+    }
 }
 
 priv fn spawn_search_workers(
@@ -212,7 +252,7 @@ priv fn spawn_search_workers(
     sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
     sq: std.sync.Shared<spoor.query.Query>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>>,
+    res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
     chunk: u64,
     options: Options,
@@ -231,14 +271,14 @@ priv fn search_worker(
     move sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
     move sq: std.sync.Shared<spoor.query.Query>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    move res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>>,
+    move res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
     chunk: u64,
     options: Options,
 ) needs { std.sys.Fs } {
     let sc: regex.Scratch = regex.Scratch.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let local_ex: u64 = 0u64
+    let local_tally: Tally = Tally {}
     let local_tot: u64 = 0u64
     let local_recs: Vec<(u64, FileRec)> = []
     loop {
@@ -255,8 +295,8 @@ priv fn search_worker(
         })
         sq.with({ qv: spoor.query.Query =>
             for (idx, abspath, display) in batch {
-                let (ex, maybe_rec) = read_and_search(abspath, display, options, qv, mut sc, mut buf)
-                if ex { local_ex += 1u64 }
+                let (seen, maybe_rec) = read_and_search(abspath, display, options, qv, mut sc, mut buf)
+                local_tally.add(seen)
                 if move maybe_rec is .Some(rec) {
                     local_tot += rec.total
                     local_recs.push((idx, move rec))
@@ -264,8 +304,8 @@ priv fn search_worker(
             }
         })
     }
-    res.with_mutex({ mut acc: (u64, u64, Vec<(u64, FileRec)>) =>
-        acc.0 += local_ex
+    res.with_mutex({ mut acc: (Tally, u64, Vec<(u64, FileRec)>) =>
+        acc.0.join(local_tally)
         acc.1 += local_tot
         while local_recs.len() > 0u64 {
             match (try local_recs.pop()) {
@@ -285,14 +325,14 @@ pub fn run(root: str, q: spoor.query.Query, options: Options) -> Found needs { s
 }
 
 /// What the index nominates, or every file when it cannot help.
-priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route, Listing) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
         let rows: Vec<spoor.files.WalkRow> = []
         if filters.include_noise || !spoor.files.is_noise_path(root) {
             rows.push(spoor.files.WalkRow { abspath: root.clone(), rel: spoor.files.normalize_sep(root), display: root.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
         }
-        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
+        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan, .Disk)
     }
     if use_index is .Never {
         let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
@@ -300,7 +340,7 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
         for sr in scan_rows {
             rows.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
         }
-        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
+        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan, .Disk)
     }
     if !filters.hidden && !filters.no_ignore && !filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
@@ -309,7 +349,7 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
             if !fresh && !spoor.index.can_nominate(required.clone()) {
                 try {
                     let nom: spoor.index.Nomination = spoor.index.all_live_mmap(repo_root, rel_prefix, root)?
-                    return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"))
+                    return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"), .Index)
                 } catch {
                     spoor.index.Unusable { why: w } => {
                         route = .NoIndex(w.clone())
@@ -323,7 +363,8 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
                     } else {
                         spoor.index.nominate_mmap(repo_root, rel_prefix, root, required)?
                     }
-                    return (move nom, .Index)
+                    // `fresh` compared every file on disk with the index.
+                    return (move nom, .Index, if fresh { .Disk } else { .Index })
                 } catch {
                     spoor.index.Unusable { why: w } => {
                         route = .NoIndex(w.clone())
@@ -335,7 +376,7 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
             for sr in scan_rows {
                 rows.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
             }
-            return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, move route)
+            return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, move route, .Disk)
         }
     }
     let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
@@ -350,28 +391,28 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
     } else {
         .NoIndex("no index at $root/.spoor/base.bgi; run `spoor index` to build it")
     }
-    (spoor.index.Nomination { read: move all, ruled_out: 0u64 }, move route)
+    (spoor.index.Nomination { read: move all, ruled_out: 0u64 }, move route, .Disk)
 }
 
 /// Read one file into reusable `buf` and search its bytes.
-pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (bool, Option<FileRec>) needs { std.sys.Fs } {
+pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
     buf.clear()
     let ok: bool = try {
         std.sys.Fs.read_into(path, mut buf)?
         true
     } catch { std.sys.IoError { .. } => false }
-    if !ok { return (false, .None) }
-    let res: (bool, Option<FileRec>) = search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
+    if !ok { return (.Unreadable, .None) }
+    let res: (Seen, Option<FileRec>) = search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
     if options.for_ranking { with_mtime(move res, path) } else { move res }
 }
 
 /// `res` with the time its file last changed, if it matched. Always asked
 /// of the disk, so that every route ranks the same files the same way.
-pub fn with_mtime(move res: (bool, Option<FileRec>), path: str) -> (bool, Option<FileRec>) needs { std.sys.Fs } {
-    let (examined, maybe_rec) = move res
-    let .Some(rec) = move maybe_rec else { return (examined, .None) }
+pub fn with_mtime(move res: (Seen, Option<FileRec>), path: str) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
+    let (seen, maybe_rec) = move res
+    let .Some(rec) = move maybe_rec else { return (seen, .None) }
     rec.mtime_ns = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
-    (examined, .Some(move rec))
+    (seen, .Some(move rec))
 }
 
 /// One matching line, clipped around its match at `from..to`.
@@ -407,30 +448,30 @@ priv fn has_room(mut rec: FileRec, line: [u8], from: u64, to: u64, options: Opti
 /// No one writes lines longer than this by hand.
 priv const MACHINE_LINE_BYTES: u64 = 1000
 
-/// Search one file's bytes in memory. Returns `(examined, optional FileRec)`.
-/// Binary files (NUL in the first 8 KiB) return `(false, .None)`.
-pub fn search_bytes(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, known_flags: u8) -> (bool, Option<FileRec>) {
+/// Search one file's bytes in memory. Binary files (NUL in the
+/// first 8 KiB) are not searched.
+pub fn search_bytes(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, known_flags: u8) -> (Seen, Option<FileRec>) {
     let flags: u8 = if (known_flags & FLAG_KNOWN) != 0u8 { known_flags } else { compute_buf_flags(d) }
-    if (flags & FLAG_BINARY) != 0u8 { return (false, .None) }
+    if (flags & FLAG_BINARY) != 0u8 { return (.Binary, .None) }
     let is_ascii: bool = (flags & FLAG_ASCII) != 0u8
     let valid_utf8: bool = (flags & FLAG_UTF8) != 0u8
     // Non-UTF-8 files use lossy per-line decoding so bad bytes become U+FFFD, matching kit semantics.
     if !is_ascii && !valid_utf8 {
-        return (true, search_bytes_lossy(d, display, options, q, mut sc))
+        return (.Text, search_bytes_lossy(d, display, options, q, mut sc))
     }
     if spoor.query.is_whole_buf_safe(q) {
         if options.files_with_matches {
             return match spoor.query.find_in_buf_from(q, d, 0u64, is_ascii, mut sc) {
-                .Some(_) => (true, .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })),
-                .None => (true, .None),
+                .Some(_) => (.Text, .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })),
+                .None => (.Text, .None),
             }
         }
         match (try search_bytes_whole_buf(d, display, options, q, is_ascii, mut sc)) {
-            .Ok(rec) => return (true, move rec),
-            .Err(_) => return (true, search_bytes_lines(d, display, options, q, mut sc)),
+            .Ok(rec) => return (.Text, move rec),
+            .Err(_) => return (.Text, search_bytes_lines(d, display, options, q, mut sc)),
         }
     }
-    (true, search_bytes_lines(d, display, options, q, mut sc))
+    (.Text, search_bytes_lines(d, display, options, q, mut sc))
 }
 
 priv struct CrBoundary {}
@@ -528,8 +569,8 @@ priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: spoor.que
 priv fn search_file(path: str, display: str, options: Options, q: spoor.query.Query, mut found: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
     let sc: regex.Scratch = regex.Scratch.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let (ex, maybe_rec) = read_and_search(path, display, options, q, mut sc, mut buf)
-    if !ex { return (0u64, 0u64) }
+    let (seen, maybe_rec) = read_and_search(path, display, options, q, mut sc, mut buf)
+    if seen != .Text { return (0u64, 0u64) }
     match move maybe_rec {
         .Some(rec) => {
             let t: u64 = rec.total

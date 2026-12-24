@@ -1,0 +1,123 @@
+namespace spoor.files
+
+// Which files under a root a search does not look at, and why. The walk
+// itself stays the only judge of ignore rules: the same tree is walked
+// with and without them, and the difference is what they leave out.
+
+/// Files that the filters leave out. One file can count for several
+/// reasons; `files` counts it once. Only regular files, and never what is
+/// in `.git` or in spoor's own folder.
+@derive(Copy)
+pub struct LeftOut {
+    pub files: u64 = 0,
+    /// By `.gitignore` and the other ignore files.
+    pub ignored: u64 = 0,
+    pub hidden: u64 = 0,
+    pub noise: u64 = 0,
+    /// False when time ran out: there can be more than was counted.
+    pub complete: bool = true,
+}
+
+pub struct Scope {
+    /// What a search with these filters reads, in walk order.
+    pub files: Vec<ScanRow>,
+    /// Folders and files the walk could not look into.
+    pub unreadable: u64 = 0,
+    /// False when time ran out before the walk was done.
+    pub complete: bool = true,
+}
+
+/// Paths walked between two looks at the clock.
+priv const CLOCK_EVERY: u64 = 64
+
+/// The files a search of `root` reads, as far as `deadline_ms` allows.
+pub fn scope_until(root: str, filters: Filters, deadline_ms: u64) -> Scope needs { std.sys.Fs, std.sys.Clock } {
+    let out: Scope = Scope { files: [] }
+    if is_file(root) {
+        out.files = walk_paths(root, filters)
+        return out
+    }
+    let w: walk.Walk = walk.Walk.new(walk_options(root, filters))
+    let steps: u64 = 0
+    while w.next() is .Some(e) {
+        steps += 1
+        if steps % CLOCK_EVERY == 0 && past(deadline_ms) {
+            out.complete = false
+            break
+        }
+        if e.kind != std.sys.FileKind.File || (!filters.include_noise && is_noise_bytes(std.bytes.of_str(e.rel))) { continue }
+        let rel: str = normalize_sep(e.rel)
+        let display: str = if root == "." { rel.clone() } else { e.path.clone() }
+        out.files.push(ScanRow { abspath: e.path, rel: rel, display: display })
+    }
+    out.unreadable = w.all_errors().len
+    out.files.sort_by_key({ (r: ScanRow) -> str => r.rel.clone() })
+    out
+}
+
+/// What `filters` leave out of a search of `root` that reads `scope`.
+/// None when time ran out before anything could be told.
+pub fn left_out_until(root: str, filters: Filters, scope: Vec<ScanRow>, deadline_ms: u64) -> Option<LeftOut> needs { std.sys.Fs, std.sys.Clock } {
+    let out: LeftOut = LeftOut {}
+    if is_file(root) {
+        if scope.len() == 0 {
+            out.noise = 1
+            out.files = 1
+        }
+        return .Some(out)
+    }
+    let read: Set<str> = Set.new()
+    for r in scope { let _ = read.insert(r.rel.clone()) }
+    // Everything the ignore rules let through, hidden or not.
+    let allowed: Set<str> = Set.new()
+    if !filters.no_ignore {
+        let w: walk.Walk = walk.Walk.new(walk_options(root, Filters { hidden: true, no_ignore: false }))
+        let steps: u64 = 0
+        while w.next() is .Some(e) {
+            steps += 1
+            if steps % CLOCK_EVERY == 0 && past(deadline_ms) { return .None }
+            if e.kind == std.sys.FileKind.File { let _ = allowed.insert(normalize_sep(e.rel)) }
+        }
+    }
+    let w: walk.Walk = walk.Walk.new(walk_options(root, Filters { hidden: true, no_ignore: true }))
+    let steps: u64 = 0
+    while w.next() is .Some(e) {
+        steps += 1
+        if steps % CLOCK_EVERY == 0 && past(deadline_ms) {
+            out.complete = false
+            break
+        }
+        if e.kind != std.sys.FileKind.File { continue }
+        let rel: str = normalize_sep(e.rel)
+        if read.contains(rel) || is_own(rel) { continue }
+        let ignored: bool = !filters.no_ignore && !allowed.contains(rel)
+        let hidden: bool = !filters.hidden && (rel.starts_with(".") || rel.contains("/."))
+        let noise: bool = !filters.include_noise && is_noise_bytes(std.bytes.of_str(rel))
+        if ignored { out.ignored += 1 }
+        if hidden { out.hidden += 1 }
+        if noise { out.noise += 1 }
+        // No reason: the file was made after the search.
+        if ignored || hidden || noise { out.files += 1 }
+    }
+    .Some(out)
+}
+
+priv fn walk_options(root: str, filters: Filters) -> walk.Options {
+    let opts: walk.Options = walk.Options.new([root.clone()])
+    opts.hidden = filters.hidden
+    opts.no_ignore = filters.no_ignore
+    opts.sorted = false
+    opts
+}
+
+priv fn is_file(root: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(root)?.kind == std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn past(deadline_ms: u64) -> bool needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 >= deadline_ms }
+
+/// The index and its lock are nothing a user would search.
+priv fn is_own(rel: str) -> bool {
+    for dir in [".spoor/", ".bloodgrep/"] { if rel.starts_with(dir) || rel.contains("/$dir") { return true } }
+    false
+}

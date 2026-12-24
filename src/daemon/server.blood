@@ -447,7 +447,7 @@ priv fn dispatch_op(
             for t in plan.targets {
                 targets.push((t.abspath.clone(), t.display.clone()))
             }
-            return encode_nominate(NominateResponse { targets: move targets, ruled_out: plan.ruled_out, route: move plan.route })
+            return encode_nominate(NominateResponse { targets: move targets, ruled_out: plan.ruled_out, binary: plan.binary, route: move plan.route })
         }
         let found: spoor.search.Found = execute_plan(move plan, req, q, cache)
         return encode_found(found)

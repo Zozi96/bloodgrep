@@ -122,6 +122,118 @@ the freed budget showing additional unseen files from the 330 matched files.
 
 *(All 10 queries meet the ±5% guardrail after `6a7bedd` fast-pathed plain `-l` output, preallocated `encode_found()`, and skipped zero-result `explain()` on plain `-l`.)*
 
+## Language compatibility (tier-1 expansion, 2026-12-24)
+
+Measured **2026-12-24** on the same Linux x86-64 VM as the rest of this
+file, with `spoor` built from post-v0.2.0 `main` plus this pass (Blood
+**0.0.22** `--release`). Corpora are `--depth 1` clones of the most popular
+and heaviest frameworks in each language, kept outside the repo. Cold
+build is one timed `index --no-daemon` after deleting `.spoor/`; no-op
+re-index is the median of 3. Searches are the median of 7 runs (5 on the
+corpora with ≥ 16k files: ASP.NET Core, Next.js, Kubernetes, Linux, LLVM)
+after 1 warmup, in `-l` mode through the daemon with the default output
+caps; the file totals per query were counted separately without caps
+(`--max-files 0 --budget 0`). Symbols: 3 real, emblematic symbols per
+corpus, checked beforehand against `grep` as ground truth, looked up with
+`spoor def` (and `spoor refs` for one per corpus). The symbol layer works
+at query time, so these language families add nothing to the index (+0 B).
+
+### Corpora by language
+
+| Language | Framework | Repo | Files (total / examinable) | Corpus size |
+|---|---|---|---|---|
+| PHP | Laravel | `laravel/framework` | 3,556 / 3,441 | 27.8 MB |
+| C# | ASP.NET Core | `dotnet/aspnetcore` | 17,844 / 16,266 | 212.4 MB |
+| TypeScript | Next.js | `vercel/next.js` | 37,794 / 34,710 | 166.4 MB |
+| Go | Kubernetes | `kubernetes/kubernetes` | 32,123 / 31,604 | 290.2 MB |
+| Rust | Tokio | `tokio-rs/tokio` | 900 / 881 | 6.7 MB |
+| Python | FastAPI | `fastapi/fastapi` | 3,306 / 3,264 | 36.0 MB |
+| C | Linux kernel | `torvalds/linux` | 98,358 / 98,096 | 1,704.1 MB |
+| C++ | LLVM | `llvm/llvm-project` | 196,153 / 194,628 | 2,521.1 MB |
+| Bash | Bash-it | `Bash-it/bash-it` | 500 / 473 | 2.3 MB |
+| PowerShell | PowerShell | `PowerShell/PowerShell`¹ | 4,579 / 4,322 | 69.3 MB |
+| Ruby | Rails | `rails/rails` | 5,083 / 4,973 | 43.0 MB |
+| Blood | Blood (language repo) | `anomalyco/blood` | 7,441 / 7,378 | 226.9 MB |
+| Python | Django² | `django/django` | 7,109 / 5,670 | 110 MB |
+
+1. The PowerShell repository is `PowerShell/PowerShell`; `microsoft/PowerShell` does not exist.
+2. Reused row, not re-measured: figures already published in this file (see [Corpora](#corpora)).
+
+### Index and search per corpus
+
+The query is in parentheses. Needle and broad queries are fixed strings
+(`-F`); medium queries are regexes.
+
+| Corpus | Cold build | No-op re-index | Index size (% of corpus) | Needle (ms · files) | Medium regex (ms · files) | Broad (ms · files) |
+|---|---|---|---|---|---|---|
+| Laravel | 486.1 ms | 53.1 ms | 2,771,403 B (10.0%) | 3.18 ms · 6 (`InteractsWithConsole`) | 7.49 ms · 963 (`function (get\|set)[A-Z][a-zA-Z]*\(`) | 8.89 ms · 2,934 (`namespace Illuminate`) |
+| ASP.NET Core | 2,478.5 ms | 270.5 ms | 12,596,227 B (5.9%) | 2.73 ms · 11 (`class WebApplication`) | 20.51 ms · 4,484 (`public (async )?(Task\|void) [A-Z]`) | 22.68 ms · 11,086 (`Microsoft.AspNetCore`) |
+| Next.js | 3,546.3 ms | 1,205.2 ms | 18,051,497 B (10.8%) | 3.21 ms · 1 (`class NextServer`) | 37.17 ms · 5,298 (`export (async )?function [a-zA-Z]+`) | 5.27 ms · 747 (`next/dist`) |
+| Kubernetes | 6,164.5 ms | 620.9 ms | 26,740,693 B (9.2%) | 24.25 ms · 1 (`type Kubelet struct`) | 27.99 ms · 4,621 (`func \([a-z]+ \*?[A-Z][a-zA-Z]+\) [A-Z]`) | 44.78 ms · 19,514 (`k8s.io/`) |
+| Tokio | 298.4 ms | 9.4 ms | 1,136,590 B (16.9%) | 2.97 ms · 2 (`pub struct Runtime`) | 2.74 ms · 83 (`pub async fn [a-z_]+`) | 3.36 ms · 503 (`tokio::`) |
+| FastAPI | 825.4 ms | 46.1 ms | 6,047,917 B (16.8%) | 4.6 ms · 2 (`class FastAPI`) | 4.34 ms · 537 (`async def [a-z_]+\(`) | 5.21 ms · 1,009 (`from fastapi`) |
+| Linux kernel | 30,894.4 ms | 994.8 ms | 117,800,780 B (6.9%) | 7.83 ms · 11 (`struct task_struct {`) | 11.56 ms · 2,264 (`EXPORT_SYMBOL\([a-z_]+\)`) | 705.25 ms · 42,323 (`#include <linux/`) |
+| LLVM | 37,895.6 ms | 2,890.8 ms | 148,725,444 B (5.9%) | 18.95 ms · 454 (`class Module`) | 12,504.73 ms · 4,906 (`^[A-Za-z_]+::[A-Za-z_]+\(`) | 197.07 ms · 12,389 (`llvm::`) |
+| Bash-it | 97.8 ms | 20.7 ms | 840,774 B (37.1%) | 2.74 ms · 2 (`set_xterm_title`) | 3.34 ms · 176 (`^function [a-z_]+`) | 2.95 ms · 154 (`bash-it`) |
+| PowerShell | 1,620.1 ms | 58.1 ms | 6,024,646 B (8.7%) | 2.73 ms · 1 (`function Get-ChildMergeCommit`) | 5.91 ms · 121 (`function [A-Z][a-z]+-[A-Z]`) | 4.06 ms · 256 (`param(`) |
+| Rails | 939.9 ms | 91.6 ms | 5,925,456 B (13.8%) | 2.62 ms · 2 (`class Application < Engine`) | 6.59 ms · 239 (`def (create\|build)_[a-z_]+`) | 4.97 ms · 1,333 (`ActiveRecord`) |
+| Blood | 3,387.1 ms | 83.3 ms | 15,510,125 B (6.8%) | 2.81 ms · 1 (`pub struct Submatch`) | 11.41 ms · 2,111 (`pub fn [a-z_]+\(`) | 11.79 ms · 5,648 (`std.`) |
+| Django³ | 368.1 ms | 91.3 ms | 7,184,930 B | 4.6 ms · 4 (`class QuerySet`) | 5.9 ms · 37 (`def [a-z_]+_handler`) | 10.7 ms · 2,300 (`from django`) |
+
+3. Previously published figures, not from this run: cold build, no-op re-index and index size come from the v0.2.0 guardrails above; searches are the `bg-daemon` column of the historical Django table below (`bloodgrep` 0.1.2).
+
+### Symbol verdicts
+
+Totals are the definitions `spoor def` reports for each name; "solid" and
+"low" are its confidence levels.
+
+| Language | Before this pass | After | Evidence |
+|---|---|---|---|
+| Python | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `FastAPI` 1, `APIRouter` 1, `Depends` 2 |
+| Go | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `Kubelet` 3, `Scheduler` 3, `DeploymentController` 2 |
+| Rust | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `Runtime` 2, `TcpListener` 1, `Semaphore` 5 |
+| Ruby | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `Application` 14, `Migration` 36, `Engine` 12 |
+| PHP | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `Application` 4, `Container` 2, `Request` 3 |
+| JavaScript / TypeScript (Next.js) | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `NextServer` 2, `NextRequest` 1, `NextResponse` 2 |
+| Blood | Tier 1 since v0.2.0 | Unchanged | 3/3 solid before and after, same totals: `Submatch` 1, `LineMatch` 1, `FileSpan` 1 |
+| C# | Tier 2 generic (low) | **Tier 1 (added in this pass)** | 3/3 low → 3/3 solid; totals `WebApplication` 1 → 2, `HttpContext` 1 → 1, `KestrelServer` 1 → 2 (methods and constructors now count) |
+| C | Tier 2 generic (low) | **Tier 1 (added in this pass)** | 3/3 low → 3/3 solid; totals unchanged: `task_struct` 9, `inode` 2, `file_operations` 2 |
+| C++ | Tier 2 generic (low) | **Tier 1 (added in this pass)** | Expected file found for 0/3 → 3/3, now solid; totals `Module` 14 → 25, `Function` 27 → 67, `Pass` 6 → 16⁴ |
+| Bash | Tier 2 generic (low), next-line-brace functions missed | **Tier 1 (added in this pass)** | 2/3 low → 3/3 solid; totals `set_xterm_title` 1 → 1, `mkvenv` 1 → 1, `cite` 0 → 1 (`cite` was missed) |
+| PowerShell | Not mapped at all; hyphenated names rejected with a usage error | **Tier 1 (added in this pass)** | 0/3 (usage error) → 3/3 solid; totals now `Append-Path` 1, `Install-Wix` 1, `Get-ChildMergeCommit` 1 |
+
+4. The generic patterns took the export macro as the name (`class LLVM_ABI Module` was read as a class called `LLVM_ABI`), so the real definitions were missed. The baseline check for `Pass` used the wrong path, `llvm/include/llvm/IR/Pass.h`, which does not exist; the real file is `llvm/include/llvm/Pass.h`, and the baseline missed the definition there too.
+
+`spoor refs`, one symbol per corpus, classified by kind:
+
+| Language | Symbol | Total | By kind |
+|---|---|---:|---|
+| PHP | `Application` | 686 | definition 4, call 217, reference 180, import 136, comment 125, string 23, text 1 |
+| C# | `HttpContext` | 5,992 | definition 1, call 1, reference 4,609, import 13, comment 492, string 256, text 620 |
+| TypeScript | `NextServer` | 27 | definition 2, call 2, reference 4, import 3, comment 7, string 6, text 3 |
+| Go | `Kubelet` | 2,520 | definition 3, reference 278, comment 750, string 503, text 986 |
+| Rust | `Runtime` | 467 | definition 2, call 1, reference 151, import 42, comment 242, string 2, text 27 |
+| Python | `FastAPI` | 14,391 | definition 1, call 1,205, reference 55, import 657, comment 11, string 1,046, text 11,416 |
+| C | `task_struct` | 9,108 | definition 9, reference 8,589, import 1, comment 268, string 31, text 210 |
+| C++ | `Module` | 13,833 | definition 25, call 110, reference 9,189, import 43, comment 1,213, string 1,529, text 1,724 |
+| Bash | `mkvenv` | 1 | definition 1 |
+| PowerShell | `Append-Path` | 2 | definition 1, reference 1 |
+| Ruby | `Migration` | 691 | definition 36, reference 382, import 8, comment 46, string 90, text 129 |
+| Blood | `Submatch` | 233 | definition 1, reference 231, comment 1 |
+
+In PowerShell, invocations have no parentheses, so they count as
+`reference`, not `call`.
+
+### Honest notes
+
+- **A regex with no extractable literal degrades to a full scan.** The LLVM medium regex took 12,504.73 ms over 194,628 files, the most extreme case measured. It is not comparable to the index-backed latencies and is published as is.
+- **Broad queries on huge repos cost more.** Linux `#include <linux/` matches 42,323 files and takes 705.25 ms through the daemon. The LLVM needle `class Module` is not selective in that monorepo (454 files).
+- **Remaining limits** ([ADR-0005 §12](docs/adr/0005-agent-output-contract-and-ranking.md)):
+  - C#: members without a body (interface and abstract members) and local functions are not counted.
+  - C/C++: macros (`#define`, `SYSCALL_DEFINE*`), operators and destructors are not counted, and since a namespace cannot be told from a class, a namespace-qualified function written `Type::method` may be attributed as a method of that name.
+  - PowerShell: class methods are not listed, and invocations without parentheses do not count as calls in `refs`/`callers`.
+- **Index size varies with the corpus:** from 5.9% (ASP.NET Core, LLVM) to 37.1% (Bash-it, only 2.3 MB). Eight of the 12 corpora fall between 5.9% and 10.8%; Rails (13.8%), FastAPI (16.8%), Tokio (16.9%) and Bash-it are above that.
+
 ## Methodology
 
 - Median of **7 runs** with 1 warmup run first, warm OS page cache,

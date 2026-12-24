@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Tier-1 symbol support for **PowerShell** (`.ps1`/`.psm1`/`.psd1` were not
+  mapped at all before): `function`/`filter`/`workflow` definitions including
+  scope prefixes (`script:`, `global:`, …) and `Verb-Noun` names, plus `class`
+  and `enum` types. Comments (`#` and `<# #>`) and here-strings are handled.
+- Tier-1 symbol support for **Shell**: functions defined as `name() {`,
+  `function name {` or `function name() {`, including a brace on the following
+  line (previously missed entirely).
+- Tier-1 symbol support for **C#**: classes, structs, interfaces, enums and
+  records with any modifier run, plus methods and constructors attributed to
+  their containing type.
+- Tier-1 symbol support for **C** and **C++** (one shared C-family scanner):
+  structs/unions/enums with bodies, typedefs (including anonymous and
+  function-pointer ones) and functions with the brace on the same or the next
+  line; C++ adds namespaces, templates, out-of-line methods, `using` aliases
+  and export macros between keyword and name (`class LLVM_ABI Module`).
+
+### Changed
+
+- Definition names may contain an internal hyphen, so `spoor def Append-Path`
+  and `refs` work for PowerShell and Shell commands. In those two languages
+  the hyphen joins name parts (`Path` does not match inside `Append-Path`);
+  in code, member access and variables still end a hyphenated name.
+
 ## [0.2.0] - 2026-12-24
 
 Design and measurements: [ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md) and [BENCHMARKS.md](BENCHMARKS.md).

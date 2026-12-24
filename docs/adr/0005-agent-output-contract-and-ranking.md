@@ -272,7 +272,7 @@ New: `src/explore/explore.blood` and `src/cli/explore.blood`.
 
 ## 15. No symbol sidecar in v0.2.0 (C7 decision)
 
-Candidate C7 / H1 asked whether to add an indexed symbol sidecar (`sym.bgi`) to speed up `find_symbol`, `find_references`, and `explore`. The anti-CodeGraph plan (`docs/differentiation/11-CODEGRAPH-ACTION-PLAN.md`) allows `sym.bgi` only if query-time computation proves to be a bottleneck.
+Candidate C7 / H1 asked whether to add an indexed symbol sidecar (`sym.bgi`) to speed up `find_symbol`, `find_references`, and `explore`. The anti-CodeGraph action plan allows `sym.bgi` only if query-time computation proves to be a bottleneck.
 
 ### Measurements (Blood 0.0.22 `--release`, warm daemon)
 

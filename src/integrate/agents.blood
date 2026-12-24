@@ -586,7 +586,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             let cmanifest: str = "$cplugin/.cursor-plugin/plugin.json"
             let cmcp_p: str = "$cplugin/.mcp.json"
             let chook_p: str = "$cplugin/hooks/hooks.json"
-            let cplugin_json: str = "{\n  \"name\": \"bloodgrep\",\n  \"version\": \"0.2.0\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
+            let cplugin_json: str = "{\n  \"name\": \"bloodgrep\",\n  \"version\": \"0.2.1\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
             write_file(cmanifest, cplugin_json, dry_run)?
             write_file(cmcp_p, merge_mcp_servers_json("", bin_path)?, dry_run)?
             write_file(chook_p, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep")?, dry_run)?

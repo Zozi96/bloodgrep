@@ -31,7 +31,7 @@ sha256_of() {
 mkdir -p "$WORK/stage"
 cp "$BIN" "$WORK/stage/bloodgrep"
 chmod 0755 "$WORK/stage/bloodgrep"
-GOOD_ARCHIVE="$WORK/bloodgrep-0.2.0-test.tar.gz"
+GOOD_ARCHIVE="$WORK/bloodgrep-0.2.1-test.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$GOOD_ARCHIVE" -C "$WORK/stage" bloodgrep
 GOOD_HASH=$(sha256_of "$GOOD_ARCHIVE")
 GOOD_SUMS="$WORK/SHA256SUMS.txt"
@@ -41,7 +41,7 @@ printf '%s  %s\n' "$GOOD_HASH" "$(basename -- "$GOOD_ARCHIVE")" > "$GOOD_SUMS"
 DEST1="$WORK/bin1"
 if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST1" >/dev/null 2>&1 \
    && [ -x "$DEST1/bloodgrep" ] \
-   && [ "$("$DEST1/bloodgrep" --version)" = "bloodgrep 0.2.0" ] \
+   && [ "$("$DEST1/bloodgrep" --version)" = "bloodgrep 0.2.1" ] \
    && [ -z "$(ls -A "$DEST1" | grep '^\.bloodgrep\.' || true)" ]; then
   pass "happy path install"
 else
@@ -52,7 +52,7 @@ fi
 printf '#!/bin/sh\necho old\n' > "$DEST1/bloodgrep"
 chmod 0755 "$DEST1/bloodgrep"
 if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST1" >/dev/null 2>&1 \
-   && [ "$("$DEST1/bloodgrep" --version)" = "bloodgrep 0.2.0" ] \
+   && [ "$("$DEST1/bloodgrep" --version)" = "bloodgrep 0.2.1" ] \
    && [ -z "$(ls -A "$DEST1" | grep '^\.bloodgrep\.' || true)" ]; then
   pass "re-install over existing binary"
 else
@@ -155,7 +155,7 @@ else
 fi
 
 # 9. Invalid --version and --repo values are rejected.
-if ! sh "$INSTALLER" --version "../0.2.0" >/dev/null 2>&1 \
+if ! sh "$INSTALLER" --version "../0.2.1" >/dev/null 2>&1 \
    && ! sh "$INSTALLER" --version "foo" >/dev/null 2>&1 \
    && ! sh "$INSTALLER" --repo "../bad" >/dev/null 2>&1; then
   pass "invalid version and repo rejected"
@@ -167,7 +167,7 @@ fi
 DEST10="$WORK/envbin"
 if BLOODGREP_INSTALL_DIR="$DEST10" sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" >/dev/null 2>&1 \
    && [ -x "$DEST10/bloodgrep" ] \
-   && [ "$("$DEST10/bloodgrep" --version)" = "bloodgrep 0.2.0" ]; then
+   && [ "$("$DEST10/bloodgrep" --version)" = "bloodgrep 0.2.1" ]; then
   pass "BLOODGREP_INSTALL_DIR respected"
 else
   fail "BLOODGREP_INSTALL_DIR respected"
@@ -264,13 +264,13 @@ else
 fi
 
 # 16. Archive filename with ':' installs cleanly without GNU tar remote-host exec.
-COLON_ARCHIVE="$WORK/bloodgrep:0.2.0.tar.gz"
+COLON_ARCHIVE="$WORK/bloodgrep:0.2.1.tar.gz"
 cp -- "$GOOD_ARCHIVE" "$COLON_ARCHIVE"
 COLON_SUMS="$WORK/colon.sums"
 printf '%s  %s\n' "$GOOD_HASH" "$(basename -- "$COLON_ARCHIVE")" > "$COLON_SUMS"
 DEST16="$WORK/bin16"
 if sh "$INSTALLER" --archive "$COLON_ARCHIVE" --checksums "$COLON_SUMS" --dir "$DEST16" >/dev/null 2>&1 \
-   && [ "$("$DEST16/bloodgrep" --version)" = "bloodgrep 0.2.0" ]; then
+   && [ "$("$DEST16/bloodgrep" --version)" = "bloodgrep 0.2.1" ]; then
   pass "colon in archive filename handled safely"
 else
   fail "colon in archive filename handled safely"
@@ -283,7 +283,7 @@ DASH_SUMS="$WORK/dash.sums"
 printf '%s  %s\n' "$GOOD_HASH" "$(basename -- "$DASH_ARCHIVE")" > "$DASH_SUMS"
 DEST17="$WORK/bin17"
 if sh "$INSTALLER" --archive "$DASH_ARCHIVE" --checksums "$DASH_SUMS" --dir "$DEST17" >/dev/null 2>&1 \
-   && [ "$("$DEST17/bloodgrep" --version)" = "bloodgrep 0.2.0" ]; then
+   && [ "$("$DEST17/bloodgrep" --version)" = "bloodgrep 0.2.1" ]; then
   pass "leading-dash archive filename handled safely"
 else
   fail "leading-dash archive filename handled safely"
@@ -296,7 +296,7 @@ printf 'keep-me\n' > "$WORK/sentinel"
 ln -s "$WORK/sentinel" "$DEST18/bloodgrep"
 if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST18" >/dev/null 2>&1 \
    && [ ! -L "$DEST18/bloodgrep" ] \
-   && [ "$("$DEST18/bloodgrep" --version)" = "bloodgrep 0.2.0" ] \
+   && [ "$("$DEST18/bloodgrep" --version)" = "bloodgrep 0.2.1" ] \
    && [ "$(cat "$WORK/sentinel")" = "keep-me" ]; then
   pass "existing symlink destination replaced without touching target"
 else

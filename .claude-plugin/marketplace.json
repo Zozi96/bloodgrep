@@ -9,7 +9,7 @@
     {
       "name": "bloodgrep",
       "source": "./",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "Indexed code search built for agents (MCP tools, lifecycle hooks, and skill) with token-budgeted output",
       "author": {
         "name": "Zozimo Fernandez",

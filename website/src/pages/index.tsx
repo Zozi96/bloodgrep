@@ -40,7 +40,7 @@ function Hero() {
               </Link>
             </div>
             <p className={styles.heroMeta}>
-              v0.2.0 · MIT · Blood 0.0.21 · Linux x64/arm64 &amp; macOS arm64
+              v0.2.1 · MIT · Blood 0.0.21 · Linux x64/arm64 &amp; macOS arm64
             </p>
           </div>
 

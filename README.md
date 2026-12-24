@@ -59,7 +59,7 @@ and the directory walker are Blood packages pinned in `package.lock`.
 ## Usage
 
 ```sh
-bloodgrep index <repo>          # build or incrementally update the index
+bloodgrep index <repo> [--rebuild]  # build or incrementally update the index
 bloodgrep search <pattern> <repo>
 bloodgrep search <pattern> <repo> --json --budget 4000
 bloodgrep search -F 'fn main(' <repo> --scan   # force a plain scan
@@ -88,10 +88,38 @@ you run it. An index only serves the folder and the bloodgrep version
 it was built with: after moving, copying or upgrading, search scans and
 says so until the next `bloodgrep index` rebuilds it.
 
+### Search options
+
+- `-i`, `--ignore-case` — match without regard to case (Unicode-aware).
+- `-F`, `--fixed-strings` — the pattern is a literal string, not a regex.
+- `-w`, `--word-regexp` — the match must be a whole word.
+- `--budget N` (alias `--max-tokens N`) — token budget for the rendered
+  output (default 2000; 0 = unlimited).
+- `--max-per-file N` — matching lines kept per file (default 5; 0 = all).
+- `--max-files N` — files shown at most (default 30; 0 = unlimited).
+- `--max-line-chars N` — clip longer lines around the match
+  (default 180; 0 = never).
+- `--include-noise` — also search the files the noise filter normally
+  leaves out (lockfiles, generated files, `node_modules`, …).
+- `--hidden` — also walk hidden files and folders.
+- `--no-ignore` — do not apply `.gitignore` rules.
+- `--json` — emit stable JSON instead of text.
+- `--files-only` — print only the paths and match counts of the files
+  that matched.
+- `--scan` — never use the index; read every file.
+- `--index` — use the index even below the 2,000-file threshold.
+
+`--scan` and `--index` conflict: passing both is a usage error (exit 2).
+
 Exit codes: `search` returns 0 when something matched, 1 when nothing
-did, 2 on usage errors or a refused pattern. `status` returns 1 when
+did, 2 on usage errors or a refused pattern. A `search` path that does
+not exist is a usage error, not an empty result: it prints
+`no folder at …` on stderr and returns 2 — with `--json` too, and no
+JSON is emitted. `status` returns 1 when
 there is no index it can use, `index` and `drop` when they fail, and
-`uninstall` when it fails or is cancelled.
+`uninstall` when it fails or is cancelled. `drop` is idempotent:
+dropping a repo that has no index prints `no index present for …` and
+returns 0, unlike `status`, which returns 1 in that situation.
 
 `bloodgrep uninstall` removes only the running binary and verified
 symlinks or hardlinks pointing to it found via `argv[0]`, `PATH`, or

@@ -914,7 +914,7 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
 }
 
 /// CLI entrypoint: `bloodgrep doctor ...`
-pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let .Some(opts) = parse_setup_args(args, false) else { return 2u8 }
     let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "bloodgrep" }
     let detected: Vec<str> = detect_agents()

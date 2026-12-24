@@ -375,7 +375,7 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
 }
 
 /// Core `session-start` evaluation: never mutates the repository.
-pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc } {
+pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => .Null }
     let agent: Agent = if payload.is_object() { resolve_agent(requested, payload) } else { requested }
     if is_claude_deduped(agent) { return "" }
@@ -404,7 +404,7 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
 }
 
 /// CLI entrypoint: `bloodgrep hook <pre-tool|session-start> [--agent NAME]`
-pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     if args.len() == 0u64 {
         std.sys.Stdio.eprintln("usage: bloodgrep hook <pre-tool|session-start> [--agent auto|claude|antigravity|codex|grok|opencode|hermes]")
         return 2u8

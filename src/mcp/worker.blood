@@ -84,7 +84,7 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
 /// Dispatch one tools/call request inside the worker process.
-priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
     let id: std.json.Value = id_of(v)
     let params: std.json.Value = member(v, "params")
@@ -98,7 +98,7 @@ priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Ho
 }
 
 /// Run one tools/call search_code request, in the worker.
-priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let pattern: str = member(args, "pattern").as_str() ?? ""
     if pattern.len() == 0 { return tool_error(id, "search_code", "argument 'pattern' is required") }
     let force_scan: bool = member(args, "scan").as_bool() ?? false
@@ -182,7 +182,7 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
     tool_result(id, texts, false)
 }
 
-priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
     let rebuild: bool = member(args, "rebuild").as_bool() ?? false
@@ -212,7 +212,7 @@ priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     tool_result(id, texts, false)
 }
 
-priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc } {
+priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
     let d: bloodgrep.index.Described = try {
@@ -243,7 +243,7 @@ priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { st
     tool_result(id, [out], false)
 }
 
-priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc } {
+priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
     bloodgrep.daemon.notify_dropped(root)
@@ -257,7 +257,7 @@ priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.
 /// The worker's side: a reply line for every request line. Input is read
 /// by a second thread so that the end of input, which is also how the
 /// worker learns that the server died, stops it in the middle of a search.
-pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let requests: std.sync.Channel<str> = std.sync.Channel.new(0)
     scope {
         let reader: std.tasks.Task<(), std.tasks.NoError> = fork {

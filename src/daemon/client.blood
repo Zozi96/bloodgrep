@@ -5,13 +5,30 @@ namespace bloodgrep.daemon
 // 32-byte owner-only authentication token read from `daemon.info`.
 
 priv const CONNECT_TIMEOUT_NS: i64 = 500_000_000i64
+priv const CLIENT_CTRL_TIMEOUT_MS: u64 = 2_000u64
+priv const CLIENT_NOMINATE_TIMEOUT_MS: u64 = 5_000u64
+priv const CLIENT_SEARCH_TIMEOUT_MS: u64 = 10_000u64
 priv const START_WAIT_MS: u64 = 5000u64
 
-pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonInfo> needs { std.sys.Host, std.os.Libc } {
+pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonInfo> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    ensure_running_skip(version, cache_mb_opt, 0u32, 0u16)
+}
+
+priv fn is_skipped_daemon(info: DaemonInfo, skip_pid: u32, skip_port: u16) -> bool {
+    skip_port != 0u16 && info.pid == skip_pid && info.port == skip_port
+}
+
+priv fn ensure_running_skip(version: str, cache_mb_opt: Option<u64>, skip_pid_in: u32, skip_port_in: u16) -> Option<DaemonInfo> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let dir: str = runtime_dir()
+    let skip_pid: u32 = skip_pid_in
+    let skip_port: u16 = skip_port_in
     if read_info(dir) is .Some(info) {
-        if info.version == version && probe_ping(info) is .Some(_) {
-            return .Some(info)
+        if !is_skipped_daemon(info, skip_pid, skip_port) && info.version == version {
+            if probe_ping(info) is .Some(_) {
+                return .Some(info)
+            }
+            skip_pid = info.pid
+            skip_port = info.port
         }
     }
     let _ = try ensure_runtime_dir(dir)
@@ -25,12 +42,19 @@ pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonI
     }
     // Re-check inside lock: another process may have just started the daemon.
     if read_info(dir) is .Some(info) {
-        if info.version == version {
-            if probe_ping(info) is .Some(_) { return .Some(info) }
-        } else if probe_ping(info) is .Some(_) {
-            // Version mismatch: ask old daemon to exit cleanly before starting ours.
-            let _ = send_rpc(info, encode_shutdown_req(info.token))
-            std.sys.Clock.sleep(std.time.nanos(50_000_000u64))
+        if !is_skipped_daemon(info, skip_pid, skip_port) {
+            if info.version == version {
+                if probe_ping(info) is .Some(_) { return .Some(info) }
+                skip_pid = info.pid
+                skip_port = info.port
+            } else if probe_ping(info) is .Some(_) {
+                // Version mismatch: ask old daemon to exit cleanly before starting ours.
+                let _ = send_rpc_timeout(info, encode_shutdown_req(info.token), CLIENT_CTRL_TIMEOUT_MS)
+                std.sys.Clock.sleep(std.time.nanos(50_000_000u64))
+            } else {
+                skip_pid = info.pid
+                skip_port = info.port
+            }
         }
     }
     let self_bin: str = match (try std.sys.Process.self_path()) {
@@ -62,7 +86,7 @@ pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonI
     let deadline: u64 = bloodgrep.index.now_ms() + START_WAIT_MS
     while bloodgrep.index.now_ms() < deadline {
         if read_info(dir) is .Some(info) {
-            if info.version == version && probe_ping(info) is .Some(_) {
+            if !is_skipped_daemon(info, skip_pid, skip_port) && info.version == version && probe_ping(info) is .Some(_) {
                 return .Some(info)
             }
         }
@@ -71,18 +95,31 @@ pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonI
     .None
 }
 
-pub fn send_rpc(info: DaemonInfo, req_body: Vec<u8>) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.os.Libc } {
-    let ts: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: CONNECT_TIMEOUT_NS })
+pub fn send_rpc(info: DaemonInfo, req_body: Vec<u8>) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    send_rpc_timeout(info, req_body, CLIENT_SEARCH_TIMEOUT_MS)
+}
+
+pub fn send_rpc_timeout(info: DaemonInfo, req_body: Vec<u8>, timeout_ms: u64) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let eff_ms: u64 = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let deadline_ms: u64 = bloodgrep.index.now_ms() + eff_ms
+    let conn_ms: u64 = if eff_ms < 500u64 { eff_ms } else { 500u64 }
+    let conn_ns: i64 = (conn_ms * 1_000_000u64).to_i64()
+    let max_conn_ns: i64 = CONNECT_TIMEOUT_NS
+    let clamped_ns: i64 = if conn_ns < max_conn_ns { conn_ns } else { max_conn_ns }
+    let ts: Option<std.os.Timespec> = .Some(std.os.Timespec {
+        sec: clamped_ns / 1_000_000_000i64,
+        nsec: clamped_ns % 1_000_000_000i64,
+    })
     let fd: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) {
         .Ok(f) => move f,
         .Err(_) => return .Err("cannot connect to daemon"),
     }
     defer std.sys.Net.close_quiet(move fd)
     set_tcp_nodelay(fd)
-    if (try write_frame(fd, req_body.view_of())) is .Err(_) {
+    if (try write_frame_deadline(fd, req_body.view_of(), deadline_ms)) is .Err(_) {
         return .Err("failed writing daemon request")
     }
-    match (try read_frame(fd)) {
+    match (try read_frame_deadline(fd, MAX_FRAME_BYTES, deadline_ms)) {
         .Ok(b) => .Ok(move b),
         .Err(_) => .Err("failed reading daemon response"),
     }
@@ -99,8 +136,8 @@ priv fn check_status(move resp: Vec<u8>) -> std.Result<Cursor, str> {
     }
 }
 
-pub fn probe_ping(info: DaemonInfo) -> Option<PingResponse> needs { std.sys.Net, std.os.Libc } {
-    let resp: Vec<u8> = match send_rpc(info, encode_ping_req(info.token)) {
+pub fn probe_ping_timeout(info: DaemonInfo, timeout_ms: u64) -> Option<PingResponse> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = match send_rpc_timeout(info, encode_ping_req(info.token), timeout_ms) {
         .Ok(r) => move r,
         .Err(_) => return .None,
     }
@@ -114,22 +151,30 @@ pub fn probe_ping(info: DaemonInfo) -> Option<PingResponse> needs { std.sys.Net,
     }
 }
 
-pub fn current_ping() -> Option<PingResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+pub fn probe_ping(info: DaemonInfo) -> Option<PingResponse> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    probe_ping_timeout(info, CLIENT_CTRL_TIMEOUT_MS)
+}
+
+pub fn current_ping() -> Option<PingResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
     let info: DaemonInfo = read_info(runtime_dir()) ?? return .None
     probe_ping(info)
 }
 
-priv fn send_with_autostart(version: str, req: SearchRequest) -> std.Result<Vec<u8>, str> needs { std.sys.Host, std.os.Libc } {
+priv fn send_with_autostart(version: str, req: SearchRequest, timeout_ms: u64) -> std.Result<Vec<u8>, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let dir: str = runtime_dir()
+    let skip_pid: u32 = 0u32
+    let skip_port: u16 = 0u16
     if read_info(dir) is .Some(info) {
         if info.version == version {
-            if (send_rpc(info, encode_search_req(info.token, req.clone()))) is .Ok(resp) {
+            if (send_rpc_timeout(info, encode_search_req(info.token, req.clone()), timeout_ms)) is .Ok(resp) {
                 return .Ok(move resp)
             }
+            skip_pid = info.pid
+            skip_port = info.port
         }
     }
-    let info: DaemonInfo = ensure_running(version, .None) ?? return .Err("daemon unavailable")
-    send_rpc(info, encode_search_req(info.token, req))
+    let info: DaemonInfo = ensure_running_skip(version, .None, skip_pid, skip_port) ?? return .Err("daemon unavailable")
+    send_rpc_timeout(info, encode_search_req(info.token, req), timeout_ms)
 }
 
 pub fn try_search(
@@ -140,7 +185,7 @@ pub fn try_search(
     pattern: str,
     rules: bloodgrep.query.Rules,
     options: bloodgrep.search.Options,
-) -> std.Result<bloodgrep.search.Found, str> needs { std.sys.Host, std.os.Libc } {
+) -> std.Result<bloodgrep.search.Found, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let req: SearchRequest = SearchRequest {
         repo_root: repo_root.clone(),
         rel_prefix: rel_prefix.clone(),
@@ -153,7 +198,7 @@ pub fn try_search(
         max_line_chars: options.max_line_chars,
         nominate_only: false,
     }
-    let resp: Vec<u8> = send_with_autostart(version, req)?
+    let resp: Vec<u8> = send_with_autostart(version, req, CLIENT_SEARCH_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
     match (try decode_found(mut cur, display_root, options.filters)) {
         .Ok(f) => .Ok(move f),
@@ -169,7 +214,7 @@ pub fn try_nominate(
     pattern: str,
     rules: bloodgrep.query.Rules,
     options: bloodgrep.search.Options,
-) -> std.Result<NominateResponse, str> needs { std.sys.Host, std.os.Libc } {
+) -> std.Result<NominateResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let req: SearchRequest = SearchRequest {
         repo_root: repo_root.clone(),
         rel_prefix: rel_prefix.clone(),
@@ -182,7 +227,7 @@ pub fn try_nominate(
         max_line_chars: options.max_line_chars,
         nominate_only: true,
     }
-    let resp: Vec<u8> = send_with_autostart(version, req)?
+    let resp: Vec<u8> = send_with_autostart(version, req, CLIENT_NOMINATE_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
     match (try decode_nominate(mut cur)) {
         .Ok(n) => .Ok(move n),
@@ -190,25 +235,25 @@ pub fn try_nominate(
     }
 }
 
-pub fn client_attach(info: DaemonInfo, repo_root: str, skip_reconcile: bool) -> std.Result<(), str> needs { std.sys.Net, std.os.Libc } {
-    let resp: Vec<u8> = send_rpc(info, encode_attach_req(info.token, repo_root, skip_reconcile))?
+pub fn client_attach(info: DaemonInfo, repo_root: str, skip_reconcile: bool) -> std.Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_attach_req(info.token, repo_root, skip_reconcile), CLIENT_SEARCH_TIMEOUT_MS)?
     let _ = check_status(move resp)?
     .Ok(())
 }
 
-pub fn client_reload(info: DaemonInfo, repo_root: str) -> std.Result<(), str> needs { std.sys.Net, std.os.Libc } {
-    let resp: Vec<u8> = send_rpc(info, encode_reload_req(info.token, repo_root))?
+pub fn client_reload(info: DaemonInfo, repo_root: str) -> std.Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_reload_req(info.token, repo_root), CLIENT_SEARCH_TIMEOUT_MS)?
     let _ = check_status(move resp)?
     .Ok(())
 }
 
-pub fn client_detach(info: DaemonInfo, repo_root: str, flush: bool) -> std.Result<(), str> needs { std.sys.Net, std.os.Libc } {
-    let resp: Vec<u8> = send_rpc(info, encode_detach_req(info.token, repo_root, flush))?
+pub fn client_detach(info: DaemonInfo, repo_root: str, flush: bool) -> std.Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_detach_req(info.token, repo_root, flush), CLIENT_CTRL_TIMEOUT_MS)?
     let _ = check_status(move resp)?
     .Ok(())
 }
 
-pub fn notify_indexed(version: str, root: str, auto_start: bool) needs { std.sys.Host, std.os.Libc } {
+pub fn notify_indexed(version: str, root: str, auto_start: bool) needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let maybe_info: Option<DaemonInfo> = if auto_start {
         ensure_running(version, .None)
     } else {
@@ -222,19 +267,23 @@ pub fn notify_indexed(version: str, root: str, auto_start: bool) needs { std.sys
 }
 
 /// Detach repo from an already-running daemon (`flush=0`) without ever spawning one.
-pub fn notify_dropped(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+pub fn notify_dropped(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
     if read_info(runtime_dir()) is .Some(info) {
         let _ = client_detach(info, root, false)
     }
 }
 
-pub fn stop_running() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } {
+pub fn stop_running() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
     let dir: str = runtime_dir()
     let info: DaemonInfo = read_info(dir) ?? return false
-    let _ = send_rpc(info, encode_shutdown_req(info.token))
+    let _ = send_rpc_timeout(info, encode_shutdown_req(info.token), CLIENT_CTRL_TIMEOUT_MS)
     let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
     while bloodgrep.index.now_ms() < deadline {
-        if probe_ping(info) is .None {
+        let now: u64 = bloodgrep.index.now_ms()
+        if now >= deadline { break }
+        let rem: u64 = deadline - now
+        let ping_ms: u64 = if rem < 500u64 { rem } else { 500u64 }
+        if probe_ping_timeout(info, ping_ms) is .None {
             remove_info_if_pid(dir, info.pid)
             return true
         }

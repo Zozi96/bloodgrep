@@ -1,108 +1,88 @@
-# 0005: Agent output contract v1, budget-spending ranking, and v0.2 agent features
+# 0005: Agent output contract, ranked pages, and rollups
 
-- **Status:** Proposed
+- **Status:** Accepted for §1–§4 (v0.2 Wave 1, implemented). §5 is direction, not decided.
 - **Date:** 2026-12-24
-- **Release:** v0.2.0
 - **Extends:** [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md)
+- **Replaces:** the first draft of this ADR (commit `6791993`). See "What changed from the draft".
 
 ## Context
 
-spoor's output is correct, but it is not shaped for an agent that pays for every token:
-
-- `spoor.search.Found.files` is in **walk order** (path-sorted). `max_per_file` keeps the *first* N matching lines of each file, and `spoor.budget.trim_step` cedes "the last shown match of the last file, otherwise the last file". So the **Budget** is spent on whatever comes first alphabetically. A definition in `src/z/…` loses to fifty call sites in `src/a/…`.
-- The JSON document (`files[].{path,total_matches,matches[].{line,text,clipped}}`, `total_*`, `shown_*`, `omitted_*`, `truncated`, `roots`, `filters`) has no version marker. A hit cannot be referred to, and nothing lets a caller continue past the cut except re-running with a bigger `--max-tokens`.
-- Broad queries spend the whole **Budget** on the first few files. Queries with no results return `0 matches (N examined)` and give no clue why.
-- Agents issue many small queries per task. Each one costs a separate RTT and a separate **Budget**, and nothing says how fresh the answer is.
-
-The **Index** already stores more than search uses today. `PostingRef.doc_freq` sits in every trigram directory record, `FileEntry.{mtime_ns,size,binary}` in every 32-byte file record, and `BaseHeader.{updated_ms,binary_count,file_count}` / `DeltaHeader.updated_ms` in the headers. The daemon drains `pkg/watch` events on every `OP_SEARCH`.
+spoor cuts its output to a **Budget**, but spent that budget on whatever came first by path: a definition in `src/z/` lost to fifty calls in `src/a/`. What was cut could only be reached by asking again with a larger budget, a broad query showed the first few files and nothing about the rest, and the JSON had no version.
 
 ## Decision
 
-Principle carried over from the GLOSSARY: ranking, dedup, rollups and diagnostics decide only **what is shown and in which order**. They never decide whether a line matches, and they never change `total_matches`, `total_files` or `examined_files`. Exact match parity with `--scan` holds as a *set*.
+One rule comes before the others: ranking decides **what is shown first**. It never decides whether a line matches, never changes a total, and never drops anything without counting it.
 
-### 1. Versioned JSON output contract v1
+### 1. JSON contract `spoor.search/v1`
 
-- **Schema marker:** every JSON document gains a top-level `"schema": "spoor.search/v1"` as its first key. All existing field names keep their meaning and type: `files`, `path`, `total_matches`, `matches`, `line`, `text`, `clipped`, `total_files`, `examined_files`, `shown_matches`, `shown_files`, `omitted_matches`, `omitted_files`, `truncated`, `roots`, `filters`. v1 is **additive**: a consumer that ignores unknown keys keeps working. Within v1, fields are never renamed, removed or retyped; new keys are only ever optional. A breaking change becomes `spoor.search/v2`, and `--schema v1` (MCP `schema: "v1"`) stays available for at least one minor release after it.
-- **New v1 fields:** `id` on every match. `lines` / `line_end` on merged windows (§2). `rank` (only with `--explain`). `folded` (§2). `next` (cursor or `null`). `mode` (`"hits"` | `"overview"`). `facets` (§3). `diagnostics` (§4). `freshness` and `telemetry` (§5). `queries` (batch, §5).
-- **Hit handles:** `id = "<path>#L<line>.<ord>"`. `<path>` is exactly the emitted `path` value. `<line>` is 1-based. `<ord>` is the 0-based ordinal of the match span within that line, so two matches on one line are `#L42.0` and `#L42.1`. To parse, split on the *last* `#L`; line and ordinal are decimal, so paths containing `#L` stay unambiguous. A handle names a location, not content. It stays stable while the lines above it are unedited and the root is spelled the same way. MCP already requires an absolute `path`, so MCP handles are absolute and portable across calls.
-- **Continuation cursor:** `next` is an opaque base64url string. Clients must not parse it. Its content:
+- `"schema": "spoor.search/v1"` is the first key of every document. The keys that existed before keep their names, types and meaning. Within v1, keys are only added; anything else is `v2`.
+- Every match has an `id`, `<path>#L<line>`, with the path as emitted. It names a place, not content. To take it apart, split at the last `#L`.
+- Optional keys appear only when they say something: `next`, `rollup`, `repeats`, `earlier_matches`, `uncollected_matches`, `cursor_drift`.
+- `shown_matches + omitted_matches + earlier_matches = total_matches` on every page. `truncated` means that something is still left.
+- With `files_only`, `matches` is now empty. It used to hold lines that the option promises to leave out.
 
-  | Field | Size | Meaning |
-  |---|---|---|
-  | `ver` | u8 | cursor format, `1` |
-  | `qfp` | u64 | FNV-1a fingerprint of the normalized **Query**, filters, root, ranking mode (`ranked`/`walk`), `max_per_file`, `max_line_chars`, drill-down filters |
-  | `offset` | varint | number of ranked pieces already served (§2) |
-  | `budget` | varint | `max_tokens` of the page that produced it |
-  | `stamp` | u64 | `base.header_hash ^ delta.updated_ms` when an **Index** was used, else 0 |
+Ids take about 20% of a 2,000-token JSON page (19% and 21% on two Django queries). Text output does not pay for them: the path and `L<line>` are already there.
 
-  Cursors are **stateless**: no server-side session exists. Continuing re-runs the search, re-ranks deterministically, and skips `offset` pieces, so it works without the daemon. If `qfp` mismatches, the request fails with `cursor_mismatch`; the fingerprint is not a security boundary. If `stamp` differs, the corpus changed: the continuation still runs and reports `"cursor_drift": true`, because pieces may repeat or be skipped. CLI `--cursor TOKEN` and MCP `cursor` accept it; `--max-tokens` may override `budget`.
-- **Expand by handle:** CLI `spoor expand <root> <handle>… [--before N] [--after N] [--max-tokens N]` and the new MCP tool `expand_hit` (read-only annotation, ADR-0003) return the current lines around each handle (default 10 before / 10 after). Output is budgeted and rendered with the same text/JSON rules. `path:LINE` and `path#LLINE` are accepted as shorthands for ordinal 0, so text-mode users can expand what they see. Expand always reads current content (the **Index** never decides content). If the file's mtime is newer than the cursor/response `freshness.served_ms`, it adds `"changed_since_hit": true`. A line beyond EOF yields an `out_of_range` entry, never an error for the whole batch.
-- **Text output stays backward compatible:** the grammar is unchanged. That covers the `path (N matches[, +K omitted])` header, `  L<n>: text` lines, the `scope:` line, the `... (+N omitted …)` notice, the `finish_text` guarantees, and `-l` plain paths. Only the *order* of files and lines changes (§2). CLI text prints no handles or cursors. MCP text responses (read by models, not parsers) add one `next: <cursor>` line just before the notice, and `finish_text` reserves it alongside the notice.
+### 2. Cursors
 
-### 2. Ranking that spends the Budget
+A cursor is base64url and opaque. It holds a format number, the fingerprint of the search, how many **Pieces** were served, a hash of those pieces, and the path and extension it is narrowed to. There is no state on the server: the search runs again and skips what was served.
 
-**No index format change is required.** Every signal comes from fields already in `base.bgi`/`delta.bgi`, from the path, or from the matched line itself. `FORMAT_VERSION` stays `1`.
+- The fingerprint covers pattern, rules, filters, root, order, mode, `max_per_file` and `max_line_chars`. A cursor used with another search is refused (exit 2, or a tool error) before anything is searched. Budget, `max_files` and output format may change from page to page.
+- If the hash of the served pieces no longer agrees, the page is still given and says so. A change *after* the served part is no drift: nothing is repeated or skipped.
+- A page that shows nothing, because the budget is too small for one piece, offers no cursor. Otherwise an agent that follows cursors would loop.
 
-- **Rarity (document frequency):** for each **Required Text**, estimated df = min `doc_freq` over its trigrams, with base and delta summed. Tombstones make that an over-estimate, which is acceptable for a ranking signal. `idf = bitlen(N+1) - bitlen(df+1)` with `N = file_count`. This is integer log2, so ranking is reproducible across platforms and float-free. A piece scores the idf of the rarest Required Text its line actually contains, checked by substring test during verification. A single-literal query has constant rarity, so rarity matters for alternations, multi-term regexes, and batch allocation (§5). On the **Scan** / no-literal routes, df is unknown and the signal is neutral (0).
-- **Structural tier** (dominant term), from the path and the line text, with no parser:
-  - **3. Definition-like line:** the match sits in the name position after a declaration keyword (`fn`, `def`, `class`, `struct`, `enum`, `trait`, `interface`, `type`, `impl`, `func`, `function`, `const`, `let`, `var`, `val`, `module`, `namespace`, `#define`, optionally preceded by `pub`/`export`/`async`/`static`/visibility), or the line is `name:`/`name =` at indentation 0.
-  - **2. Plain code.**
-  - **1. Tests:** path segment `test`/`tests`/`__tests__`/`spec`, or basename `*_test.*`, `*.test.*`, `*_spec.*`, `test_*`, `*_tests.*`.
-  - **0. Vendored/generated:** `vendor/`, `third_party/`, `dist/`, `build/`, `*.min.*`, `*.pb.*`, `*_generated.*`, `*.lock`, or the line was `clipped` and is longer than 4× `max_line_chars`. Most such paths are already **noise**. The tier matters under `--include-noise` and for what slips past `is_noise_path`.
-- **Path depth/length:** shallower and shorter paths win small ties (`-depth`, then `-len/16`).
-- **Recency:** `mtime_ns` from the nominating `FileEntry` (Index route), from `WalkRow` (`--fresh`), or from the daemon overlay. On the Scan route (where `mtime_ns == 0` today), only *matched* files are `stat`ed. Boost = `max(0, 4 - bitlen(age_days))` relative to the newest matched file. A boost from the session working set (§5) stacks on top.
-- **Score:** `tier·64 + idf·4 + recency + path_terms`, integer. Ties break on `(path, line, ord)` ascending, so the order is total and deterministic, which cursors rely on. `--order walk` (MCP `order: "walk"`) restores today's order exactly; parity tests and humans who want it use that. `--explain` adds `rank: {score, tier, idf, recency, path}` per piece in JSON.
-- **Candidate collection:** `search_bytes*` keep up to `max(max_per_file·4, 32)` candidate lines per file (still counting all of them) instead of the first `max_per_file`. Ranking then picks the best `max_per_file` per file. `max_per_file` becomes a display cap applied after ranking. `max_files` still caps distinct files before the token budget, now as the top-ranked files.
-- **Dedup of identical lines:** pieces whose text is byte-identical after stripping leading/trailing whitespace (license headers, repeated imports) fold into the highest-ranked occurrence. That piece carries `folded: {count, ids: [first ≤3]}`; text adds `  (+N identical)` to the line. Folded lines are counted in `folded_matches`, never dropped in silence (GLOSSARY: **Budget**).
-- **Window merge:** matches in one file whose lines are adjacent or overlapping become one **piece** (`line`…`line_end`, JSON `lines: [{line, text, id}]`). Windows overlap once `expand` context or a future `-C` is in play. The piece scores the max of its members plus 1 per extra member (cap +3). Each member keeps its own handle.
-- **Packing order = ranked order. Trimming cedes the LOWEST-ranked piece first.** The ranked list is a flat list of pieces across all files (files themselves in `--files-only`/`-l`). The page shows the longest *prefix* that fits. Rendering groups the shown pieces by file: files in order of their best shown piece, pieces within a file in line order. Because the shown set is always a prefix, `offset` alone resumes it.
+### 3. Ranking
 
-> [!WARNING]
-> This replaces `budget.blood`'s current trim order. Today `trim_step` pops the **last file in walk order**, trimming it to one match before dropping it. Relevance plays no part. Under v0.2 `trim_step` removes the globally lowest-ranked shown piece, wherever its file sits. It has no "keep one match per file" protection: a file disappears when its last piece is ceded. The rest of the core formula is unchanged: `budget_bytes = max_tokens·4`, measure over rendered output, re-render and recompute counters after every step, `finish_text` for text, smallest valid document for JSON. `--order walk` reproduces the old trim order byte-for-byte.
+**The order depends on the result alone, not on the route.** The daemon, `--no-daemon` and `--scan` give the same bytes, so a cursor made by one works with the others.
 
-Module DAG (extends ADR-0002 §5, still acyclic): new `spoor.rank` (score, dedup, merge) depends on `search` and `index` (df lookup). New `spoor.contract` (handles, cursor codec, fingerprint) depends on `query`. `budget` depends on `rank`, `contract` and `search`.
+- A score is a class times 256, plus smaller terms. Classes: definition 3, code 2, test 1, vendored or generated 0. A definition of the exact name inside a test, and one of a longer name in code (`BadCursor` for `Cursor`), both score half a class above plain code.
+- Within a class: rarity (up to 80), prose (−64), recency (up to 4, relative to the newest matched file), path depth and length (up to −32). Ties break on path, then line. All integers.
+- **Rarity** compares the **Required Texts** of a query that has several, such as `a|b`. Document frequency is counted in the verified result, against the number of files examined.
+- **Definitions** are recognized from the words on one line, without a parser (`src/search/definition.blood`). C-style definitions without a keyword are not recognized.
+- For ranking, a search keeps `max(4 × max_per_file, 20)` lines per file, and a later definition replaces a lesser line. Lines past that are counted as `uncollected_matches`; no cursor reaches them, but `max_per_file: 0` does.
+- **Rounds:** every file gets its best `max_per_file` lines before any file gets more.
+- **Duplicates** are moved, not hidden: within a round, a line that reads the same as one already shown comes after all new ones, and the first says how many there are (`repeats`).
+- **Merging:** up to 5 adjacent matching lines of a file and round are one piece, shown or left out together.
+- A page is the longest run of pieces that fits the budget and the caps.
 
-### 3. Faceted rollups (overview mode)
+**Where it applies:** `--json`, MCP `search_code`, and CLI text on request (`--order ranked`, `--cursor`, `--overview`). Plain CLI text is unchanged. `--order walk` gives pages in path order.
 
-- **Trigger:** `mode: "overview"` is used when `total_files > 40` *and* the hits page would show fewer than half the matched files. It can be forced with `--overview` / MCP `overview: "on"` and disabled with `"off"`. Default: MCP `auto`, JSON `auto`, CLI text `off`. Text keeps its compatibility (§1) unless the user asks.
-- **Content:** `facets.by_dir` uses the shallowest directory depth that yields 2–12 groups; the rest goes into `other`. Each entry has `{dir, files, matches, sample, cursor}`, where `sample` is the cluster's single highest-ranked piece. `facets.by_ext` holds `{ext, files, matches}`. `facets.top_files` holds the top 10 files by best piece, as `{path, total_matches}`. The v1 `files` array is still filled with the top-ranked files that fit, so v0 readers see sensible hits.
-- **Drill-down:** each cluster's `cursor` is a cursor at offset 0 whose `qfp` includes the cluster filter. The equivalent explicit requests are re-running with `path = <dir>` (parent-index discovery via `find_index_root` already reuses the repo **Index**) and a new post-**Nomination** filter `--ext EXT` (MCP `ext`). Rollups are computed over the full matched set, which search already holds, so they cost no extra I/O.
-- **Text form** (`--overview`): `overview: M matches in F files`, then one line per dir cluster (`  dir/  F files  M matches  e.g. path:L<n>: text`), one `  by ext:` line, the `scope:` line and the notice. The notice survives under `finish_text` as today.
+### 4. Rollups
 
-### 4. Zero-result diagnostics and near-miss (design only; implemented next wave)
+When a first page shows fewer than half of 20 or more matched files, it adds counts by folder, by extension, and for the files with the most matches. `--overview` / `--no-overview` (MCP `overview`) force it on or off.
 
-- **Diagnostics** (`diagnostics` in JSON, two lines after `0 matches` in text), from counters spoor has or can count cheaply:
-  - Already available: `route` and its `why`, `examined`, `ruled_out` (`Nomination.ruled_out`), binary skips (`BaseHeader.binary_count` on the Index route, and nominated-but-not-examined from `search_bytes` returning `examined=false`), unreadable files (`read_into` failures, same signal), out-of-scope files (index files outside `rel_prefix`: `file_count` − scoped live count), and index age.
-  - Must be added as walk counters (no index change): `noise` (counted at the `is_noise_bytes` check in `walk_paths*`), plus `ignored` and `hidden`. Those two are filtered inside `pkg/walk`. If `pkg/walk` cannot expose counts, they are reported as `null` ("unknown"), never estimated. The existing MCP hint ("re-run with hidden/no_ignore/include_noise") is attached whenever any skip count is non-zero or unknown.
-- **Near-miss suggestions,** only for queries with a literal Required Text, never auto-substituted (the result stays `0 matches`):
-  1. *Case variants:* if the query was case-sensitive, the ignore-case count.
-  2. *Identifier reshapes:* snake ↔ camel ↔ Pascal ↔ kebab splits and joins (`getUserName` / `get_user_name` / `GetUserName` / `get-user-name`), at most 8 variants.
-  3. *Trigram similarity:* the **Index** has no term dictionary, and v0.2 does not add one. Instead, query trigrams with `doc_freq == 0` locate the misspelled region. A T-occurrence pass over existing postings then nominates files containing ≥ 60% of the query's trigrams (cap 64 files). spoor reads those, extracts identifier tokens, and keeps a token only if trigram Jaccard ≥ 0.6 **and** Damerau-Levenshtein ≤ `max(1, len/5)`.
-  
-  Every suggestion is **verified** by a real search and shown with its hit count. There are at most 3 suggestions, under a 50 ms extra-time cap, and none at all on the Scan route. If this proves too slow, a term dictionary would be a separate `terms.bgi` segment under its own ADR, not a change to `base.bgi`.
+- Each group has a cursor that opens just that group; paging and rollups work inside it. A summed-up rest, and the files directly in a folder, have none.
+- Folders are opened, widest first, while there are at most 8 groups. Folder and extension counts always add up to the whole.
+- A rollup takes at most half of the budget. It shrinks to 4 groups of a kind, then goes, before the matches do.
 
-### 5. Batch queries, temporal working set, per-response telemetry
+### Modules
 
-- **Batch:** MCP `queries: [{query, …per-query options}]` and CLI `spoor search --batch FILE|-` (NDJSON) take up to 8 queries per request. All of them go through one daemon RTT (new `OP_SEARCH_BATCH`; this is a protocol change, not an index change) or one disk mapping. They share **one** Budget. Each query first gets a floor (header + its best piece). The rest is filled by merging the per-query ranked lists, ordered by `(rank within query, query index)`, so one broad query cannot starve a narrow one, and trimming cedes from the tail of that merged order. A hit found by several queries is shown once and referenced by id from the others. The response has `queries: [{query, total_matches, …, next}]` with an independent cursor per query, and the batch-level `telemetry`/`freshness` appear once.
-- **Temporal working set:**
-  - `modified_since=<ms | RFC 3339 | duration like 2h>` filters by `mtime_ns` from file records. It works with or without the daemon (`--fresh` for disk truth).
-  - The daemon keeps a new **in-memory watch journal** per `RepoState`: a ring of 4,096 `(rel, wall_ms, add|modify|delete)` entries appended where `drain` already applies events. It is lost on detach or daemon restart and is never persisted.
-  - `changed_since=<ms>` reads the journal. `changed_this_session` resolves to the start time of the MCP server process, a proxy for the agent session until §6 exists, or to `SPOOR_SESSION_START_MS` for the CLI.
-  - When the journal does not reach back far enough (it started later or wrapped), spoor falls back to `mtime` and reports `working_set: {source: "mtime", complete: false}`.
-  - Files in the working set get a +8 ranking boost even when not used as a filter.
-  - **Freshness stamp** on every response: `freshness: {served_ms, index_updated_ms, live: bool, journal_since_ms}`. `index_updated_ms` is the max of base/delta `updated_ms`. `live` is true only when the daemon drained watch events for this request, so `--no-daemon` reports `false`.
-- **Telemetry** in JSON (CLI text: only with `--stats`, on stderr): `telemetry: {tokens_served, budget_tokens, files_nominated, files_ruled_out, files_examined, latency_ms: {total, nominate, verify, rank_render}, index_age_ms, route}`. `tokens_served = ceil(bytes/4)` of the document *excluding* the telemetry object. A fixed 320-byte reservation is taken from the budget up front, so the self-referencing digits never break the fit. Telemetry is per response, local only, and never sent anywhere or persisted. Benchmark harnesses consume it from the JSON.
+New: `spoor.contract` -> `query`, `files`; `spoor.rank` -> `search`, `contract`. Changed: `budget` -> `rank`, `contract`, `search`, `query`; `cli` and `mcp` also -> `rank`, `contract`. Still acyclic.
 
-### 6. Session identity for future C2 session memory (design note; NOT implemented in v0.2)
+The daemon's search reply now carries ranking signals, so its opcode is new (7). A client and daemon that disagree get "unknown op", and the client searches by itself.
 
-- **Minting:** prefer the agent's own session id, namespaced as `agent:<name>:<id>`. Sources are the hook stdin `session_id` for Claude/Antigravity/Codex and `sessionID` in the OpenCode template. Otherwise `spoor hook session-start` mints `ses_` + 128 random bits (base32).
-- **Carrying:** hooks read it from stdin. The MCP server takes it from the `initialize` params or the `SPOOR_SESSION` env, else one per server process. The CLI uses `--session` / `SPOOR_SESSION`. RPCs to the daemon carry it in the request frame. The daemon keys session memory by `(session, repo_root)` with the repo idle TTL. Session data stays in daemon RAM only (runtime dir `0700`).
-- **v0.2 scope:** nothing is minted, carried or stored. The JSON key `session` is reserved and not emitted. Cursors and handles stay session-independent by design, so C2 can be added without a contract bump.
+## What changed from the draft
 
-## Consequences / risks
+| Draft | Now | Why |
+|---|---|---|
+| Rarity from trigram `doc_freq` in the **Index** | Counted in the verified result | The index has no numbers on a scan, so routes would rank differently, breaking the parity tests and cursors. The trigram numbers are also overestimates. |
+| Cursor stamp from the index header and delta time | Hash of the served pieces | Flushing the delta would report drift where nothing changed; edits still in daemon memory would be missed. |
+| CLI text is reordered | Unchanged | Existing text output must stay as it is. |
+| Identical lines fold into one, listing 3 places | Moved back, all still reachable | A rename needs every place. |
+| Ids end in a match ordinal, `.0` | Path and line | Only the first match in a line is known, so it would always be 0. |
+| `expand` command and `expand_hit` tool | Deferred | An existing test fixes the MCP tool list, and the id can already be read with any file tool. |
+| Tier × 64 | Class × 256 | Rarity alone could outweigh a tier. |
+| `--explain`, `--ext`, `mode`, budget in the cursor | Dropped | Nothing needs them yet, and v1 keys are permanent. |
 
-- **Ranking precision risk:** the tier rules are language-agnostic heuristics. A misfire puts a call site above the definition, or demotes a real `test_utils` helper, and then the Budget is spent *worse* than walk order on that query. Mitigations: the integer, deterministic, explainable score (`--explain`); one escape hatch (`--order walk`); totals and counters never affected; tier rules kept in one table in `spoor.rank` with per-language tests.
-- **Quality gate, recall@budget:** a pinned benchmark of `(repo, query, gold locations)` on the Django and 51k corpora from `BENCHMARKS.md`, with gold being definition sites plus hand-labelled key uses. It measures the fraction of gold locations present in the rendered output at 500 / 1,000 / 2,000 tokens. Ranked order ships only if aggregate recall@budget beats walk order at every budget and no query class (definition lookup, usage survey, string/config search, test lookup) regresses by more than 2 points. CI runs it alongside parity tests, which compare match *sets* and the `--order walk` bytes.
-- **Cost:** ranking needs all candidates before packing (up to 4× more lines kept per file), plus a `stat` of matched files on the Scan route. Target: p50 latency regression ≤ 5% on the ADR-0002 benchmark queries.
-- **Cursor drift:** under live edits a continuation may repeat or skip pieces. This is flagged, not prevented, which is the price of stateless cursors.
-- **Contract surface:** v1 freezes field names. Every new key is a permanent commitment, and the MCP tool schemas and the six integration templates (ADR-0003) must be updated for `expand_hit`, `cursor`, `queries`, `overview` and `order`.
+## Consequences
+
+- **Recall:** `bench/recall.py` takes names defined once and used in 10 or more files, and asks whether the definition is on the first page. On Django, 3 samples of 60 names: ranked 98–100% at 500, 1,000 and 2,000 tokens; walk order 21–30%, 33–36% and 53–58%. The first sample was used for tuning, the other two were not. This covers definition lookup in Python only, not usage surveys or other languages.
+- **Cost:** medians on the 51k-file corpus, JSON through the daemon, before and after: 4 → 4 ms, 4 → 8 ms and 16 → 27 ms for three selective queries. When all 51,006 files match: 157 → about 415–450 ms. The draft's target of 5% is not met. The time goes to a `stat` per matched file, more lines per file, and sorting.
+- Ranking is a guess and can be wrong. `--order walk` is the way out, and totals never depend on it.
+
+## 5. Later waves (not decided)
+
+- **Zero results:** say what was skipped, and suggest verified near misses.
+- **Batch queries** with one shared budget, **working set** from the daemon's watch events, and **cost per response**. New keys are additive in v1.
+- **Expanding an id** to the lines around it.
+- **Session memory:** cursors and ids do not depend on a session, so it can be added without `v2`.

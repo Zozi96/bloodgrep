@@ -27,3 +27,15 @@ _Avoid_: Fallback, full search
 **Budget**:
 The most text a search may show. What does not fit is left out and counted, never dropped in silence.
 _Avoid_: Limit, truncation
+
+**Piece**:
+What a page shows or leaves out as a whole: neighbouring matching lines of one file, or one file when files are asked for.
+_Avoid_: Hit, window, chunk
+
+**Cursor**:
+Where to go on in a result, or which group of a **Rollup** to open. It holds no state: the same search runs again and skips the **Pieces** already served.
+_Avoid_: Token, page number
+
+**Rollup**:
+Counts of a result by folder, by extension and for the files with the most matches, shown when a page leaves most files out.
+_Avoid_: Facets, summary

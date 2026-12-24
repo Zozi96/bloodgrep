@@ -1,0 +1,308 @@
+namespace spoor.graph
+
+// Incremental live Code Graph overlay (`graph_delta.bgi`, magic `BGGDL001`,
+// trailer `BGDEND01`), bound to `base.header_hash`. Stores tombstoned `file_id`s
+// and added/replaced `RawFileGraph` payloads, re-resolved deterministically
+// against `base` + `overlay` when merged into a `GraphSnapshot` (0 ms lag).
+
+pub struct GraphOverlayFile {
+    pub file_id: u32,
+    pub facts: RawFileGraph,
+}
+
+pub struct GraphOverlay {
+    pub base_tag: u64,
+    pub tombstones: Set<u32>,
+    pub files: Vec<GraphOverlayFile>,
+    pub id_to_idx: Map<u32, u64>,
+    pub dirty_count: u64,
+    pub last_dirty_ms: u64,
+}
+
+pub fn GraphOverlay.new(base_tag: u64) -> GraphOverlay {
+    GraphOverlay {
+        base_tag: base_tag,
+        tombstones: Set.new(),
+        files: [],
+        id_to_idx: Map.new(),
+        dirty_count: 0u64,
+        last_dirty_ms: 0u64,
+    }
+}
+
+pub fn GraphOverlay.is_tombstoned(ov: GraphOverlay, file_id: u32) -> bool {
+    ov.tombstones.contains(file_id)
+}
+
+/// Record deletion/invalidation of `file_id` in the live graph overlay.
+pub fn GraphOverlay.tombstone(mut ov: GraphOverlay, file_id: u32, now_ms_val: u64) {
+    if ov.tombstones.insert(file_id) {
+        ov.dirty_count += 1u64
+        ov.last_dirty_ms = now_ms_val
+    }
+}
+
+/// Add or replace `facts` for `file_id` (and `rel`) in the live graph overlay.
+/// Clears any prior tombstone on the same `file_id` so the new version is live.
+pub fn GraphOverlay.add_file(
+    mut ov: GraphOverlay,
+    file_id: u32,
+    rel: str,
+    facts: RawFileGraph,
+    now_ms_val: u64,
+) {
+    let _ = ov.tombstones.remove(file_id)
+    let owned: RawFileGraph = facts.clone()
+    owned.file_id = file_id
+    owned.rel = rel.clone()
+    let entry: GraphOverlayFile = GraphOverlayFile { file_id: file_id, facts: owned }
+    match ov.id_to_idx.lookup(file_id) {
+        .Some(idx) => {
+            ov.files[idx] = entry
+        },
+        .None => {
+            let idx: u64 = ov.files.len()
+            ov.id_to_idx.insert(file_id, idx)
+            ov.files.push(entry)
+        },
+    }
+    ov.dirty_count += 1u64
+    ov.last_dirty_ms = now_ms_val
+}
+
+// ---------------- compact binary encoding / decoding ----------------
+
+priv fn push_lstr(mut buf: std.bytes.Bytes, s: str) {
+    let raw: [u8] = std.bytes.of_str(s)
+    let len: u64 = raw.len
+    if len > 65535u64 {
+        len = 65535u64
+        while len > 0u64 && (raw[len] & 0xC0u8) == 0x80u8 { len -= 1u64 }
+    }
+    buf.push_u16_le(len.to_u16())
+    if len > 0u64 { buf.push_bytes(raw[0u64..len]) }
+}
+
+priv fn read_lstr(d: [u8], mut cur: u64, end: u64) -> str fails { spoor.index.Fault } {
+    if cur + 2u64 > end || cur + 2u64 > d.len { fail spoor.index.Fault.Damaged }
+    let len: u64 = std.bytes.load_u16_le(d, cur).to_u64()
+    cur += 2u64
+    if len > end - cur || cur + len > d.len { fail spoor.index.Fault.Damaged }
+    if len == 0u64 { return "" }
+    let s: str = try { std.text.from_utf8_slice(d[cur..cur + len])? } catch {
+        std.Malformed { .. } => fail spoor.index.Fault.Damaged,
+    }
+    cur += len
+    s
+}
+
+priv fn read_u8(d: [u8], mut cur: u64, end: u64) -> u8 fails { spoor.index.Fault } {
+    if cur + 1u64 > end || cur + 1u64 > d.len { fail spoor.index.Fault.Damaged }
+    let v: u8 = d[cur]
+    cur += 1u64
+    v
+}
+
+priv fn read_u32(d: [u8], mut cur: u64, end: u64) -> u32 fails { spoor.index.Fault } {
+    if cur + 4u64 > end || cur + 4u64 > d.len { fail spoor.index.Fault.Damaged }
+    let v: u32 = std.bytes.load_u32_le(d, cur)
+    cur += 4u64
+    v
+}
+
+priv fn read_u64(d: [u8], mut cur: u64, end: u64) -> u64 fails { spoor.index.Fault } {
+    if cur + 8u64 > end || cur + 8u64 > d.len { fail spoor.index.Fault.Damaged }
+    let v: u64 = std.bytes.load_u64_le(d, cur)
+    cur += 8u64
+    v
+}
+
+/// Encode `ov` to canonical `graph_delta.bgi` (`BGGDL001` / `BGDEND01`) bytes.
+/// Entries that were subsequently tombstoned are omitted from the file section.
+pub fn GraphOverlay.encode(ov: GraphOverlay, updated_ms: u64) -> Vec<u8> {
+    let tombs: Vec<u32> = []
+    ov.tombstones.for_each({ tid: u32 => tombs.push(tid) })
+    tombs.sort()
+
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tombs.len() * 4u64 + ov.files.len() * 128u64)
+    for tid in tombs { payload.push_u32_le(tid) }
+
+    let kept_files: u32 = 0u32
+    for i in 0u64..ov.files.len() {
+        let entry: GraphOverlayFile = ov.files[i].clone()
+        if ov.tombstones.contains(entry.file_id) { continue }
+        let f: RawFileGraph = entry.facts
+        payload.push_u32_le(entry.file_id)
+        push_lstr(mut payload, f.rel)
+        push_lstr(mut payload, f.lang)
+        payload.push_u32_le(f.defs.len().to_u32())
+        for df in f.defs {
+            push_lstr(mut payload, df.name)
+            push_lstr(mut payload, df.kind)
+            push_lstr(mut payload, df.enclosing)
+            payload.push_u32_le(df.line)
+            payload.push_u32_le(df.end_line)
+            payload.push_u64_le(df.sig_hash)
+            payload.push_byte(if df.exported { 1u8 } else { 0u8 })
+        }
+        payload.push_u32_le(f.imports.len().to_u32())
+        for im in f.imports {
+            push_lstr(mut payload, im.raw_target)
+            push_lstr(mut payload, im.symbol)
+            payload.push_u32_le(im.line)
+        }
+        payload.push_u32_le(f.inherits.len().to_u32())
+        for ih in f.inherits {
+            push_lstr(mut payload, ih.child)
+            push_lstr(mut payload, ih.parent)
+            payload.push_u32_le(ih.line)
+        }
+        payload.push_u32_le(f.calls.len().to_u32())
+        for cl in f.calls {
+            push_lstr(mut payload, cl.caller)
+            push_lstr(mut payload, cl.callee)
+            push_lstr(mut payload, cl.qualifier)
+            payload.push_u32_le(cl.line)
+        }
+        kept_files += 1u32
+    }
+
+    let payload_off: u64 = GRAPH_DELTA_HDR_LEN
+    let payload_end: u64 = payload_off + payload.len()
+    let total_len: u64 = payload_end + TRAILER_LEN
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(GRAPH_DELTA_MAGIC)
+    out.push_u32_le(GRAPH_FORMAT_VERSION)
+    out.push_u32_le(0u32)
+    out.push_u64_le(ov.base_tag)
+    out.push_u64_le(updated_ms)
+    out.push_u32_le(tombs.len().to_u32())
+    out.push_u32_le(kept_files)
+    out.push_u64_le(payload_off)
+    out.push_u64_le(payload_end)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    let hdr_hash: u64 = graph_delta_header_hash(out.view_of(), total_len)
+    out.push_u64_le(hdr_hash)
+    out.push_bytes(payload.view_of())
+    out.push_bytes(GRAPH_DELTA_TRAILER)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode `graph_delta.bgi` bytes into a `GraphOverlay` if bound to `base_tag`.
+/// Returns an empty overlay when `base_tag` differs (stale overlay from prior base).
+pub fn GraphOverlay.from_delta_bytes(d: [u8], base_tag: u64) -> GraphOverlay fails { spoor.index.Fault } {
+    let h: GraphDeltaHeader = parse_graph_delta_header(d)?
+    if h.base_tag != base_tag {
+        return GraphOverlay.new(base_tag)
+    }
+    let ov: GraphOverlay = GraphOverlay.new(base_tag)
+    let cur: u64 = h.payload_off
+    let end: u64 = h.payload_end
+    for _i in 0u32..h.tombstone_count {
+        let tid: u32 = read_u32(d, mut cur, end)?
+        let _ = ov.tombstones.insert(tid)
+    }
+    for _i in 0u32..h.file_count {
+        let file_id: u32 = read_u32(d, mut cur, end)?
+        let rel: str = read_lstr(d, mut cur, end)?
+        let lang: str = read_lstr(d, mut cur, end)?
+
+        let def_count: u32 = read_u32(d, mut cur, end)?
+        if def_count.to_u64() * 23u64 > end - cur { fail spoor.index.Fault.Damaged }
+        let defs: Vec<RawDef> = Vec.with_capacity(def_count.to_u64())
+        for _j in 0u32..def_count {
+            let name: str = read_lstr(d, mut cur, end)?
+            let kind: str = read_lstr(d, mut cur, end)?
+            let enclosing: str = read_lstr(d, mut cur, end)?
+            let line: u32 = read_u32(d, mut cur, end)?
+            let end_line: u32 = read_u32(d, mut cur, end)?
+            let sig_hash: u64 = read_u64(d, mut cur, end)?
+            let exp_b: u8 = read_u8(d, mut cur, end)?
+            defs.push(RawDef {
+                name: name,
+                kind: kind,
+                enclosing: enclosing,
+                line: line,
+                end_line: end_line,
+                sig_hash: sig_hash,
+                exported: exp_b != 0u8,
+            })
+        }
+
+        let imp_count: u32 = read_u32(d, mut cur, end)?
+        if imp_count.to_u64() * 8u64 > end - cur { fail spoor.index.Fault.Damaged }
+        let imports: Vec<RawImport> = Vec.with_capacity(imp_count.to_u64())
+        for _j in 0u32..imp_count {
+            let raw_target: str = read_lstr(d, mut cur, end)?
+            let symbol: str = read_lstr(d, mut cur, end)?
+            let line: u32 = read_u32(d, mut cur, end)?
+            imports.push(RawImport { raw_target: raw_target, symbol: symbol, line: line })
+        }
+
+        let inh_count: u32 = read_u32(d, mut cur, end)?
+        if inh_count.to_u64() * 8u64 > end - cur { fail spoor.index.Fault.Damaged }
+        let inherits: Vec<RawInherit> = Vec.with_capacity(inh_count.to_u64())
+        for _j in 0u32..inh_count {
+            let child: str = read_lstr(d, mut cur, end)?
+            let parent: str = read_lstr(d, mut cur, end)?
+            let line: u32 = read_u32(d, mut cur, end)?
+            inherits.push(RawInherit { child: child, parent: parent, line: line })
+        }
+
+        let call_count: u32 = read_u32(d, mut cur, end)?
+        if call_count.to_u64() * 10u64 > end - cur { fail spoor.index.Fault.Damaged }
+        let calls: Vec<RawCall> = Vec.with_capacity(call_count.to_u64())
+        for _j in 0u32..call_count {
+            let caller: str = read_lstr(d, mut cur, end)?
+            let callee: str = read_lstr(d, mut cur, end)?
+            let qualifier: str = read_lstr(d, mut cur, end)?
+            let line: u32 = read_u32(d, mut cur, end)?
+            calls.push(RawCall { caller: caller, callee: callee, qualifier: qualifier, line: line })
+        }
+
+        let facts: RawFileGraph = RawFileGraph {
+            file_id: file_id,
+            rel: rel.clone(),
+            lang: lang,
+            defs: defs,
+            imports: imports,
+            inherits: inherits,
+            calls: calls,
+        }
+        let idx: u64 = ov.files.len()
+        ov.id_to_idx.insert(file_id, idx)
+        ov.files.push(GraphOverlayFile { file_id: file_id, facts: facts })
+    }
+    if cur != end { fail spoor.index.Fault.Damaged }
+    ov
+}
+
+/// Serialize and atomically persist `ov` as `graph_delta.bgi` inside `idx_dir`.
+pub fn GraphOverlay.persist_in(
+    ov: GraphOverlay,
+    idx_dir: str,
+    pid: u32,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = ov.encode(spoor.index.wall_ms())
+    let dest: str = graph_delta_path_in(idx_dir)
+    let tmp: str = "$dest.tmp.$pid"
+    spoor.index.write_synced_atomic(tmp, dest, bytes.view_of())?
+}
+
+/// Load `graph_delta.bgi` from `idx_dir` if present, valid, and bound to `base_tag`.
+/// Returns an empty overlay otherwise.
+pub fn load_graph_overlay_in(idx_dir: str, base_tag: u64) -> GraphOverlay needs { std.sys.Fs } {
+    let res: Option<(std.ReadMap, GraphDeltaHeader)> = open_graph_delta_map_in(idx_dir, base_tag)
+    match move res {
+        .None => GraphOverlay.new(base_tag),
+        .Some((map, _hdr)) => {
+            defer { let _ = try std.ReadMap.close(move map) }
+            match (try GraphOverlay.from_delta_bytes(map.view_of(), base_tag)) {
+                .Ok(ov) => ov,
+                .Err(_) => GraphOverlay.new(base_tag),
+            }
+        },
+    }
+}

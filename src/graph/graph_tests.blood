@@ -1,0 +1,476 @@
+namespace spoor.graph
+
+// ---------------- tests ----------------
+
+priv fn mk_def(
+    name: str,
+    kind: str,
+    enclosing: str,
+    line: u32,
+    end_line: u32,
+    sig_hash: u64,
+    exported: bool,
+) -> RawDef {
+    RawDef {
+        name: name.clone(),
+        kind: kind.clone(),
+        enclosing: enclosing.clone(),
+        line: line,
+        end_line: end_line,
+        sig_hash: sig_hash,
+        exported: exported,
+    }
+}
+
+test "confidence names, ranks, and pack_line_conf roundtrip" {
+    assert confidence_name(CONF_IMPORT_RESOLVED) == "import_resolved"
+    assert confidence_name(CONF_SCOPE_RESOLVED) == "scope_resolved"
+    assert confidence_name(CONF_NAME_MATCH) == "name_match"
+    assert confidence_name(99u8) == "unknown"
+    assert conf_stronger(CONF_SCOPE_RESOLVED, CONF_IMPORT_RESOLVED)
+    assert conf_stronger(CONF_IMPORT_RESOLVED, CONF_NAME_MATCH)
+    assert conf_weakest(CONF_SCOPE_RESOLVED, CONF_NAME_MATCH) == CONF_NAME_MATCH
+    assert conf_weakest(CONF_IMPORT_RESOLVED, CONF_SCOPE_RESOLVED) == CONF_IMPORT_RESOLVED
+    let packed: u32 = pack_line_conf(12345u32, CONF_IMPORT_RESOLVED)
+    assert unpack_line(packed) == 12345u32
+    assert unpack_conf(packed) == CONF_IMPORT_RESOLVED
+    let clamped: u32 = pack_line_conf(0x0200_0000u32, CONF_NAME_MATCH)
+    assert unpack_line(clamped) == LINE_MASK
+    assert unpack_conf(clamped) == CONF_NAME_MATCH
+}
+
+test "build_graph_in roundtrip resolves imports, inherits, calls, and all confidences" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-graph")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let idx_dir: str = "${tmp.path()}/idx"
+        let base_tag: u64 = 0xCAFE_BABE_1234_5678u64
+
+        let files: Vec<RawFileGraph> = [
+            RawFileGraph {
+                file_id: 0u32,
+                rel: "pkg/base.py",
+                lang: "python",
+                defs: [
+                    mk_def("BaseModel", "class", "", 1u32, 10u32, 0x111u64, true),
+                    mk_def("save", "method", "BaseModel", 3u32, 6u32, 0x222u64, true),
+                    mk_def("validate", "method", "BaseModel", 7u32, 10u32, 0x333u64, false),
+                ],
+                imports: [],
+                inherits: [],
+                calls: [
+                    RawCall { caller: "BaseModel.save", callee: "validate", qualifier: "", line: 4u32 },
+                ],
+            },
+            RawFileGraph {
+                file_id: 1u32,
+                rel: "pkg/sub/views.py",
+                lang: "python",
+                defs: [
+                    mk_def("UserView", "class", "", 5u32, 20u32, 0x444u64, true),
+                    mk_def("handle", "method", "UserView", 8u32, 18u32, 0x555u64, true),
+                ],
+                imports: [
+                    RawImport { raw_target: "..base", symbol: "BaseModel", line: 1u32 },
+                ],
+                inherits: [
+                    RawInherit { child: "UserView", parent: "BaseModel", line: 5u32 },
+                ],
+                calls: [
+                    RawCall { caller: "UserView.handle", callee: "save", qualifier: "BaseModel", line: 10u32 },
+                    RawCall { caller: "UserView.handle", callee: "unique_audit", qualifier: "", line: 12u32 },
+                ],
+            },
+            RawFileGraph {
+                file_id: 2u32,
+                rel: "pkg/audit.py",
+                lang: "python",
+                defs: [
+                    mk_def("unique_audit", "function", "", 1u32, 5u32, 0x666u64, true),
+                ],
+                imports: [],
+                inherits: [],
+                calls: [],
+            },
+        ]
+
+        let built: GraphBuilt = build_graph_in(idx_dir, base_tag, files)?
+        assert built.files == 3u64
+        assert built.defs == 6u64
+        assert built.file_deps == 1u64
+        assert built.inherits == 1u64
+        assert built.calls == 3u64
+
+        // Check mmap load & roundtrip metadata.
+        let snap: GraphSnapshot = load_snapshot(idx_dir, base_tag)
+        assert snap.valid
+        assert snap.base_tag == base_tag
+        assert snap.file_ids.len() == 3u64
+        assert snap.defs.len() == 6u64
+        assert snap.file_id_of_path("pkg/base.py") == .Some(0u32)
+        assert snap.file_path(1u32) == "pkg/sub/views.py"
+        assert snap.file_lang(0u32) == "python"
+        assert snap.defs_in_file(0u32).len() == 3u64
+
+        let save_id: u32 = snap.defs_named("save")[0]
+        let val_id: u32 = snap.defs_named("validate")[0]
+        let handle_id: u32 = snap.defs_named("handle")[0]
+        let audit_id: u32 = snap.defs_named("unique_audit")[0]
+        let base_cls: u32 = snap.defs_named("BaseModel")[0]
+        let user_cls: u32 = snap.defs_named("UserView")[0]
+
+        let save_def: DefRec = snap.def_at(save_id) ?? DefRec {
+            def_id: 0u32, file_id: 0u32, name: "", kind: "", enclosing: "",
+            line: 0u32, end_line: 0u32, sig_hash: 0u64, exported: false,
+        }
+        assert save_def.name == "save"
+        assert save_def.kind == "method"
+        assert save_def.enclosing == "BaseModel"
+        assert save_def.sig_hash == 0x222u64
+        assert save_def.exported
+
+        // Same-file call -> scope_resolved.
+        let save_callees: Vec<CallEdge> = snap.callees_of(save_id)
+        assert save_callees.len() == 1u64
+        assert save_callees[0].to_def == val_id
+        assert save_callees[0].confidence == CONF_SCOPE_RESOLVED
+        assert snap.callers_of(val_id).len() == 1u64
+
+        // Imported call -> import_resolved; unimported unique name -> name_match.
+        let handle_callees: Vec<CallEdge> = snap.callees_of(handle_id)
+        assert handle_callees.len() == 2u64
+        let saw_import_call: bool = false
+        let saw_name_call: bool = false
+        for ce in handle_callees {
+            if ce.to_def == save_id {
+                assert ce.confidence == CONF_IMPORT_RESOLVED
+                saw_import_call = true
+            }
+            if ce.to_def == audit_id {
+                assert ce.confidence == CONF_NAME_MATCH
+                saw_name_call = true
+            }
+        }
+        assert saw_import_call && saw_name_call
+
+        // File dependencies & importers.
+        let deps1: Vec<FileDepEdge> = snap.dependencies_of(1u32)
+        assert deps1.len() == 1u64 && deps1[0].to_file == 0u32 && deps1[0].confidence == CONF_IMPORT_RESOLVED
+        let imps0: Vec<FileDepEdge> = snap.importers_of(0u32)
+        assert imps0.len() == 1u64 && imps0[0].from_file == 1u32
+
+        // Inheritance.
+        let parents: Vec<InheritEdge> = snap.parents_of(user_cls)
+        assert parents.len() == 1u64 && parents[0].parent_def == base_cls && parents[0].confidence == CONF_IMPORT_RESOLVED
+        assert snap.children_of(base_cls).len() == 1u64
+        assert snap.in_degree_def(base_cls) == 1u64
+        assert snap.out_degree_def(user_cls) == 1u64
+    }
+}
+
+test "multi-language import resolver handles JS/TS, Rust, Go, Java, C/C++, and Blood" {
+    provide { std.sys.Host } {
+        let files: Vec<RawFileGraph> = [
+            RawFileGraph { file_id: 0u32, rel: "web/src/util.ts", lang: "typescript", defs: [mk_def("fmt", "function", "", 1u32, 2u32, 1u64, true)], imports: [], inherits: [], calls: [] },
+            RawFileGraph {
+                file_id: 1u32, rel: "web/src/app.ts", lang: "typescript",
+                defs: [mk_def("render", "function", "", 1u32, 4u32, 2u64, true)],
+                imports: [RawImport { raw_target: "./util", symbol: "fmt", line: 1u32 }],
+                inherits: [], calls: [],
+            },
+            RawFileGraph { file_id: 2u32, rel: "src/core/mod.rs", lang: "rust", defs: [mk_def("Core", "struct", "", 1u32, 3u32, 3u64, true)], imports: [], inherits: [], calls: [] },
+            RawFileGraph {
+                file_id: 3u32, rel: "src/net/client.rs", lang: "rust",
+                defs: [mk_def("Client", "struct", "", 1u32, 3u32, 4u64, true)],
+                imports: [RawImport { raw_target: "crate::core::Core", symbol: "Core", line: 1u32 }],
+                inherits: [], calls: [],
+            },
+            RawFileGraph { file_id: 4u32, rel: "internal/cfg/load.go", lang: "go", defs: [mk_def("Load", "function", "", 1u32, 3u32, 5u64, true)], imports: [], inherits: [], calls: [] },
+            RawFileGraph {
+                file_id: 5u32, rel: "cmd/srv/main.go", lang: "go",
+                defs: [mk_def("main", "function", "", 1u32, 3u32, 6u64, false)],
+                imports: [RawImport { raw_target: "github.com/acme/repo/internal/cfg", symbol: "Load", line: 3u32 }],
+                inherits: [], calls: [],
+            },
+            RawFileGraph { file_id: 6u32, rel: "src/main/java/com/acme/UserService.java", lang: "java", defs: [mk_def("UserService", "class", "", 1u32, 5u32, 7u64, true)], imports: [], inherits: [], calls: [] },
+            RawFileGraph {
+                file_id: 7u32, rel: "src/main/java/com/acme/Controller.java", lang: "java",
+                defs: [mk_def("Controller", "class", "", 1u32, 5u32, 8u64, true)],
+                imports: [RawImport { raw_target: "com.acme.UserService", symbol: "UserService", line: 2u32 }],
+                inherits: [], calls: [],
+            },
+            RawFileGraph { file_id: 8u32, rel: "include/wire.h", lang: "c", defs: [mk_def("decode_hdr", "function", "", 1u32, 2u32, 9u64, true)], imports: [], inherits: [], calls: [] },
+            RawFileGraph {
+                file_id: 9u32, rel: "lib/parser.c", lang: "c",
+                defs: [mk_def("parse", "function", "", 1u32, 4u32, 10u64, true)],
+                imports: [RawImport { raw_target: "wire.h", symbol: "", line: 1u32 }],
+                inherits: [], calls: [],
+            },
+            RawFileGraph { file_id: 10u32, rel: "src/graph/helper.blood", lang: "blood", defs: [mk_def("graph_helper", "function", "", 1u32, 2u32, 11u64, true)], imports: [], inherits: [], calls: [] },
+            RawFileGraph {
+                file_id: 11u32, rel: "src/cli/run.blood", lang: "blood",
+                defs: [mk_def("run_cli", "function", "", 1u32, 4u32, 12u64, true)],
+                imports: [RawImport { raw_target: "spoor.graph", symbol: "graph_helper", line: 1u32 }],
+                inherits: [], calls: [],
+            },
+        ]
+
+        let (bytes, stats) = encode_graph(42u64, 1000u64, files)
+        assert stats.file_deps == 6u64
+        let snap: GraphSnapshot = snapshot_from_bytes(bytes.view_of(), 42u64, .None)?
+        assert snap.dependencies_of(1u32)[0].to_file == 0u32
+        assert snap.dependencies_of(3u32)[0].to_file == 2u32
+        assert snap.dependencies_of(5u32)[0].to_file == 4u32
+        assert snap.dependencies_of(7u32)[0].to_file == 6u32
+        assert snap.dependencies_of(9u32)[0].to_file == 8u32
+        assert snap.dependencies_of(11u32)[0].to_file == 10u32
+    }
+}
+
+test "corrupt, truncated, and mismatched base_tag graph files are rejected" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-graph-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let idx_dir: str = "${tmp.path()}/idx"
+        let base_tag: u64 = 0x1234_5678u64
+        let _ = build_graph_in(idx_dir, base_tag, [
+            RawFileGraph { file_id: 0u32, rel: "a.py", lang: "python", defs: [mk_def("foo", "function", "", 1u32, 2u32, 1u64, true)], imports: [], inherits: [], calls: [] },
+        ])?
+
+        // Mismatched base_tag rejected.
+        let wrong_res: std.Result<(std.ReadMap, GraphHeader), spoor.index.Fault> = try open_graph_map_in(idx_dir, base_tag + 1u64)
+        match move wrong_res {
+            .Err(spoor.index.Fault.OtherVersion) => {},
+            .Err(_) => assert false,
+            .Ok((bm, _)) => {
+                let _ = try std.ReadMap.close(move bm)
+                assert false
+            },
+        }
+        assert !load_snapshot(idx_dir, base_tag + 1u64).valid
+
+        // Corrupt trailer byte rejected.
+        let path: str = graph_path_in(idx_dir)
+        let good: Vec<u8> = std.sys.Fs.read(path)?
+        let bad_trailer: Vec<u8> = good.clone()
+        let last: u64 = bad_trailer.len() - 1u64
+        bad_trailer[last] = bad_trailer[last] ^ 0xFFu8
+        assert (try parse_graph_header(bad_trailer.view_of())) is .Err(spoor.index.Fault.Damaged)
+
+        // Corrupt magic rejected.
+        let bad_magic: Vec<u8> = good.clone()
+        bad_magic[0] = 'X'
+        assert (try parse_graph_header(bad_magic.view_of())) is .Err(spoor.index.Fault.OtherVersion)
+
+        // Corrupt header hash rejected.
+        let bad_hash: Vec<u8> = good.clone()
+        bad_hash[120] = bad_hash[120] ^ 1u8
+        assert (try parse_graph_header(bad_hash.view_of())) is .Err(spoor.index.Fault.Damaged)
+
+        // Truncated bytes rejected.
+        assert (try parse_graph_header(good.view_of()[0u64..64u64])) is .Err(spoor.index.Fault.Damaged)
+
+        // Corrupt graph on disk -> load_snapshot returns invalid empty snapshot.
+        std.sys.Fs.write(path, bad_trailer)?
+        assert !load_snapshot(idx_dir, base_tag).valid
+
+        // Wrong base_tag on delta returns empty overlay; corrupt delta fails Damaged.
+        let ov: GraphOverlay = GraphOverlay.new(base_tag)
+        ov.tombstone(0u32, 99u64)
+        let db: Vec<u8> = ov.encode(100u64)
+        let wrong_tag_ov: GraphOverlay = GraphOverlay.from_delta_bytes(db.view_of(), base_tag + 1u64)?
+        assert wrong_tag_ov.tombstones.len() == 0u64
+        let bad_db: Vec<u8> = db.clone()
+        let dlast: u64 = bad_db.len() - 1u64
+        bad_db[dlast] = bad_db[dlast] ^ 0xFFu8
+        assert (try GraphOverlay.from_delta_bytes(bad_db.view_of(), base_tag)) is .Err(spoor.index.Fault.Damaged)
+    }
+}
+
+test "GraphOverlay add, replace, tombstone, and persist_in merge deterministically" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-graph-ov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let idx_dir: str = "${tmp.path()}/idx"
+        let base_tag: u64 = 9999u64
+
+        let base_files: Vec<RawFileGraph> = [
+            RawFileGraph {
+                file_id: 0u32, rel: "a.py", lang: "python",
+                defs: [mk_def("caller_fn", "function", "", 1u32, 4u32, 1u64, true)],
+                imports: [
+                    RawImport { raw_target: "./b", symbol: "keep_fn", line: 1u32 },
+                    RawImport { raw_target: "./gone", symbol: "gone_fn", line: 2u32 },
+                ],
+                inherits: [],
+                calls: [
+                    RawCall { caller: "caller_fn", callee: "keep_fn", qualifier: "", line: 3u32 },
+                    RawCall { caller: "caller_fn", callee: "gone_fn", qualifier: "", line: 4u32 },
+                ],
+            },
+            RawFileGraph {
+                file_id: 1u32, rel: "b.py", lang: "python",
+                defs: [
+                    mk_def("keep_fn", "function", "", 1u32, 2u32, 10u64, true),
+                    mk_def("removed_fn", "function", "", 3u32, 4u32, 11u64, true),
+                ],
+                imports: [], inherits: [], calls: [],
+            },
+            RawFileGraph {
+                file_id: 2u32, rel: "gone.py", lang: "python",
+                defs: [mk_def("gone_fn", "function", "", 1u32, 2u32, 20u64, true)],
+                imports: [], inherits: [], calls: [],
+            },
+        ]
+        let _ = build_graph_in(idx_dir, base_tag, base_files)?
+
+        // Simulate: delete gone.py (2), replace b.py (1 -> 10) with updated sig_hash and new_fn calling caller_fn,
+        // add brand new c.py (11) importing a.py and calling caller_fn, and tombstone-after-add on temp (12).
+        let ov: GraphOverlay = GraphOverlay.new(base_tag)
+        ov.tombstone(2u32, 100u64)
+        ov.tombstone(1u32, 100u64)
+        ov.add_file(10u32, "b.py", RawFileGraph {
+            file_id: 10u32, rel: "b.py", lang: "python",
+            defs: [
+                mk_def("keep_fn", "function", "", 1u32, 3u32, 99u64, true),
+                mk_def("added_in_b", "function", "", 5u32, 8u32, 101u64, true),
+            ],
+            imports: [RawImport { raw_target: "./a", symbol: "caller_fn", line: 1u32 }],
+            inherits: [],
+            calls: [RawCall { caller: "added_in_b", callee: "caller_fn", qualifier: "", line: 6u32 }],
+        }, 101u64)
+        ov.add_file(11u32, "c.py", RawFileGraph {
+            file_id: 11u32, rel: "c.py", lang: "python",
+            defs: [mk_def("entry_c", "function", "", 1u32, 3u32, 202u64, true)],
+            imports: [RawImport { raw_target: "./a", symbol: "caller_fn", line: 1u32 }],
+            inherits: [],
+            calls: [RawCall { caller: "entry_c", callee: "caller_fn", qualifier: "", line: 2u32 }],
+        }, 102u64)
+        ov.add_file(12u32, "temp.py", RawFileGraph {
+            file_id: 12u32, rel: "temp.py", lang: "python",
+            defs: [mk_def("ephemeral", "function", "", 1u32, 2u32, 303u64, true)],
+            imports: [], inherits: [], calls: [],
+        }, 103u64)
+        ov.tombstone(12u32, 104u64)
+
+        ov.persist_in(idx_dir, 4242u32)?
+        let reloaded_ov: GraphOverlay = load_graph_overlay_in(idx_dir, base_tag)
+        assert reloaded_ov.is_tombstoned(1u32)
+        assert reloaded_ov.is_tombstoned(2u32)
+        assert reloaded_ov.is_tombstoned(12u32)
+
+        let snap: GraphSnapshot = load_snapshot(idx_dir, base_tag)
+        assert snap.valid
+        assert snap.file_ids.len() == 3u64
+        assert snap.file_id_of_path("gone.py") is .None
+        assert snap.file_id_of_path("temp.py") is .None
+        assert snap.file_id_of_path("b.py") == .Some(10u32)
+        assert snap.file_id_of_path("c.py") == .Some(11u32)
+        assert snap.defs_named("gone_fn").len() == 0u64
+        assert snap.defs_named("removed_fn").len() == 0u64
+        assert snap.defs_named("ephemeral").len() == 0u64
+
+        // Replaced b.py keeps updated sig_hash and base caller_fn edge is remapped to new keep_fn.
+        let keep_id: u32 = snap.defs_named("keep_fn")[0]
+        let caller_id: u32 = snap.defs_named("caller_fn")[0]
+        let .Some(kd) = snap.def_at(keep_id) else { assert false; return }
+        assert kd.sig_hash == 99u64
+        let caller_callees: Vec<CallEdge> = snap.callees_of(caller_id)
+        assert caller_callees.len() == 1u64 && caller_callees[0].to_def == keep_id
+        assert snap.dependencies_of(0u32).len() == 1u64 && snap.dependencies_of(0u32)[0].to_file == 10u32
+
+        // Overlay calls into base resolve with CONF_IMPORT_RESOLVED.
+        let callers_of_caller: Vec<CallEdge> = snap.callers_of(caller_id)
+        assert callers_of_caller.len() == 2u64
+        for ce in callers_of_caller { assert ce.confidence == CONF_IMPORT_RESOLVED }
+    }
+}
+
+test "high-fan-out name_match is capped at 16 while qualified name still resolves" {
+    provide { std.sys.Host } {
+        let files: Vec<RawFileGraph> = []
+        for i in 0u32..20u32 {
+            let enc: str = if i == 7u32 { "Special" } else { "Type$i" }
+            files.push(RawFileGraph {
+                file_id: i, rel: "mod$i.py", lang: "python",
+                defs: [
+                    mk_def("get", "method", enc, 1u32, 2u32, i.to_u64(), true),
+                    mk_def("helper16", "function", "", 3u32, 4u32, i.to_u64() + 100u64, true),
+                ],
+                imports: [], inherits: [], calls: [],
+            })
+        }
+        // Only keep 16 defs of `helper16` by replacing last 4 files' second def name.
+        for i in 16u32..20u32 {
+            files[i.to_u64()].defs[1].name = "other$i"
+        }
+        files.push(RawFileGraph {
+            file_id: 20u32, rel: "client.py", lang: "python",
+            defs: [mk_def("run", "function", "", 1u32, 6u32, 500u64, true)],
+            imports: [], inherits: [],
+            calls: [
+                RawCall { caller: "run", callee: "get", qualifier: "", line: 2u32 },
+                RawCall { caller: "run", callee: "get", qualifier: "Special", line: 3u32 },
+                RawCall { caller: "run", callee: "helper16", qualifier: "", line: 4u32 },
+            ],
+        })
+        let (bytes, _stats) = encode_graph(777u64, 1u64, files)
+        let snap: GraphSnapshot = snapshot_from_bytes(bytes.view_of(), 777u64, .None)?
+        let run_id: u32 = snap.defs_named("run")[0]
+        let callees: Vec<CallEdge> = snap.callees_of(run_id)
+        // 16 from helper16 + 1 from Special.get + 0 from bare `get` (fan-out 20 > 16).
+        assert callees.len() == 17u64
+        let get_hits: u64 = 0u64
+        let h16_hits: u64 = 0u64
+        for ce in callees {
+            assert ce.confidence == CONF_NAME_MATCH
+            let .Some(td) = snap.def_at(ce.to_def) else { assert false; return }
+            if td.name == "get" {
+                assert td.enclosing == "Special"
+                get_hits += 1u64
+            } else if td.name == "helper16" {
+                h16_hits += 1u64
+            }
+        }
+        assert get_hits == 1u64 && h16_hits == 16u64
+    }
+}
+
+test "graph.bgi encoding is deterministic and compact" {
+    let files_a: Vec<RawFileGraph> = []
+    let files_b: Vec<RawFileGraph> = []
+    for i in 0u32..200u32 {
+        let defs: Vec<RawDef> = []
+        let calls: Vec<RawCall> = []
+        for j in 0u32..5u32 {
+            defs.push(mk_def("fn_${i}_${j}", "function", "Cls$i", j * 10u32 + 1u32, j * 10u32 + 8u32, (i * 10u32 + j).to_u64(), true))
+        }
+        for j in 0u32..4u32 {
+            calls.push(RawCall { caller: "Cls$i.fn_${i}_${j}", callee: "fn_${i}_${j + 1u32}", qualifier: "", line: j * 10u32 + 2u32 })
+        }
+        let next: u32 = (i + 1u32) % 200u32
+        let fg: RawFileGraph = RawFileGraph {
+            file_id: i, rel: "pkg/m$i.py", lang: "python",
+            defs: defs,
+            imports: [RawImport { raw_target: "./m$next", symbol: "fn_${next}_0", line: 1u32 }],
+            inherits: [],
+            calls: calls,
+        }
+        files_a.push(fg.clone())
+    }
+    let k: u64 = files_a.len()
+    while k > 0u64 {
+        k -= 1u64
+        files_b.push(files_a[k].clone())
+    }
+    let (bytes_a, stats_a) = encode_graph(55u64, 2000u64, files_a)
+    let (bytes_b, _stats_b) = encode_graph(55u64, 2000u64, files_b)
+    assert bytes_a.len() == bytes_b.len()
+    assert std.bytes.eq(bytes_a.view_of(), bytes_b.view_of())
+    assert stats_a.files == 200u64
+    assert stats_a.defs == 1000u64
+    assert stats_a.file_deps == 200u64
+    assert stats_a.calls == 800u64
+    // Compactness check: 200 files + 1000 defs + 1000 edges + interned strings << 100 KB.
+    assert stats_a.bytes < 100000u64
+}

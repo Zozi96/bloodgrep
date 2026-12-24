@@ -1,0 +1,408 @@
+namespace bloodgrep.daemon
+
+// Compact length-prefixed binary RPC protocol over TCP loopback (127.0.0.1).
+// Frame: [u32 LE body_len][body]
+// Request body: [32-byte token][u8 op][payload]
+// Response body: [u8 status (0 = ok, 1 = err, 2 = refused)][payload]
+
+pub const OP_PING: u8 = 1u8
+pub const OP_SHUTDOWN: u8 = 2u8
+pub const OP_ATTACH: u8 = 3u8
+pub const OP_RELOAD: u8 = 4u8
+pub const OP_DETACH: u8 = 5u8
+pub const OP_SEARCH: u8 = 6u8
+
+pub const STATUS_OK: u8 = 0u8
+pub const STATUS_ERR: u8 = 1u8
+pub const STATUS_REFUSED: u8 = 2u8
+
+pub const RULE_FIXED: u8 = 1u8
+pub const RULE_ICASE: u8 = 2u8
+pub const RULE_WORD: u8 = 4u8
+
+pub const OPT_FILES_WITH_MATCHES: u8 = 1u8
+pub const OPT_FRESH: u8 = 2u8
+
+pub const ROUTE_INDEX: u8 = 0u8
+pub const ROUTE_SCAN: u8 = 1u8
+pub const ROUTE_FEW_FILES: u8 = 2u8
+pub const ROUTE_NO_INDEX: u8 = 3u8
+
+priv const MAX_FRAME_BYTES: u64 = 128u64 * 1024u64 * 1024u64 // 128 MiB
+
+pub struct ProtoError { pub why: str }
+
+pub struct SearchRequest {
+    pub repo_root: str,
+    pub rel_prefix: str,
+    pub display_root: str,
+    pub pattern: str,
+    pub rules: bloodgrep.query.Rules,
+    pub files_with_matches: bool,
+    pub fresh: bool,
+    pub max_per_file: u64,
+    pub max_line_chars: u64,
+    pub nominate_only: bool,
+}
+
+pub struct RepoSummary {
+    pub root: str,
+    pub files: u64,
+    pub overlay_files: u64,
+    pub dirty: u64,
+    pub idle_s: u64,
+}
+
+pub struct PingResponse {
+    pub version: str,
+    pub pid: u32,
+    pub uptime_s: u64,
+    pub cache_used_bytes: u64,
+    pub cache_max_bytes: u64,
+    pub repos: Vec<RepoSummary>,
+}
+
+pub struct NominateResponse {
+    pub targets: Vec<(str, str)>, // (abspath, display)
+    pub ruled_out: u64,
+    pub route: bloodgrep.search.Route,
+}
+
+// ---------------- low-level framing ----------------
+
+/// Enable TCP_NODELAY (and SO_NOSIGPIPE on macOS) on a daemon RPC socket.
+pub fn set_tcp_nodelay(fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = try std.os.stream_options(fd)
+}
+
+/// Safe full framed send `[u32 LE body_len][body]` in a single contiguous buffer.
+pub fn write_frame(fd: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let total: u64 = 4u64 + body.len
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    frame.push_u32_le(body.len.to_u32())
+    frame.push_bytes(body)
+    let sent: u64 = 0u64
+    while sent < total {
+        let n: u64 = std.sys.Net.send_from(fd, frame, sent)?
+        if n == 0u64 { fail std.sys.IoError { kind: .UnexpectedEof, path: "daemon-ipc" } }
+        sent += n
+    }
+}
+
+pub fn read_frame(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    read_exact(fd, mut hdr, 4u64)?
+    let body_len: u64 = std.bytes.load_u32_le(hdr.view_of(), 0u64).to_u64()
+    if body_len > MAX_FRAME_BYTES {
+        fail std.sys.IoError { kind: .Invalid, path: "daemon-ipc" }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    read_exact(fd, mut body, body_len)?
+    std.bytes.Bytes.into_vec(move body)
+}
+
+priv fn read_exact(fd: std.os.Fd, mut out: std.bytes.Bytes, want: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while out.len() < want {
+        let rem: u64 = want - out.len()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut out, rem)?
+        if n == 0u64 { fail std.sys.IoError { kind: .UnexpectedEof, path: "daemon-ipc" } }
+    }
+}
+
+// ---------------- encoder / decoder helpers ----------------
+
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = std.bytes.of_str(s)
+    b.push_u32_le(raw.len.to_u32())
+    b.push_bytes(raw)
+}
+
+pub struct Cursor {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+pub fn Cursor.new(move data: Vec<u8>, start: u64) -> Cursor {
+    Cursor { data: move data, pos: start }
+}
+
+pub fn Cursor.u8(mut c: Cursor) -> u8 fails { ProtoError } {
+    if c.pos + 1u64 > c.data.len() { fail ProtoError { why: "truncated u8" } }
+    let v: u8 = c.data[c.pos]
+    c.pos += 1u64
+    v
+}
+
+pub fn Cursor.u32(mut c: Cursor) -> u32 fails { ProtoError } {
+    if c.pos + 4u64 > c.data.len() { fail ProtoError { why: "truncated u32" } }
+    let v: u32 = std.bytes.load_u32_le(c.data.view_of(), c.pos)
+    c.pos += 4u64
+    v
+}
+
+pub fn Cursor.u64(mut c: Cursor) -> u64 fails { ProtoError } {
+    if c.pos + 8u64 > c.data.len() { fail ProtoError { why: "truncated u64" } }
+    let v: u64 = std.bytes.load_u64_le(c.data.view_of(), c.pos)
+    c.pos += 8u64
+    v
+}
+
+pub fn Cursor.str(mut c: Cursor) -> str fails { ProtoError } {
+    let len: u64 = c.u32()?.to_u64()
+    if c.pos + len > c.data.len() { fail ProtoError { why: "truncated str" } }
+    let s: str = try { std.text.from_utf8_slice(c.data.view_of()[c.pos..c.pos + len])? } catch { std.Malformed { .. } => fail ProtoError { why: "bad utf8" } }
+    c.pos += len
+    s
+}
+
+// ---------------- request & response codecs ----------------
+
+pub fn begin_req(token: Vec<u8>, op: u8) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_bytes(token.view_of())
+    b.push_byte(op)
+    b
+}
+
+pub fn encode_search_req(token: Vec<u8>, req: SearchRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_SEARCH)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_prefix)
+    put_str(mut b, req.display_root)
+    put_str(mut b, req.pattern)
+    let rbits: u8 = (if req.rules.fixed { RULE_FIXED } else { 0u8 })
+        | (if req.rules.icase { RULE_ICASE } else { 0u8 })
+        | (if req.rules.word { RULE_WORD } else { 0u8 })
+    let obits: u8 = (if req.files_with_matches { OPT_FILES_WITH_MATCHES } else { 0u8 })
+        | (if req.fresh { OPT_FRESH } else { 0u8 })
+    b.push_byte(rbits)
+    b.push_byte(obits)
+    b.push_u64_le(req.max_per_file)
+    b.push_u64_le(req.max_line_chars)
+    b.push_byte(if req.nominate_only { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let rel_prefix: str = c.str()?
+    let display_root: str = c.str()?
+    let pattern: str = c.str()?
+    let rbits: u8 = c.u8()?
+    let obits: u8 = c.u8()?
+    let max_per_file: u64 = c.u64()?
+    let max_line_chars: u64 = c.u64()?
+    let nom_only: u8 = c.u8()?
+    SearchRequest {
+        repo_root: repo_root,
+        rel_prefix: rel_prefix,
+        display_root: display_root,
+        pattern: pattern,
+        rules: bloodgrep.query.Rules {
+            fixed: (rbits & RULE_FIXED) != 0u8,
+            icase: (rbits & RULE_ICASE) != 0u8,
+            word: (rbits & RULE_WORD) != 0u8,
+        },
+        files_with_matches: (obits & OPT_FILES_WITH_MATCHES) != 0u8,
+        fresh: (obits & OPT_FRESH) != 0u8,
+        max_per_file: max_per_file,
+        max_line_chars: max_line_chars,
+        nominate_only: nom_only != 0u8,
+    }
+}
+
+pub fn encode_ping_req(token: Vec<u8>) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(begin_req(token, OP_PING))
+}
+
+pub fn encode_shutdown_req(token: Vec<u8>) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(begin_req(token, OP_SHUTDOWN))
+}
+
+pub fn encode_attach_req(token: Vec<u8>, repo_root: str, skip_reconcile: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_ATTACH)
+    put_str(mut b, repo_root)
+    b.push_byte(if skip_reconcile { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_attach_req(mut c: Cursor) -> (str, bool) fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let skip: bool = c.u8()? != 0u8
+    (repo_root, skip)
+}
+
+pub fn encode_reload_req(token: Vec<u8>, repo_root: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_RELOAD)
+    put_str(mut b, repo_root)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_reload_req(mut c: Cursor) -> str fails { ProtoError } {
+    c.str()?
+}
+
+pub fn encode_detach_req(token: Vec<u8>, repo_root: str, flush: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_DETACH)
+    put_str(mut b, repo_root)
+    b.push_byte(if flush { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_detach_req(mut c: Cursor) -> (str, bool) fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let flush: bool = c.u8()? != 0u8
+    (repo_root, flush)
+}
+
+pub fn encode_route(mut b: std.bytes.Bytes, route: bloodgrep.search.Route) {
+    match route {
+        .Index => b.push_byte(ROUTE_INDEX),
+        .Scan => b.push_byte(ROUTE_SCAN),
+        .FewFiles(w) => { b.push_byte(ROUTE_FEW_FILES); put_str(mut b, w) },
+        .NoIndex(w) => { b.push_byte(ROUTE_NO_INDEX); put_str(mut b, w) },
+    }
+}
+
+pub fn decode_route(mut c: Cursor) -> bloodgrep.search.Route fails { ProtoError } {
+    let tag: u8 = c.u8()?
+    match tag {
+        0u8 => .Index,
+        1u8 => .Scan,
+        2u8 => .FewFiles { why: c.str()? },
+        3u8 => .NoIndex { why: c.str()? },
+        _ => fail ProtoError { why: "bad route tag" },
+    }
+}
+
+pub fn encode_found(found: bloodgrep.search.Found) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(STATUS_OK)
+    encode_route(mut b, found.route)
+    b.push_u64_le(found.total)
+    b.push_u64_le(found.examined)
+    b.push_u32_le(found.files.len().to_u32())
+    for f in found.files {
+        put_str(mut b, f.path)
+        b.push_u64_le(f.total)
+        b.push_u32_le(f.shown.len().to_u32())
+        for m in f.shown {
+            b.push_u64_le(m.line)
+            put_str(mut b, m.text)
+            b.push_byte(if m.clipped { 1u8 } else { 0u8 })
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_found(mut c: Cursor, root: str, filters: bloodgrep.files.Filters) -> bloodgrep.search.Found fails { ProtoError } {
+    let route: bloodgrep.search.Route = decode_route(mut c)?
+    let total: u64 = c.u64()?
+    let examined: u64 = c.u64()?
+    let fcount: u64 = c.u32()?.to_u64()
+    let files: Vec<bloodgrep.search.FileRec> = Vec.with_capacity(fcount)
+    for _i in 0u64..fcount {
+        let path: str = c.str()?
+        let ftotal: u64 = c.u64()?
+        let mcount: u64 = c.u32()?.to_u64()
+        let shown: Vec<bloodgrep.search.MatchRec> = Vec.with_capacity(mcount)
+        for _j in 0u64..mcount {
+            let line: u64 = c.u64()?
+            let text: str = c.str()?
+            let clipped: bool = c.u8()? != 0u8
+            shown.push(bloodgrep.search.MatchRec { line: line, text: text, clipped: clipped })
+        }
+        files.push(bloodgrep.search.FileRec { path: path, total: ftotal, shown: move shown })
+    }
+    bloodgrep.search.Found { root: root.clone(), filters: filters, files: move files, total: total, examined: examined, route: move route }
+}
+
+pub fn encode_nominate(resp: NominateResponse) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(STATUS_OK)
+    encode_route(mut b, resp.route)
+    b.push_u64_le(resp.ruled_out)
+    b.push_u32_le(resp.targets.len().to_u32())
+    for (abspath, display) in resp.targets {
+        put_str(mut b, abspath)
+        put_str(mut b, display)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_nominate(mut c: Cursor) -> NominateResponse fails { ProtoError } {
+    let route: bloodgrep.search.Route = decode_route(mut c)?
+    let ruled_out: u64 = c.u64()?
+    let n: u64 = c.u32()?.to_u64()
+    let targets: Vec<(str, str)> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        let abspath: str = c.str()?
+        let display: str = c.str()?
+        targets.push((abspath, display))
+    }
+    NominateResponse { targets: move targets, ruled_out: ruled_out, route: move route }
+}
+
+pub fn encode_ping(resp: PingResponse) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(STATUS_OK)
+    put_str(mut b, resp.version)
+    b.push_u32_le(resp.pid)
+    b.push_u64_le(resp.uptime_s)
+    b.push_u64_le(resp.cache_used_bytes)
+    b.push_u64_le(resp.cache_max_bytes)
+    b.push_u32_le(resp.repos.len().to_u32())
+    for r in resp.repos {
+        put_str(mut b, r.root)
+        b.push_u64_le(r.files)
+        b.push_u64_le(r.overlay_files)
+        b.push_u64_le(r.dirty)
+        b.push_u64_le(r.idle_s)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_ping(mut c: Cursor) -> PingResponse fails { ProtoError } {
+    let version: str = c.str()?
+    let pid: u32 = c.u32()?
+    let uptime_s: u64 = c.u64()?
+    let cache_used: u64 = c.u64()?
+    let cache_max: u64 = c.u64()?
+    let n: u64 = c.u32()?.to_u64()
+    let repos: Vec<RepoSummary> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        repos.push(RepoSummary {
+            root: c.str()?,
+            files: c.u64()?,
+            overlay_files: c.u64()?,
+            dirty: c.u64()?,
+            idle_s: c.u64()?,
+        })
+    }
+    PingResponse {
+        version: version,
+        pid: pid,
+        uptime_s: uptime_s,
+        cache_used_bytes: cache_used,
+        cache_max_bytes: cache_max,
+        repos: move repos,
+    }
+}
+
+pub fn encode_err(status: u8, why: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(why.len() + 8u64)
+    b.push_byte(status)
+    put_str(mut b, why)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_ok() -> Vec<u8> {
+    [STATUS_OK]
+}
+
+pub fn tokens_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}

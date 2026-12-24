@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: '0.0.19'
+  BLOOD_VERSION: '0.0.21'
 
 jobs:
   build:
@@ -28,15 +28,15 @@ jobs:
         include:
           - target: macos-arm64
             runner: macos-15
-            blood_sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+            blood_sha256: 6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a
             blood_cpu: ''
           - target: linux-x86_64
             runner: ubuntu-24.04
-            blood_sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+            blood_sha256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
             blood_cpu: ''
           - target: linux-arm64
             runner: ubuntu-24.04-arm
-            blood_sha256: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+            blood_sha256: 6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870
             blood_cpu: generic
 
     steps:

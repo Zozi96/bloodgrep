@@ -1,0 +1,690 @@
+namespace bloodgrep.daemon
+
+// Per-repo state owned by the global daemon's repo-manager actor.
+// Keeps `base.bgi` mmap'd, maintains a live `LiveOverlay` fed by a synchronous
+// `pkg/watch` drain (0 ms lag), auto-persists dirty changes to `delta.bgi`, and
+// produces non-linear `PlanResult` target lists executed in parallel by workers.
+
+pub struct TargetFile {
+    pub file_id: u32,
+    pub abspath: str,
+    pub display: str,
+}
+
+pub struct PlanResult {
+    pub repo_id: u64,
+    pub targets: Vec<TargetFile>,
+    pub ruled_out: u64,
+    pub route: bloodgrep.search.Route,
+}
+
+pub linear struct RepoState {
+    pub repo_id: u64,
+    pub root: str,
+    base_map: std.ReadMap,
+    pub base_hdr: bloodgrep.index.BaseHeader,
+    base_stamp: bloodgrep.index.IndexStamp,
+    pub overlay: bloodgrep.index.LiveOverlay,
+    path_to_id: Map<str, u32>,
+    watcher: watch.Watch,
+    watch_root_id: u32,
+    pub last_used_ms: u64,
+    pub dirty_since_ms: u64,
+}
+
+priv fn watch_ignore_list() -> Vec<str> {
+    [
+        ".git", ".bloodgrep", ".tgrep", "node_modules", "target", "dist", "build",
+        ".next", ".nuxt", ".venv", "venv", "__pycache__", ".cache", "vendor",
+    ]
+}
+
+pub fn RepoState.close(move r: RepoState) needs { std.sys.Fs } {
+    let RepoState {
+        repo_id: _, root: _, base_map, base_hdr: _, base_stamp: _,
+        overlay: _, path_to_id: _, watcher, watch_root_id: _,
+        last_used_ms: _, dirty_since_ms: _,
+    } = move r
+    watch.Watch.close(move watcher)
+    let _ = try std.ReadMap.close(move base_map)
+}
+
+/// Attach a repo with an existing valid `base.bgi` index, starting the watcher
+/// BEFORE any reconciliation walk so no concurrent edits are lost.
+pub fn RepoState.attach(
+    repo_id: u64,
+    root: str,
+    skip_reconcile: bool,
+    cache: GlobalCache,
+) -> RepoState needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bloodgrep.index.Unusable } {
+    let .Some(home) = bloodgrep.index.resolved(root) else {
+        fail bloodgrep.index.Unusable { why: bloodgrep.index.reason(.NoPath, root) }
+    }
+    let .Some(stamp) = bloodgrep.index.index_file_stamp(home) else {
+        fail bloodgrep.index.Unusable { why: bloodgrep.index.reason(.Missing, home) }
+    }
+    let (base_map, base_hdr) = try { bloodgrep.index.open_base_map(home)? } catch {
+        f => fail bloodgrep.index.Unusable { why: bloodgrep.index.reason(f, home) }
+    }
+    let overlay: bloodgrep.index.LiveOverlay = bloodgrep.index.load_overlay(home, base_hdr.header_hash, base_hdr.next_id)
+    let cfg: watch.Config = watch.Config {
+        ignore: watch_ignore_list(),
+        coalesce_ms: 0u64,
+        gitignore: true,
+    }
+    let watcher: watch.Watch = match (try watch.Watch.open(move cfg)) {
+        .Ok(w) => move w,
+        .Err(_) => {
+            let _ = try std.ReadMap.close(move base_map)
+            fail bloodgrep.index.Unusable { why: "cannot open filesystem watcher for $home" }
+        },
+    }
+    let maybe_wid: Option<u32> = watcher.attach(home)
+    let .Some(wid) = maybe_wid else {
+        watch.Watch.close(move watcher)
+        let _ = try std.ReadMap.close(move base_map)
+        fail bloodgrep.index.Unusable { why: "cannot watch $home" }
+    }
+    let path_to_id: Map<str, u32> = build_path_map(base_map.view_of(), base_hdr, overlay)
+    let now: u64 = bloodgrep.index.now_ms()
+    let state: RepoState = RepoState {
+        repo_id: repo_id,
+        root: home,
+        base_map: move base_map,
+        base_hdr: base_hdr,
+        base_stamp: stamp,
+        overlay: move overlay,
+        path_to_id: move path_to_id,
+        watcher: move watcher,
+        watch_root_id: wid,
+        last_used_ms: now,
+        dirty_since_ms: 0u64,
+    }
+    if !skip_reconcile {
+        state.reconcile(cache)
+    }
+    move state
+}
+
+priv fn build_path_map(base_bytes: [u8], base_hdr: bloodgrep.index.BaseHeader, ov: bloodgrep.index.LiveOverlay) -> Map<str, u32> {
+    let map: Map<str, u32> = Map.with_capacity(base_hdr.file_count.to_u64() + ov.files.len())
+    for i in 0u32..base_hdr.file_count {
+        if ov.is_tombstoned(i) { continue }
+        if (try bloodgrep.index.base_file_at(base_bytes, base_hdr, i)) is .Ok(fe) {
+            map.insert(fe.path, i)
+        }
+    }
+    for f in ov.files {
+        if !ov.is_tombstoned(f.id) {
+            map.insert(f.path.clone(), f.id)
+        }
+    }
+    map
+}
+
+pub fn RepoState.base_still_valid(r: RepoState) -> bool needs { std.sys.Fs } {
+    match bloodgrep.index.index_file_stamp(r.root) {
+        .Some(st) => bloodgrep.index.stamps_equal(st, r.base_stamp),
+        .None => false,
+    }
+}
+
+pub fn RepoState.file_count(r: RepoState) -> u64 {
+    r.path_to_id.len()
+}
+
+pub fn RepoState.summary(r: RepoState, now: u64) -> RepoSummary {
+    let idle_s: u64 = if now > r.last_used_ms { (now - r.last_used_ms) / 1000u64 } else { 0u64 }
+    RepoSummary {
+        root: r.root.clone(),
+        files: r.path_to_id.len(),
+        overlay_files: r.overlay.files.len(),
+        dirty: r.overlay.dirty_count,
+        idle_s: idle_s,
+    }
+}
+
+/// Synchronously drain queued watcher events with 0 ms wait so every query sees
+/// the exact current filesystem state immediately after edits.
+pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let evs: Vec<watch.Event> = []
+    let ovs: Vec<watch.Overflow> = []
+    let _ = try r.watcher.next_batch(mut evs, 0u64)
+    let _ = r.watcher.take_overflow(mut ovs)
+    if evs.len() == 0u64 && ovs.len() == 0u64 { return }
+
+    let need_reconcile: bool = ovs.len() > 0u64
+    if !need_reconcile {
+        for ev in evs {
+            if event_rel(r.root, ev.path) is .Some(rel) {
+                if rel == ".gitignore" || rel.ends_with("/.gitignore") {
+                    need_reconcile = true
+                    break
+                }
+            }
+        }
+    }
+    if need_reconcile {
+        r.reconcile(cache)
+        let _ = r.watcher.rescan()
+        return
+    }
+
+    let now_wall: u64 = bloodgrep.index.wall_ms()
+    let now_mono: u64 = bloodgrep.index.now_ms()
+    let tset: bloodgrep.index.TrigramSet = bloodgrep.index.TrigramSet.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    for ev in evs {
+        let .Some(rel) = event_rel(r.root, ev.path) else { continue }
+        if should_skip_rel(rel) { continue }
+        let was_dirty: bool = r.overlay.dirty_count > 0u64
+        match ev.kind {
+            .Delete => {
+                if r.path_to_id.remove(rel) is .Some(old_id) {
+                    r.overlay.tombstone(old_id, now_wall)
+                    cache.invalidate(r.repo_id, old_id)
+                }
+            },
+            .Create | .Update => {
+                let abspath: str = join_repo_path(r.root, rel)
+                let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abspath)?) } catch { std.sys.IoError { .. } => .None }
+                match st {
+                    .None => {
+                        if r.path_to_id.remove(rel) is .Some(old_id) {
+                            r.overlay.tombstone(old_id, now_wall)
+                            cache.invalidate(r.repo_id, old_id)
+                        }
+                    },
+                    .Some(s) => {
+                        if s.kind != std.sys.FileKind.File {
+                            if r.path_to_id.remove(rel) is .Some(old_id) {
+                                r.overlay.tombstone(old_id, now_wall)
+                                cache.invalidate(r.repo_id, old_id)
+                            }
+                            continue
+                        }
+                        if r.path_to_id.lookup(rel) is .Some(old_id) {
+                            if entry_fresh(r.base_map.view_of(), r.base_hdr, r.overlay, rel, old_id, s.modified.ns, s.len.to_i64()) {
+                                continue
+                            }
+                            r.overlay.tombstone(old_id, now_wall)
+                            cache.invalidate(r.repo_id, old_id)
+                        }
+                        let row: bloodgrep.files.WalkRow = bloodgrep.files.WalkRow {
+                            abspath: abspath,
+                            rel: rel.clone(),
+                            display: rel.clone(),
+                            mtime_ns: s.modified.ns,
+                            size: s.len.to_i64(),
+                        }
+                        if !bloodgrep.index.read_unchanged_into(row, mut buf) {
+                            let _ = r.path_to_id.remove(rel)
+                            continue
+                        }
+                        let data: [u8] = buf.view_of()
+                        let binary: bool = bloodgrep.files.is_binary(data)
+                        let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
+                        let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
+                        r.path_to_id.insert(rel, new_id)
+                    },
+                }
+            },
+        }
+        if !was_dirty && r.overlay.dirty_count > 0u64 {
+            r.dirty_since_ms = now_mono
+        }
+    }
+}
+
+/// Full walk+stat reconcile against disk, folding changes into `r.overlay` and
+/// invalidating modified/deleted entries in `cache`.
+pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let files: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked_parallel(r.root, bloodgrep.files.Filters {})
+    let base_bytes: [u8] = r.base_map.view_of()
+    let seen: Set<str> = Set.new()
+    let now_wall: u64 = bloodgrep.index.wall_ms()
+    let now_mono: u64 = bloodgrep.index.now_ms()
+    let tset: bloodgrep.index.TrigramSet = bloodgrep.index.TrigramSet.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    let was_dirty: bool = r.overlay.dirty_count > 0u64
+    for f in files {
+        let _ = seen.insert(f.rel.clone())
+        if r.path_to_id.lookup(f.rel) is .Some(old_id) {
+            if entry_fresh(base_bytes, r.base_hdr, r.overlay, f.rel, old_id, f.mtime_ns, f.size) {
+                continue
+            }
+            r.overlay.tombstone(old_id, now_wall)
+            cache.invalidate(r.repo_id, old_id)
+        }
+        if !bloodgrep.index.read_unchanged_into(f.clone(), mut buf) {
+            let _ = r.path_to_id.remove(f.rel)
+            continue
+        }
+        let data: [u8] = buf.view_of()
+        let binary: bool = bloodgrep.files.is_binary(data)
+        let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
+        let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
+        r.path_to_id.insert(f.rel.clone(), new_id)
+    }
+    let existing_keys: Vec<str> = r.path_to_id.keys()
+    for p in existing_keys {
+        if !seen.contains(p) {
+            if r.path_to_id.remove(p) is .Some(old_id) {
+                r.overlay.tombstone(old_id, now_wall)
+                cache.invalidate(r.repo_id, old_id)
+            }
+        }
+    }
+    if !was_dirty && r.overlay.dirty_count > 0u64 {
+        r.dirty_since_ms = now_mono
+    }
+}
+
+priv fn entry_fresh(
+    base_bytes: [u8],
+    base_hdr: bloodgrep.index.BaseHeader,
+    ov: bloodgrep.index.LiveOverlay,
+    rel: str,
+    id: u32,
+    mtime_ns: i64,
+    size: i64,
+) -> bool {
+    if id < base_hdr.file_count {
+        match (try bloodgrep.index.base_file_at(base_bytes, base_hdr, id)) {
+            .Ok(fe) => fe.mtime_ns == mtime_ns && fe.size == size,
+            .Err(_) => false,
+        }
+    } else {
+        match ov.path_to_idx.lookup(rel) {
+            .Some(idx) => {
+                if idx < ov.files.len() {
+                    let f: bloodgrep.index.OverlayFile = ov.files[idx].clone()
+                    f.id == id && f.mtime_ns == mtime_ns && f.size == size
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        }
+    }
+}
+
+/// Produce a non-linear `PlanResult` under the repo actor: drains watcher synchronously,
+/// handles `--fresh` reconcile, and handles both trigram nomination and full live
+/// enumeration for no-literal patterns (so `[0-9]{4}` scans directly from RAM LRU).
+pub fn RepoState.plan_query(
+    mut r: RepoState,
+    req: SearchRequest,
+    q: bloodgrep.query.Query,
+    cache: GlobalCache,
+) -> PlanResult needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    r.drain_watcher(cache)
+    if req.fresh {
+        r.reconcile(cache)
+    }
+    r.last_used_ms = bloodgrep.index.now_ms()
+    let base_bytes: [u8] = r.base_map.view_of()
+    let prefix_bytes: [u8] = std.bytes.of_str(req.rel_prefix)
+    let prefix_empty: bool = prefix_bytes.len == 0u64
+    let required: Vec<str> = bloodgrep.query.required_text(q)
+
+    if bloodgrep.index.can_nominate(required) {
+        let base_hits: Vec<u32> = try { bloodgrep.index.base_hits_for(base_bytes, r.base_hdr, required.clone())? } catch { _ => [] }
+        let ov_hits: Vec<u32> = r.overlay.hits_for(required)
+        let targets: Vec<TargetFile> = Vec.with_capacity(base_hits.len() + ov_hits.len())
+        let base_text_matched: u64 = 0u64
+        for id in base_hits {
+            if id >= r.base_hdr.file_count || r.overlay.is_tombstoned(id) { continue }
+            if bloodgrep.index.base_file_is_binary(base_bytes, r.base_hdr, id) { continue }
+            if !prefix_empty && !bloodgrep.index.matches_rel_prefix(bloodgrep.index.base_file_path_bytes(base_bytes, r.base_hdr, id), prefix_bytes) {
+                continue
+            }
+            if (try bloodgrep.index.base_file_at(base_bytes, r.base_hdr, id)) is .Ok(fe) {
+                base_text_matched += 1u64
+                targets.push(make_target(r.root, req.rel_prefix, req.display_root, id, fe.path))
+            }
+        }
+        let delta_live_text: u64 = 0u64
+        let delta_text_matched: u64 = 0u64
+        for f in r.overlay.files {
+            if r.overlay.is_tombstoned(f.id) || f.binary { continue }
+            if !prefix_empty && !bloodgrep.index.matches_rel_prefix(std.bytes.of_str(f.path), prefix_bytes) { continue }
+            delta_live_text += 1u64
+            if bloodgrep.index.contains_sorted(ov_hits, f.id) {
+                delta_text_matched += 1u64
+                targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone()))
+            }
+        }
+        let ruled_out: u64 = if prefix_empty {
+            let base_text_tombs: u64 = 0u64
+            r.overlay.tombstones.for_each({ tid: u32 =>
+                if tid < r.base_hdr.file_count && !bloodgrep.index.base_file_is_binary(base_bytes, r.base_hdr, tid) {
+                    base_text_tombs += 1u64
+                }
+            })
+            let base_text_total: u64 = (r.base_hdr.file_count - r.base_hdr.binary_count).to_u64()
+            let base_live_text: u64 = if base_text_total > base_text_tombs { base_text_total - base_text_tombs } else { 0u64 }
+            let live_total: u64 = base_live_text + delta_live_text
+            let matched: u64 = base_text_matched + delta_text_matched
+            if live_total > matched { live_total - matched } else { 0u64 }
+        } else {
+            let base_live_prefix: u64 = 0u64
+            for i in 0u32..r.base_hdr.file_count {
+                if r.overlay.is_tombstoned(i) || bloodgrep.index.base_file_is_binary(base_bytes, r.base_hdr, i) { continue }
+                if bloodgrep.index.matches_rel_prefix(bloodgrep.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) {
+                    base_live_prefix += 1u64
+                }
+            }
+            let live_total: u64 = base_live_prefix + delta_live_text
+            let matched: u64 = base_text_matched + delta_text_matched
+            if live_total > matched { live_total - matched } else { 0u64 }
+        }
+        if delta_text_matched > 0u64 {
+            targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
+        }
+        return PlanResult { repo_id: r.repo_id, targets: move targets, ruled_out: ruled_out, route: .Index }
+    }
+
+    // No usable required text: return all live non-binary indexed files to scan from RAM LRU.
+    let targets: Vec<TargetFile> = Vec.with_capacity(r.base_hdr.file_count.to_u64() + r.overlay.files.len())
+    for i in 0u32..r.base_hdr.file_count {
+        if r.overlay.is_tombstoned(i) || bloodgrep.index.base_file_is_binary(base_bytes, r.base_hdr, i) { continue }
+        if !prefix_empty && !bloodgrep.index.matches_rel_prefix(bloodgrep.index.base_file_path_bytes(base_bytes, r.base_hdr, i), prefix_bytes) {
+            continue
+        }
+        if (try bloodgrep.index.base_file_at(base_bytes, r.base_hdr, i)) is .Ok(fe) {
+            targets.push(make_target(r.root, req.rel_prefix, req.display_root, i, fe.path))
+        }
+    }
+    let ov_added: u64 = 0u64
+    for f in r.overlay.files {
+        if r.overlay.is_tombstoned(f.id) || f.binary { continue }
+        if !prefix_empty && !bloodgrep.index.matches_rel_prefix(std.bytes.of_str(f.path), prefix_bytes) { continue }
+        ov_added += 1u64
+        targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone()))
+    }
+    if ov_added > 0u64 {
+        targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
+    }
+    PlanResult {
+        repo_id: r.repo_id,
+        targets: move targets,
+        ruled_out: 0u64,
+        route: .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"),
+    }
+}
+
+priv fn make_target(repo_root: str, rel_prefix: str, display_root: str, file_id: u32, rel: str) -> TargetFile {
+    let abspath: str = join_repo_path(repo_root, rel)
+    let display: str = bloodgrep.index.format_display(rel_prefix, display_root, rel)
+    TargetFile { file_id: file_id, abspath: abspath, display: display }
+}
+
+/// Persist dirty overlay atomically to `delta.bgi`, or compact into a fresh `base.bgi`
+/// when stale > 15% or overlay exceeds 2,000 files.
+pub fn RepoState.persist_or_compact(mut r: RepoState, cache: GlobalCache, pid: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if r.overlay.dirty_count == 0u64 { return }
+    if bloodgrep.index.needs_compaction(r.base_hdr.next_id, r.overlay.tombstones.len(), r.overlay.files.len(), 0u64) {
+        let files: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked_parallel(r.root, bloodgrep.files.Filters {})
+        if (try bloodgrep.index.refresh(r.root, files, true)) is .Ok(_) {
+            if (try bloodgrep.index.open_base_map(r.root)) is .Ok((new_map, new_hdr)) {
+                if bloodgrep.index.index_file_stamp(r.root) is .Some(new_stamp) {
+                    let old_map: std.ReadMap = std.mem.replace(mut r.base_map, move new_map)
+                    let _ = try std.ReadMap.close(move old_map)
+                    r.base_hdr = new_hdr
+                    r.base_stamp = new_stamp
+                    r.overlay = bloodgrep.index.LiveOverlay.new(r.base_hdr.header_hash, r.base_hdr.next_id)
+                    r.path_to_id = build_path_map(r.base_map.view_of(), r.base_hdr, r.overlay)
+                    r.dirty_since_ms = 0u64
+                    cache.invalidate_repo(r.repo_id)
+                    return
+                }
+                let _ = try std.ReadMap.close(move new_map)
+            }
+        }
+        return
+    }
+    let lock_res = try bloodgrep.index.take_lock(r.root)
+    if move lock_res is .Ok(lock) {
+        defer bloodgrep.index.release(move lock)
+        if (try r.overlay.persist(r.root, pid)) is .Ok(_) {
+            r.overlay.dirty_count = 0u64
+            r.dirty_since_ms = 0u64
+        }
+    }
+}
+
+priv fn join_repo_path(repo_root: str, rel: str) -> str {
+    if repo_root == "/" { "/$rel" } else { "$repo_root/$rel" }
+}
+
+priv fn event_rel(repo_root: str, ev_path: str) -> Option<str> {
+    let norm: str = bloodgrep.files.normalize_sep(ev_path)
+    let root_norm: str = bloodgrep.files.normalize_sep(repo_root)
+    if norm == root_norm { return .None }
+    let prefix: str = if root_norm == "/" { "/" } else { "$root_norm/" }
+    if norm.starts_with(prefix) {
+        let nb: [u8] = std.bytes.of_str(norm)
+        let s: str = std.text.from_utf8_slice(nb[prefix.len()..nb.len]) ?? ""
+        if s.len() == 0u64 { .None } else { .Some(s) }
+    } else if norm.starts_with("/") {
+        .None
+    } else if norm.len() == 0u64 {
+        .None
+    } else {
+        .Some(norm)
+    }
+}
+
+priv fn should_skip_rel(rel: str) -> bool {
+    if rel.len() == 0u64 { return true }
+    if rel.starts_with(".") || rel.contains("/.") { return true }
+    bloodgrep.files.is_noise_bytes(std.bytes.of_str(rel))
+}
+
+// ---------------- parallel search execution using GlobalCache ----------------
+
+/// Verify all nominated `TargetFile`s using the daemon's shared LRU content cache
+/// and `PoolTasks` workers, preserving deterministic target order.
+pub fn execute_plan(
+    move plan: PlanResult,
+    req: SearchRequest,
+    q: bloodgrep.query.Query,
+    cache: GlobalCache,
+) -> bloodgrep.search.Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let options: bloodgrep.search.Options = bloodgrep.search.Options {
+        filters: bloodgrep.files.Filters {},
+        max_per_file: req.max_per_file,
+        max_line_chars: req.max_line_chars,
+        use_index: .Always,
+        files_with_matches: req.files_with_matches,
+        fresh: req.fresh,
+    }
+    let n: u64 = plan.targets.len()
+    let repo_id: u64 = plan.repo_id
+    let ruled_out: u64 = plan.ruled_out
+    let route: bloodgrep.search.Route = plan.route
+    if n == 0u64 {
+        return bloodgrep.search.Found {
+            root: req.display_root.clone(),
+            filters: bloodgrep.files.Filters {},
+            files: [],
+            total: 0u64,
+            examined: ruled_out,
+            route: move route,
+        }
+    }
+    let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
+    if n <= 8u64 || width <= 1u64 {
+        let found: Vec<bloodgrep.search.FileRec> = []
+        let examined: u64 = ruled_out
+        let total: u64 = 0u64
+        let sc: regex.Scratch = regex.Scratch.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for t in plan.targets {
+            let (ex, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, options, q, cache, mut sc, mut buf)
+            if ex { examined += 1u64 }
+            if move maybe_rec is .Some(rec) {
+                total += rec.total
+                found.push(move rec)
+            }
+        }
+        return bloodgrep.search.Found {
+            root: req.display_root.clone(),
+            filters: bloodgrep.files.Filters {},
+            files: move found,
+            total: total,
+            examined: examined,
+            route: move route,
+        }
+    }
+    let shared_targets: std.sync.Shared<Vec<TargetFile>> = std.sync.Shared.new(move plan.targets)
+    let shared_q: std.sync.Shared<bloodgrep.query.Query> = std.sync.Shared.new(q.clone())
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let results: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, bloodgrep.search.FileRec)>)>> = std.sync.Shared.new_mutex((0u64, 0u64, []))
+    let chunk: u64 = if n > 1024u64 { 32u64 } else { 16u64 }
+    scope {
+        spawn_daemon_workers(width, shared_targets, shared_q, cursor, results, cache, repo_id, n, chunk, options)
+    }
+    let examined: u64 = ruled_out
+    let total: u64 = 0u64
+    let items: Vec<(u64, bloodgrep.search.FileRec)> = []
+    results.with_mutex({ mut acc: (u64, u64, Vec<(u64, bloodgrep.search.FileRec)>) =>
+        examined += acc.0
+        total = acc.1
+        items = std.mem.take(mut acc.2)
+    })
+    std.sync.Shared.release_mutex(move results)
+    std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release(move shared_q)
+    std.sync.Shared.release(move shared_targets)
+    items.sort_by_key({ (it: (u64, bloodgrep.search.FileRec)) -> u64 => std.u64.MAX - it.0 })
+    let found: Vec<bloodgrep.search.FileRec> = Vec.with_capacity(items.len())
+    while items.len() > 0u64 {
+        match (try items.pop()) {
+            .Ok((_, rec)) => found.push(move rec),
+            .Err(_) => break,
+        }
+    }
+    bloodgrep.search.Found {
+        root: req.display_root.clone(),
+        filters: bloodgrep.files.Filters {},
+        files: move found,
+        total: total,
+        examined: examined,
+        route: move route,
+    }
+}
+
+priv fn spawn_daemon_workers(
+    rem: u64,
+    st: std.sync.Shared<Vec<TargetFile>>,
+    sq: std.sync.Shared<bloodgrep.query.Query>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, bloodgrep.search.FileRec)>)>>,
+    cache: GlobalCache,
+    repo_id: u64,
+    n: u64,
+    chunk: u64,
+    options: bloodgrep.search.Options,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    let c_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(c_ch, cache.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => GlobalCache.release(move item),
+    }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try c_ch.recv()) is .Ok(w_cache) {
+                daemon_search_worker(st.share(), sq.share(), cur.share(), res.share(), move w_cache, repo_id, n, chunk, options)
+            }
+        }
+        spawn_daemon_workers(rem - 1u64, st, sq, cur, res, cache, repo_id, n, chunk, options)
+        std.tasks.Task.join_ok(move h)
+    }
+    std.sync.Channel.close_drain(move c_ch, { move c: GlobalCache => GlobalCache.release(move c) })
+}
+
+priv fn daemon_search_worker(
+    move st: std.sync.Shared<Vec<TargetFile>>,
+    move sq: std.sync.Shared<bloodgrep.query.Query>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, bloodgrep.search.FileRec)>)>>,
+    move cache: GlobalCache,
+    repo_id: u64,
+    n: u64,
+    chunk: u64,
+    options: bloodgrep.search.Options,
+) needs { std.sys.Fs } {
+    let sc: regex.Scratch = regex.Scratch.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let local_ex: u64 = 0u64
+    let local_tot: u64 = 0u64
+    let local_recs: Vec<(u64, bloodgrep.search.FileRec)> = []
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
+        if start >= n { break }
+        let end: u64 = std.num.min(start + chunk, n)
+        let batch: Vec<(u64, u32, str, str)> = st.with({ (ts: Vec<TargetFile>) -> Vec<(u64, u32, str, str)> =>
+            let b: Vec<(u64, u32, str, str)> = Vec.with_capacity(end - start)
+            for idx in start..end {
+                let t: TargetFile = ts[idx].clone()
+                b.push((idx, t.file_id, t.abspath, t.display))
+            }
+            b
+        })
+        sq.with({ qv: bloodgrep.query.Query =>
+            for (idx, file_id, abspath, display) in batch {
+                let (ex, maybe_rec) = search_one_cached(repo_id, file_id, abspath, display, options, qv, cache, mut sc, mut buf)
+                if ex { local_ex += 1u64 }
+                if move maybe_rec is .Some(rec) {
+                    local_tot += rec.total
+                    local_recs.push((idx, move rec))
+                }
+            }
+        })
+    }
+    res.with_mutex({ mut acc: (u64, u64, Vec<(u64, bloodgrep.search.FileRec)>) =>
+        acc.0 += local_ex
+        acc.1 += local_tot
+        while local_recs.len() > 0u64 {
+            match (try local_recs.pop()) {
+                .Ok(item) => acc.2.push(move item),
+                .Err(_) => break,
+            }
+        }
+    })
+    GlobalCache.release(move cache)
+    std.sync.Shared.release(move st)
+    std.sync.Shared.release(move sq)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+priv fn search_one_cached(
+    repo_id: u64,
+    file_id: u32,
+    abspath: str,
+    display: str,
+    options: bloodgrep.search.Options,
+    q: bloodgrep.query.Query,
+    cache: GlobalCache,
+    mut sc: regex.Scratch,
+    mut buf: std.bytes.Bytes,
+) -> (bool, Option<bloodgrep.search.FileRec>) needs { std.sys.Fs } {
+    if cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
+        return move hit
+    }
+    buf.clear()
+    let ok: bool = try {
+        std.sys.Fs.read_into(abspath, mut buf)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return (false, .None) }
+    let data: [u8] = buf.view_of()
+    let flags: u8 = bloodgrep.search.compute_buf_flags(data)
+    let res: (bool, Option<bloodgrep.search.FileRec>) = bloodgrep.search.search_bytes(data, display, options, q, mut sc, flags)
+    cache.put(repo_id, file_id, data.to_vec(), flags)
+    move res
+}

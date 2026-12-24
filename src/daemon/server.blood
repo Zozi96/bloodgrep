@@ -1,0 +1,737 @@
+namespace bloodgrep.daemon
+
+// Global multi-repo daemon server.
+// Architecture:
+//   - Single repo-manager actor task owns `Vec<RepoState>` (linear `ReadMap` + `watch.Watch`).
+//   - Fixed pool of connection worker tasks share `GlobalCache` and send `RepoCmd` requests
+//     to the actor over a channel; once `PlanResult` comes back, workers verify files in
+//     parallel via `PoolTasks` + zero-copy `GlobalCache.search_cached`.
+//   - 1s maintenance task drains watchers, persists/compacts dirty overlays, evicts idle
+//     repos (`BLOODGREP_REPO_IDLE_S`), and triggers self-exit (`BLOODGREP_DAEMON_IDLE_S`).
+//   - Signal watcher catches SIGINT/SIGTERM and wakes `accept` cleanly via loopback connect.
+
+priv const DEFAULT_CACHE_MB: u64 = 256u64
+priv const DEFAULT_REPO_IDLE_S: u64 = 1800u64
+priv const DEFAULT_DAEMON_IDLE_S: u64 = 900u64
+priv const PERSIST_DEBOUNCE_MS: u64 = 2000u64
+priv const PERSIST_DIRTY_MAX: u64 = 100u64
+priv const CONN_WORKERS: u64 = 4u64
+
+priv linear enum RepoCmd {
+    Attach { repo_root: str, skip_reconcile: bool, reply: std.sync.Sink<std.Result<(), str>> },
+    Reload { repo_root: str, reply: std.sync.Sink<std.Result<(), str>> },
+    Detach { repo_root: str, flush: bool, reply: std.sync.Sink<()> },
+    PlanSearch { req: SearchRequest, q: bloodgrep.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
+    Ping { reply: std.sync.Sink<Vec<RepoSummary>> },
+    Maintenance { reply: std.sync.Sink<bool> },
+    FlushAll { reply: std.sync.Sink<()> },
+    Shutdown { reply: std.sync.Sink<()> },
+}
+
+priv fn drop_repo_cmd(move cmd: RepoCmd) {
+    match move cmd {
+        .Attach { repo_root: _, skip_reconcile: _, reply } => std.sync.Sink.release(move reply),
+        .Reload { repo_root: _, reply } => std.sync.Sink.release(move reply),
+        .Detach { repo_root: _, flush: _, reply } => std.sync.Sink.release(move reply),
+        .PlanSearch { req: _, q: _, reply } => std.sync.Sink.release(move reply),
+        .Ping { reply } => std.sync.Sink.release(move reply),
+        .Maintenance { reply } => std.sync.Sink.release(move reply),
+        .FlushAll { reply } => std.sync.Sink.release(move reply),
+        .Shutdown { reply } => std.sync.Sink.release(move reply),
+    }
+}
+
+priv fn send_cmd(cmd_sink: std.sync.Sink<RepoCmd>, move cmd: RepoCmd) -> bool {
+    match move std.sync.Sink.send(cmd_sink, move cmd) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_repo_cmd(move item)
+            false
+        },
+    }
+}
+
+priv fn wake_listener(port: u16) needs { std.sys.Net } {
+    let ts: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 })
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), ts)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// CLI entrypoint for hidden `bloodgrep daemon-run [--runtime-dir DIR] [--cache-mb N]`.
+pub fn run_daemon_args(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let dir: str = runtime_dir()
+    let cache_mb: u64 = env_u64("BLOODGREP_CACHE_MB", DEFAULT_CACHE_MB)
+    let repo_idle_ms: u64 = env_u64("BLOODGREP_REPO_IDLE_S", DEFAULT_REPO_IDLE_S).saturating_mul(1000u64)
+    let daemon_idle_ms: u64 = env_u64("BLOODGREP_DAEMON_IDLE_S", DEFAULT_DAEMON_IDLE_S).saturating_mul(1000u64)
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--runtime-dir" && i + 1u64 < args.len() {
+            dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--cache-mb" && i + 1u64 < args.len() {
+            cache_mb = std.num.parse_u64(args[i + 1u64]) ?? cache_mb
+            i += 1u64
+        }
+        i += 1u64
+    }
+    match (try run_server_cfg(dir, cache_mb, version, repo_idle_ms, daemon_idle_ms)) {
+        .Ok(_) => 0u8,
+        .Err(_) => 1u8,
+    }
+}
+
+/// Run the global daemon bound to `127.0.0.1:0` until `OP_SHUTDOWN`, signal, or idle exit.
+pub fn run_server_cfg(
+    dir: str,
+    cache_mb: u64,
+    version: str,
+    repo_idle_ms: u64,
+    daemon_idle_ms: u64,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port: u16 = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let token: Vec<u8> = match (try generate_token()) {
+        .Ok(t) => move t,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            fail std.sys.IoError { kind: .Other { code: 0i32 }, path: "random" }
+        },
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let started_ms: u64 = bloodgrep.index.now_ms()
+    let info: DaemonInfo = DaemonInfo {
+        version: version.clone(),
+        pid: pid,
+        port: port,
+        token: token.clone(),
+        cache_mb: cache_mb,
+    }
+    match (try write_info(dir, info)) {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+
+    let cache: GlobalCache = GlobalCache.new(cache_mb)
+    let shut: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let shared_tok: std.sync.Shared<Vec<u8>> = std.sync.Shared.new(move token)
+    let cmd_ch: std.sync.Channel<RepoCmd> = std.sync.Channel.unbounded()
+    let cmd_sink: std.sync.Sink<RepoCmd> = cmd_ch.sink()
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)
+    let conn_sink: std.sync.Sink<std.os.Fd> = conn_ch.sink()
+
+    let actor_cache_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
+    let workers_cache_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(actor_cache_ch, cache.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => GlobalCache.release(move item),
+    }
+    match move std.sync.Channel.send(workers_cache_ch, cache.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => GlobalCache.release(move item),
+    }
+
+    scope {
+        let actor_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try actor_cache_ch.recv()) is .Ok(ac) {
+                repo_actor(cmd_ch, move ac, repo_idle_ms, daemon_idle_ms, pid)
+            }
+        }
+        let maint_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            maint_loop(cmd_sink.share(), shut.share(), port)
+        }
+        let sig_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            signal_loop(shut.share(), port)
+        }
+        let workers_h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try workers_cache_ch.recv()) is .Ok(wc) {
+                scope {
+                    spawn_conn_workers(
+                        CONN_WORKERS,
+                        conn_ch,
+                        cmd_sink,
+                        move wc,
+                        shared_tok,
+                        shut,
+                        version.clone(),
+                        pid,
+                        port,
+                        started_ms,
+                    )
+                }
+            }
+        }
+        // Accept loop runs until `shut` becomes 1.
+        while shut.with({ (a: std.sync.Atomic<u64>) -> u64 => a.load(.Acquire) }) == 0u64 {
+            match (try std.sys.Net.accept(listener)) {
+                .Ok(client_fd) => {
+                    if shut.with({ (a: std.sync.Atomic<u64>) -> u64 => a.load(.Acquire) }) != 0u64 {
+                        std.sys.Net.close_quiet(move client_fd)
+                        break
+                    }
+                    match move std.sync.Sink.send(conn_sink, move client_fd) {
+                        .Ok(_) => {},
+                        .Err(.Full { item: fd }) | .Err(.Closed { item: fd }) => {
+                            std.sys.Net.close_quiet(move fd)
+                            break
+                        },
+                    }
+                },
+                .Err(_) => {
+                    if shut.with({ (a: std.sync.Atomic<u64>) -> u64 => a.load(.Acquire) }) != 0u64 { break }
+                    std.sys.Clock.sleep(std.time.nanos(5_000_000u64))
+                },
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Sink.release(move conn_sink)
+        std.sync.Channel.close(conn_ch)
+        std.tasks.Task.join_ok(move workers_h)
+        std.tasks.Task.join_ok(move maint_h)
+        std.tasks.Task.join_ok(move sig_h)
+
+        // Tell repo actor to flush dirty overlays and exit.
+        let done_ch: std.sync.Channel<()> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Shutdown { reply: done_ch.sink() })
+        let _ = try done_ch.recv()
+        std.sync.Channel.release(move done_ch)
+        std.sync.Sink.release(move cmd_sink)
+        std.sync.Channel.close(cmd_ch)
+        std.tasks.Task.join_ok(move actor_h)
+    }
+
+    std.sync.Channel.close_drain(move actor_cache_ch, { move c: GlobalCache => GlobalCache.release(move c) })
+    std.sync.Channel.close_drain(move workers_cache_ch, { move c: GlobalCache => GlobalCache.release(move c) })
+    std.sync.Channel.close_drain(move conn_ch, { move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) })
+    std.sync.Channel.close_drain(move cmd_ch, drop_repo_cmd)
+    std.sync.Shared.release(move shared_tok)
+    std.sync.Shared.release_atomic(move shut)
+    GlobalCache.release(move cache)
+    remove_info(dir)
+}
+
+priv fn spawn_conn_workers(
+    rem: u64,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    cmd_sink: std.sync.Sink<RepoCmd>,
+    move cache: GlobalCache,
+    tok: std.sync.Shared<Vec<u8>>,
+    shut: std.sync.Shared<std.sync.Atomic<u64>>,
+    version: str,
+    pid: u32,
+    port: u16,
+    started_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    if rem == 0u64 {
+        GlobalCache.release(move cache)
+        return
+    }
+    let c_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(c_ch, cache.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => GlobalCache.release(move item),
+    }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try c_ch.recv()) is .Ok(wc) {
+                conn_worker(conn_ch, cmd_sink.share(), move wc, tok.share(), shut.share(), version.clone(), pid, port, started_ms)
+            }
+        }
+        spawn_conn_workers(rem - 1u64, conn_ch, cmd_sink, move cache, tok, shut, version, pid, port, started_ms)
+        std.tasks.Task.join_ok(move h)
+    }
+    std.sync.Channel.close_drain(move c_ch, { move c: GlobalCache => GlobalCache.release(move c) })
+}
+
+priv fn conn_worker(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move cmd_sink: std.sync.Sink<RepoCmd>,
+    move cache: GlobalCache,
+    move tok: std.sync.Shared<Vec<u8>>,
+    move shut: std.sync.Shared<std.sync.Atomic<u64>>,
+    version: str,
+    pid: u32,
+    port: u16,
+    started_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    loop {
+        let fd: std.os.Fd = try { conn_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        handle_connection(move fd, cmd_sink, cache, tok, shut, version, pid, port, started_ms)
+    }
+    std.sync.Sink.release(move cmd_sink)
+    GlobalCache.release(move cache)
+    std.sync.Shared.release(move tok)
+    std.sync.Shared.release_atomic(move shut)
+}
+
+priv fn handle_connection(
+    move fd: std.os.Fd,
+    cmd_sink: std.sync.Sink<RepoCmd>,
+    cache: GlobalCache,
+    tok: std.sync.Shared<Vec<u8>>,
+    shut: std.sync.Shared<std.sync.Atomic<u64>>,
+    version: str,
+    pid: u32,
+    port: u16,
+    started_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+    set_tcp_nodelay(fd)
+    let req_bytes: Vec<u8> = match (try read_frame(fd)) {
+        .Ok(b) => move b,
+        .Err(_) => return,
+    }
+    if req_bytes.len() < 33u64 {
+        let _ = try write_frame(fd, encode_err(STATUS_REFUSED, "bad request").view_of())
+        return
+    }
+    let authed: bool = tok.with({ (expected: Vec<u8>) -> bool =>
+        tokens_equal(req_bytes.view_of()[0u64..32u64], expected.view_of())
+    })
+    if !authed {
+        let _ = try write_frame(fd, encode_err(STATUS_REFUSED, "unauthorized").view_of())
+        return
+    }
+    let op: u8 = req_bytes[32u64]
+    let cur: Cursor = Cursor.new(move req_bytes, 33u64)
+    let resp: Vec<u8> = dispatch_op(op, mut cur, cmd_sink, cache, shut, version, pid, port, started_ms)
+    let _ = try write_frame(fd, resp.view_of())
+}
+
+priv fn dispatch_op(
+    op: u8,
+    mut cur: Cursor,
+    cmd_sink: std.sync.Sink<RepoCmd>,
+    cache: GlobalCache,
+    shut: std.sync.Shared<std.sync.Atomic<u64>>,
+    version: str,
+    pid: u32,
+    port: u16,
+    started_ms: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.tasks.Tasks } {
+    if op == OP_PING {
+        let rch: std.sync.Channel<Vec<RepoSummary>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Ping { reply: rch.sink() })
+        let repos: Vec<RepoSummary> = match (try rch.recv()) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        std.sync.Channel.release(move rch)
+        let now: u64 = bloodgrep.index.now_ms()
+        let uptime_s: u64 = if now > started_ms { (now - started_ms) / 1000u64 } else { 0u64 }
+        return encode_ping(PingResponse {
+            version: version.clone(),
+            pid: pid,
+            uptime_s: uptime_s,
+            cache_used_bytes: cache.used_bytes(),
+            cache_max_bytes: cache.max_bytes_cap(),
+            repos: move repos,
+        })
+    }
+    if op == OP_SHUTDOWN {
+        let rch: std.sync.Channel<()> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.FlushAll { reply: rch.sink() })
+        let _ = try rch.recv()
+        std.sync.Channel.release(move rch)
+        shut.with({ a: std.sync.Atomic<u64> => a.store(1u64, .Release) })
+        wake_listener(port)
+        return encode_ok()
+    }
+    if op == OP_ATTACH {
+        let (repo_root, skip) = match (try decode_attach_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<(), str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Attach { repo_root: repo_root, skip_reconcile: skip, reply: rch.sink() })
+        let res: std.Result<(), str> = match (try rch.recv()) {
+            .Ok(r) => r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match res {
+            .Ok(_) => encode_ok(),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
+    }
+    if op == OP_RELOAD {
+        let repo_root: str = match (try decode_reload_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<(), str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Reload { repo_root: repo_root, reply: rch.sink() })
+        let res: std.Result<(), str> = match (try rch.recv()) {
+            .Ok(r) => r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match res {
+            .Ok(_) => encode_ok(),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
+    }
+    if op == OP_DETACH {
+        let (repo_root, flush) = match (try decode_detach_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<()> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Detach { repo_root: repo_root, flush: flush, reply: rch.sink() })
+        let _ = try rch.recv()
+        std.sync.Channel.release(move rch)
+        return encode_ok()
+    }
+    if op == OP_SEARCH {
+        let req: SearchRequest = match (try decode_search_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let q: bloodgrep.query.Query = match (try bloodgrep.query.compile(req.pattern, req.rules)) {
+            .Ok(compiled) => compiled,
+            .Err(refused) => return encode_err(STATUS_ERR, refused.why),
+        }
+        let rch: std.sync.Channel<std.Result<PlanResult, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: req.clone(), q: q.clone(), reply: rch.sink() })
+        let plan_res: std.Result<PlanResult, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        let plan: PlanResult = match move plan_res {
+            .Ok(p) => move p,
+            .Err(w) => return encode_err(STATUS_ERR, w),
+        }
+        if req.nominate_only {
+            let targets: Vec<(str, str)> = Vec.with_capacity(plan.targets.len())
+            for t in plan.targets {
+                targets.push((t.abspath.clone(), t.display.clone()))
+            }
+            return encode_nominate(NominateResponse { targets: move targets, ruled_out: plan.ruled_out, route: move plan.route })
+        }
+        let found: bloodgrep.search.Found = execute_plan(move plan, req, q, cache)
+        return encode_found(found)
+    }
+    encode_err(STATUS_ERR, "unknown op")
+}
+
+priv fn maint_loop(
+    move cmd_sink: std.sync.Sink<RepoCmd>,
+    move shut: std.sync.Shared<std.sync.Atomic<u64>>,
+    port: u16,
+) needs { std.sys.Clock, std.sys.Net } {
+    let ticks: u64 = 0u64
+    while shut.with({ (a: std.sync.Atomic<u64>) -> u64 => a.load(.Acquire) }) == 0u64 {
+        std.sys.Clock.sleep(std.time.nanos(200_000_000u64))
+        ticks += 1u64
+        if ticks < 5u64 { continue }
+        ticks = 0u64
+        if shut.with({ (a: std.sync.Atomic<u64>) -> u64 => a.load(.Acquire) }) != 0u64 { break }
+        let rch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+        if !send_cmd(cmd_sink, RepoCmd.Maintenance { reply: rch.sink() }) {
+            std.sync.Channel.release(move rch)
+            break
+        }
+        let should_exit: bool = match (try rch.recv()) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        std.sync.Channel.release(move rch)
+        if should_exit {
+            shut.with({ a: std.sync.Atomic<u64> => a.store(1u64, .Release) })
+            wake_listener(port)
+            break
+        }
+    }
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Shared.release_atomic(move shut)
+}
+
+priv fn signal_loop(
+    move shut: std.sync.Shared<std.sync.Atomic<u64>>,
+    port: u16,
+) needs { std.sys.Signals, std.sys.Net } {
+    let watcher_res = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+    if move watcher_res is .Ok(w) {
+        while shut.with({ (a: std.sync.Atomic<u64>) -> u64 => a.load(.Acquire) }) == 0u64 {
+            match (try std.sys.Signals.wait(w, .Some(200_000_000u64))) {
+                .Ok(.Some(_)) => {
+                    shut.with({ a: std.sync.Atomic<u64> => a.store(1u64, .Release) })
+                    wake_listener(port)
+                    break
+                },
+                .Ok(.None) => {},
+                .Err(_) => break,
+            }
+        }
+        let _ = try std.sys.SignalWatcher.close(move w)
+    }
+    std.sync.Shared.release_atomic(move shut)
+}
+
+// ---------------- single-owner repo manager actor ----------------
+
+priv fn repo_actor(
+    cmd_ch: std.sync.Channel<RepoCmd>,
+    move cache: GlobalCache,
+    repo_idle_ms: u64,
+    daemon_idle_ms: u64,
+    pid: u32,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let repos: Vec<RepoState> = std.Vec.new_linear()
+    let next_repo_id: u64 = 1u64
+    let last_nonempty_ms: u64 = bloodgrep.index.now_ms()
+    loop {
+        let cmd: RepoCmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        match move cmd {
+            .Attach { repo_root, skip_reconcile, reply } => {
+                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut next_repo_id, repo_root, skip_reconcile, false, cache)
+                let _ = std.sync.Sink.send(reply, res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = bloodgrep.index.now_ms() }
+            },
+            .Reload { repo_root, reply } => {
+                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut next_repo_id, repo_root, true, true, cache)
+                let _ = std.sync.Sink.send(reply, res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = bloodgrep.index.now_ms() }
+            },
+            .Detach { repo_root, flush, reply } => {
+                let canon: str = bloodgrep.index.resolved(repo_root) ?? repo_root
+                actor_detach(mut repos, canon, flush, cache, pid)
+                let _ = std.sync.Sink.send(reply, ())
+                std.sync.Sink.release(move reply)
+            },
+            .PlanSearch { req, q, reply } => {
+                let canon: str = bloodgrep.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<PlanResult, str> = actor_plan_search(mut repos, mut next_repo_id, canon, req, q, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = bloodgrep.index.now_ms() }
+            },
+            .Ping { reply } => {
+                let now: u64 = bloodgrep.index.now_ms()
+                let out: Vec<RepoSummary> = []
+                let view = std.Vec.view_linear(repos)
+                for i in 0u64..view.len {
+                    out.push(view[i].summary(now))
+                }
+                let _ = std.sync.Sink.send(reply, move out)
+                std.sync.Sink.release(move reply)
+            },
+            .Maintenance { reply } => {
+                let now: u64 = bloodgrep.index.now_ms()
+                actor_maintain(mut repos, cache, repo_idle_ms, now, pid)
+                let should_exit: bool = if std.Vec.len_linear(repos) > 0u64 {
+                    last_nonempty_ms = now
+                    false
+                } else {
+                    now >= last_nonempty_ms && (now - last_nonempty_ms) >= daemon_idle_ms
+                }
+                let _ = std.sync.Sink.send(reply, should_exit)
+                std.sync.Sink.release(move reply)
+            },
+            .FlushAll { reply } => {
+                actor_flush_and_close_all(mut repos, cache, pid)
+                let _ = std.sync.Sink.send(reply, ())
+                std.sync.Sink.release(move reply)
+            },
+            .Shutdown { reply } => {
+                actor_flush_and_close_all(mut repos, cache, pid)
+                let _ = std.sync.Sink.send(reply, ())
+                std.sync.Sink.release(move reply)
+                break
+            },
+        }
+    }
+    actor_flush_and_close_all(mut repos, cache, pid)
+    std.Vec.drain_with(move repos, { move r: RepoState => RepoState.close(move r) })
+    GlobalCache.release(move cache)
+}
+
+priv fn actor_ensure_attached(
+    mut repos: Vec<RepoState>,
+    mut next_repo_id: u64,
+    repo_root: str,
+    skip_reconcile: bool,
+    force_reload: bool,
+    cache: GlobalCache,
+) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let .Some(canon) = bloodgrep.index.resolved(repo_root) else {
+        return .Err(bloodgrep.index.reason(.NoPath, repo_root))
+    }
+    let found_idx: Option<u64> = find_repo_idx(repos, canon)
+    if found_idx is .Some(_) {
+        if !force_reload { return .Ok(()) }
+        actor_detach(mut repos, canon, false, cache, 0u32)
+    }
+    let rid: u64 = next_repo_id
+    next_repo_id += 1u64
+    match (try RepoState.attach(rid, canon, skip_reconcile, cache)) {
+        .Ok(state) => {
+            std.Vec.push_linear(mut repos, move state)
+            .Ok(())
+        },
+        .Err(u) => .Err(u.why),
+    }
+}
+
+priv fn actor_plan_search(
+    mut repos: Vec<RepoState>,
+    mut next_repo_id: u64,
+    canon: str,
+    req: SearchRequest,
+    q: bloodgrep.query.Query,
+    cache: GlobalCache,
+) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    if find_repo_idx(repos, canon) is .Some(idx) {
+        let valid: bool = std.Vec.view_linear(repos)[idx].base_still_valid()
+        if !valid {
+            actor_detach(mut repos, canon, false, cache, 0u32)
+        }
+    }
+    if find_repo_idx(repos, canon) is .None {
+        match actor_ensure_attached(mut repos, mut next_repo_id, canon, false, false, cache) {
+            .Ok(_) => {},
+            .Err(w) => return .Err(w),
+        }
+    }
+    let .Some(idx) = find_repo_idx(repos, canon) else {
+        return .Err("failed to attach repository")
+    }
+    // Pop-plan-push avoids mutable indexing on a linear Vec.
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let plan: PlanResult = target.plan_query(req, q, cache)
+    std.Vec.push_linear(mut repos, move target)
+    .Ok(move plan)
+}
+
+priv fn actor_detach(
+    mut repos: Vec<RepoState>,
+    canon: str,
+    flush: bool,
+    cache: GlobalCache,
+    pid: u32,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let .Some(idx) = find_repo_idx(repos, canon) else { return }
+    let .Some(r) = take_repo_at(mut repos, idx) else { return }
+    if flush {
+        r.persist_or_compact(cache, pid)
+    }
+    cache.invalidate_repo(r.repo_id)
+    RepoState.close(move r)
+}
+
+priv fn actor_maintain(
+    mut repos: Vec<RepoState>,
+    cache: GlobalCache,
+    repo_idle_ms: u64,
+    now: u64,
+    pid: u32,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let keep: Vec<RepoState> = std.Vec.new_linear()
+    while std.Vec.len_linear(repos) > 0u64 {
+        match (try std.Vec.pop_linear(mut repos)) {
+            .Ok(r) => {
+                if !r.base_still_valid() {
+                    cache.invalidate_repo(r.repo_id)
+                    RepoState.close(move r)
+                    continue
+                }
+                r.drain_watcher(cache)
+                if r.overlay.dirty_count > 0u64 {
+                    let aged: bool = r.dirty_since_ms > 0u64 && now >= r.dirty_since_ms && (now - r.dirty_since_ms) >= PERSIST_DEBOUNCE_MS
+                    if aged || r.overlay.dirty_count >= PERSIST_DIRTY_MAX {
+                        r.persist_or_compact(cache, pid)
+                    }
+                }
+                if now >= r.last_used_ms && (now - r.last_used_ms) >= repo_idle_ms {
+                    if r.overlay.dirty_count > 0u64 {
+                        r.persist_or_compact(cache, pid)
+                    }
+                    cache.invalidate_repo(r.repo_id)
+                    RepoState.close(move r)
+                    continue
+                }
+                std.Vec.push_linear(mut keep, move r)
+            },
+            .Err(_) => break,
+        }
+    }
+    while std.Vec.len_linear(keep) > 0u64 {
+        match (try std.Vec.pop_linear(mut keep)) {
+            .Ok(r) => std.Vec.push_linear(mut repos, move r),
+            .Err(_) => break,
+        }
+    }
+    std.Vec.drain_with(move keep, { move r: RepoState => RepoState.close(move r) })
+}
+
+priv fn actor_flush_and_close_all(
+    mut repos: Vec<RepoState>,
+    cache: GlobalCache,
+    pid: u32,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    while std.Vec.len_linear(repos) > 0u64 {
+        match (try std.Vec.pop_linear(mut repos)) {
+            .Ok(r) => {
+                if r.overlay.dirty_count > 0u64 && r.base_still_valid() {
+                    r.persist_or_compact(cache, pid)
+                }
+                cache.invalidate_repo(r.repo_id)
+                RepoState.close(move r)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn find_repo_idx(repos: Vec<RepoState>, canon: str) -> Option<u64> {
+    let view = std.Vec.view_linear(repos)
+    for i in 0u64..view.len {
+        if view[i].root == canon { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_repo_at(mut repos: Vec<RepoState>, idx: u64) -> Option<RepoState> needs { std.sys.Fs } {
+    let tmp: Vec<RepoState> = std.Vec.new_linear()
+    let n: u64 = std.Vec.len_linear(repos)
+    let cur: u64 = n
+    let picked: Option<RepoState> = .None
+    while cur > 0u64 {
+        cur -= 1u64
+        match (try std.Vec.pop_linear(mut repos)) {
+            .Ok(r) => {
+                if cur == idx {
+                    if move std.mem.replace(mut picked, .Some(move r)) is .Some(old) {
+                        RepoState.close(move old)
+                    }
+                } else {
+                    std.Vec.push_linear(mut tmp, move r)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    while std.Vec.len_linear(tmp) > 0u64 {
+        match (try std.Vec.pop_linear(mut tmp)) {
+            .Ok(r) => std.Vec.push_linear(mut repos, move r),
+            .Err(_) => break,
+        }
+    }
+    std.Vec.drain_with(move tmp, { move r: RepoState => RepoState.close(move r) })
+    move picked
+}

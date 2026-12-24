@@ -12,19 +12,21 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bloodgrep $version — indexed code search for agents")
     std.sys.Stdio.eprintln("usage:")
     std.sys.Stdio.eprintln("  bloodgrep search <pattern> [path] [options]")
-    std.sys.Stdio.eprintln("  bloodgrep index [path] [--rebuild]")
+    std.sys.Stdio.eprintln("  bloodgrep index [path] [--rebuild] [--no-daemon]")
     std.sys.Stdio.eprintln("  bloodgrep status [path]")
     std.sys.Stdio.eprintln("  bloodgrep drop [path]")
+    std.sys.Stdio.eprintln("  bloodgrep daemon start [--cache-mb N] | stop | status")
     std.sys.Stdio.eprintln("  bloodgrep uninstall [--dry-run] [--yes]")
     std.sys.Stdio.eprintln("  bloodgrep mcp [--timeout SECONDS]")
     std.sys.Stdio.eprintln("search options: -i --ignore-case, -F --fixed-strings, -w --word-regexp")
     std.sys.Stdio.eprintln("                --budget N (alias --max-tokens), --max-per-file N,")
     std.sys.Stdio.eprintln("                --max-files N, --max-line-chars N")
     std.sys.Stdio.eprintln("                --include-noise --hidden --no-ignore")
-    std.sys.Stdio.eprintln("                --json --files-only --scan --index")
+    std.sys.Stdio.eprintln("                --json --files-only -l --files-with-matches")
+    std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
 }
 
-pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
+pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let options: bloodgrep.search.Options = bloodgrep.search.Options {}
     let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape {}
     let rules: bloodgrep.query.Rules = bloodgrep.query.Rules {}
@@ -34,6 +36,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
     let have_root: bool = false
     let force_scan: bool = false
     let want_index: bool = false
+    let no_daemon: bool = false
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
@@ -53,11 +56,18 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
             shape.json = true
         } else if a == "--files-only" {
             shape.files_only = true
+        } else if a == "-l" || a == "--files-with-matches" {
+            shape.files_with_matches = true
+            options.files_with_matches = true
         } else if a == "--scan" {
             force_scan = true
         } else if a == "--index" {
             options.use_index = .Always
             want_index = true
+        } else if a == "--no-daemon" {
+            no_daemon = true
+        } else if a == "--fresh" {
+            options.fresh = true
         } else if a == "--budget" || a == "--max-tokens" || a == "--max-per-file" || a == "--max-files" || a == "--max-line-chars" {
             if i + 1 >= args.len() {
                 complain("bloodgrep search: $a needs a value")
@@ -101,8 +111,12 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
     // usage error, not an empty result: without this, a mistyped path
     // would read as "no matches" (exit 1), in --json output too.
     let root_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    let root_is_dir: bool = false
     let root_ok: bool = match root_stat {
-        .Some(s) => s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File,
+        .Some(s) => {
+            root_is_dir = s.kind == std.sys.FileKind.Dir
+            s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File
+        },
         .None => false,
     }
     if !root_ok {
@@ -110,6 +124,18 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
         return 2
     }
     if force_scan { options.use_index = .Never }
+    if root_is_dir && !force_scan && !no_daemon && !options.filters.hidden && !options.filters.no_ignore && !options.filters.include_noise {
+        if bloodgrep.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+            if bloodgrep.daemon.try_search(version, repo_root, rel_prefix, root, pattern, rules, options) is .Ok(found) {
+                match found.route {
+                    .FewFiles(why) | .NoIndex(why) => complain("bloodgrep: scanning ($why)"),
+                    .Index | .Scan => (),
+                }
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(bloodgrep.budget.present(found, shape)))? } catch { std.sys.IoError { .. } => () }
+                return if found.total > 0 { 0 } else { 1 }
+            }
+        }
+    }
     let plan: bloodgrep.search.Plan = bloodgrep.search.plan(root, q, options)
     match plan.route {
         .FewFiles(why) | .NoIndex(why) => complain("bloodgrep: scanning ($why)"),
@@ -120,13 +146,16 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
     if found.total > 0 { 0 } else { 1 }
 }
 
-pub fn index(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let root: str = "."
     let have_root: bool = false
     let rebuild: bool = false
+    let no_daemon: bool = false
     for a in args {
         if a == "--rebuild" {
             rebuild = true
+        } else if a == "--no-daemon" {
+            no_daemon = true
         } else if a.starts_with("-") && a.len() > 1 {
             complain("bloodgrep index: unknown option $a")
             return 2
@@ -139,10 +168,11 @@ pub fn index(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
     }
     let t0: u64 = now_ms()
-    let r: bloodgrep.index.Refreshed = try { bloodgrep.index.refresh(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}), rebuild)? } catch { bloodgrep.index.Unusable { why: w } => {
+    let r: bloodgrep.index.Refreshed = try { bloodgrep.index.refresh(root, bloodgrep.files.walked_parallel(root, bloodgrep.files.Filters {}), rebuild)? } catch { bloodgrep.index.Unusable { why: w } => {
         complain("bloodgrep index: $w")
         return 1
     } }
+    bloodgrep.daemon.notify_indexed(version, root, !no_daemon)
     let ms: u64 = now_ms() - t0
     if r.replaced.len() > 0 { complain("bloodgrep index: rebuilt from scratch (${r.replaced})") }
     if r.compacted {
@@ -168,7 +198,7 @@ priv fn println(s: str) needs { std.sys.Stdio } {
 pub fn say(line: str) needs { std.sys.Stdio } { println(bloodgrep.budget.one_line(line)) }
 pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(bloodgrep.budget.one_line(line)) }
 
-pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
     let root: str = "."
     let have_root: bool = false
     for a in args {
@@ -194,10 +224,21 @@ pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host } {
     say("files: ${d.files} (${d.binary} binary), ${d.stale} stale entries")
     say("size: ${d.bytes} bytes, created_ms: ${d.created_ms}, updated_ms: ${d.updated_ms} (age ${age_s}s)")
     say("pending: +${d.added} new, ~${d.changed} changed, -${d.gone} gone (${d.unchanged} unchanged)")
+    if bloodgrep.daemon.current_ping() is .Some(p) {
+        let canon: str = bloodgrep.index.resolved(root) ?? root
+        let used_mb: u64 = p.cache_used_bytes / (1024u64 * 1024u64)
+        let max_mb: u64 = p.cache_max_bytes / (1024u64 * 1024u64)
+        for rep in p.repos {
+            if rep.root == canon {
+                say("daemon: attached (overlay ${rep.overlay_files} files, ${rep.dirty} dirty, cache ${used_mb}/${max_mb} MiB)")
+                break
+            }
+        }
+    }
     0
 }
 
-pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
     let root: str = "."
     let have_root: bool = false
     for a in args {
@@ -212,12 +253,82 @@ pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
             have_root = true
         }
     }
+    bloodgrep.daemon.notify_dropped(root)
     let had: bool = try { bloodgrep.index.drop(root)? } catch { bloodgrep.index.Unusable { why: w } => {
         complain("bloodgrep drop: $w")
         return 1
     } }
     say(if had { "dropped index for $root" } else { "no index present for $root" })
     0
+}
+
+pub fn daemon_cmd(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if args.len() == 0u64 {
+        complain("bloodgrep daemon: expected start, stop, or status")
+        return 2
+    }
+    let sub: str = args[0u64].clone()
+    if sub == "start" {
+        let cache_mb_opt: Option<u64> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--cache-mb" && i + 1u64 < args.len() {
+                let v: u64 = std.num.parse_u64(args[i + 1u64]) ?? 256u64
+                cache_mb_opt = .Some(v)
+                i += 1u64
+            } else {
+                complain("bloodgrep daemon start: unknown option $a")
+                return 2
+            }
+            i += 1u64
+        }
+        match bloodgrep.daemon.ensure_running(version, cache_mb_opt) {
+            .Some(info) => {
+                say("daemon running: pid ${info.pid}, port ${info.port}, cache ${info.cache_mb} MiB")
+                return 0
+            },
+            .None => {
+                complain("bloodgrep daemon: failed to start")
+                return 1
+            },
+        }
+    }
+    if sub == "stop" {
+        if args.len() > 1u64 {
+            complain("bloodgrep daemon stop: unexpected argument ${args[1u64]}")
+            return 2
+        }
+        if bloodgrep.daemon.stop_running() {
+            say("daemon stopped")
+        } else {
+            say("daemon not running")
+        }
+        return 0
+    }
+    if sub == "status" {
+        if args.len() > 1u64 {
+            complain("bloodgrep daemon status: unexpected argument ${args[1u64]}")
+            return 2
+        }
+        match bloodgrep.daemon.current_ping() {
+            .Some(p) => {
+                let used_mb: u64 = p.cache_used_bytes / (1024u64 * 1024u64)
+                let max_mb: u64 = p.cache_max_bytes / (1024u64 * 1024u64)
+                say("daemon running: pid ${p.pid}, version ${p.version}, uptime ${p.uptime_s}s, cache ${used_mb}/${max_mb} MiB, repos ${p.repos.len()}")
+                for rep in p.repos {
+                    say("  ${rep.root}: ${rep.files} files, overlay ${rep.overlay_files}, dirty ${rep.dirty}, idle ${rep.idle_s}s")
+                }
+                return 0
+            },
+            .None => {
+                say("daemon not running")
+                return 1
+            },
+        }
+    }
+    complain("bloodgrep daemon: unknown subcommand $sub (expected start, stop, or status)")
+    2
 }
 
 @derive(Copy)

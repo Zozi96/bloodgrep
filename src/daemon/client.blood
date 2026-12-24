@@ -1,0 +1,244 @@
+namespace bloodgrep.daemon
+
+// Client RPC helpers and detached daemon lifecycle management.
+// All RPC sockets use TCP loopback (127.0.0.1) with `TCP_NODELAY` and a
+// 32-byte owner-only authentication token read from `daemon.info`.
+
+priv const CONNECT_TIMEOUT_NS: i64 = 500_000_000i64
+priv const START_WAIT_MS: u64 = 5000u64
+
+pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonInfo> needs { std.sys.Host, std.os.Libc } {
+    let dir: str = runtime_dir()
+    if read_info(dir) is .Some(info) {
+        if info.version == version && probe_ping(info) is .Some(_) {
+            return .Some(info)
+        }
+    }
+    let _ = try ensure_runtime_dir(dir)
+    let lock_fd: std.os.Fd = match (try std.sys.Fs.open(lock_path(dir), .ReadWriteCreateNoFollow)) {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    defer bloodgrep.index.release(move lock_fd)
+    if (try std.sys.Fs.lock(lock_fd, .Exclusive)) is .Err(_) {
+        return .None
+    }
+    // Re-check inside lock: another process may have just started the daemon.
+    if read_info(dir) is .Some(info) {
+        if info.version == version {
+            if probe_ping(info) is .Some(_) { return .Some(info) }
+        } else if probe_ping(info) is .Some(_) {
+            // Version mismatch: ask old daemon to exit cleanly before starting ours.
+            let _ = send_rpc(info, encode_shutdown_req(info.token))
+            std.sys.Clock.sleep(std.time.nanos(50_000_000u64))
+        }
+    }
+    let self_bin: str = match (try std.sys.Process.self_path()) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let cmd: std.sys.Command = std.sys.command(self_bin)
+    let cache_mb: u64 = cache_mb_opt ?? env_u64("BLOODGREP_CACHE_MB", DEFAULT_CACHE_MB)
+    cmd.args = ["daemon-run", "--runtime-dir", dir.clone(), "--cache-mb", "$cache_mb"]
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => move c,
+        .Err(_) => return .None,
+    }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+            std.sys.IoChild.abort(move ch)
+            return .None
+        },
+    }
+    let deadline: u64 = bloodgrep.index.now_ms() + START_WAIT_MS
+    while bloodgrep.index.now_ms() < deadline {
+        if read_info(dir) is .Some(info) {
+            if info.version == version && probe_ping(info) is .Some(_) {
+                return .Some(info)
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    .None
+}
+
+pub fn send_rpc(info: DaemonInfo, req_body: Vec<u8>) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.os.Libc } {
+    let ts: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: CONNECT_TIMEOUT_NS })
+    let fd: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) {
+        .Ok(f) => move f,
+        .Err(_) => return .Err("cannot connect to daemon"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    set_tcp_nodelay(fd)
+    if (try write_frame(fd, req_body.view_of())) is .Err(_) {
+        return .Err("failed writing daemon request")
+    }
+    match (try read_frame(fd)) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err("failed reading daemon response"),
+    }
+}
+
+priv fn check_status(move resp: Vec<u8>) -> std.Result<Cursor, str> {
+    if resp.len() == 0u64 { return .Err("empty daemon response") }
+    let status: u8 = resp[0u64]
+    let cur: Cursor = Cursor.new(move resp, 1u64)
+    if status == STATUS_OK { return .Ok(move cur) }
+    match (try cur.str()) {
+        .Ok(msg) => .Err(msg),
+        .Err(_) => .Err("daemon error"),
+    }
+}
+
+pub fn probe_ping(info: DaemonInfo) -> Option<PingResponse> needs { std.sys.Net, std.os.Libc } {
+    let resp: Vec<u8> = match send_rpc(info, encode_ping_req(info.token)) {
+        .Ok(r) => move r,
+        .Err(_) => return .None,
+    }
+    let cur: Cursor = match check_status(move resp) {
+        .Ok(c) => move c,
+        .Err(_) => return .None,
+    }
+    match (try decode_ping(mut cur)) {
+        .Ok(p) => .Some(move p),
+        .Err(_) => .None,
+    }
+}
+
+pub fn current_ping() -> Option<PingResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .None
+    probe_ping(info)
+}
+
+priv fn send_with_autostart(version: str, req: SearchRequest) -> std.Result<Vec<u8>, str> needs { std.sys.Host, std.os.Libc } {
+    let dir: str = runtime_dir()
+    if read_info(dir) is .Some(info) {
+        if info.version == version {
+            if (send_rpc(info, encode_search_req(info.token, req.clone()))) is .Ok(resp) {
+                return .Ok(move resp)
+            }
+        }
+    }
+    let info: DaemonInfo = ensure_running(version, .None) ?? return .Err("daemon unavailable")
+    send_rpc(info, encode_search_req(info.token, req))
+}
+
+pub fn try_search(
+    version: str,
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    pattern: str,
+    rules: bloodgrep.query.Rules,
+    options: bloodgrep.search.Options,
+) -> std.Result<bloodgrep.search.Found, str> needs { std.sys.Host, std.os.Libc } {
+    let req: SearchRequest = SearchRequest {
+        repo_root: repo_root.clone(),
+        rel_prefix: rel_prefix.clone(),
+        display_root: display_root.clone(),
+        pattern: pattern.clone(),
+        rules: rules,
+        files_with_matches: options.files_with_matches,
+        fresh: options.fresh,
+        max_per_file: options.max_per_file,
+        max_line_chars: options.max_line_chars,
+        nominate_only: false,
+    }
+    let resp: Vec<u8> = send_with_autostart(version, req)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_found(mut cur, display_root, options.filters)) {
+        .Ok(f) => .Ok(move f),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+pub fn try_nominate(
+    version: str,
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    pattern: str,
+    rules: bloodgrep.query.Rules,
+    options: bloodgrep.search.Options,
+) -> std.Result<NominateResponse, str> needs { std.sys.Host, std.os.Libc } {
+    let req: SearchRequest = SearchRequest {
+        repo_root: repo_root.clone(),
+        rel_prefix: rel_prefix.clone(),
+        display_root: display_root.clone(),
+        pattern: pattern.clone(),
+        rules: rules,
+        files_with_matches: options.files_with_matches,
+        fresh: options.fresh,
+        max_per_file: options.max_per_file,
+        max_line_chars: options.max_line_chars,
+        nominate_only: true,
+    }
+    let resp: Vec<u8> = send_with_autostart(version, req)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_nominate(mut cur)) {
+        .Ok(n) => .Ok(move n),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+pub fn client_attach(info: DaemonInfo, repo_root: str, skip_reconcile: bool) -> std.Result<(), str> needs { std.sys.Net, std.os.Libc } {
+    let resp: Vec<u8> = send_rpc(info, encode_attach_req(info.token, repo_root, skip_reconcile))?
+    let _ = check_status(move resp)?
+    .Ok(())
+}
+
+pub fn client_reload(info: DaemonInfo, repo_root: str) -> std.Result<(), str> needs { std.sys.Net, std.os.Libc } {
+    let resp: Vec<u8> = send_rpc(info, encode_reload_req(info.token, repo_root))?
+    let _ = check_status(move resp)?
+    .Ok(())
+}
+
+pub fn client_detach(info: DaemonInfo, repo_root: str, flush: bool) -> std.Result<(), str> needs { std.sys.Net, std.os.Libc } {
+    let resp: Vec<u8> = send_rpc(info, encode_detach_req(info.token, repo_root, flush))?
+    let _ = check_status(move resp)?
+    .Ok(())
+}
+
+pub fn notify_indexed(version: str, root: str, auto_start: bool) needs { std.sys.Host, std.os.Libc } {
+    let maybe_info: Option<DaemonInfo> = if auto_start {
+        ensure_running(version, .None)
+    } else {
+        read_info(runtime_dir())
+    }
+    if maybe_info is .Some(info) {
+        if info.version == version {
+            let _ = client_reload(info, root)
+        }
+    }
+}
+
+/// Detach repo from an already-running daemon (`flush=0`) without ever spawning one.
+pub fn notify_dropped(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+    if read_info(runtime_dir()) is .Some(info) {
+        let _ = client_detach(info, root, false)
+    }
+}
+
+pub fn stop_running() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let dir: str = runtime_dir()
+    let info: DaemonInfo = read_info(dir) ?? return false
+    let _ = send_rpc(info, encode_shutdown_req(info.token))
+    let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
+    while bloodgrep.index.now_ms() < deadline {
+        if probe_ping(info) is .None {
+            remove_info(dir)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000u64))
+    }
+    false
+}

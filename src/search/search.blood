@@ -13,6 +13,10 @@ pub struct Options {
     /// Longer lines are clipped around the match (0 = never).
     pub max_line_chars: u64 = 180,
     pub use_index: UseIndex = .WhenWorthIt,
+    /// Early-exit on the first match per file (`-l` / `--files-with-matches`).
+    pub files_with_matches: bool = false,
+    /// Force a walk+stat freshness check against disk when using the index (`--fresh`).
+    pub fresh: bool = false,
 }
 
 @derive(Copy)
@@ -59,11 +63,23 @@ pub struct Found {
     pub route: Route,
 }
 
+/// Precomputed buffer classification flags stored in daemon LRU cache.
+pub const FLAG_KNOWN: u8 = 1u8
+pub const FLAG_BINARY: u8 = 2u8
+pub const FLAG_ASCII: u8 = 4u8
+pub const FLAG_UTF8: u8 = 8u8
+
+/// Classify a file buffer once (binary check in first 8 KiB, ASCII SIMD check, UTF-8 check).
+pub fn compute_buf_flags(d: [u8]) -> u8 {
+    if bloodgrep.files.is_binary(d) { return FLAG_KNOWN | FLAG_BINARY }
+    if std.bytes.find_non_ascii(d, 0u64, d.len) == d.len {
+        return FLAG_KNOWN | FLAG_ASCII | FLAG_UTF8
+    }
+    if is_valid_utf8(d) { FLAG_KNOWN | FLAG_UTF8 } else { FLAG_KNOWN }
+}
+
 /// Repos with fewer examinable files than this are always scanned
-/// directly: at that size a full scan costs single-digit milliseconds
-/// and an index cannot pay for its own upkeep (SPIKE.md §4: parity of
-/// scan/index/kit at 700 files, first clear index win on selective
-/// queries only as repos grow).
+/// directly when no index exists.
 priv const INDEX_THRESHOLD: u64 = 2000
 
 /// A search whose files are picked but not read yet.
@@ -76,82 +92,463 @@ pub struct Plan {
 
 /// Pick the files. Reading them can take long, so whoever wants to tell
 /// the route first calls this and then `carry_out`; others call `run`.
-pub fn plan(root: str, q: bloodgrep.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock } {
-    let (n, route) = files_to_read(root, q, bloodgrep.files.walked(root, options.filters), options.use_index)
+pub fn plan(root: str, q: bloodgrep.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (n, route) = files_to_read(root, q, options.filters, options.use_index, options.fresh)
     Plan { route: move route, root: root.clone(), options: options.clone(), files: move n }
 }
 
-/// Read the files of a plan made for the same query.
-pub fn carry_out(move p: Plan, q: bloodgrep.query.Query) -> Found needs { std.sys.Fs } {
-    let found: Vec<FileRec> = []
-    let examined: u64 = p.files.ruled_out
-    let total: u64 = 0
-    for f in p.files.read {
-        let r: (u64, u64) = search_file(f.abspath, f.display, p.options, q, mut found)
-        examined += r.0
-        total += r.1
+/// Build a search `Plan` from daemon-nominated `(abspath, display)` targets so
+/// PikeVM queries execute inside the killable MCP worker subprocess.
+pub fn plan_from_targets(
+    root: str,
+    targets: Vec<(str, str)>,
+    ruled_out: u64,
+    route: Route,
+    options: Options,
+) -> Plan {
+    let rows: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(targets.len())
+    for (abspath, display) in targets {
+        rows.push(bloodgrep.files.WalkRow {
+            abspath: abspath.clone(),
+            rel: display.clone(),
+            display: display.clone(),
+            mtime_ns: 0i64,
+            size: 0i64,
+        })
     }
-    Found { root: p.root.clone(), filters: p.options.filters, files: move found, total: total, examined: examined, route: p.route.clone() }
+    Plan {
+        route: route.clone(),
+        root: root.clone(),
+        options: options.clone(),
+        files: bloodgrep.index.Nomination { read: move rows, ruled_out: ruled_out },
+    }
 }
 
-pub fn run(root: str, q: bloodgrep.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock } {
+/// Read the files of a plan made for the same query, using parallel workers when worthwhile.
+pub fn carry_out(move p: Plan, q: bloodgrep.query.Query) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let n: u64 = p.files.read.len()
+    let options: Options = p.options
+    let route: Route = p.route
+    let root: str = p.root
+    let ruled_out: u64 = p.files.ruled_out
+    if n <= 8u64 {
+        let found: Vec<FileRec> = []
+        let examined: u64 = ruled_out
+        let total: u64 = 0u64
+        let sc: regex.Scratch = regex.Scratch.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for f in p.files.read {
+            let (ex, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
+            if ex { examined += 1u64 }
+            if move maybe_rec is .Some(rec) {
+                total += rec.total
+                found.push(move rec)
+            }
+        }
+        return Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
+    }
+    let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
+    if width <= 1u64 {
+        let found: Vec<FileRec> = []
+        let examined: u64 = ruled_out
+        let total: u64 = 0u64
+        let sc: regex.Scratch = regex.Scratch.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for f in p.files.read {
+            let (ex, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
+            if ex { examined += 1u64 }
+            if move maybe_rec is .Some(rec) {
+                total += rec.total
+                found.push(move rec)
+            }
+        }
+        return Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
+    }
+    let shared_files: std.sync.Shared<Vec<bloodgrep.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
+    let shared_q: std.sync.Shared<bloodgrep.query.Query> = std.sync.Shared.new(q.clone())
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let results: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>> = std.sync.Shared.new_mutex((0u64, 0u64, []))
+    let chunk: u64 = 16u64
+    scope {
+        spawn_search_workers(width, shared_files, shared_q, cursor, results, n, chunk, options)
+    }
+    let examined: u64 = ruled_out
+    let total: u64 = 0u64
+    let items: Vec<(u64, FileRec)> = []
+    results.with_mutex({ mut acc: (u64, u64, Vec<(u64, FileRec)>) =>
+        examined += acc.0
+        total = acc.1
+        items = std.mem.take(mut acc.2)
+    })
+    std.sync.Shared.release_mutex(move results)
+    std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release(move shared_q)
+    std.sync.Shared.release(move shared_files)
+    items.sort_by_key({ (it: (u64, FileRec)) -> u64 => std.u64.MAX - it.0 })
+    let found: Vec<FileRec> = Vec.with_capacity(items.len())
+    while items.len() > 0u64 {
+        match (try items.pop()) {
+            .Ok((_, rec)) => found.push(move rec),
+            .Err(_) => break,
+        }
+    }
+    Found { root: root, filters: options.filters, files: move found, total: total, examined: examined, route: move route }
+}
+
+priv fn spawn_search_workers(
+    rem: u64,
+    sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
+    sq: std.sync.Shared<bloodgrep.query.Query>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>>,
+    n: u64,
+    chunk: u64,
+    options: Options,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            search_worker(sf.share(), sq.share(), cur.share(), res.share(), n, chunk, options)
+        }
+        spawn_search_workers(rem - 1u64, sf, sq, cur, res, n, chunk, options)
+        std.tasks.Task.join_ok(move h)
+    }
+}
+
+priv fn search_worker(
+    move sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
+    move sq: std.sync.Shared<bloodgrep.query.Query>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<(u64, u64, Vec<(u64, FileRec)>)>>,
+    n: u64,
+    chunk: u64,
+    options: Options,
+) needs { std.sys.Fs } {
+    let sc: regex.Scratch = regex.Scratch.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let local_ex: u64 = 0u64
+    let local_tot: u64 = 0u64
+    let local_recs: Vec<(u64, FileRec)> = []
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
+        if start >= n { break }
+        let end: u64 = std.num.min(start + chunk, n)
+        let batch: Vec<(u64, str, str)> = sf.with({ (fs: Vec<bloodgrep.files.WalkRow>) -> Vec<(u64, str, str)> =>
+            let b: Vec<(u64, str, str)> = Vec.with_capacity(end - start)
+            for idx in start..end {
+                let row: bloodgrep.files.WalkRow = fs[idx].clone()
+                b.push((idx, row.abspath.clone(), row.display.clone()))
+            }
+            b
+        })
+        sq.with({ qv: bloodgrep.query.Query =>
+            for (idx, abspath, display) in batch {
+                let (ex, maybe_rec) = read_and_search(abspath, display, options, qv, mut sc, mut buf)
+                if ex { local_ex += 1u64 }
+                if move maybe_rec is .Some(rec) {
+                    local_tot += rec.total
+                    local_recs.push((idx, move rec))
+                }
+            }
+        })
+    }
+    res.with_mutex({ mut acc: (u64, u64, Vec<(u64, FileRec)>) =>
+        acc.0 += local_ex
+        acc.1 += local_tot
+        while local_recs.len() > 0u64 {
+            match (try local_recs.pop()) {
+                .Ok(item) => acc.2.push(move item),
+                .Err(_) => break,
+            }
+        }
+    })
+    std.sync.Shared.release(move sf)
+    std.sync.Shared.release(move sq)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+pub fn run(root: str, q: bloodgrep.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     carry_out(plan(root, q, options), q)
 }
 
 /// What the index nominates, or every file when it cannot help.
-priv fn files_to_read(root: str, q: bloodgrep.query.Query, move all: Vec<bloodgrep.files.WalkRow>, use_index: UseIndex) -> (bloodgrep.index.Nomination, Route) needs { std.sys.Fs, std.sys.Clock } {
-    let single: bool = all.len() == 1 && all[0].abspath == root
-    let route: Route = .Scan
-    if !(use_index is .Never) && !single {
-        if use_index is .WhenWorthIt && all.len() < INDEX_THRESHOLD {
-            route = .FewFiles("${all.len()} examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
-        } else {
-            try { return (bloodgrep.index.nominate(root, all, bloodgrep.query.required_text(q))?, .Index) } catch { bloodgrep.index.Unusable { why: w } => { route = .NoIndex(w.clone()) } }
+priv fn files_to_read(root: str, q: bloodgrep.query.Query, filters: bloodgrep.files.Filters, use_index: UseIndex, fresh: bool) -> (bloodgrep.index.Nomination, Route) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if st is .Some(s) && s.kind == std.sys.FileKind.File {
+        let rows: Vec<bloodgrep.files.WalkRow> = []
+        if filters.include_noise || !bloodgrep.files.is_noise_path(root) {
+            rows.push(bloodgrep.files.WalkRow { abspath: root.clone(), rel: bloodgrep.files.normalize_sep(root), display: root.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        }
+        return (bloodgrep.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
+    }
+    if use_index is .Never {
+        let scan_rows: Vec<bloodgrep.files.ScanRow> = bloodgrep.files.walk_paths_parallel(root, filters)
+        let rows: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(scan_rows.len())
+        for sr in scan_rows {
+            rows.push(bloodgrep.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+        }
+        return (bloodgrep.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan)
+    }
+    if !filters.hidden && !filters.no_ignore && !filters.include_noise {
+        if bloodgrep.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
+            let route: Route = .Index
+            let required: Vec<str> = bloodgrep.query.required_text(q)
+            if !fresh && !bloodgrep.index.can_nominate(required.clone()) {
+                try {
+                    let nom: bloodgrep.index.Nomination = bloodgrep.index.all_live_mmap(repo_root, rel_prefix, root)?
+                    return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"))
+                } catch {
+                    bloodgrep.index.Unusable { why: w } => {
+                        route = .NoIndex(w.clone())
+                    }
+                }
+            } else {
+                try {
+                    let nom: bloodgrep.index.Nomination = if fresh && rel_prefix == "" {
+                        let walked: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked_parallel(repo_root, filters)
+                        bloodgrep.index.nominate_fresh(repo_root, walked, required)?
+                    } else {
+                        bloodgrep.index.nominate_mmap(repo_root, rel_prefix, root, required)?
+                    }
+                    return (move nom, .Index)
+                } catch {
+                    bloodgrep.index.Unusable { why: w } => {
+                        route = .NoIndex(w.clone())
+                    }
+                }
+            }
+            let scan_rows: Vec<bloodgrep.files.ScanRow> = bloodgrep.files.walk_paths_parallel(root, filters)
+            let rows: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(scan_rows.len())
+            for sr in scan_rows {
+                rows.push(bloodgrep.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+            }
+            return (bloodgrep.index.Nomination { read: move rows, ruled_out: 0u64 }, move route)
         }
     }
-    (bloodgrep.index.Nomination { read: move all, ruled_out: 0 }, move route)
+    let scan_rows: Vec<bloodgrep.files.ScanRow> = bloodgrep.files.walk_paths_parallel(root, filters)
+    let all: Vec<bloodgrep.files.WalkRow> = Vec.with_capacity(scan_rows.len())
+    for sr in scan_rows {
+        all.push(bloodgrep.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+    }
+    let route: Route = if filters.hidden || filters.no_ignore || filters.include_noise {
+        .NoIndex("filters (--hidden/--no-ignore/--include-noise) exceed index scope")
+    } else if use_index is .WhenWorthIt && all.len() < INDEX_THRESHOLD {
+        .FewFiles("${all.len()} examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
+    } else {
+        .NoIndex("no index at $root/.bloodgrep/base.bgi; run `bloodgrep index` to build it")
+    }
+    (bloodgrep.index.Nomination { read: move all, ruled_out: 0u64 }, move route)
 }
 
-/// Search one file's current bytes; appends a FileRec to `found` when it
-/// matches. Returns (examined_delta, total_matches_in_file). Binary files
-/// (NUL in the first 8 KiB) are not examined, mirroring the kit.
-priv fn search_file(path: str, display: str, options: Options, q: bloodgrep.query.Query, mut found: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
-    let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
-    if got is .None { return (0, 0) }
-    let data: Vec<u8> = got ?? []
-    let d: [u8] = data.view_of()
-    if bloodgrep.files.is_binary(d) { return (0, 0) }
-    let rec: FileRec = FileRec { path: display.clone(), total: 0, shown: [] }
-    let start: u64 = 0
-    let lineno: u64 = 0
-    while start <= d.len() {
-        let nl: u64 = std.bytes.find_byte(d, start, d.len(), '\n')
-        let lend: u64 = if nl > start && d[nl - 1] == '\r' { nl - 1 } else { nl }
-        lineno += 1
-        if lend > start || nl < d.len() {
-            // Bad bytes become U+FFFD, as in the kit, so the rest of the
-            // line is still searched; bloodgrep.query.required_text allows for it.
+/// Read one file into reusable `buf` and search its bytes.
+pub fn read_and_search(path: str, display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (bool, Option<FileRec>) needs { std.sys.Fs } {
+    buf.clear()
+    let ok: bool = try {
+        std.sys.Fs.read_into(path, mut buf)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return (false, .None) }
+    search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
+}
+
+/// Search one file's bytes in memory. Returns `(examined, optional FileRec)`.
+/// Binary files (NUL in the first 8 KiB) return `(false, .None)`.
+pub fn search_bytes(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch, known_flags: u8) -> (bool, Option<FileRec>) {
+    let flags: u8 = if (known_flags & FLAG_KNOWN) != 0u8 { known_flags } else { compute_buf_flags(d) }
+    if (flags & FLAG_BINARY) != 0u8 { return (false, .None) }
+    let is_ascii: bool = (flags & FLAG_ASCII) != 0u8
+    let valid_utf8: bool = (flags & FLAG_UTF8) != 0u8
+    // Non-UTF-8 files use lossy per-line decoding so bad bytes become U+FFFD, matching kit semantics.
+    if !is_ascii && !valid_utf8 {
+        return (true, search_bytes_lossy(d, display, options, q, mut sc))
+    }
+    if bloodgrep.query.is_whole_buf_safe(q) {
+        if options.files_with_matches {
+            return match bloodgrep.query.find_in_buf_from(q, d, 0u64, is_ascii, mut sc) {
+                .Some(_) => (true, .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })),
+                .None => (true, .None),
+            }
+        }
+        match (try search_bytes_whole_buf(d, display, options, q, is_ascii, mut sc)) {
+            .Ok(rec) => return (true, move rec),
+            .Err(_) => return (true, search_bytes_lines(d, display, options, q, mut sc)),
+        }
+    }
+    (true, search_bytes_lines(d, display, options, q, mut sc))
+}
+
+priv struct CrBoundary {}
+
+/// Fast whole-buffer scan for queries that cannot cross newlines or match line anchors.
+/// Returns `Err(CrBoundary)` if a rare regex matched `\r` right before `\n`, signaling line fallback.
+priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, is_ascii: bool, mut sc: regex.Scratch) -> Option<FileRec> fails { CrBoundary } {
+    let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
+    let need_lines: bool = options.max_per_file == 0u64
+    let pos: u64 = 0u64
+    let counted_off: u64 = 0u64
+    let cur_lineno: u64 = 1u64
+    while pos < d.len {
+        let .Some((m_start, m_end)) = bloodgrep.query.find_in_buf_from(q, d, pos, is_ascii, mut sc) else { break }
+        let nl: u64 = find_nl(d, m_end, d.len)
+        let lend: u64 = if nl > 0u64 && d[nl - 1u64] == '\r' && (m_end <= nl - 1u64 || nl - 1u64 == 0u64) { nl - 1u64 } else { nl }
+        if nl > 0u64 && d[nl - 1u64] == '\r' && m_end > nl - 1u64 {
+            fail CrBoundary {}
+        }
+        let line_start: u64 = find_line_begin(d, m_start)
+        let real_lend: u64 = if nl > line_start && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        rec.total += 1u64
+        if need_lines || rec.shown.len() < options.max_per_file {
+            cur_lineno += std.bytes.count_byte(d[counted_off..line_start], '\n')
+            counted_off = line_start
+            let line_slice: [u8] = d[line_start..real_lend]
+            let line: str = try { std.text.from_utf8_slice(line_slice)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(line_slice) }
+            let clipped: (str, bool) = clip_centered(line, m_start - line_start, m_end - line_start, options.max_line_chars)
+            rec.shown.push(MatchRec { line: cur_lineno, text: clipped.0, clipped: clipped.1 })
+        }
+        if nl >= d.len { break }
+        pos = nl + 1u64
+    }
+    if rec.total > 0u64 { .Some(move rec) } else { .None }
+}
+
+/// Zero-copy line-by-line scan for valid UTF-8 / ASCII buffers (anchors or multiline-safe fallback).
+priv fn search_bytes_lines(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch) -> Option<FileRec> {
+    let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
+    let start: u64 = 0u64
+    let lineno: u64 = 0u64
+    while start <= d.len {
+        let nl: u64 = find_nl(d, start, d.len)
+        let lend: u64 = if nl > start && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        lineno += 1u64
+        if lend > start || nl < d.len {
+            let line_bytes: [u8] = d[start..lend]
+            if bloodgrep.query.find_bytes_scratch(q, line_bytes, mut sc) is .Some(at) {
+                if options.files_with_matches {
+                    return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
+                }
+                rec.total += 1u64
+                if options.max_per_file == 0u64 || rec.shown.len() < options.max_per_file {
+                    let line: str = try { std.text.from_utf8_slice(line_bytes)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(line_bytes) }
+                    let clipped: (str, bool) = clip_centered(line, at.0, at.1, options.max_line_chars)
+                    rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
+                }
+            }
+        }
+        if nl >= d.len { break }
+        start = nl + 1u64
+        if start == d.len { break }
+    }
+    if rec.total > 0u64 { .Some(move rec) } else { .None }
+}
+
+/// Fallback line-by-line scan for buffers containing invalid UTF-8 bytes.
+priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: bloodgrep.query.Query, mut sc: regex.Scratch) -> Option<FileRec> {
+    let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
+    let start: u64 = 0u64
+    let lineno: u64 = 0u64
+    while start <= d.len {
+        let nl: u64 = find_nl(d, start, d.len)
+        let lend: u64 = if nl > start && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        lineno += 1u64
+        if lend > start || nl < d.len {
             let line: str = std.text.from_utf8_lossy(d[start..lend])
-            if line.len() > 0 || lend > start {
-                if bloodgrep.query.find(q, line) is .Some(at) {
-                    rec.total += 1
-                    if options.max_per_file == 0 || rec.shown.len() < options.max_per_file {
+            if line.len() > 0u64 || lend > start {
+                if bloodgrep.query.find_bytes_scratch(q, std.bytes.of_str(line), mut sc) is .Some(at) {
+                    if options.files_with_matches {
+                        return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
+                    }
+                    rec.total += 1u64
+                    if options.max_per_file == 0u64 || rec.shown.len() < options.max_per_file {
                         let clipped: (str, bool) = clip_centered(line, at.0, at.1, options.max_line_chars)
                         rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
                     }
                 }
             }
         }
-        if nl >= d.len() { break }
-        start = nl + 1
-        if start == d.len() { break }
+        if nl >= d.len { break }
+        start = nl + 1u64
+        if start == d.len { break }
     }
-    if rec.total > 0 {
-        let t: u64 = rec.total
-        found.push(move rec)
-        return (1, t)
+    if rec.total > 0u64 { .Some(move rec) } else { .None }
+}
+
+/// Legacy single-file helper kept for direct unit tests.
+priv fn search_file(path: str, display: str, options: Options, q: bloodgrep.query.Query, mut found: Vec<FileRec>) -> (u64, u64) needs { std.sys.Fs } {
+    let sc: regex.Scratch = regex.Scratch.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (ex, maybe_rec) = read_and_search(path, display, options, q, mut sc, mut buf)
+    if !ex { return (0u64, 0u64) }
+    match move maybe_rec {
+        .Some(rec) => {
+            let t: u64 = rec.total
+            found.push(move rec)
+            (1u64, t)
+        },
+        .None => (1u64, 0u64),
     }
-    (1, 0)
+}
+
+// ---------- SIMD newline & UTF-8 helpers ----------
+
+@inline
+priv fn find_nl(data: [u8], from: u64, to: u64) -> u64 {
+    std.bytes.find_byte(data, from, to, '\n')
+}
+
+@inline
+@overflow(wrap)
+priv fn find_line_begin(data: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    while i >= 32u64 {
+        let base: u64 = i - 32u64
+        let pm: u32 = (std.simd.u8x32.load(data, base) == vnl).bitmask()
+        if pm != 0u32 { return base + 32u64 - pm.leading_zeros().to_u64() }
+        i = base
+    }
+    while i > 0u64 {
+        i -= 1u64
+        if data[i] == '\n' { return i + 1u64 }
+    }
+    0u64
+}
+
+/// Zero-allocation UTF-8 validator (only called when `find_non_ascii` finds a high byte).
+priv fn is_valid_utf8(d: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = d.len
+    while i < n {
+        let b0: u8 = d[i]
+        if b0 < 0x80u8 {
+            i = std.bytes.find_non_ascii(d, i + 1u64, n)
+            continue
+        }
+        if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 2u64 > n || (d[i + 1u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 3u64 > n { return false }
+            let b1: u8 = d[i + 1u64]
+            let b2: u8 = d[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 4u64 > n { return false }
+            let b1: u8 = d[i + 1u64]
+            let b2: u8 = d[i + 2u64]
+            let b3: u8 = d[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
 }
 
 // ---------- centered clipping: port of kit_util::clip_centered ----------

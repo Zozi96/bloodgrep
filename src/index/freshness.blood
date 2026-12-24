@@ -1,6 +1,12 @@
 namespace bloodgrep.index
 
-// ---------------- what is known about files ----------------
+// ---------------- clock & file freshness ----------------
+
+/// Milliseconds on a clock that only runs forward, for measuring.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
+
+/// Milliseconds since 1970.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000i64).to_u64() }
 
 /// `path` is under the root, so any spelling of the root finds it.
 priv struct Row {
@@ -32,15 +38,15 @@ priv struct Diff {
 priv fn compare(rows: Vec<Row>, files: Vec<bloodgrep.files.WalkRow>) -> Diff {
     let known: Map<str, Row> = by_path(rows)
     let seen: Set<str> = Set.new()
-    let d: Diff = Diff { fold: [], dropped: [], changed: 0, unchanged: 0 }
+    let d: Diff = Diff { fold: [], dropped: [], changed: 0u64, unchanged: 0u64 }
     for f in files {
         let _ = seen.insert(f.rel.clone())
         if known.lookup(f.rel) is .Some(r) {
             if fresh(r, f) {
-                d.unchanged += 1
+                d.unchanged += 1u64
                 continue
             }
-            d.changed += 1
+            d.changed += 1u64
             d.dropped.push(r.id)
         }
         d.fold.push(f.clone())
@@ -49,42 +55,17 @@ priv fn compare(rows: Vec<Row>, files: Vec<bloodgrep.files.WalkRow>) -> Diff {
     d
 }
 
-/// Rows and trigrams read from files, ready to store.
-priv struct Gathered {
-    rows: Vec<Row>,
-    /// `trigram << 32 | id`, sorted.
-    pairs: Vec<u64>,
-}
-
-/// What `f` holds, if it is still the file that was walked. Its time and
-/// size vouch for its content from here on, so they must belong to it.
-priv fn read_unchanged(f: bloodgrep.files.WalkRow) -> Option<Vec<u8>> needs { std.sys.Fs } {
+/// Read `f` into reusable `buf` iff its mtime and size still match `f` before and after read.
+pub fn read_unchanged_into(f: bloodgrep.files.WalkRow, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
     try {
-        if !unchanged(f)? { return .None }
-        let data: Vec<u8> = std.sys.Fs.read(f.abspath)?
-        if unchanged(f)? { .Some(data) } else { .None }
-    } catch { std.sys.IoError { .. } => .None }
+        if !unchanged(f)? { return false }
+        std.sys.Fs.read_into(f.abspath, mut buf)?
+        unchanged(f)?
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn unchanged(f: bloodgrep.files.WalkRow) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let st: std.sys.Stat = std.sys.Fs.stat(f.abspath)?
     st.modified.ns == f.mtime_ns && st.len.to_i64() == f.size
-}
-
-/// Read `files`, numbering them from `next_id`. A file that cannot be
-/// read, or is no longer the one that was walked, gets no row and stays pending: a change of permissions alters
-/// neither its time nor its size, so nothing else would bring it back.
-priv fn gather(files: Vec<bloodgrep.files.WalkRow>, next_id: u64) -> Gathered needs { std.sys.Fs } {
-    let g: Gathered = Gathered { rows: [], pairs: [] }
-    for f in files {
-        let .Some(data) = read_unchanged(f) else { continue }
-        let id: u64 = next_id + g.rows.len()
-        let binary: bool = bloodgrep.files.is_binary(data.view_of())
-        g.rows.push(Row { id: id, path: f.rel.clone(), mtime_ns: f.mtime_ns, size: f.size, binary: binary })
-        if !binary {
-            for t in distinct_trigrams(data.view_of()) { g.pairs.push(t.to_u64() * 4294967296 + id) }
-        }
-    }
-    g.pairs.sort()
-    g
 }

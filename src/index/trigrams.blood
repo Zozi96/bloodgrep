@@ -1,28 +1,175 @@
 namespace bloodgrep.index
 
-// Index primitives: trigrams over ASCII-lowercased content, delta-varint
-// packed posting lists and sorted-set intersection/union.
+// Index primitives: trigrams over ASCII-lowercased content, reusable
+// open-addressed deduplicator, delta-varint/dense-bitset posting lists,
+// and streaming sorted-set intersection/union.
 
+@inline
 priv fn lower_byte(c: u8) -> u8 {
-    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
 }
 
+@inline
 priv fn trigram_key(b0: u8, b1: u8, b2: u8) -> u32 {
-    b0.to_u32() + b1.to_u32() * 256 + b2.to_u32() * 65536
+    b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
 }
 
-/// Distinct sorted trigram keys of the lowercased content.
+/// Reusable L1/L2-friendly open-addressed hash set with generation stamps
+/// for O(1) reset between files and zero per-file sorting.
+pub struct TrigramSet {
+    keys: Vec<u32>,
+    stamps: Vec<u32>,
+    gen: u32,
+    mask: u64,
+    count: u64,
+    lower_buf: std.bytes.Bytes,
+}
+
+pub fn TrigramSet.new() -> TrigramSet {
+    let cap: u64 = 8192u64
+    let keys: Vec<u32> = Vec.filled(cap, 0u32)
+    let stamps: Vec<u32> = Vec.filled(cap, 0u32)
+    TrigramSet {
+        keys: move keys,
+        stamps: move stamps,
+        gen: 1u32,
+        mask: cap - 1u64,
+        count: 0u64,
+        lower_buf: std.bytes.Bytes.with_capacity(16384u64),
+    }
+}
+
+pub fn TrigramSet.reset(mut s: TrigramSet) {
+    s.count = 0u64
+    if s.gen == std.u32.MAX {
+        for i in 0u64..s.stamps.len() { s.stamps[i] = 0u32 }
+        s.gen = 1u32
+    } else {
+        s.gen += 1u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn TrigramSet.insert(mut s: TrigramSet, tri: u32) -> bool {
+    if s.count * 2u64 >= s.keys.len() {
+        s.grow()
+    }
+    let h: u64 = (tri.wrapping_mul(2654435761u32) >> 12).to_u64()
+    let i: u64 = h & s.mask
+    while s.stamps[i] == s.gen {
+        if s.keys[i] == tri { return false }
+        i = (i + 1u64) & s.mask
+    }
+    s.stamps[i] = s.gen
+    s.keys[i] = tri
+    s.count += 1u64
+    true
+}
+
+@overflow(wrap)
+priv fn TrigramSet.grow(mut s: TrigramSet) {
+    let old_cap: u64 = s.keys.len()
+    let new_cap: u64 = old_cap * 2u64
+    let new_mask: u64 = new_cap - 1u64
+    let new_keys: Vec<u32> = Vec.filled(new_cap, 0u32)
+    let new_stamps: Vec<u32> = Vec.filled(new_cap, 0u32)
+    let gen: u32 = s.gen
+    for k in 0u64..old_cap {
+        if s.stamps[k] == gen {
+            let tri: u32 = s.keys[k]
+            let i: u64 = (tri.wrapping_mul(2654435761u32) >> 12).to_u64() & new_mask
+            while new_stamps[i] == gen { i = (i + 1u64) & new_mask }
+            new_stamps[i] = gen
+            new_keys[i] = tri
+        }
+    }
+    s.keys = move new_keys
+    s.stamps = move new_stamps
+    s.mask = new_mask
+}
+
+/// Bulk-lowercase `data` into `out` via AVX2 SIMD (A-Z -> a-z, other bytes verbatim).
+@overflow(wrap)
+priv fn lowercase_ascii_simd(data: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let n: u64 = data.len
+    if n == 0u64 { return }
+    out.push_bytes(data)
+    let dst: [u8] = out.slice_mut(0u64, n)
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(data, i)), mut dst, i)
+            i += 32u64
+        }
+        if i < n {
+            std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(data, lim)), mut dst, lim)
+        }
+        return
+    }
+    while i < n {
+        let c: u8 = data[i]
+        if c >= 'A' && c <= 'Z' { dst[i] = c + 32u8 }
+        i += 1u64
+    }
+}
+
+/// Extract distinct trigrams of `data` into 256 shard vectors indexed by `(tri >> 16)`.
+/// Each entry encodes `((tri & 0xFFFF) << 32) | file_id` for fast 16-bit counting sort.
+pub fn TrigramSet.extract_to_shards(mut s: TrigramSet, data: [u8], file_id: u32, mut shards: Vec<Vec<u64>>) {
+    if data.len < 3u64 { return }
+    s.reset()
+    lowercase_ascii_simd(data, mut s.lower_buf)
+    let low: [u8] = s.lower_buf.view_of()
+    let n: u64 = low.len
+    let id_u64: u64 = file_id.to_u64()
+    let rolling: u32 = (low[0].to_u32() << 8) | (low[1].to_u32() << 16)
+    let i: u64 = 2u64
+    while i < n {
+        rolling = (rolling >> 8) | (low[i].to_u32() << 16)
+        if s.insert(rolling) {
+            let bucket: u64 = (rolling >> 16).to_u64()
+            let packed: u64 = ((rolling & 0xFFFFu32).to_u64() << 32) | id_u64
+            shards[bucket].push(packed)
+        }
+        i += 1u64
+    }
+}
+
+/// Extract distinct trigrams of `data` as a Vec<u32> (for watcher/overlay single-file updates).
+pub fn TrigramSet.extract_vec(mut s: TrigramSet, data: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if data.len < 3u64 { return out }
+    s.reset()
+    lowercase_ascii_simd(data, mut s.lower_buf)
+    let low: [u8] = s.lower_buf.view_of()
+    let n: u64 = low.len
+    let rolling: u32 = (low[0].to_u32() << 8) | (low[1].to_u32() << 16)
+    let i: u64 = 2u64
+    while i < n {
+        rolling = (rolling >> 8) | (low[i].to_u32() << 16)
+        if s.insert(rolling) {
+            out.push(rolling)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Distinct sorted trigram keys of the lowercased content (used by query lookup & tests).
 priv fn distinct_trigrams(data: [u8]) -> Vec<u32> {
     let out: Vec<u32> = []
-    if data.len() < 3 { return out }
-    let keys: Vec<u32> = []
-    let i: u64 = 0
-    while i + 3 <= data.len() {
-        keys.push(trigram_key(lower_byte(data[i]), lower_byte(data[i + 1]), lower_byte(data[i + 2])))
-        i += 1
+    if data.len < 3u64 { return out }
+    let keys: Vec<u32> = Vec.with_capacity(data.len - 2u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= data.len {
+        keys.push(trigram_key(lower_byte(data[i]), lower_byte(data[i + 1u64]), lower_byte(data[i + 2u64])))
+        i += 1u64
     }
     keys.sort()
-    let prev: u32 = 0
+    let prev: u32 = 0u32
     let have_prev: bool = false
     for k in keys {
         if !have_prev || k != prev {
@@ -37,103 +184,202 @@ priv fn distinct_trigrams(data: [u8]) -> Vec<u32> {
 // ---------- delta-varint packing of sorted id lists ----------
 
 priv fn pack_ids(ids: Vec<u32>) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let prev: u32 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ids.len())
+    pack_ids_into(ids.view_of(), mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pack_ids_into(ids: [u32], mut out: std.bytes.Bytes) {
+    let prev: u32 = 0u32
     for id in ids {
         let d: u32 = id - prev
         prev = id
-        while true {
-            let b: u32 = d % 128
-            d = d / 128
-            if d > 0 {
-                out.push((b + 128).to_u8())
-            } else {
-                out.push(b.to_u8())
-                break
+        while d >= 128u32 {
+            out.push_byte(((d & 0x7Fu32) | 0x80u32).to_u8())
+            d = d >> 7
+        }
+        out.push_byte(d.to_u8())
+    }
+}
+
+/// None when the bytes are not a list `pack_ids` could have written.
+priv fn unpack_ids(blob: [u8]) -> Option<Vec<u32>> {
+    unpack_ids_fast(blob)
+}
+
+pub fn unpack_ids_fast(blob: [u8]) -> Option<Vec<u32>> {
+    let out: Vec<u32> = Vec.with_capacity(blob.len)
+    let acc: u64 = 0u64
+    let cur: u64 = 0u64
+    let shift: u64 = 0u64
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    for b in blob {
+        cur = cur | ((b & 0x7Fu8).to_u64() << shift)
+        if cur > max_u32 { return .None }
+        if b < 128u8 {
+            acc += cur
+            if acc > max_u32 { return .None }
+            out.push(acc.to_u32())
+            cur = 0u64
+            shift = 0u64
+        } else {
+            shift += 7u64
+            if shift > 28u64 { return .None }
+        }
+    }
+    if shift != 0u64 { return .None }
+    .Some(out)
+}
+
+/// Stream a delta-varint posting blob directly against sorted `a`, stopping early
+/// once decoded IDs exceed `a`'s largest element.
+pub fn intersect_with_varint(a: Vec<u32>, blob: [u8]) -> Option<Vec<u32>> {
+    if a.len() == 0u64 || blob.len == 0u64 { return .Some([]) }
+    let out: Vec<u32> = []
+    let idx: u64 = 0u64
+    let last_a: u32 = a[a.len() - 1u64]
+    let cur_a: u32 = a[0]
+    let acc: u64 = 0u64
+    let cur: u64 = 0u64
+    let shift: u64 = 0u64
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    let bi: u64 = 0u64
+    while bi < blob.len {
+        let b: u8 = blob[bi]
+        bi += 1u64
+        cur = cur | ((b & 0x7Fu8).to_u64() << shift)
+        if cur > max_u32 { return .None }
+        if b < 128u8 {
+            acc += cur
+            if acc > max_u32 { return .None }
+            let id: u32 = acc.to_u32()
+            cur = 0u64
+            shift = 0u64
+            if id > last_a { return .Some(out) }
+            while idx < a.len() && cur_a < id {
+                idx += 1u64
+                if idx < a.len() { cur_a = a[idx] }
             }
+            if idx >= a.len() { return .Some(out) }
+            if cur_a == id {
+                out.push(id)
+                idx += 1u64
+                if idx >= a.len() { return .Some(out) }
+                cur_a = a[idx]
+            }
+        } else {
+            shift += 7u64
+            if shift > 28u64 { return .None }
+        }
+    }
+    if shift != 0u64 { return .None }
+    .Some(out)
+}
+
+/// Filter sorted `a` by O(1) dense bitset test.
+pub fn intersect_with_bitset(a: Vec<u32>, bs: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    let bs_len: u64 = bs.len
+    for id in a {
+        let byte_i: u64 = (id >> 3).to_u64()
+        if byte_i < bs_len && (bs[byte_i] & (1u8 << (id & 7u32).to_u8())) != 0u8 {
+            out.push(id)
         }
     }
     out
 }
 
-/// None when the bytes are not a list `pack_ids` could have written.
-priv fn unpack_ids(blob: [u8]) -> Option<Vec<u32>> {
+/// Decode all set IDs `< max_id` from a dense bitset using 64-bit word skipping.
+pub fn unpack_bitset_ids(bs: [u8], max_id: u32) -> Vec<u32> {
     let out: Vec<u32> = []
-    let acc: u64 = 0
-    let cur: u64 = 0
-    let scale: u64 = 1
-    for b in blob {
-        cur += (b % 128).to_u64() * scale
-        if cur > std.u32.MAX.to_u64() { return .None }
-        if b < 128 {
-            acc += cur
-            if acc > std.u32.MAX.to_u64() { return .None }
-            out.push(acc.to_u32())
-            cur = 0
-            scale = 1
-        } else {
-            scale *= 128
-            if scale > 268435456 { return .None }
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    let max_u64: u64 = max_id.to_u64()
+    while i + 8u64 <= n {
+        let w: u64 = std.bytes.load_u64_le(bs, i)
+        if w != 0u64 {
+            let base: u64 = i * 8u64
+            let rem: u64 = w
+            while rem != 0u64 {
+                let id: u64 = base + rem.trailing_zeros()
+                if id >= max_u64 { return out }
+                out.push(id.to_u32())
+                rem = rem.clear_lowest()
+            }
         }
+        i += 8u64
     }
-    if scale != 1 { return .None }
-    .Some(out)
+    while i < n {
+        let byte: u8 = bs[i]
+        if byte != 0u8 {
+            let base: u64 = i * 8u64
+            let rem: u64 = byte.to_u64()
+            while rem != 0u64 {
+                let id: u64 = base + rem.trailing_zeros()
+                if id >= max_u64 { return out }
+                out.push(id.to_u32())
+                rem = rem.clear_lowest()
+            }
+        }
+        i += 1u64
+    }
+    out
 }
 
 // ---------- sorted set ops ----------
 
 priv fn intersect_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
     let out: Vec<u32> = []
-    let i: u64 = 0
-    let j: u64 = 0
+    let i: u64 = 0u64
+    let j: u64 = 0u64
     while i < a.len() && j < b.len() {
         let x: u32 = a[i]
         let y: u32 = b[j]
         if x == y {
             out.push(x)
-            i += 1
-            j += 1
+            i += 1u64
+            j += 1u64
         } else if x < y {
-            i += 1
+            i += 1u64
         } else {
-            j += 1
+            j += 1u64
         }
     }
     out
 }
 
-priv fn union_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = []
-    let i: u64 = 0
-    let j: u64 = 0
+pub fn union_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
     while i < a.len() && j < b.len() {
         let x: u32 = a[i]
         let y: u32 = b[j]
         if x == y {
             out.push(x)
-            i += 1
-            j += 1
+            i += 1u64
+            j += 1u64
         } else if x < y {
             out.push(x)
-            i += 1
+            i += 1u64
         } else {
             out.push(y)
-            j += 1
+            j += 1u64
         }
     }
-    while i < a.len() { out.push(a[i]); i += 1 }
-    while j < b.len() { out.push(b[j]); j += 1 }
+    while i < a.len() { out.push(a[i]); i += 1u64 }
+    while j < b.len() { out.push(b[j]); j += 1u64 }
     out
 }
 
-priv fn contains_sorted(a: Vec<u32>, v: u32) -> bool {
-    let lo: u64 = 0
+pub fn contains_sorted(a: Vec<u32>, v: u32) -> bool {
+    let lo: u64 = 0u64
     let hi: u64 = a.len()
     while lo < hi {
-        let mid: u64 = (lo + hi) / 2
+        let mid: u64 = lo + (hi - lo) / 2u64
         let x: u32 = a[mid]
         if x == v { return true }
-        if x < v { lo = mid + 1 } else { hi = mid }
+        if x < v { lo = mid + 1u64 } else { hi = mid }
     }
     false
 }
@@ -144,8 +390,8 @@ priv fn contains_sorted(a: Vec<u32>, v: u32) -> bool {
 /// hold at least one trigram, else the caller degrades to a full scan
 /// (declared), because some match could sit in a file the index would
 /// never nominate.
-priv fn can_nominate(required: Vec<str>) -> bool {
-    if required.len() == 0 { return false }
-    for r in required { if r.len() < 3 { return false } }
+pub fn can_nominate(required: Vec<str>) -> bool {
+    if required.len() == 0u64 { return false }
+    for r in required { if r.len() < 3u64 { return false } }
     true
 }

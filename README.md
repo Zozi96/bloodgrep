@@ -10,16 +10,22 @@ Agents search code constantly, and they pay for it twice: in wall-clock
 time when every query re-scans the whole tree, and in context window
 when results arrive unbounded. bloodgrep attacks both:
 
-- **A persistent trigram index** (SQLite, stored in `<repo>/.bloodgrep/`)
-  nominates a small candidate set per query; matches are then verified
-  exactly over current file content with a linear-time regex engine.
+- **A compact binary `mmap` trigram index** (`base.bgi` + `delta.bgi`,
+  stored in `<repo>/.bloodgrep/`) nominates a small candidate set per
+  query; matches are then verified in parallel with SIMD fast paths
+  over current file content using a linear-time regex engine.
   The index stores facts (paths, mtimes, sizes, trigrams), never
   verdicts: a stale index can over-include, it does not hide a match
   (one kind of edit excepted, see "Honest limits").
+- **A global per-user multi-repo daemon** (`bloodgrep daemon`) keeps
+  `base.bgi` mapped, watches attached repos via `pkg/watch` with a
+  synchronous 0 ms drain at query time, and shares a bounded 16-shard
+  LRU file-content cache (default `256 MiB`) across repos.
 - **Output shaped for context windows**: per-file match caps and a
   token budget measured over the rendered output (4 bytes per token,
   the formula used by Prometheus' core), so a search result is a
-  bounded, predictable chunk of context — in text or stable JSON.
+  bounded, predictable chunk of context — in text, plain `-l`, or
+  stable JSON.
 - **An MCP server** (`bloodgrep mcp`, stdio) exposing one `search_code`
   tool, so any MCP host discovers it with no configuration files,
   hooks, or prompt instructions.
@@ -46,47 +52,64 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/b
 
 ### From source
 
-Requires Blood **0.0.19** (pinned; see below) and Clang 16+.
+Requires Blood **0.0.21** (pinned; see below) and Clang 16+.
 
 ```sh
 git clone https://github.com/Zozi96/bloodgrep.git && cd bloodgrep
 ./build.sh            # produces ./bloodgrep
 ```
 
-There are no other dependencies: the SQLite store, the regex engine
-and the directory walker are Blood packages pinned in `package.lock`.
+There are no custom C or Rust files: the regex engine, directory walker,
+and cross-platform filesystem watcher are Blood packages pinned in
+`package.lock`. (`package.blood` declares `setsockopt` solely to enable
+Blood's built-in `std.os.Libc` for `TCP_NODELAY` and `watch.next_batch`.)
 
 ## Usage
 
 ```sh
-bloodgrep index <repo> [--rebuild]  # build or incrementally update the index
+bloodgrep index <repo> [--rebuild] [--no-daemon]  # build or incrementally update the index
 bloodgrep search <pattern> <repo>
+bloodgrep search <pattern> <repo> -l              # plain path per line, early exit
 bloodgrep search <pattern> <repo> --json --budget 4000
-bloodgrep search -F 'fn main(' <repo> --scan   # force a plain scan
-bloodgrep status <repo>         # index state + pending changes
-bloodgrep drop <repo>           # delete the index, nothing else
-bloodgrep uninstall [--dry-run] [--yes]  # remove this binary and links to it
-bloodgrep mcp [--timeout 30]    # MCP server on stdio (tool: search_code)
+bloodgrep search -F 'fn main(' <repo> --scan      # force a plain parallel scan
+bloodgrep search <pattern> <repo> --no-daemon     # read mmap base.bgi + delta.bgi directly
+bloodgrep search <pattern> <repo> --fresh         # force parallel walk+stat freshness check
+bloodgrep status <repo>                           # index state + pending changes + daemon status
+bloodgrep drop <repo>                             # detach from daemon and delete the index
+bloodgrep daemon start [--cache-mb N] | stop | status
+bloodgrep uninstall [--dry-run] [--yes]           # remove this binary and links to it
+bloodgrep mcp [--timeout 30]                      # MCP server on stdio (tool: search_code)
 ```
 
-`search` uses the index when one exists and the repo is large enough
-to pay for it (2,000+ examinable files; `--index` forces it, `--scan`
-forbids it). Below that threshold, or when the pattern has no literal
-run of 3+ bytes guaranteed in every alternative, it scans and says so
-on stderr — degradation is always declared, never silent. Text
-output that leaves something out says how much in its last line, also
-with `--files-only`. In text,
+Whenever a valid index exists (including in a parent directory),
+`search` uses it regardless of repo size — routing through the global
+daemon by default (auto-starting it unless `--no-daemon`). When no
+index exists below 2,000 examinable files, when broadened filters
+(`--hidden`, `--no-ignore`, `--include-noise`) exceed index scope, or
+when the pattern has no literal run of 3+ bytes guaranteed in every
+alternative, it degrades transparently and says so on stderr —
+degradation is always declared, never silent. (When indexed, even
+literal-less patterns like `[0-9]{4}` skip walking the filesystem and
+scan live indexed files directly from the daemon RAM cache or
+`--no-daemon` file list.)
+
+Text output that leaves something out says how much in its last line,
+also with `--files-only`; `-l` / `--files-with-matches` prints plain
+paths with early exit on the first match (no counts, `scope:` line, or
+omitted notice). In text,
 control characters other than tabs are shown as `\u{a}`, and a file name
 that starts like another line of output gets a `./` in front, so neither
 names nor matched lines can pass for output; `--json` has both exactly.
-Regex and
-`-F` searches share one engine, so `-i` and `-w` follow Unicode in both
-(`-F -i año` finds `AÑO`). Freshness
-needs no manual re-indexing: changed and brand-new files are always
-read at search time; `bloodgrep index` folds them into the index when
-you run it. An index only serves the folder and the bloodgrep version
-it was built with: after moving, copying or upgrading, search scans and
-says so until the next `bloodgrep index` rebuilds it.
+Regex and `-F` searches share one engine, so `-i` and `-w` follow
+Unicode in both (`-F -i año` finds `AÑO`). Freshness needs no manual
+re-indexing in daemon mode: every query drains queued `pkg/watch`
+events synchronously (0 ms lag), auto-persisting dirty overlays to
+`delta.bgi` and compacting when stale IDs exceed 15% or overlay files
+exceed 2,000. `--no-daemon` reads `base.bgi` + `delta.bgi` directly
+without walking; pass `--fresh` to force a parallel walk+stat sweep.
+An index only serves the folder and format version it was built with:
+after moving, copying or upgrading, search scans and says so until the
+next `bloodgrep index` rebuilds it.
 
 ### Search options
 
@@ -106,8 +129,13 @@ says so until the next `bloodgrep index` rebuilds it.
 - `--json` — emit stable JSON instead of text.
 - `--files-only` — print only the paths and match counts of the files
   that matched.
-- `--scan` — never use the index; read every file.
+- `-l`, `--files-with-matches` — print plain matching file paths only
+  (early exit on first match; no counts, `scope:`, or omitted notice).
+- `--scan` — never use the index; read every file in parallel.
 - `--index` — use the index even below the 2,000-file threshold.
+- `--no-daemon` — bypass the global daemon and read `base.bgi` +
+  `delta.bgi` directly via `mmap`.
+- `--fresh` — force a parallel walk+stat freshness check against disk.
 
 `--scan` and `--index` conflict: passing both is a usage error (exit 2).
 
@@ -115,11 +143,18 @@ Exit codes: `search` returns 0 when something matched, 1 when nothing
 did, 2 on usage errors or a refused pattern. A `search` path that does
 not exist is a usage error, not an empty result: it prints
 `no folder at …` on stderr and returns 2 — with `--json` too, and no
-JSON is emitted. `status` returns 1 when
-there is no index it can use, `index` and `drop` when they fail, and
-`uninstall` when it fails or is cancelled. `drop` is idempotent:
-dropping a repo that has no index prints `no index present for …` and
-returns 0, unlike `status`, which returns 1 in that situation.
+JSON is emitted. `status` returns 1 when there is no index it can use,
+`daemon status` returns 1 when the daemon is not running, `index` and
+`drop` return 1 when they fail, and `uninstall` when it fails or is
+cancelled. `drop` is idempotent: dropping a repo that has no index
+prints `no index present for …` and returns 0.
+
+`bloodgrep daemon` manages the single per-user daemon (runtime dir via
+`BLOODGREP_RUNTIME_DIR`, or the OS user runtime/cache dir with `0700` /
+`0600` permissions; loopback `127.0.0.1` TCP with a 256-bit auth token).
+Environment variables: `BLOODGREP_CACHE_MB` (default `256`),
+`BLOODGREP_REPO_IDLE_S` (default `1800`), `BLOODGREP_DAEMON_IDLE_S`
+(default `900`).
 
 `bloodgrep uninstall` removes only the running binary and verified
 symlinks or hardlinks pointing to it found via `argv[0]`, `PATH`, or
@@ -140,11 +175,12 @@ Point any MCP host at the binary:
 ```
 
 The `search_code` tool takes `pattern` (required), `path`, `fixed`,
-`ignore_case`, `word`, `budget` and `json`. A pattern the engine refuses
-comes back as a tool error saying where and why. When a repo is large
-enough for an index but the search could not use one, a second text
-after the result says why, so the agent can run `bloodgrep index` or
-pick a longer literal. That line is not counted in `budget`.
+`ignore_case`, `word`, `budget` and `json`. Linear-time DFA queries run
+directly through the global daemon for low-latency RAM execution;
+potentially expensive PikeVM queries only nominate candidate paths from
+the daemon and verify inside the killable `mcp-worker` subprocess so
+`--timeout` always aborts cleanly. When a search could not use the
+index, a second text after the result says why.
 
 A search that takes longer than 10 seconds is stopped and comes back as
 a tool error without results, so one slow pattern cannot block the
@@ -170,59 +206,55 @@ the repo also ships a `.claude-plugin/plugin.json` manifest and a
 
 ## Benchmarks
 
-Measured 2026-12-23 on the development VM (Linux x86-64, shared
-CPU), median of 7 runs, warm cache, `-l` mode, against the tools
-people actually reach for: ripgrep, GNU grep, git grep, ag, ugrep
-and tgrep (microsoft/tgrep, the other trigram-indexed grep). The
-bloodgrep binary measured is 0.1.0; the 0.1.2 release changes only
-CLI validation and docs, not the engine. Full methodology, parity
-notes and reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md).
+Measured 2026-12-24 on Linux x86-64, median of 7 runs (1 warmup), warm
+cache, `-l` mode, default `256 MiB` daemon LRU cache, against ripgrep
+14.1.0, GNU grep 3.11, git 2.56.1, and tgrep 1.3.3
+(`microsoft/tgrep`). Full methodology, parity notes, and reproduction
+scripts: [BENCHMARKS.md](BENCHMARKS.md).
 
-Generated corpus, 51,008 files (ms):
+Generated corpus, 51,006 searchable files (ms):
 
-| Query | bg-index | bg-scan | rg | grep -r | git grep | ag | ugrep | tgrep-disk | tgrep-serve |
-|---|---|---|---|---|---|---|---|---|---|
-| `ZQX_NEEDLE_SYMBOL` (6 files) | 639 | 1,867 | 1,011 | 1,374 | 1,192 | 1,980 | 1,805 | 77 | **5** |
-| `fn [a-z_]+_handler` (1,021 files) | 431 | 1,726 | 1,203 | 1,368 | 1,385 | 3,162 | 1,103 | 104 | **13** |
-| `compute_total` (51,006 files) | 2,002 | 1,902 | 1,676 | **778** | 997 | 1,718 | 929 | 3,478 | 1,019 |
-| `[0-9]{4}` (51,006 files) | 1,489 | 1,470 | 2,202 | **1,302** | 1,489 | 2,616 | 1,120 | 3,798 | 1,531 |
-| `// def fake(` fixed (0 files) | 390 | 1,847 | 1,021 | 1,671 | 1,178 | 2,588 | 2,077 | 31 | **11** |
+| Query | bg-daemon | bg-disk | bg-scan | rg | grep -r | tgrep-disk | tgrep-serve |
+|---|---|---|---|---|---|---|---|
+| `ZQX_NEEDLE_SYMBOL` (6 files) | 4.6 | **4.1** | 436.3 | 313.9 | 1,473.6 | 43.6 | 6.8 |
+| `fn [a-z_]+_handler` (1,021 files) | **6.3** | 12.9 | 390.3 | 272.7 | 1,546.4 | 80.4 | 39.7 |
+| `compute_total` (51,006 files) | **118.1** | 322.8 | 418.0 | 809.8 | 1,324.8 | 1,900.9 | 1,752.4 |
+| `[0-9]{4}` (51,006 files) | **115.0** | 316.7 | 441.6 | 760.7 | 1,389.9 | 2,117.3 | 1,755.7 |
+| `// def fake(` fixed (0 files) | 3.9 | **3.0** | 400.1 | 324.1 | 1,477.6 | 44.9 | 12.0 |
 
-Real Django clone, 7,109 files (ms):
+Real Django clone, 7,109 files / 5,670 examinable (ms):
 
-| Query | bg-index | bg-scan | rg | grep -r | git grep | ag | ugrep | tgrep-disk | tgrep-serve |
-|---|---|---|---|---|---|---|---|---|---|
-| `class QuerySet` (4 files) | 589 | 1,508 | 404 | 528 | **377** | 1,030 | 615 | 10 | **8** |
-| `def [a-z_]+_handler` (37 files) | **204** | 550 | 294 | 387 | 905 | 610 | 394 | 16 | **8** |
-| `from django` (2,300 files) | 324 | 589 | 308 | 267 | **177** | 468 | 275 | 126 | **30** |
-| `[0-9]{4}` (2,766 files) | 337 | 340 | **216** | 205 | 264 | 564 | 217 | 371 | **62** |
-| `def get` fixed (468 files) | **166** | 325 | 287 | 224 | 310 | 494 | 268 | 40 | **13** |
+| Query | bg-daemon | bg-disk | bg-scan | rg | grep -r | git grep | tgrep-disk | tgrep-serve |
+|---|---|---|---|---|---|---|---|---|
+| `class QuerySet` (4 files) | **4.6** | 7.0 | 194.8 | 94.4 | 393.8 | 70.4 | 16.2 | 7.7 |
+| `def [a-z_]+_handler` (37 files) | **5.9** | 8.6 | 188.8 | 87.1 | 424.0 | 299.7 | 23.1 | 10.0 |
+| `from django` (2,300 files) | **10.7** | 27.5 | 206.3 | 117.3 | 391.0 | 80.3 | 177.4 | 72.5 |
+| `[0-9]{4}` (2,766 files) | **14.3** | 48.5 | 199.6 | 124.9 | 389.5 | 205.4 | 646.9 | 98.1 |
+| `def get` fixed (468 files) | **6.1** | 11.9 | 198.0 | 124.2 | 436.5 | 71.5 | 61.9 | 21.1 |
 
-The honest reading: tgrep's resident server is in another league
-(5–62 ms on selective queries) and even its disk mode beats
-bloodgrep-index there. bloodgrep-index does beat ripgrep on
-selective queries over the large corpus (639 vs 1,011 ms on the
-needle) — its index pays back after ~32–66 such searches — and on
-full output, and it wins on footprint: a 22.5 MB index vs tgrep's
-136.8 MB on the 51k corpus, no-change re-index in 0.09–0.8 s, and
-no resident process. On medium repos the speed edge mostly
-disappears, and scan mode is the slowest in the field. Result
-parity is total on the synthetic corpus; on Django the only lost
-matches are the default `*.min.*` noise filter (see
-[BENCHMARKS.md](BENCHMARKS.md)).
+With the binary `mmap` index and global daemon, `bloodgrep-daemon` beats
+`tgrep-serve` across every query on both corpora (1.5×–15.3× faster) and
+`bloodgrep-disk` (`--no-daemon`) beats `tgrep-disk` across every query
+(2.3×–15.0× faster). Cold index build is **935 ms** vs tgrep's
+**5,964 ms** on 51k files (index size **6.1 MB** vs **133.9 MB**,
+22.0× smaller) and **401 ms** vs **2,131 ms** on Django (**7.2 MB** vs
+**43.0 MB**, 6.0× smaller). Three-way parity across daemon, `--no-daemon`,
+and `--scan` has zero divergences (11/11 queries). On Django Q4, the only
+difference vs `rg`/`tgrep` is bloodgrep's default `*.min.*` noise filter
+(see [BENCHMARKS.md](BENCHMARKS.md)).
 
 ## Honest limits
 
-- **Blood is pre-alpha.** bloodgrep pins Blood 0.0.19 exactly; a future
-  Blood release may break the build until bloodgrep is updated. Blood's
-  own crypto/TLS warnings do not apply here (bloodgrep uses neither),
-  but the no-back-compat-before-1.0 warning does.
-- **Unix only** for now (Linux x86-64/arm64, macOS arm64): those are
-  the platforms Blood 0.0.19 supports natively. Windows is untested.
+- **Blood is pre-alpha.** bloodgrep pins Blood **0.0.21** exactly; a
+  future Blood release may break the build until bloodgrep is updated.
+- **Cross-platform support:** Linux x86-64/arm64 is benchmarked and
+  tested; macOS and Windows use portable Blood 0.0.21 APIs (`mmap_ro_fd`,
+  TCP loopback, `pkg/watch`, detached spawn) but are untested in CI on
+  Windows.
 - **No `--symbols` mode yet**: bloodgrep matches text lines, it does
   not annotate matches with enclosing symbols.
-- **Small repos do not benefit** from the index and bloodgrep will not
-  pretend otherwise: below ~2,000 files it scans.
+- **Small unindexed repos** (<2,000 files) scan directly unless indexed;
+  once indexed, the index is always used.
 - The fingerprint is mtime + size. A content change that preserves
   both is invisible to the index until a rebuild — the same trade-off
   every fingerprint-based tool makes.

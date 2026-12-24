@@ -24,24 +24,26 @@ test "a line with bad bytes is still searched" {
 
 test "a search tells how it picked its files" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-search")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root: str = tmp.path()
-        std.sys.write_text("$root/a.txt", "needle")?
-        std.sys.write_text("$root/b.txt", "thread")?
-        let q: bloodgrep.query.Query = bloodgrep.query.compile("needle", bloodgrep.query.Rules {})?
-        let always: Options = Options { use_index: .Always }
-        assert run(root, q, Options {}).route is .FewFiles(few) && few.contains("2 examinable files")
-        assert run(root, q, Options { use_index: .Never }).route is .Scan
-        assert run("$root/a.txt", q, always).route is .Scan
-        assert run(root, q, always).route is .NoIndex(none) && none.contains("no index at")
-        let _ = bloodgrep.index.refresh(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}), false)?
-        assert run(root, q, always).route is .Index
-        assert run(root, bloodgrep.query.compile("n|t", bloodgrep.query.Rules {})?, always).route is .NoIndex(short) && short.contains("no literal run")
-        // Whatever the route, the result is the same.
-        for use_index in [UseIndex.WhenWorthIt, UseIndex.Always, UseIndex.Never] {
-            let f: Found = run(root, q, Options { use_index: use_index })
-            assert f.total == 1 && f.examined == 2 && f.files.len() == 1 && f.files[0].shown[0].text == "needle"
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-search")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.write_text("$root/a.txt", "needle")?
+            std.sys.write_text("$root/b.txt", "thread")?
+            let q: bloodgrep.query.Query = bloodgrep.query.compile("needle", bloodgrep.query.Rules {})?
+            let always: Options = Options { use_index: .Always }
+            assert run(root, q, Options {}).route is .FewFiles(few) && few.contains("2 examinable files")
+            assert run(root, q, Options { use_index: .Never }).route is .Scan
+            assert run("$root/a.txt", q, always).route is .Scan
+            assert run(root, q, always).route is .NoIndex(none) && none.contains("no index at")
+            let _ = bloodgrep.index.refresh(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}), false)?
+            assert run(root, q, always).route is .Index
+            assert run(root, bloodgrep.query.compile("n|t", bloodgrep.query.Rules {})?, always).route is .NoIndex(short) && short.contains("no literal run")
+            // Whatever the route, the result is the same.
+            for use_index in [UseIndex.WhenWorthIt, UseIndex.Always, UseIndex.Never] {
+                let f: Found = run(root, q, Options { use_index: use_index })
+                assert f.total == 1 && f.examined == 2 && f.files.len() == 1 && f.files[0].shown[0].text == "needle"
+            }
         }
     }
 }
@@ -53,8 +55,8 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Does a search with the index find in `root` exactly what a scan finds?
-priv fn agrees(root: str, q: bloodgrep.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let indexed: Found = run(root, q, Options { use_index: .Always })
+priv fn agrees(root: str, q: bloodgrep.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let indexed: Found = run(root, q, Options { use_index: .Always, fresh: true })
     let scanned: Found = run(root, q, Options { use_index: .Never })
     indexed.route is .Index && counts(indexed) == counts(scanned) && indexed.examined == scanned.examined
 }
@@ -72,47 +74,49 @@ priv fn pick(mut seed: u64, below: u64) -> u64 {
 
 test "an indexed search finds what a scan finds, whatever happens to the files" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root: str = tmp.path()
-        std.sys.Fs.make_dir_all("$root/sub dir")?
-        let names: Vec<str> = ["a.txt", "b.rs", "it's.txt", "año.txt", "sub dir/c.txt", "sub dir/kiosk.md", "d", "e.txt"]
-        let words: Vec<str> = ["alpha", "Kiosk", "needle_one", "AÑO", "task", "\n", " ", "ab", "\u{17f}et", "needle_two"]
-        let queries: Vec<bloodgrep.query.Query> = [
-            bloodgrep.query.compile("needle_one", bloodgrep.query.Rules {})?,
-            bloodgrep.query.compile("kiosk|set", bloodgrep.query.Rules { icase: true })?,
-            bloodgrep.query.compile("needle_[a-z]+", bloodgrep.query.Rules {})?,
-            bloodgrep.query.compile("taskaño", bloodgrep.query.Rules { fixed: true, icase: true })?,
-        ]
-        let seed: u64 = 20261223
-        let read: u64 = 0
-        let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
-        for _step in 0..250 {
-            let file: str = "$root/${names[pick(mut seed, names.len())]}"
-            let there: bool = exists(file)
-            match pick(mut seed, 6) {
-                0 => { if there { std.sys.Fs.remove(file)? } },
-                1 => {
-                    if there {
-                        let data: Vec<u8> = std.sys.Fs.read(file)?
-                        std.sys.Fs.remove(file)?
-                        std.sys.Fs.write("$root/${names[pick(mut seed, names.len())]}", data)?
-                    }
-                },
-                kind => {
-                    let text: str = if kind == 2 { "\0" } else { "" }
-                    for _w in 0..pick(mut seed, 9) { text.push(words[pick(mut seed, words.len())]) }
-                    std.sys.write_text(file, text)?
-                },
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-index")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all("$root/sub dir")?
+            let names: Vec<str> = ["a.txt", "b.rs", "it's.txt", "año.txt", "sub dir/c.txt", "sub dir/kiosk.md", "d", "e.txt"]
+            let words: Vec<str> = ["alpha", "Kiosk", "needle_one", "AÑO", "task", "\n", " ", "ab", "\u{17f}et", "needle_two"]
+            let queries: Vec<bloodgrep.query.Query> = [
+                bloodgrep.query.compile("needle_one", bloodgrep.query.Rules {})?,
+                bloodgrep.query.compile("kiosk|set", bloodgrep.query.Rules { icase: true })?,
+                bloodgrep.query.compile("needle_[a-z]+", bloodgrep.query.Rules {})?,
+                bloodgrep.query.compile("taskaño", bloodgrep.query.Rules { fixed: true, icase: true })?,
+            ]
+            let seed: u64 = 20261223
+            let read: u64 = 0
+            let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
+            for _step in 0..250 {
+                let file: str = "$root/${names[pick(mut seed, names.len())]}"
+                let there: bool = exists(file)
+                match pick(mut seed, 6) {
+                    0 => { if there { std.sys.Fs.remove(file)? } },
+                    1 => {
+                        if there {
+                            let data: Vec<u8> = std.sys.Fs.read(file)?
+                            std.sys.Fs.remove(file)?
+                            std.sys.Fs.write("$root/${names[pick(mut seed, names.len())]}", data)?
+                        }
+                    },
+                    kind => {
+                        let text: str = if kind == 2 { "\0" } else { "" }
+                        for _w in 0..pick(mut seed, 9) { text.push(words[pick(mut seed, words.len())]) }
+                        std.sys.write_text(file, text)?
+                    },
+                }
+                if pick(mut seed, 3) == 0 { let _ = bloodgrep.index.refresh(root, walk_all(root), pick(mut seed, 8) == 0)? }
+                for q in queries { assert agrees(root, q) }
+                read += bloodgrep.index.nominate(root, walk_all(root), ["needle_one"])?.read.len()
             }
-            if pick(mut seed, 3) == 0 { let _ = bloodgrep.index.refresh(root, walk_all(root), pick(mut seed, 8) == 0)? }
-            for q in queries { assert agrees(root, q) }
-            read += bloodgrep.index.nominate(root, walk_all(root), ["needle_one"])?.read.len()
+            // The index did rule files out: a scan would have read them all.
+            assert read < 250 * 5
+            let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
+            let d: bloodgrep.index.Described = bloodgrep.index.describe(root, walk_all(root))?
+            assert d.added + d.changed + d.gone == 0
         }
-        // The index did rule files out: a scan would have read them all.
-        assert read < 250 * 5
-        let _ = bloodgrep.index.refresh(root, walk_all(root), false)?
-        let d: bloodgrep.index.Described = bloodgrep.index.describe(root, walk_all(root))?
-        assert d.added + d.changed + d.gone == 0
     }
 }

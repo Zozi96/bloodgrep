@@ -38,3 +38,32 @@ test "nomination needs a trigram in every text" {
     assert !can_nominate(["foo", "ab"])
     assert !can_nominate([])
 }
+
+test "TrigramSet extracts distinct lowercased trigrams into shards" {
+    let tset: TrigramSet = TrigramSet.new()
+    let tris: Vec<u32> = tset.extract_vec(std.bytes.of_str("AbcABCdef"))
+    assert tris.len() == 6u64
+    let v: Vec<u32> = tris.clone()
+    v.sort()
+    assert contains_sorted(v, trigram_key('a', 'b', 'c'))
+    assert contains_sorted(v, trigram_key('d', 'e', 'f'))
+}
+
+test "streaming varint and bitset intersections match sorted intersect" {
+    let a: Vec<u32> = [0u32, 3u32, 7u32, 15u32, 200u32]
+    let b: Vec<u32> = [1u32, 3u32, 15u32, 16u32, 200u32, 500u32]
+    let blob: Vec<u8> = pack_ids(b)
+    let .Some(iv) = intersect_with_varint(a.clone(), blob.view_of()) else { assert false; return }
+    assert iv == [3u32, 15u32, 200u32]
+    let bs: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    let bs_mut: [u8] = bs.slice_mut(0u64, 64u64)
+    for id in b {
+        let bi: u64 = (id >> 3).to_u64()
+        bs_mut[bi] = bs_mut[bi] | (1u8 << (id & 7u32).to_u8())
+    }
+    let ib: Vec<u32> = intersect_with_bitset(a, bs.view_of())
+    assert ib == [3u32, 15u32, 200u32]
+    let unpacked: Vec<u32> = unpack_bitset_ids(bs.view_of(), 512u32)
+    assert unpacked == b
+}
+

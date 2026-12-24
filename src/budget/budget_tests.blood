@@ -106,3 +106,9 @@ test "no matches still get an answer in the smallest budget" {
     assert present(sample(0, 0), Shape { max_tokens: 6 }) == "0 matches (42 examined)\n"
     assert present(sample(0, 0), Shape { max_tokens: 1 }) == "0 matches\n"
 }
+
+test "files_with_matches prints plain paths without counts or scope" {
+    assert present(sample(2, 5), Shape { files_with_matches: true, max_tokens: 0 }) == "src/f0.rs\nsrc/f1.rs\n"
+    assert present(sample(0, 0), Shape { files_with_matches: true, max_tokens: 0 }) == ""
+}
+

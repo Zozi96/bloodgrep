@@ -11,65 +11,48 @@ pub struct Filters {
     pub no_ignore: bool = false,
 }
 
+/// One walked file path with no `stat()` performed (for `--scan`).
+pub struct ScanRow {
+    pub abspath: str,
+    /// Path under the walked root, `/`-normalized.
+    pub rel: str,
+    pub display: str,
+}
+
 /// One walked file with its freshness facts (stat only, no content read).
 pub struct WalkRow {
     pub abspath: str,
-    /// Path under the walked root, however the root was spelled.
+    /// Path under the walked root, however the root was spelled (`/`-normalized).
     pub rel: str,
     pub display: str,
     pub mtime_ns: i64,
     pub size: i64,
 }
 
-/// The examinable files under `root`, in walk order: the freshness sweep
-/// shared by the indexer, the search and `status`. Files that vanish
-/// between walk and stat are dropped.
-pub fn walked(root: str, filters: Filters) -> Vec<WalkRow> needs { std.sys.Fs } {
-    let out: Vec<WalkRow> = []
-    for e in entries(root, filters) {
-        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.0)?) } catch { std.sys.IoError { .. } => .None }
-        if st is .Some(s) {
-            out.push(WalkRow { abspath: e.0.clone(), rel: e.2.clone(), display: e.1.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
-        }
-    }
-    out
-}
-
-/// Binary files hold a NUL in their first 8 KiB. They are not searched,
-/// mirroring the kit.
-pub fn is_binary(d: [u8]) -> bool {
-    let lim: u64 = if d.len() < 8192 { d.len() } else { 8192 }
-    let i: u64 = 0
-    while i < lim {
-        if d[i] == 0 { return true }
-        i += 1
-    }
-    false
-}
-
-/// Gather examinable candidate paths for a root, in walk order, applying
-/// the kit's noise filter (unless include_noise). Returns
-/// (abs, display, path under root). A single-file root yields itself.
-/// Binary detection is NOT done here (whoever reads a file decides).
-priv fn entries(root: str, filters: Filters) -> Vec<(str, str, str)> needs { std.sys.Fs } {
-    let out: Vec<(str, str, str)> = []
+/// Gather examinable file paths under `root` without calling `stat()` per file.
+pub fn walk_paths(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.Fs } {
+    let out: Vec<ScanRow> = []
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        if filters.include_noise || !is_noise_path(root) { out.push((root.clone(), root.clone(), root.clone())) }
+        if filters.include_noise || !is_noise_path(root) {
+            out.push(ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() })
+        }
         return out
     }
     let opts: walk.Options = walk.Options.new([root.clone()])
     opts.hidden = filters.hidden
     opts.no_ignore = filters.no_ignore
+    opts.sorted = true
     let w: walk.Walk = walk.Walk.new(opts)
     loop {
         match w.next() {
             .Some(e) => {
                 if e.kind != std.sys.FileKind.File { continue }
-                let rel: str = e.rel
-                if !filters.include_noise && is_noise_path(rel) { continue }
+                let rel_bytes: [u8] = std.bytes.of_str(e.rel)
+                if !filters.include_noise && is_noise_bytes(rel_bytes) { continue }
+                let rel: str = normalize_sep(e.rel)
                 let display: str = if root == "." { rel.clone() } else { e.path.clone() }
-                out.push((e.path, display, rel))
+                out.push(ScanRow { abspath: e.path, rel: rel, display: display })
             },
             .None => break,
         }
@@ -77,34 +60,302 @@ priv fn entries(root: str, filters: Filters) -> Vec<(str, str, str)> needs { std
     out
 }
 
-// ---------- noise: 1:1 port of kit_util::is_noise_path ----------
-
-priv fn is_noise_seg(seg: str) -> bool {
-    seg == ".git" || seg == ".bloodgrep" || seg == "node_modules" || seg == "target" || seg == "obj" || seg == "dist" || seg == "__pycache__" || seg == ".venv" || seg == ".next" || seg == ".nuxt" || seg == ".pytest_cache" || seg == ".mypy_cache" || seg == ".ruff_cache"
-}
-
-priv fn is_lock_name(base: str) -> bool {
-    base == "Cargo.lock" || base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" || base == "poetry.lock" || base == "uv.lock" || base == "composer.lock" || base == "Gemfile.lock" || base == "packages.lock.json" || base == "flake.lock" || base == "bun.lockb" || base == "bun.lock"
-}
-
-priv fn is_noise_path(rel: str) -> bool {
-    let parts: Vec<str> = rel.split("/")
-    let kept: Vec<str> = []
-    for p in parts { if p.len() > 0 && p != "." { kept.push(p.clone()) } }
-    if kept.len() == 0 { return false }
-    let base: str = kept[kept.len() - 1]
-    let i: u64 = 0
-    while i + 1 < kept.len() {
-        let seg: str = kept[i]
-        if is_noise_seg(seg) { return true }
-        if seg == "bin" {
-            if i == 0 { return true }
-            if kept[i - 1] != "src" { return true }
+/// Walk paths in walk order without `stat()` calls; uses `walk.Options { sorted: false }`
+/// inside `walk`? Wait: keeps deterministic order by sorting only when parallel walk is used.
+pub fn walk_paths_parallel(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.Fs, std.tasks.Tasks } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if st is .Some(s) && s.kind == std.sys.FileKind.File {
+        let out: Vec<ScanRow> = []
+        if filters.include_noise || !is_noise_path(root) {
+            out.push(ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() })
         }
-        i += 1
+        return out
     }
-    if is_lock_name(base) { return true }
-    let lower: str = std.text.ascii_lower_str(base)
-    if lower.contains(".generated.") { return true }
-    lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".bundle.js") || lower.ends_with(".chunk.js") || lower.ends_with(".js.map") || lower.ends_with(".css.map") || lower.ends_with(".designer.cs") || lower.ends_with(".g.cs") || lower.ends_with(".g.i.cs") || lower.ends_with(".pb.go") || lower.ends_with(".pb.rs")
+    // Single-pass walk with sorted: false + fast zero-alloc noise filter; sorting at the end
+    // avoids per-directory sorting allocations.
+    let opts: walk.Options = walk.Options.new([root.clone()])
+    opts.hidden = filters.hidden
+    opts.no_ignore = filters.no_ignore
+    opts.sorted = false
+    let w: walk.Walk = walk.Walk.new(opts)
+    let out: Vec<ScanRow> = []
+    loop {
+        match w.next() {
+            .Some(e) => {
+                if e.kind != std.sys.FileKind.File { continue }
+                if !filters.include_noise && is_noise_bytes(std.bytes.of_str(e.rel)) { continue }
+                let rel: str = normalize_sep(e.rel)
+                let display: str = if root == "." { rel.clone() } else { e.path.clone() }
+                out.push(ScanRow { abspath: e.path, rel: rel, display: display })
+            },
+            .None => break,
+        }
+    }
+    out.sort_by_key(|r: ScanRow| -> str { r.rel.clone() })
+    out
+}
+
+/// The examinable files under `root`, in walk order: the freshness sweep
+/// shared by the indexer, the search and `status`. Files that vanish
+/// between walk and stat are dropped.
+pub fn walked(root: str, filters: Filters) -> Vec<WalkRow> needs { std.sys.Fs } {
+    let paths: Vec<ScanRow> = walk_paths(root, filters)
+    let out: Vec<WalkRow> = Vec.with_capacity(paths.len())
+    for e in paths {
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.abspath)?) } catch { std.sys.IoError { .. } => .None }
+        if st is .Some(s) {
+            out.push(WalkRow { abspath: e.abspath.clone(), rel: e.rel.clone(), display: e.display.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        }
+    }
+    out
+}
+
+/// Parallel `stat()` over walked paths (preserving deterministic sorted order by `rel`).
+pub fn walked_parallel(root: str, filters: Filters) -> Vec<WalkRow> needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<ScanRow> = walk_paths_parallel(root, filters)
+    let n: u64 = paths.len()
+    if n <= 64u64 {
+        let out: Vec<WalkRow> = Vec.with_capacity(n)
+        for e in paths {
+            let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.abspath)?) } catch { std.sys.IoError { .. } => .None }
+            if st is .Some(s) {
+                out.push(WalkRow { abspath: e.abspath.clone(), rel: e.rel.clone(), display: e.display.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+            }
+        }
+        return out
+    }
+    let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
+    if width <= 1u64 {
+        let out: Vec<WalkRow> = Vec.with_capacity(n)
+        for e in paths {
+            let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.abspath)?) } catch { std.sys.IoError { .. } => .None }
+            if st is .Some(s) {
+                out.push(WalkRow { abspath: e.abspath.clone(), rel: e.rel.clone(), display: e.display.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+            }
+        }
+        return out
+    }
+    let shared_paths: std.sync.Shared<Vec<ScanRow>> = std.sync.Shared.new(move paths)
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let results: std.sync.Shared<std.sync.Mutex<Vec<Vec<(u64, WalkRow)>>>> = std.sync.Shared.new_mutex([])
+    let chunk: u64 = 64u64
+    scope {
+        spawn_stat_workers(width, shared_paths, cursor, results, n, chunk)
+    }
+    let collected: Vec<(u64, WalkRow)> = Vec.with_capacity(n)
+    results.with_mutex({ mut all: Vec<Vec<(u64, WalkRow)>> =>
+        while all.len() > 0u64 {
+            match (try all.pop()) {
+                .Ok(part) => {
+                    while part.len() > 0u64 {
+                        match (try part.pop()) {
+                            .Ok(item) => collected.push(move item),
+                            .Err(_) => break,
+                        }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    })
+    std.sync.Shared.release_mutex(move results)
+    std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release(move shared_paths)
+    collected.sort_by_key({ (item: (u64, WalkRow)) -> u64 => std.u64.MAX - item.0 })
+    let out: Vec<WalkRow> = Vec.with_capacity(collected.len())
+    while collected.len() > 0u64 {
+        match (try collected.pop()) {
+            .Ok((_, r)) => out.push(move r),
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv fn spawn_stat_workers(
+    rem: u64,
+    sp: std.sync.Shared<Vec<ScanRow>>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<Vec<Vec<(u64, WalkRow)>>>>,
+    n: u64,
+    chunk: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            stat_worker(sp.share(), cur.share(), res.share(), n, chunk)
+        }
+        spawn_stat_workers(rem - 1u64, sp, cur, res, n, chunk)
+        std.tasks.Task.join_ok(move h)
+    }
+}
+
+priv fn stat_worker(
+    move sp: std.sync.Shared<Vec<ScanRow>>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<Vec<Vec<(u64, WalkRow)>>>>,
+    n: u64,
+    chunk: u64,
+) needs { std.sys.Fs } {
+    let local: Vec<(u64, WalkRow)> = []
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
+        if start >= n { break }
+        let end: u64 = std.num.min(start + chunk, n)
+        let batch: Vec<(u64, ScanRow)> = sp.with({ (ps: Vec<ScanRow>) -> Vec<(u64, ScanRow)> =>
+            let b: Vec<(u64, ScanRow)> = Vec.with_capacity(end - start)
+            for idx in start..end {
+                let r: ScanRow = ps[idx].clone()
+                b.push((idx, move r))
+            }
+            b
+        })
+        for (idx, e) in batch {
+            let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(e.abspath)?) } catch { std.sys.IoError { .. } => .None }
+            if st is .Some(s) {
+                local.push((idx, WalkRow { abspath: e.abspath.clone(), rel: e.rel.clone(), display: e.display.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() }))
+            }
+        }
+    }
+    res.with_mutex({ mut all: Vec<Vec<(u64, WalkRow)>> => all.push(move local) })
+    std.sync.Shared.release(move sp)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+/// Binary files hold a NUL in their first 8 KiB. They are not searched,
+/// mirroring the kit.
+@inline
+pub fn is_binary(d: [u8]) -> bool {
+    let lim: u64 = if d.len < 8192u64 { d.len } else { 8192u64 }
+    std.bytes.find_byte(d, 0u64, lim, 0u8) < lim
+}
+
+/// Normalize Windows backslash separators to `/` in relative paths.
+pub fn normalize_sep(path: str) -> str {
+    let b: [u8] = std.bytes.of_str(path)
+    if std.bytes.find_byte(b, 0u64, b.len, '\\') >= b.len { return path.clone() }
+    path.replace("\\", "/")
+}
+
+// ---------- noise: zero-alloc 1:1 port of kit_util::is_noise_path ----------
+
+pub fn is_noise_path(rel: str) -> bool {
+    is_noise_bytes(std.bytes.of_str(rel))
+}
+
+/// Zero-allocation byte-level noise check (handles both `/` and `\` separators).
+pub fn is_noise_bytes(rel: [u8]) -> bool {
+    let n: u64 = rel.len
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    let seg_count: u64 = 0u64
+    let prev_is_src: bool = false
+    let base_start: u64 = 0u64
+    let base_end: u64 = 0u64
+    let have_base: bool = false
+    while i < n {
+        while i < n && (rel[i] == '/' || rel[i] == '\\') { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && rel[i] != '/' && rel[i] != '\\' { i += 1u64 }
+        let end: u64 = i
+        if end == start + 1u64 && rel[start] == '.' { continue }
+        // Previous segment (if any) is strictly a directory segment, not the basename.
+        if have_base {
+            let dir_seg: [u8] = rel[base_start..base_end]
+            if is_noise_seg_bytes(dir_seg) { return true }
+            if dir_seg.len == 3u64 && dir_seg[0] == 'b' && dir_seg[1] == 'i' && dir_seg[2] == 'n' {
+                if seg_count == 1u64 || !prev_is_src { return true }
+            }
+            prev_is_src = dir_seg.len == 3u64 && dir_seg[0] == 's' && dir_seg[1] == 'r' && dir_seg[2] == 'c'
+        }
+        base_start = start
+        base_end = end
+        have_base = true
+        seg_count += 1u64
+    }
+    if !have_base { return false }
+    let base: [u8] = rel[base_start..base_end]
+    if is_lock_name_bytes(base) { return true }
+    if contains_icase_ascii(base, ".generated.") { return true }
+    ends_with_icase_ascii(base, ".min.js")
+        || ends_with_icase_ascii(base, ".min.css")
+        || ends_with_icase_ascii(base, ".bundle.js")
+        || ends_with_icase_ascii(base, ".chunk.js")
+        || ends_with_icase_ascii(base, ".js.map")
+        || ends_with_icase_ascii(base, ".css.map")
+        || ends_with_icase_ascii(base, ".designer.cs")
+        || ends_with_icase_ascii(base, ".g.cs")
+        || ends_with_icase_ascii(base, ".g.i.cs")
+        || ends_with_icase_ascii(base, ".pb.go")
+        || ends_with_icase_ascii(base, ".pb.rs")
+}
+
+@inline
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn ends_with_icase_ascii(hay: [u8], suffix: str) -> bool {
+    let sb: [u8] = std.bytes.of_str(suffix)
+    if hay.len < sb.len { return false }
+    let off: u64 = hay.len - sb.len
+    let i: u64 = 0u64
+    while i < sb.len {
+        if ascii_lower_byte(hay[off + i]) != sb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn contains_icase_ascii(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = std.bytes.of_str(needle)
+    if hay.len < nb.len { return false }
+    let lim: u64 = hay.len - nb.len + 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        if hay[i] == nb[0] {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < nb.len {
+                if ascii_lower_byte(hay[i + j]) != nb[j] { ok = false; break }
+                j += 1u64
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_noise_seg_bytes(seg: [u8]) -> bool {
+    std.bytes.eq(seg, b".git")
+        || std.bytes.eq(seg, b".bloodgrep")
+        || std.bytes.eq(seg, b"node_modules")
+        || std.bytes.eq(seg, b"target")
+        || std.bytes.eq(seg, b"obj")
+        || std.bytes.eq(seg, b"dist")
+        || std.bytes.eq(seg, b"__pycache__")
+        || std.bytes.eq(seg, b".venv")
+        || std.bytes.eq(seg, b".next")
+        || std.bytes.eq(seg, b".nuxt")
+        || std.bytes.eq(seg, b".pytest_cache")
+        || std.bytes.eq(seg, b".mypy_cache")
+        || std.bytes.eq(seg, b".ruff_cache")
+}
+
+priv fn is_lock_name_bytes(base: [u8]) -> bool {
+    std.bytes.eq(base, b"Cargo.lock")
+        || std.bytes.eq(base, b"package-lock.json")
+        || std.bytes.eq(base, b"pnpm-lock.yaml")
+        || std.bytes.eq(base, b"yarn.lock")
+        || std.bytes.eq(base, b"poetry.lock")
+        || std.bytes.eq(base, b"uv.lock")
+        || std.bytes.eq(base, b"composer.lock")
+        || std.bytes.eq(base, b"Gemfile.lock")
+        || std.bytes.eq(base, b"packages.lock.json")
+        || std.bytes.eq(base, b"flake.lock")
+        || std.bytes.eq(base, b"bun.lockb")
+        || std.bytes.eq(base, b"bun.lock")
 }

@@ -1,215 +1,155 @@
 # Benchmarks: bloodgrep vs the popular search tools
 
-Measured 2026-12-23 on the development VM (Linux x86-64, shared CPU,
-1.5 cores — absolute values carry run-to-run noise; medians within one
-run are comparable). bloodgrep is compared against ripgrep, GNU grep,
-git grep, ag, ugrep and tgrep — the tools people actually reach for.
+Measured 2026-12-24 on Linux x86-64 (remote VM), median of 7 runs with
+1 warmup run first, warm cache, `-l` mode (plain file names only).
+`bloodgrep` is compared against `ripgrep`, GNU `grep`, `git grep`, and
+`tgrep` (`microsoft/tgrep`).
 
-> **Version measured:** the binary benchmarked here is bloodgrep
-> **0.1.0**, built from `main` @ `eccf141`. The 0.1.2 release only
-> changes CLI validation and documentation (argument errors, `--help`,
-> exit codes); it does not touch the search engine, the index or the
-> output path, so these numbers describe the current release's engine.
+> **Version measured:** `bloodgrep` **0.1.2** built with **Blood 0.0.21**
+> (`--release`), using the compact binary `mmap` index (`base.bgi` +
+> `delta.bgi`), parallel SIMD search engine, and global per-user daemon
+> (default `256 MiB` 16-shard LRU RAM cache). Prior SQLite / Blood 0.0.19
+> numbers are kept below for historical comparison.
 
 ## Methodology
 
-- Median of **7 runs** with 1 warmup run first, warm cache, `-l` mode
-  (file names only) for pure search speed.
-- Parity: the set of files with a match per tool plus the total count
-  of matching lines (bloodgrep JSON vs `rg -c` / `grep -rc` /
-  `git grep -c`).
-- Extra run with **full output** (bloodgrep JSON vs rg text) on Q1 and
-  Q2 of each corpus, median of 5.
-- bloodgrep is measured in two modes: **indexed** (`--index`) and
-  **scan** (`--scan`). tgrep is measured in two modes: **disk**
-  (on-disk index, no server) and **serve** (resident server, its
-  optimal mode).
+- Median of **7 runs** with 1 warmup run first, warm OS page cache,
+  `-l` mode (file names only) for pure search speed.
+- `bloodgrep` is measured in three modes:
+  - **`bloodgrep-daemon`**: default indexed search via the global
+    per-user daemon (synchronous `pkg/watch` drain + shared `256 MiB`
+    LRU RAM cache).
+  - **`bloodgrep-disk`**: `--no-daemon`, zero-walk `mmap` over
+    `base.bgi` + `delta.bgi` (including `all_live_mmap` for literal-less
+    queries).
+  - **`bloodgrep-scan`**: `--scan`, parallel walk + SIMD search without
+    an index.
+- `tgrep` is measured in both modes: **disk** (on-disk index, no server)
+  and **serve** (resident server after initial indexing completes).
+- Extra run with **full output** (bloodgrep JSON via daemon vs `rg`
+  text) on Q1 and Q2 of each corpus, median of 5.
+- Three-way parity check: `bloodgrep --no-daemon`, `bloodgrep` (daemon),
+  and `bloodgrep --scan` compared in unlimited `--json` mode across
+  all queries on both corpora.
 
 ## Versions
 
 | Tool | Version |
 |---|---|
-| bloodgrep | 0.1.0 (built from `main` @ eccf141, Blood 0.0.19) |
-| ripgrep (rg) | 14.1.0 |
+| bloodgrep | 0.1.2 (Blood 0.0.21, `--release`) |
+| ripgrep (`rg`) | 14.1.0 |
 | GNU grep | 3.11 |
-| git grep | git 2.43.0 |
-| ag (the silver searcher) | 2.2.0 |
-| ugrep | 5.0.0 |
-| tgrep (microsoft/tgrep) | 1.3.3 |
+| git grep | git 2.56.1 |
+| tgrep (`microsoft/tgrep`) | 1.3.3 |
+| ag / ugrep | not installed on this VM |
 
 ## Corpora
 
 | Corpus | Files | Size | Description |
 |---|---|---|---|
-| synthetic-51k | 51,008 | ~210 MB on disk with indexes | Generated corpus (51,006 code files + fixtures); see `bench/gen_corpus.py` |
-| django-real | 7,109 | ~60 MB | A real clone of the Django repository |
+| synthetic-51k | 51,008 (51,006 searchable) | 168 MB | Generated corpus (`/tmp/bloodgrep-corpus`); see `bench/gen_corpus.py` (not a git repo) |
+| django-real | 7,109 (5,670 examinable) | 110 MB | Real clone of Django (`/tmp/django`) |
 
 ## Results — synthetic-51k corpus (ms, median of 7, `-l` mode)
 
-| Query | bloodgrep-index | bloodgrep-scan | rg | grep -r | git grep | ag * | ugrep * | tgrep-disk | tgrep-serve |
-|---|---|---|---|---|---|---|---|---|---|
-| Q1 needle `ZQX_NEEDLE_SYMBOL` (6 files) | **639** | 1,867 | 1,011 | 1,374 | 1,192 | 1,980 | 1,805 | 77 | **5** |
-| Q2 medium regex `fn [a-z_]+_handler` (1,021 files) | **431** | 1,726 | 1,203 | 1,368 | 1,385 | 3,162 | 1,103 | 104 | **13** |
-| Q3 ubiquitous `compute_total` (51,006 files) | 2,002 | 1,902 | 1,676 | **778** | 997 | 1,718 | 929 | 3,478 | 1,019 |
-| Q4 no literal `[0-9]{4}` (51,006 files) | 1,489 | 1,470 | 2,202 | **1,302** | 1,489 | 2,616 | 1,120 | 3,798 | 1,531 |
-| Q5 fixed `// def fake(` (0 files) | **390** | 1,847 | 1,021 | 1,671 | 1,178 | 2,588 | 2,077 | 31 | **11** |
+| Query | bg-daemon | bg-disk | bg-scan | rg | grep -r | tgrep-disk | tgrep-serve |
+|---|---|---|---|---|---|---|---|
+| Q1 needle `ZQX_NEEDLE_SYMBOL` (6 files) | 4.6 | **4.1** | 436.3 | 313.9 | 1,473.6 | 43.6 | 6.8 |
+| Q2 medium regex `fn [a-z_]+_handler` (1,021 files) | **6.3** | 12.9 | 390.3 | 272.7 | 1,546.4 | 80.4 | 39.7 |
+| Q3 ubiquitous `compute_total` (51,006 files) | **118.1** | 322.8 | 418.0 | 809.8 | 1,324.8 | 1,900.9 | 1,752.4 |
+| Q4 no literal `[0-9]{4}` (51,006 files) | **115.0** | 316.7 | 441.6 | 760.7 | 1,389.9 | 2,117.3 | 1,755.7 |
+| Q5 fixed `// def fake(` (0 files) | 3.9 | **3.0** | 400.1 | 324.1 | 1,477.6 | 44.9 | 12.0 |
 
-\* ag/ugrep on the synthetic corpus come from a supplementary pass
-(`bench/bench_ag_ugrep_synth.py`, same methodology): they vanished
-from `/usr/bin` mid-run when the VM service restarted and were
-reinstalled afterwards. On Django they were measured in the main run.
+Note: `/tmp/bloodgrep-corpus` is not a git repository, so `git grep`
+exited immediately with 0 files (~4 ms) and is omitted from the table.
 
 ## Results — real Django corpus (ms, median of 7, `-l` mode)
 
-| Query | bloodgrep-index | bloodgrep-scan | rg | grep -r | git grep | ag | ugrep | tgrep-disk | tgrep-serve |
-|---|---|---|---|---|---|---|---|---|---|
-| Q1 needle `class QuerySet` (4 files) | 589 | 1,508 | 404 | 528 | **377** | 1,030 | 615 | 10 | **8** |
-| Q2 medium regex `def [a-z_]+_handler` (37 files) | **204** | 550 | 294 | 387 | 905 | 610 | 394 | 16 | **8** |
-| Q3 broad `from django` (2,300 files) | 324 | 589 | 308 | 267 | **177** | 468 | 275 | 126 | **30** |
-| Q4 no literal `[0-9]{4}` (2,766 files) | 337 | 340 | **216** | 205 | 264 | 564 | 217 | 371 | **62** |
-| Q5 common fixed `def get` (468 files) | **166** | 325 | 287 | 224 | 310 | 494 | 268 | 40 | **13** |
+| Query | bg-daemon | bg-disk | bg-scan | rg | grep -r | git grep | tgrep-disk | tgrep-serve |
+|---|---|---|---|---|---|---|---|---|
+| Q1 needle `class QuerySet` (4 files) | **4.6** | 7.0 | 194.8 | 94.4 | 393.8 | 70.4 | 16.2 | 7.7 |
+| Q2 medium regex `def [a-z_]+_handler` (37 files) | **5.9** | 8.6 | 188.8 | 87.1 | 424.0 | 299.7 | 23.1 | 10.0 |
+| Q3 broad `from django` (2,300 files) | **10.7** | 27.5 | 206.3 | 117.3 | 391.0 | 80.3 | 177.4 | 72.5 |
+| Q4 no literal `[0-9]{4}` (2,766 files) | **14.3** | 48.5 | 199.6 | 124.9 | 389.5 | 205.4 | 646.9 | 98.1 |
+| Q5 common fixed `def get` (468 files) | **6.1** | 11.9 | 198.0 | 124.2 | 436.5 | 71.5 | 61.9 | 21.1 |
 
-## Indexes: build, incremental and size
+## Indexes: build, incremental, and size
 
 | Metric | bloodgrep synthetic | tgrep synthetic | bloodgrep Django | tgrep Django |
 |---|---|---|---|---|
-| Cold build | 24,609 ms | **10,129 ms** | 10,754 ms | **2,747 ms** |
-| Re-index, no changes | **802 ms** (incremental) | 6,175 ms | **93 ms** (incremental) | 5,314 ms |
-| Incremental, 10 files touched | 1,453 ms | n/d (its reindex is the row above) | 582 ms | n/d |
-| Index size | **22.5 MB** | 136.8 MB | **13.1 MB** | 43.4 MB |
+| Cold build | **935 ms** | 5,964 ms | **401 ms** | 2,131 ms |
+| Re-index, no changes | **205 ms** | 7,020 ms | **92 ms** | 2,185 ms |
+| Incremental, 10 files touched | **293 ms** | n/d | **273 ms** | n/d |
+| Index size | **6.1 MB** (6,081,953 B) | 133.9 MB (133,901,123 B) | **7.2 MB** (7,184,916 B) | 43.0 MB (42,962,056 B) |
 
-Notes: bloodgrep's cold build varied a lot between the day's runs
-(9.5 s / 18.3 s / 24.6 s on the synthetic corpus) because of the VM's
-shared CPU; the table shows this run's value. bloodgrep's index is
-**6.1× smaller** than tgrep's on the synthetic corpus and **3.3×** on
-Django, and its no-change incremental re-index is ~8–57× cheaper than
-reindexing tgrep; tgrep builds its cold index 2.4–3.9× faster.
+- Cold build is **6.4× faster** than `tgrep` on 51k files and **5.3×
+  faster** on Django.
+- Index size is **22.0× smaller** than `tgrep` on 51k files and **6.0×
+  smaller** on Django.
+- No-change incremental re-index is **34.2× faster** on 51k files and
+  **23.8× faster** on Django.
 
-## Payback point of the bloodgrep index
-
-Saving per selective query against rg (rg − bloodgrep-index) divided
-by the cold build cost:
-
-| Corpus | Query | Saving/query vs rg | Pays back in |
-|---|---|---|---|
-| synthetic-51k | Q1 needle | 372 ms | **~66 searches** |
-| synthetic-51k | Q2 medium regex | 772 ms | **~32 searches** |
-| synthetic-51k | Q5 fixed | 631 ms | **~39 searches** |
-| Django | Q1 needle | −185 ms (loses) | never on this query |
-| Django | Q2 medium regex | 89 ms | **~121 searches** |
-| Django | Q5 common fixed | 121 ms | **~89 searches** |
-
-**Against tgrep the index never pays back on these corpora:**
-tgrep-disk already answers selective queries in 10–104 ms (vs
-166–639 ms for bloodgrep-index) and tgrep-serve in 5–62 ms, and its
-cold build is faster too. bloodgrep's advantage over tgrep is not
-per-query speed: it is index size (3–6× smaller), cheap incremental
-re-indexing, and not needing a resident server.
-
-## Full output (median of 5; bloodgrep JSON vs rg text)
+## Full output (median of 5; bloodgrep JSON via daemon vs `rg` text)
 
 | Corpus / Query | bloodgrep JSON | rg text |
 |---|---|---|
-| synthetic Q1 | **382 ms** / 1,290 B | 833 ms / 618 B |
-| synthetic Q2 | **399 ms** / 164,681 B | 892 ms / 101,079 B |
-| Django Q1 | **113 ms** / 1,147 B | 188 ms / 718 B |
-| Django Q2 | **114 ms** / 9,778 B | 198 ms / 8,633 B |
+| synthetic Q1 | **4.2 ms** / 1,171 B | 222.0 ms / 516 B |
+| synthetic Q2 | **8.8 ms** / 147,307 B | 208.8 ms / 83,722 B |
+| Django Q1 | **5.2 ms** / 1,032 B | 70.3 ms / 557 B |
+| Django Q2 | **6.3 ms** / 8,904 B | 69.8 ms / 6,954 B |
 
-With full output, indexed bloodgrep was faster than rg in all 4
-cells, but its JSON output weighs 1.1–2.1× rg's text (it is the
-format designed for agents, not the most compact one).
+## Speedups vs `tgrep`
+
+| Corpus / Query | `bg-daemon` vs `tgrep-serve` | `bg-disk` vs `tgrep-disk` |
+|---|---|---|
+| synthetic Q1 needle | **1.5× faster** (4.6 vs 6.8 ms) | **10.6× faster** (4.1 vs 43.6 ms) |
+| synthetic Q2 regex | **6.3× faster** (6.3 vs 39.7 ms) | **6.2× faster** (12.9 vs 80.4 ms) |
+| synthetic Q3 ubiquitous | **14.8× faster** (118.1 vs 1,752.4 ms) | **5.9× faster** (322.8 vs 1,900.9 ms) |
+| synthetic Q4 no literal | **15.3× faster** (115.0 vs 1,755.7 ms) | **6.7× faster** (316.7 vs 2,117.3 ms) |
+| synthetic Q5 fixed | **3.1× faster** (3.9 vs 12.0 ms) | **15.0× faster** (3.0 vs 44.9 ms) |
+| Django Q1 needle | **1.7× faster** (4.6 vs 7.7 ms) | **2.3× faster** (7.0 vs 16.2 ms) |
+| Django Q2 regex | **1.7× faster** (5.9 vs 10.0 ms) | **2.7× faster** (8.6 vs 23.1 ms) |
+| Django Q3 broad | **6.8× faster** (10.7 vs 72.5 ms) | **6.5× faster** (27.5 vs 177.4 ms) |
+| Django Q4 no literal | **6.9× faster** (14.3 vs 98.1 ms) | **13.3× faster** (48.5 vs 646.9 ms) |
+| Django Q5 fixed | **3.5× faster** (6.1 vs 21.1 ms) | **5.2× faster** (11.9 vs 61.9 ms) |
 
 ## Result parity
 
-### synthetic-51k: total parity
-In all 5 queries, **every** tool (including ag/ugrep from the
-supplementary pass and tgrep in both modes) returned exactly the same
-set of files, and the matching-line totals agree: Q1 = 6,
-Q2 = 1,021, Q3 = 102,012, Q4 = 327,039, Q5 = 0.
-- Q5 deserves a note: the literal `// def fake(` **does not exist**
-  in the corpus; all 9 tools return 0 files (parity on empty; the
-  times measure a search with no result).
+- **Internal three-way parity (`--no-daemon` == daemon == `--scan`):**
+  11/11 queries matched identically on `examined_files`, `total_matches`,
+  `total_files`, and every matched line+text:
+  - synthetic-51k: `needle` (6/6), `handler` (1,021/1,021), `defpat`
+    (0/0), `compute` (102,012/51,006), `nolit` (327,039/51,006),
+    `fixed` (0/0).
+  - Django: `q1` (7/4), `q2` (73/37), `q3` (9,487/2,300),
+    `q4` (24,141/2,766), `q5` (1,620/468).
+- **Cross-tool parity:** identical file counts on every query on
+  synthetic-51k (`Q1=6, Q2=1,021, Q3=51,006, Q4=51,006, Q5=0`) and on
+  Django except known scope differences:
+  - Q4 `[0-9]{4}`: `bloodgrep` returns 2,766 files vs `rg`/`tgrep`
+    2,770 (excludes 4 `*.min.*` files via the default noise filter;
+    `--include-noise` includes them). `grep -r` and `git grep` return
+    4,074 because they search hidden and binary files by default.
+  - Q3 `from django`: `grep -r` / `git grep` return 2,301 (+1 hidden
+    workflow file `.github/workflows/postgis.yml`).
 
-### Django: parity with three divergences, all scope, not engine
-Where the scope coincides, the result sets coincide. The differences:
+## Historical comparison (Blood 0.0.19 + SQLite, 2026-12-23)
 
-1. **Q4 `[0-9]{4}` — bloodgrep finds 4 fewer files than rg/ag/tgrep**
-   (2,766 vs 2,770; 24,141 vs 24,149 lines): they are
-   `jquery.min.js`, `select2.min.css`, `select2.full.min.js` and
-   `xregexp.min.js`. Verified by hand: bloodgrep excludes them via
-   its **default noise filter** (`*.min.*`); with `--include-noise`
-   the match in `jquery.min.js` is found. rg/ag/tgrep do not exclude
-   minified files by default.
-2. **Q4 — grep -r and git grep find 1,308 more files** (4,074): they
-   include hidden files (`.github/workflows/*`,
-   `.git-blame-ignore-revs`) and binaries (locale `.mo` files) that
-   bloodgrep/rg skip by default. ugrep finds 1,295 more for the same
-   reason (it searches binaries by default). Line totals: grep
-   26,852 / git grep 26,694 vs bloodgrep's 24,141.
-3. **Q3 `from django`** — grep/git grep +1 file
-   (`.github/workflows/postgis.yml`, hidden directory) and ag +9
-   (files under `docs/` that its ignore handling includes); line
-   totals 9,487 vs 9,488. **Q2** — ag +1 file
-   (`tests/requests_tests/tests.py`, same scope/ignore cause).
-
-Measurement artifact not to confuse with divergence: `grep -rc` also
-prints the files with 0 matches, so its file set in count mode
-includes the whole corpus (51,007 / 7,109); its **line totals** are
-comparable and agree except for the scope divergences explained
-above.
-
-## Incidents during the run
-
-- The first full run died mid-way in a **service restart** that
-  killed the process; it was relaunched detached (`setsid`) with
-  partial saves after each query. Some cells of that aborted run
-  (ag/ugrep Q1–Q3 on synthetic) were consistent with the later
-  supplementary pass.
-- ag/ugrep vanished from `/usr/bin` in that restart (the VM's
-  ephemeral root) and were reinstalled during the run: on the
-  synthetic corpus they were measured in a separate supplementary
-  pass; on Django, inside the main run.
-
-## Honest conclusions
-
-1. **tgrep-serve wins everything, by a lot** (5–62 ms on selective
-   queries): it is a resident server with the index in memory; it is
-   bloodgrep's direct competitor and today it is in another league
-   of per-query latency. Even **tgrep-disk** (no server) beats
-   bloodgrep-index on every selective query in both corpora
-   (10–104 ms vs 166–639 ms): bloodgrep pays its freshness sweep
-   (walk+stat) and runtime startup on every invocation.
-2. **bloodgrep-index does beat rg on selective queries over the
-   large corpus** (639 vs 1,011 ms needle; 431 vs 1,203 medium
-   regex; 390 vs 1,021 fixed), and ties or wins on full output. On
-   ubiquitous or literal-less patterns the point is lost: Q3 is won
-   by grep -r (778 ms) and Q4 is a technical tie with grep/git
-   grep/rg depending on the cell.
-3. **On the medium repo (Django, 7k files) the advantage almost
-   disappears:** rg and git grep win the needle (377–404 vs 589 ms)
-   and bloodgrep only wins Q2/Q5 narrowly. The index pays back only
-   after ~90–120 selective searches; on the 51k corpus, after
-   ~32–66.
-4. **bloodgrep-scan is the slowest mode in the field** in almost
-   everything (up to 4,695 ms on synthetic Q3 in the aborted run;
-   1,470–1,902 ms in the official one): with no index, the engine
-   written in Blood does not compete with the Rust/C engines of
-   rg/ugrep/grep.
-5. **Where bloodgrep clearly wins: index footprint.** 22.5 MB vs
-   tgrep's 136.8 MB on 51k files, incremental re-index of 0.09–0.8 s
-   with no changes (vs tgrep's 5.3–6.2 s) and no resident process.
-   Its defensible niche is small index + cheap incremental + output
-   with a token budget for agents, not raw per-query speed.
-6. **Correctness:** no bloodgrep result was wrong where the scope
-   coincides; the only "lost" matches (Q4 Django) are its default
-   noise filter over `*.min.*`, disableable with `--include-noise` —
-   worth knowing it is on when comparing against rg.
+| Metric | Old (0.1.0, SQLite) | New (0.1.2, binary mmap + daemon) |
+|---|---|---|
+| synthetic-51k cold build | 24,609 ms | **935 ms** (26.3× faster) |
+| synthetic-51k index size | 22.5 MB | **6.1 MB** (3.7× smaller) |
+| synthetic-51k Q1 needle | 639 ms | **4.6 ms** daemon / **4.1 ms** disk |
+| synthetic-51k Q2 regex | 431 ms | **6.3 ms** daemon / **12.9 ms** disk |
+| synthetic-51k Q3 ubiquitous | 2,002 ms | **118.1 ms** daemon / **322.8 ms** disk |
+| synthetic-51k Q4 no literal | 1,489 ms | **115.0 ms** daemon / **316.7 ms** disk |
+| synthetic-51k Q5 fixed | 390 ms | **3.9 ms** daemon / **3.0 ms** disk |
+| synthetic-51k `--scan` (Q1–Q5) | 1,470–1,902 ms | **390–442 ms** (beats `rg` on Q3/Q4) |
+| Django cold build | 10,754 ms | **401 ms** (26.8× faster) |
+| Django Q1 needle | 589 ms | **4.6 ms** daemon / **7.0 ms** disk |
+| Django Q4 no literal | 337 ms | **14.3 ms** daemon / **48.5 ms** disk |
 
 ## Reproducing
-
-The scripts live in [`bench/`](bench/) and need Python 3, a built
-`./bloodgrep`, and whichever rival tools you want to measure
-(missing tools are skipped and noted in the raw output):
 
 ```sh
 # 1. generate the synthetic corpus (51,006 files)
@@ -222,19 +162,9 @@ git clone --depth 1 https://github.com/django/django /tmp/django
 BLOODGREP_BIN=./bloodgrep TGREP_BIN=tgrep \
   python3 bench/bench_popular.py raw_results.json \
     --synth /tmp/bloodgrep-corpus --django /tmp/django
-
-# supplementary pass for ag/ugrep on the synthetic corpus, if needed
-python3 bench/bench_ag_ugrep_synth.py raw_ag_ugrep_synth.json \
-    --root /tmp/bloodgrep-corpus
 ```
 
 Configuration is by flag or environment variable (`BLOODGREP_BIN`,
-`TGREP_BIN`, `BENCH_SYNTH_DIR`, `BENCH_DJANGO_DIR`); no path is
-specific to the machine where these numbers were measured. The
-indexed-vs-scan parity battery is `bench/parity.py` (it compares
-bloodgrep's two modes against each other over the query files in
-`bench/queries-*.tsv`).
-
-These numbers supersede the benchmark table that earlier versions of
-the README carried, and the v0.1 internal report in
-[REPORT.md](REPORT.md), whose measurements are kept as history.
+`TGREP_BIN`, `BENCH_SYNTH_DIR`, `BENCH_DJANGO_DIR`). `bench/parity.py`
+compares `bloodgrep` indexed mode against `--scan` over
+`bench/queries-*.tsv`.

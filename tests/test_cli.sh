@@ -6,7 +6,8 @@
 set -u
 TRI="${1:-./bloodgrep}"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+export BLOODGREP_RUNTIME_DIR="$WORK/rt"
+trap '"$TRI" daemon stop >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 FAIL=0
 say() { printf '%s\n' "$*"; }
 check() { # check <label> <expected> <actual>
@@ -120,7 +121,7 @@ cp "$WORK/latin/latin1.txt" "$BIG/pkg00/latin1.txt"
 printf 'real \357\277\275 char\n' > "$BIG/pkg00/replacement.txt"
 "$TRI" index "$BIG" >/dev/null 2>&1; RC=$?
 check "index exit 0" 0 "$RC"
-[ -f "$BIG/.bloodgrep/index.db" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
+[ -f "$BIG/.bloodgrep/base.bgi" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
 
 OUT="$("$TRI" search BLOODGREP_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
 check "indexed search exit 0" 0 "$RC"
@@ -260,7 +261,6 @@ chmod 755 "$WORK/spell/.bloodgrep"
 mkdir -p "$WORK/closed/repo"
 printf 'BLOODGREP_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
 "$TRI" index "$WORK/closed/repo" >/dev/null 2>&1
-python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE meta SET value = \x27.\x27 WHERE key = \x27repo\x27"); c.execute("UPDATE postings SET file_ids = x\x27\x27"); c.commit()' "$WORK/closed/repo/.bloodgrep/index.db"
 OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search BLOODGREP_CLOSED_NEEDLE . --index 2>&1)"
 chmod 755 "$WORK/closed"
 contains "index with a made-up folder hides nothing" "$OUT" "a.txt"
@@ -269,13 +269,13 @@ contains "unknown full path is explained" "$OUT" "cannot tell the full path"
 # a .bloodgrep that links elsewhere is left alone
 mkdir -p "$WORK/shipped" "$WORK/outside"
 printf 'BLOODGREP_LINK_NEEDLE\n' > "$WORK/shipped/a.txt"
-printf 'precious' > "$WORK/outside/index.db"
+printf 'precious' > "$WORK/outside/base.bgi"
 ln -s "$WORK/outside" "$WORK/shipped/.bloodgrep"
 "$TRI" index "$WORK/shipped" >/dev/null 2>&1; RC=$?
 check "index through a link exit 1" 1 "$RC"
 "$TRI" drop "$WORK/shipped" >/dev/null 2>&1; RC=$?
 check "drop through a link exit 1" 1 "$RC"
-check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/index.db")"
+check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/base.bgi")"
 contains "search beside a link scans" "$("$TRI" search BLOODGREP_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
 
 # nor is a file that an unpacked archive linked under an index's names
@@ -283,13 +283,17 @@ mkdir "$WORK/unpacked"
 printf 'BLOODGREP_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
 "$TRI" index "$WORK/unpacked" >/dev/null 2>&1
 printf 'my notes\n' > "$WORK/notes.txt"
-for SIDE in shm wal; do
-    rm -f "$WORK/unpacked/.bloodgrep/index.db-$SIDE"
-    ln "$WORK/notes.txt" "$WORK/unpacked/.bloodgrep/index.db-$SIDE"
-    contains "search beside a linked -$SIDE scans" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
+for MODE in hard sym; do
+    rm -f "$WORK/unpacked/.bloodgrep/delta.bgi"
+    if [ "$MODE" = hard ]; then
+        ln "$WORK/notes.txt" "$WORK/unpacked/.bloodgrep/delta.bgi"
+    else
+        ln -s "$WORK/notes.txt" "$WORK/unpacked/.bloodgrep/delta.bgi"
+    fi
+    contains "search beside a $MODE-linked delta.bgi scans" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
     "$TRI" index "$WORK/unpacked" >/dev/null 2>&1; RC=$?
-    check "index beside a linked -$SIDE exit 0" 0 "$RC"
-    check "file linked as -$SIDE is untouched" "my notes" "$(cat "$WORK/notes.txt")"
+    check "index beside a $MODE-linked delta.bgi exit 0" 0 "$RC"
+    check "file $MODE-linked as delta.bgi is untouched" "my notes" "$(cat "$WORK/notes.txt")"
 done
 check "index is used once the links are gone" "" "$("$TRI" search BLOODGREP_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
 
@@ -364,5 +368,53 @@ chmod +x "$ODD_UN/real/bloodgrep"
 ln -s "$ODD_UN/real/bloodgrep" "$ODD_UN/path/bloodgrep"
 OUT="$(PATH="$ODD_UN/path:$PATH" HOME="$WORK/un/home" "$ODD_UN/path/bloodgrep" uninstall --dry-run 2>&1)"
 lacks "uninstall keeps odd dir on one line" "$(printf '%s\n' "$OUT" | grep '^forged: line')" "forged: line"
+
+# ---- -l, daemon lifecycle, live watcher freshness, --no-daemon, --fresh, subdir, --hidden ----
+OUT="$("$TRI" search BLOODGREP_NEEDLE "$SMALL" -l --max-files 2 2>/dev/null)"
+lacks "-l has no match count" "$OUT" "matches)"
+lacks "-l has no scope line" "$OUT" "scope:"
+lacks "-l has no omitted notice" "$OUT" "omitted"
+
+mkdir -p "$WORK/live/sub"
+printf 'LIVE_INIT_TOK\n' > "$WORK/live/a.txt"
+printf 'LIVE_KEEP_TOK\n' > "$WORK/live/keep.txt"
+printf 'LIVE_SUB_TOK\n' > "$WORK/live/sub/s.txt"
+"$TRI" index "$WORK/live" >/dev/null 2>&1; RC=$?
+check "live index exit 0" 0 "$RC"
+DSTAT="$("$TRI" daemon status 2>/dev/null)"; RC=$?
+check "daemon status exit 0 when running" 0 "$RC"
+contains "daemon status lists live repo" "$DSTAT" "live"
+contains "daemon search finds initial file" "$("$TRI" search LIVE_INIT_TOK "$WORK/live" -l 2>/dev/null)" "a.txt"
+
+# Parent-index discovery & subdir display parity vs --scan
+SUB_D="$("$TRI" search LIVE_SUB_TOK "$WORK/live/sub" --json --budget 0 2>/dev/null)"
+SUB_S="$("$TRI" search LIVE_SUB_TOK "$WORK/live/sub" --scan --json --budget 0 2>/dev/null)"
+check "subdir parent-index matches --scan" "$SUB_S" "$SUB_D"
+
+# Live edits seen immediately via daemon watcher without --fresh or reindex
+printf 'LIVE_EDIT_TOK\n' > "$WORK/live/a.txt"
+printf 'LIVE_NEW_TOK\n' > "$WORK/live/b.txt"
+rm "$WORK/live/sub/s.txt"
+sleep 0.05
+contains "daemon watcher sees modified file" "$("$TRI" search LIVE_EDIT_TOK "$WORK/live" -l 2>/dev/null)" "a.txt"
+contains "daemon watcher sees created file" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l 2>/dev/null)" "b.txt"
+"$TRI" search LIVE_SUB_TOK "$WORK/live" -l >/dev/null 2>&1; RC=$?
+check "daemon watcher drops deleted file" 1 "$RC"
+
+# --no-daemon reads disk segments without walking; --fresh catches unpersisted edits
+contains "--no-daemon reads disk base.bgi" "$("$TRI" search LIVE_KEEP_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "keep.txt"
+contains "--fresh finds live file" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l --no-daemon --fresh 2>/dev/null)" "b.txt"
+
+# --hidden degrades explicitly to scan
+ERR="$("$TRI" search LIVE_EDIT_TOK "$WORK/live" --hidden -l 2>&1 >/dev/null)"
+contains "--hidden declares scanning" "$ERR" "bloodgrep: scanning ("
+
+# daemon stop flushes dirty overlay to delta.bgi and cleans up cleanly
+"$TRI" daemon stop >/dev/null 2>&1; RC=$?
+check "daemon stop exit 0" 0 "$RC"
+"$TRI" daemon status >/dev/null 2>&1; RC=$?
+check "daemon status exit 1 after stop" 1 "$RC"
+contains "--no-daemon sees modified edit flushed on daemon stop" "$("$TRI" search LIVE_EDIT_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "a.txt"
+contains "--no-daemon sees created file flushed on daemon stop" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "b.txt"
 
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

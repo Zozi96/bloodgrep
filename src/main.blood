@@ -1,15 +1,16 @@
 namespace bloodgrep
 
 // bloodgrep: indexed code search built for agents. An optional
-// persistent trigram index (SQLite, in <repo>/.bloodgrep/) nominates
-// candidate files; every reported match is verified exactly over
-// current file content with a linear-time regex engine. Output is
-// shaped for agent context windows: per-file limits and a token
-// budget with the Prometheus core's rendered-output formula.
+// persistent binary mmap trigram index (in <repo>/.bloodgrep/)
+// paired with a global per-user daemon nominates candidate files;
+// every reported match is verified exactly over current file content
+// with a linear-time regex engine. Output is shaped for agent context
+// windows: per-file limits and a token budget with the Prometheus
+// core's rendered-output formula.
 //
 // Exit codes: search 0 = matches found, 1 = no matches, 2 = error.
-// index/status/drop/uninstall/mcp: 0 = ok, 1 = failed, cancelled, or
-// no index that can be used (status), 2 = usage error. See README.md.
+// index/status/drop/uninstall/daemon/mcp: 0 = ok, 1 = failed, cancelled,
+// or no index/daemon running, 2 = usage error. See README.md.
 
 priv const VERSION: str = "0.1.2"
 
@@ -26,17 +27,20 @@ pub fn main() -> u8 needs { std.sys.Host } {
         rest.push(args[i].clone())
         i += 1
     }
-    if cmd == "search" { return cli.search(rest, VERSION) }
-    if cmd == "index" { return cli.index(rest) }
-    if cmd == "status" { return cli.status(rest) }
-    if cmd == "drop" { return cli.drop(rest) }
+    if cmd == "search" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return cli.search(rest, VERSION) } } }
+    if cmd == "index" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
+    if cmd == "status" { provide { std.os.Libc } { return cli.status(rest) } }
+    if cmd == "drop" { provide { std.os.Libc } { return cli.drop(rest) } }
+    if cmd == "daemon" { provide { std.os.Libc } { return cli.daemon_cmd(rest, VERSION) } }
+    // Not in usage: detached global daemon process.
+    if cmd == "daemon-run" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return daemon.run_daemon_args(rest, VERSION) } } }
     if cmd == "uninstall" { return cli.uninstall(rest) }
     if cmd == "mcp" {
         let .Some(limit_s) = cli.parse_mcp_timeout(rest) else { return 2 }
         return mcp.run(limit_s, VERSION)
     }
     // Not in usage: only the MCP server starts it.
-    if cmd == "mcp-worker" { provide { std.tasks.PoolTasks } { return mcp.run_worker() } }
+    if cmd == "mcp-worker" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION) } } }
     if cmd == "--version" || cmd == "version" {
         cli.say("bloodgrep $VERSION")
         return 0

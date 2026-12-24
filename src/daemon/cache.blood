@@ -1,0 +1,283 @@
+namespace bloodgrep.daemon
+
+// Global 16-shard bounded intrusive doubly-linked slab LRU content cache shared
+// across all attached repos. Stores non-linear `Vec<u8>` inside each shard and
+// searches file bytes in place under the 1/16th shard mutex (zero memcpy).
+
+priv const CACHE_SHARDS: u64 = 16u64
+priv const MAX_SINGLE_ENTRY: u64 = 4u64 * 1024u64 * 1024u64 // 4 MiB
+priv const NONE_SLOT: u32 = 0xFFFF_FFFFu32
+
+priv struct LruSlot {
+    alive: bool,
+    key: u64,
+    repo_id: u64,
+    bytes: Vec<u8>,
+    flags: u8,
+    prev: u32,
+    next: u32,
+}
+
+priv struct ShardLru {
+    slots: Vec<LruSlot>,
+    free: Vec<u32>,
+    index: Map<u64, u32>,
+    head: u32,
+    tail: u32,
+    used_bytes: u64,
+    max_bytes: u64,
+}
+
+priv fn make_key(repo_id: u64, file_id: u32) -> u64 {
+    (repo_id << 32) | file_id.to_u64()
+}
+
+@overflow(wrap)
+priv fn shard_idx(repo_id: u64, file_id: u32) -> u64 {
+    let h: u64 = repo_id.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ file_id.to_u64().wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    (h ^ (h >> 32)) & (CACHE_SHARDS - 1u64)
+}
+
+priv fn unlink_slot(mut sh: ShardLru, slot: u32) {
+    let si: u64 = slot.to_u64()
+    let prev: u32 = sh.slots[si].prev
+    let next: u32 = sh.slots[si].next
+    if prev != NONE_SLOT {
+        sh.slots[prev.to_u64()].next = next
+    } else {
+        sh.head = next
+    }
+    if next != NONE_SLOT {
+        sh.slots[next.to_u64()].prev = prev
+    } else {
+        sh.tail = prev
+    }
+    sh.slots[si].prev = NONE_SLOT
+    sh.slots[si].next = NONE_SLOT
+}
+
+priv fn push_head(mut sh: ShardLru, slot: u32) {
+    let si: u64 = slot.to_u64()
+    sh.slots[si].prev = NONE_SLOT
+    sh.slots[si].next = sh.head
+    if sh.head != NONE_SLOT {
+        sh.slots[sh.head.to_u64()].prev = slot
+    } else {
+        sh.tail = slot
+    }
+    sh.head = slot
+}
+
+priv fn free_slot(mut sh: ShardLru, slot: u32) {
+    let si: u64 = slot.to_u64()
+    if !sh.slots[si].alive { return }
+    unlink_slot(mut sh, slot)
+    let key: u64 = sh.slots[si].key
+    let sz: u64 = sh.slots[si].bytes.len()
+    let _ = sh.index.remove(key)
+    sh.slots[si].alive = false
+    sh.slots[si].bytes = []
+    sh.free.push(slot)
+    sh.used_bytes = if sh.used_bytes > sz { sh.used_bytes - sz } else { 0u64 }
+}
+
+priv fn evict_tail(mut sh: ShardLru) -> bool {
+    if sh.tail == NONE_SLOT { return false }
+    let victim: u32 = sh.tail
+    free_slot(mut sh, victim)
+    true
+}
+
+pub linear struct GlobalCache {
+    max_bytes: u64,
+    shards: Vec<std.sync.Shared<std.sync.Mutex<ShardLru>>>,
+}
+
+pub fn GlobalCache.new(max_mb: u64) -> GlobalCache {
+    let total_bytes: u64 = max_mb.saturating_mul(1024u64 * 1024u64)
+    let per_shard: u64 = total_bytes / CACHE_SHARDS
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<ShardLru>>> = std.Vec.new_linear()
+    for _i in 0u64..CACHE_SHARDS {
+        std.Vec.push_linear(mut shards, std.sync.Shared.new_mutex(ShardLru {
+            slots: [],
+            free: [],
+            index: Map.new(),
+            head: NONE_SLOT,
+            tail: NONE_SLOT,
+            used_bytes: 0u64,
+            max_bytes: per_shard,
+        }))
+    }
+    GlobalCache { max_bytes: total_bytes, shards: move shards }
+}
+
+pub fn GlobalCache.new_bytes(total_bytes: u64) -> GlobalCache {
+    let per_shard: u64 = total_bytes / CACHE_SHARDS
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<ShardLru>>> = std.Vec.new_linear()
+    for _i in 0u64..CACHE_SHARDS {
+        std.Vec.push_linear(mut shards, std.sync.Shared.new_mutex(ShardLru {
+            slots: [],
+            free: [],
+            index: Map.new(),
+            head: NONE_SLOT,
+            tail: NONE_SLOT,
+            used_bytes: 0u64,
+            max_bytes: per_shard,
+        }))
+    }
+    GlobalCache { max_bytes: total_bytes, shards: move shards }
+}
+
+pub fn GlobalCache.share(c: GlobalCache) -> GlobalCache {
+    let out: Vec<std.sync.Shared<std.sync.Mutex<ShardLru>>> = std.Vec.new_linear()
+    let view = std.Vec.view_linear(c.shards)
+    for i in 0u64..view.len {
+        std.Vec.push_linear(mut out, view[i].share())
+    }
+    GlobalCache { max_bytes: c.max_bytes, shards: move out }
+}
+
+pub fn GlobalCache.release(move c: GlobalCache) {
+    let GlobalCache { max_bytes: _, shards } = move c
+    std.Vec.drain_with(move shards, { move s: std.sync.Shared<std.sync.Mutex<ShardLru>> =>
+        std.sync.Shared.release_mutex(move s)
+    })
+}
+
+/// Search cached file bytes in place while holding only the 1/16th shard mutex.
+/// Returns `.None` on cache miss.
+pub fn GlobalCache.search_cached(
+    c: GlobalCache,
+    repo_id: u64,
+    file_id: u32,
+    display: str,
+    options: bloodgrep.search.Options,
+    q: bloodgrep.query.Query,
+    mut sc: regex.Scratch,
+) -> Option<(bool, Option<bloodgrep.search.FileRec>)> {
+    if c.max_bytes == 0u64 { return .None }
+    let idx: u64 = shard_idx(repo_id, file_id)
+    let key: u64 = make_key(repo_id, file_id)
+    std.Vec.view_linear(c.shards)[idx].with_mutex({ (mut sh: ShardLru) -> Option<(bool, Option<bloodgrep.search.FileRec>)> =>
+        match sh.index.lookup(key) {
+            .None => .None,
+            .Some(slot) => {
+                if slot != sh.head {
+                    unlink_slot(mut sh, slot)
+                    push_head(mut sh, slot)
+                }
+                let si: u64 = slot.to_u64()
+                let flags: u8 = sh.slots[si].flags
+                let res: (bool, Option<bloodgrep.search.FileRec>) = bloodgrep.search.search_bytes(
+                    sh.slots[si].bytes.view_of(),
+                    display,
+                    options,
+                    q,
+                    mut sc,
+                    flags,
+                )
+                .Some(move res)
+            },
+        }
+    })
+}
+
+/// Check whether `(repo_id, file_id)` is currently resident in cache (for tests).
+pub fn GlobalCache.contains(c: GlobalCache, repo_id: u64, file_id: u32) -> bool {
+    if c.max_bytes == 0u64 { return false }
+    let idx: u64 = shard_idx(repo_id, file_id)
+    let key: u64 = make_key(repo_id, file_id)
+    std.Vec.view_linear(c.shards)[idx].with_mutex({ (mut sh: ShardLru) -> bool =>
+        sh.index.contains(key)
+    })
+}
+
+/// Insert file bytes into its shard LRU, evicting oldest tail entries in O(1) as needed.
+pub fn GlobalCache.put(c: GlobalCache, repo_id: u64, file_id: u32, move data: Vec<u8>, flags: u8) {
+    if c.max_bytes == 0u64 { return }
+    let sz: u64 = data.len()
+    if sz > MAX_SINGLE_ENTRY { return }
+    let idx: u64 = shard_idx(repo_id, file_id)
+    let key: u64 = make_key(repo_id, file_id)
+    std.Vec.view_linear(c.shards)[idx].with_mutex({ mut sh: ShardLru =>
+        let cap_limit: u64 = std.num.min(MAX_SINGLE_ENTRY, sh.max_bytes / 2u64)
+        if sh.max_bytes == 0u64 || sz > cap_limit { return }
+        if sh.index.lookup(key) is .Some(old_slot) {
+            free_slot(mut sh, old_slot)
+        }
+        while sh.used_bytes + sz > sh.max_bytes && sh.tail != NONE_SLOT {
+            if !evict_tail(mut sh) { break }
+        }
+        if sh.used_bytes + sz > sh.max_bytes { return }
+        let slot: u32 = match (try sh.free.pop()) {
+            .Ok(reused) => {
+                let si: u64 = reused.to_u64()
+                sh.slots[si] = LruSlot {
+                    alive: true,
+                    key: key,
+                    repo_id: repo_id,
+                    bytes: move data,
+                    flags: flags,
+                    prev: NONE_SLOT,
+                    next: NONE_SLOT,
+                }
+                reused
+            },
+            .Err(_) => {
+                let fresh: u32 = sh.slots.len().to_u32()
+                sh.slots.push(LruSlot {
+                    alive: true,
+                    key: key,
+                    repo_id: repo_id,
+                    bytes: move data,
+                    flags: flags,
+                    prev: NONE_SLOT,
+                    next: NONE_SLOT,
+                })
+                fresh
+            },
+        }
+        sh.used_bytes += sz
+        sh.index.insert(key, slot)
+        push_head(mut sh, slot)
+    })
+}
+
+pub fn GlobalCache.invalidate(c: GlobalCache, repo_id: u64, file_id: u32) {
+    if c.max_bytes == 0u64 { return }
+    let idx: u64 = shard_idx(repo_id, file_id)
+    let key: u64 = make_key(repo_id, file_id)
+    std.Vec.view_linear(c.shards)[idx].with_mutex({ mut sh: ShardLru =>
+        if sh.index.lookup(key) is .Some(slot) {
+            free_slot(mut sh, slot)
+        }
+    })
+}
+
+pub fn GlobalCache.invalidate_repo(c: GlobalCache, repo_id: u64) {
+    if c.max_bytes == 0u64 { return }
+    let view = std.Vec.view_linear(c.shards)
+    for i in 0u64..view.len {
+        view[i].with_mutex({ mut sh: ShardLru =>
+            let n: u64 = sh.slots.len()
+            for si in 0u64..n {
+                if sh.slots[si].alive && sh.slots[si].repo_id == repo_id {
+                    free_slot(mut sh, si.to_u32())
+                }
+            }
+        })
+    }
+}
+
+pub fn GlobalCache.used_bytes(c: GlobalCache) -> u64 {
+    let total: u64 = 0u64
+    let view = std.Vec.view_linear(c.shards)
+    for i in 0u64..view.len {
+        total += view[i].with_mutex({ (mut sh: ShardLru) -> u64 => sh.used_bytes })
+    }
+    total
+}
+
+pub fn GlobalCache.max_bytes_cap(c: GlobalCache) -> u64 {
+    c.max_bytes
+}

@@ -82,7 +82,7 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
 }
 
 /// Run one tools/call search_code request, in the worker.
-priv fn search_reply(request: str) -> str needs { std.sys.Host } {
+priv fn search_reply(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
     let id: std.json.Value = id_of(v)
     let args: std.json.Value = member(member(v, "params"), "arguments")
@@ -96,10 +96,39 @@ priv fn search_reply(request: str) -> str needs { std.sys.Host } {
     let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape { json: member(args, "json").as_bool() ?? false }
     shape.max_tokens = member(args, "budget").as_u64() ?? shape.max_tokens
     let path: str = member(args, "path").as_str() ?? ""
+    let search_root: str = if path.len() > 0 { path } else { "." }
     let q: bloodgrep.query.Query = try { bloodgrep.query.compile(pattern, rules)? } catch { bloodgrep.query.Refused { from: f, to: t, why: w } => {
         return tool_error(id, "pattern refused at bytes $f..$t: $w")
     } }
-    let found: bloodgrep.search.Found = bloodgrep.search.run(if path.len() > 0 { path } else { "." }, q, bloodgrep.search.Options {})
+    let opts: bloodgrep.search.Options = bloodgrep.search.Options {}
+    let root_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(search_root)?) } catch { std.sys.IoError { .. } => .None }
+    let is_dir: bool = match root_stat {
+        .Some(s) => s.kind == std.sys.FileKind.Dir,
+        .None => false,
+    }
+    let found: bloodgrep.search.Found = if is_dir {
+        if bloodgrep.index.find_index_root(search_root) is .Some((repo_root, rel_prefix)) {
+            if !bloodgrep.query.uses_pike(q) {
+                match bloodgrep.daemon.try_search(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
+                    .Ok(f) => move f,
+                    .Err(_) => bloodgrep.search.run(search_root, q, opts),
+                }
+            } else {
+                // Keep potentially slow PikeVM verification strictly inside this killable worker.
+                match bloodgrep.daemon.try_nominate(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
+                    .Ok(nom) => {
+                        let p: bloodgrep.search.Plan = bloodgrep.search.plan_from_targets(search_root, nom.targets, nom.ruled_out, nom.route, opts)
+                        bloodgrep.search.carry_out(move p, q)
+                    },
+                    .Err(_) => bloodgrep.search.run(search_root, q, opts),
+                }
+            }
+        } else {
+            bloodgrep.search.run(search_root, q, opts)
+        }
+    } else {
+        bloodgrep.search.run(search_root, q, opts)
+    }
     let texts: Vec<str> = [bloodgrep.budget.present(found, shape)]
     // A repo too small for an index is no news; the rest can be acted on.
     if found.route is .NoIndex(w) { texts.push(bloodgrep.budget.one_line("note: read every file, without the index ($w)")) }
@@ -109,7 +138,7 @@ priv fn search_reply(request: str) -> str needs { std.sys.Host } {
 /// The worker's side: a reply line for every request line. Input is read
 /// by a second thread so that the end of input, which is also how the
 /// worker learns that the server died, stops it in the middle of a search.
-pub fn run_worker() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let requests: std.sync.Channel<str> = std.sync.Channel.new(0)
     scope {
         let reader: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -121,7 +150,7 @@ pub fn run_worker() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         }
         while true {
             let request: str = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            write_line(search_reply(request))
+            write_line(search_reply(request, version))
         }
         std.tasks.Task.join_ok(move reader)
     }

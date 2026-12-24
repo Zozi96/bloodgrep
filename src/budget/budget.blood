@@ -27,6 +27,8 @@ pub struct Shape {
     pub json: bool = false,
     /// Paths and counts, without the matching lines.
     pub files_only: bool = false,
+    /// Plain path-per-line output (`-l` / `--files-with-matches`), no counts or scope line.
+    pub files_with_matches: bool = false,
     /// 0 = unlimited, for both.
     pub max_files: u64 = 30,
     pub max_tokens: u64 = 2000,
@@ -35,14 +37,15 @@ pub struct Shape {
 /// The output for `found`, ready to print.
 pub fn present(found: bloodgrep.search.Found, shape: Shape) -> str {
     let budget: u64 = budget_bytes(shape.max_tokens)
-    let best: Page = fit(found, shape, budget, true)
+    let best: Page = fit(found, shape, budget, !shape.files_with_matches)
     if shape.json { return best.text }
+    if shape.files_with_matches && found.total == 0 { return "" }
     if found.total == 0 {
         if best.text.len() <= budget { return best.text }
         let head: str = "0 matches (${found.examined} examined)\n"
         return if head.len() <= budget { head } else { "0 matches\n" }
     }
-    if best.files == 0 {
+    if best.files == 0 && !shape.files_with_matches {
         // Go without the scope line if that leaves room for a file.
         let bare: Page = fit(found, shape, budget, false)
         if bare.files > 0 { best = move bare }
@@ -69,12 +72,14 @@ priv fn fit(found: bloodgrep.search.Found, shape: Shape, budget: u64, scoped: bo
     if !shape.json {
         for i in 0..work.len() {
             work[i].path = path_line(work[i].path)
-            for k in 0..work[i].shown.len() { work[i].shown[k].text = one_line(work[i].shown[k].text) }
+            if !shape.files_with_matches && !shape.files_only {
+                for k in 0..work[i].shown.len() { work[i].shown[k].text = one_line(work[i].shown[k].text) }
+            }
         }
     }
     loop {
         let page: Page = render(found, work, shape, scoped)
-        if page.text.len() <= budget || !trim_step(mut work, shape.files_only) { return page }
+        if page.text.len() <= budget || !trim_step(mut work, shape.files_only || shape.files_with_matches) { return page }
     }
 }
 
@@ -148,7 +153,7 @@ priv fn path_line(path: str) -> str {
 /// the trailing scope: line in the text modes.
 priv fn render(found: bloodgrep.search.Found, work: Vec<bloodgrep.search.FileRec>, shape: Shape, scoped: bool) -> Page {
     let shown_matches: u64 = 0
-    for f in work { shown_matches += if shape.files_only { f.total } else { f.shown.len() } }
+    for f in work { shown_matches += if shape.files_only || shape.files_with_matches { f.total } else { f.shown.len() } }
     let omitted_matches: u64 = found.total - shown_matches
     let omitted_files: u64 = found.files.len() - work.len()
     let truncated: bool = omitted_matches > 0 || omitted_files > 0
@@ -203,6 +208,10 @@ priv fn render(found: bloodgrep.search.Found, work: Vec<bloodgrep.search.FileRec
     for f in work {
         // Pushed piece by piece: this runs again for every trim step.
         out.push_str(f.path)
+        if shape.files_with_matches {
+            out.push_str("\n")
+            continue
+        }
         out.push_str(" (")
         out.push_u64(f.total)
         out.push_str(" matches")
@@ -227,7 +236,7 @@ priv fn render(found: bloodgrep.search.Found, work: Vec<bloodgrep.search.FileRec
         }
         out.push_str("\n")
     }
-    let notice: str = if truncated { "... (+$omitted_matches omitted matches across $omitted_files files; narrow with --max-tokens)" } else { "" }
-    if truncated { out.push_str("$notice\n") }
+    let notice: str = if truncated && !shape.files_with_matches { "... (+$omitted_matches omitted matches across $omitted_files files; narrow with --max-tokens)" } else { "" }
+    if notice.len() > 0 { out.push_str("$notice\n") }
     Page { text: out.to_str() ?? "", files: work.len(), notice: notice }
 }

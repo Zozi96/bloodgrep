@@ -1,0 +1,495 @@
+namespace bloodgrep.index
+
+// Parallel cold builder for `base.bgi`.
+// Workers read files into reusable buffers, extract distinct trigrams with
+// an O(1) generation-stamped hash set into 256 shard vectors indexed by
+// `(tri >> 16)`, then sort & encode all 256 shards in parallel using
+// linear-time 16-bit counting sort.
+
+priv struct GatheredFile {
+    orig_idx: u64,
+    rel: str,
+    mtime_ns: i64,
+    size: i64,
+    binary: bool,
+}
+
+priv struct WorkerGather {
+    files: Vec<GatheredFile>,
+    shards: Vec<Vec<u64>>,
+}
+
+priv struct EncodedShard {
+    bucket: u64,
+    trigram_count: u32,
+    postings_count: u64,
+    /// Relative offsets within this shard's `postings`.
+    dir_entries: Vec<(u32, u32, u32, u32)>,
+    postings: Vec<u8>,
+}
+
+priv fn new_shards() -> Vec<Vec<u64>> {
+    let shards: Vec<Vec<u64>> = Vec.with_capacity(256u64)
+    for _b in 0u64..256u64 {
+        shards.push([])
+    }
+    shards
+}
+
+/// Build `base.bgi` atomically from `files` for canonical folder `home`.
+pub fn build_base(
+    home: str,
+    root: str,
+    files: Vec<bloodgrep.files.WalkRow>,
+) -> Built needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0: u64 = now_ms()
+    let n: u64 = files.len()
+    let width: u64 = if n <= 32u64 { 1u64 } else { std.num.min(std.tasks.Tasks.width(), n) }
+
+    // Phase A: parallel read + trigram extraction into per-worker 256 shards.
+    let worker_outputs: Vec<WorkerGather> = []
+    if width <= 1u64 {
+        let out: WorkerGather = gather_range(files, 0u64, n)
+        worker_outputs.push(move out)
+    } else {
+        let sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>> = std.sync.Shared.new(files.clone())
+        let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+        let res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>> = std.sync.Shared.new_mutex([])
+        let chunk: u64 = 64u64
+        scope {
+            spawn_gather_workers(width, sf, cur, res, n, chunk)
+        }
+        res.with_mutex({ mut all: Vec<WorkerGather> =>
+            worker_outputs = std.mem.take(mut all)
+        })
+        std.sync.Shared.release_mutex(move res)
+        std.sync.Shared.release_atomic(move cur)
+        std.sync.Shared.release(move sf)
+    }
+
+    // Collect valid files sorted by original walk order and assign dense IDs `0..file_count-1`.
+    let all_files: Vec<GatheredFile> = Vec.with_capacity(n)
+    // Transpose shards so `global_shards[bucket]` holds all chunks for bucket `bucket`.
+    let bucket_chunks: Vec<Vec<Vec<u64>>> = Vec.with_capacity(256u64)
+    for _b in 0u64..256u64 { bucket_chunks.push([]) }
+
+    while worker_outputs.len() > 0u64 {
+        match (try worker_outputs.pop()) {
+            .Ok(wg) => {
+                let mut_files: Vec<GatheredFile> = wg.files
+                while mut_files.len() > 0u64 {
+                    match (try mut_files.pop()) {
+                        .Ok(gf) => all_files.push(move gf),
+                        .Err(_) => break,
+                    }
+                }
+                let mut_shards: Vec<Vec<u64>> = wg.shards
+                let bi: u64 = mut_shards.len()
+                while bi > 0u64 {
+                    bi -= 1u64
+                    match (try mut_shards.pop()) {
+                        .Ok(vec) => {
+                            if vec.len() > 0u64 {
+                                bucket_chunks[bi].push(move vec)
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+
+    all_files.sort_by_key({ (gf: GatheredFile) -> u64 => std.u64.MAX - gf.orig_idx })
+    let remap: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let file_count: u32 = all_files.len().to_u32()
+    let files_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_count.to_u64() * FILE_REC_LEN)
+    let paths_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_count.to_u64() * 28u64)
+
+    let dense_id: u32 = 0u32
+    let binary_count: u32 = 0u32
+    while all_files.len() > 0u64 {
+        match (try all_files.pop()) {
+            .Ok(gf) => {
+                let rel_bytes: [u8] = std.bytes.of_str(gf.rel)
+                if rel_bytes.len > 65535u64 { continue }
+                if gf.orig_idx < n { remap[gf.orig_idx] = dense_id }
+                if gf.binary { binary_count += 1u32 }
+                let path_off: u32 = paths_buf.len().to_u32()
+                paths_buf.push_bytes(rel_bytes)
+                files_buf.push_u32_le(path_off)
+                files_buf.push_u16_le(rel_bytes.len.to_u16())
+                files_buf.push_u16_le(if gf.binary { FILE_FLAG_BINARY } else { 0u16 })
+                files_buf.push_u64_le(gf.mtime_ns.to_u64())
+                files_buf.push_u64_le(gf.size.to_u64())
+                files_buf.push_u32_le(dense_id)
+                files_buf.push_u32_le(0u32)
+                dense_id += 1u32
+            },
+            .Err(_) => break,
+        }
+    }
+    file_count = dense_id
+    let t1: u64 = now_ms()
+
+    // Phase B: parallel 256-shard counting sort + delta-varint/dense-bitset encoding.
+    let encoded: Vec<EncodedShard> = []
+    if width <= 1u64 {
+        for b in 0u64..256u64 {
+            let chunks: Vec<Vec<u64>> = std.mem.take(mut bucket_chunks[b])
+            encoded.push(encode_shard(b, chunks, remap.view_of(), file_count))
+        }
+    } else {
+        let s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>> = std.sync.Shared.new(move bucket_chunks)
+        let s_remap: std.sync.Shared<Vec<u32>> = std.sync.Shared.new(move remap)
+        let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+        let res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>> = std.sync.Shared.new_mutex([])
+        scope {
+            spawn_encode_workers(width, s_chunks, s_remap, cur, res, file_count)
+        }
+        res.with_mutex({ mut all: Vec<EncodedShard> =>
+            encoded = std.mem.take(mut all)
+        })
+        std.sync.Shared.release_mutex(move res)
+        std.sync.Shared.release_atomic(move cur)
+        std.sync.Shared.release(move s_remap)
+        std.sync.Shared.release(move s_chunks)
+    }
+
+    encoded.sort_by_key({ (es: EncodedShard) -> u64 => std.u64.MAX - es.bucket })
+    let t2: u64 = now_ms()
+
+    // Phase C: assemble `base.bgi` sequentially and atomically rename into place.
+    let root_bytes: [u8] = std.bytes.of_str(home)
+    let files_off: u64 = BASE_HDR_LEN + root_bytes.len
+    let paths_off: u64 = files_off + files_buf.len()
+    let fanout_off: u64 = paths_off + paths_buf.len()
+
+    let fanout_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FANOUT_LEN)
+    let dir_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let postings_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let tri_total: u32 = 0u32
+    let postings_total: u64 = 0u64
+    let running_off: u64 = 0u64
+    let ordered_shards: Vec<EncodedShard> = Vec.with_capacity(encoded.len())
+    while encoded.len() > 0u64 {
+        match (try encoded.pop()) {
+            .Ok(es) => ordered_shards.push(move es),
+            .Err(_) => break,
+        }
+    }
+    let next_bucket: u64 = 0u64
+    for es in ordered_shards {
+        while next_bucket <= es.bucket {
+            fanout_buf.push_u32_le(tri_total)
+            next_bucket += 1u64
+        }
+        let base_p_off: u32 = running_off.to_u32()
+        for (tri, freq_kind, rel_off, byte_len) in es.dir_entries {
+            dir_buf.push_u32_le(tri)
+            dir_buf.push_u32_le(freq_kind)
+            dir_buf.push_u32_le(base_p_off + rel_off)
+            dir_buf.push_u32_le(byte_len)
+        }
+        postings_buf.push_bytes(es.postings.view_of())
+        running_off += es.postings.len()
+        tri_total += es.trigram_count
+        postings_total += es.postings_count
+    }
+    while next_bucket <= 256u64 {
+        fanout_buf.push_u32_le(tri_total)
+        next_bucket += 1u64
+    }
+
+    let dir_off: u64 = fanout_off + fanout_buf.len()
+    let postings_off: u64 = dir_off + dir_buf.len()
+    let total_len: u64 = postings_off + postings_buf.len() + TRAILER_LEN
+    let now: u64 = wall_ms()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(BASE_MAGIC)
+    out.push_u32_le(FORMAT_VERSION)
+    out.push_u32_le(binary_count)
+    out.push_u64_le(now)
+    out.push_u64_le(now)
+    out.push_u32_le(file_count)
+    out.push_u32_le(file_count)
+    out.push_u32_le(tri_total)
+    out.push_u32_le(root_bytes.len.to_u32())
+    out.push_u64_le(files_off)
+    out.push_u64_le(paths_off)
+    out.push_u64_le(fanout_off)
+    out.push_u64_le(dir_off)
+    out.push_u64_le(postings_off)
+    let hdr_hash: u64 = base_header_hash(out.view_of(), root_bytes, total_len)
+    out.push_u64_le(hdr_hash)
+    out.push_bytes(root_bytes)
+    out.push_bytes(files_buf.view_of())
+    out.push_bytes(paths_buf.view_of())
+    out.push_bytes(fanout_buf.view_of())
+    out.push_bytes(dir_buf.view_of())
+    out.push_bytes(postings_buf.view_of())
+    out.push_bytes(BASE_TRAILER)
+
+    let dest: str = base_path_of(root)
+    let tmp: str = "$dest.tmp.${std.sys.Process.pid()}"
+    write_synced_atomic(tmp, dest, out.view_of())?
+    // Fresh base replaces any previous delta and legacy SQLite files.
+    let _ = remove(delta_path_of(root))
+    remove_legacy_sqlite(root)
+
+    Built {
+        files: file_count.to_u64(),
+        trigrams: tri_total.to_u64(),
+        postings: postings_total,
+        bytes: total_len,
+        collect_ms: t1 - t0,
+        files_ms: t2 - t1,
+        postings_ms: now_ms() - t2,
+    }
+}
+
+priv fn spawn_gather_workers(
+    rem: u64,
+    sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>>,
+    n: u64,
+    chunk: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            gather_worker(sf.share(), cur.share(), res.share(), n, chunk)
+        }
+        spawn_gather_workers(rem - 1u64, sf, cur, res, n, chunk)
+        std.tasks.Task.join_ok(move h)
+    }
+}
+
+priv fn gather_worker(
+    move sf: std.sync.Shared<Vec<bloodgrep.files.WalkRow>>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>>,
+    n: u64,
+    chunk: u64,
+) needs { std.sys.Fs } {
+    let tset: TrigramSet = TrigramSet.new()
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    let local_files: Vec<GatheredFile> = []
+    let shards: Vec<Vec<u64>> = new_shards()
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
+        if start >= n { break }
+        let end: u64 = std.num.min(start + chunk, n)
+        let batch: Vec<(u64, bloodgrep.files.WalkRow)> = sf.with({ (fs: Vec<bloodgrep.files.WalkRow>) -> Vec<(u64, bloodgrep.files.WalkRow)> =>
+            let b: Vec<(u64, bloodgrep.files.WalkRow)> = Vec.with_capacity(end - start)
+            for idx in start..end {
+                b.push((idx, fs[idx].clone()))
+            }
+            b
+        })
+        for (idx, f) in batch {
+            if !read_unchanged_into(f, mut read_buf) { continue }
+            let d: [u8] = read_buf.view_of()
+            let binary: bool = bloodgrep.files.is_binary(d)
+            local_files.push(GatheredFile {
+                orig_idx: idx,
+                rel: f.rel.clone(),
+                mtime_ns: f.mtime_ns,
+                size: f.size,
+                binary: binary,
+            })
+            if !binary {
+                tset.extract_to_shards(d, idx.to_u32(), mut shards)
+            }
+        }
+    }
+    res.with_mutex({ mut all: Vec<WorkerGather> =>
+        all.push(WorkerGather { files: move local_files, shards: move shards })
+    })
+    std.sync.Shared.release(move sf)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+priv fn gather_range(files: Vec<bloodgrep.files.WalkRow>, start: u64, end: u64) -> WorkerGather needs { std.sys.Fs } {
+    let tset: TrigramSet = TrigramSet.new()
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    let local_files: Vec<GatheredFile> = Vec.with_capacity(end - start)
+    let shards: Vec<Vec<u64>> = new_shards()
+    for idx in start..end {
+        let f: bloodgrep.files.WalkRow = files[idx].clone()
+        if !read_unchanged_into(f, mut read_buf) { continue }
+        let d: [u8] = read_buf.view_of()
+        let binary: bool = bloodgrep.files.is_binary(d)
+        local_files.push(GatheredFile {
+            orig_idx: idx,
+            rel: f.rel.clone(),
+            mtime_ns: f.mtime_ns,
+            size: f.size,
+            binary: binary,
+        })
+        if !binary {
+            tset.extract_to_shards(d, idx.to_u32(), mut shards)
+        }
+    }
+    WorkerGather { files: move local_files, shards: move shards }
+}
+
+priv fn spawn_encode_workers(
+    rem: u64,
+    s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>>,
+    s_remap: std.sync.Shared<Vec<u32>>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>>,
+    file_count: u32,
+) needs { std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            encode_worker(s_chunks.share(), s_remap.share(), cur.share(), res.share(), file_count)
+        }
+        spawn_encode_workers(rem - 1u64, s_chunks, s_remap, cur, res, file_count)
+        std.tasks.Task.join_ok(move h)
+    }
+}
+
+priv fn encode_worker(
+    move s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>>,
+    move s_remap: std.sync.Shared<Vec<u32>>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>>,
+    file_count: u32,
+) {
+    let local: Vec<EncodedShard> = []
+    loop {
+        let b: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(1u64, .Relaxed) })
+        if b >= 256u64 { break }
+        let chunks: Vec<Vec<u64>> = s_chunks.with({ (all: Vec<Vec<Vec<u64>>>) -> Vec<Vec<u64>> =>
+            all[b].clone()
+        })
+        let es: EncodedShard = s_remap.with({ (rm: Vec<u32>) -> EncodedShard =>
+            encode_shard(b, chunks, rm.view_of(), file_count)
+        })
+        local.push(move es)
+    }
+    res.with_mutex({ mut all: Vec<EncodedShard> =>
+        while local.len() > 0u64 {
+            match (try local.pop()) {
+                .Ok(es) => all.push(move es),
+                .Err(_) => break,
+            }
+        }
+    })
+    std.sync.Shared.release(move s_chunks)
+    std.sync.Shared.release(move s_remap)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+/// Linear-time 16-bit counting sort + posting encoder for one shard `(tri >> 16) == bucket`.
+priv fn encode_shard(bucket: u64, chunks: Vec<Vec<u64>>, remap: [u32], file_count: u32) -> EncodedShard {
+    let total_entries: u64 = 0u64
+    for ch in chunks { total_entries += ch.len() }
+    if total_entries == 0u64 {
+        return EncodedShard { bucket: bucket, trigram_count: 0u32, postings_count: 0u64, dir_entries: [], postings: [] }
+    }
+    let counts: Vec<u32> = Vec.filled(65536u64, 0u32)
+    let remapped_count: u64 = 0u64
+    for ch in chunks {
+        for p in ch {
+            let orig: u64 = p & 0xFFFF_FFFFu64
+            if orig < remap.len && remap[orig] != std.u32.MAX {
+                let low16: u64 = (p >> 32) & 0xFFFFu64
+                counts[low16] += 1u32
+                remapped_count += 1u64
+            }
+        }
+    }
+    if remapped_count == 0u64 {
+        return EncodedShard { bucket: bucket, trigram_count: 0u32, postings_count: 0u64, dir_entries: [], postings: [] }
+    }
+    let offsets: Vec<u32> = Vec.filled(65536u64, 0u32)
+    let acc: u32 = 0u32
+    for k in 0u64..65536u64 {
+        offsets[k] = acc
+        acc += counts[k]
+    }
+    let ids_flat: Vec<u32> = Vec.filled(remapped_count, 0u32)
+    for ch in chunks {
+        for p in ch {
+            let orig: u64 = p & 0xFFFF_FFFFu64
+            if orig < remap.len {
+                let dense: u32 = remap[orig]
+                if dense != std.u32.MAX {
+                    let low16: u64 = (p >> 32) & 0xFFFFu64
+                    let dst: u64 = offsets[low16].to_u64()
+                    ids_flat[dst] = dense
+                    offsets[low16] += 1u32
+                }
+            }
+        }
+    }
+    let dir_entries: Vec<(u32, u32, u32, u32)> = []
+    let postings: std.bytes.Bytes = std.bytes.Bytes.with_capacity(remapped_count)
+    let high_bits: u32 = (bucket.to_u32()) << 16
+    let bitset_bytes: u64 = (file_count.to_u64() + 7u64) / 8u64
+    let run_start: u64 = 0u64
+    let postings_count: u64 = 0u64
+    let ids_buf: Vec<u32> = []
+    let bs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for low16 in 0u64..65536u64 {
+        let cnt: u64 = counts[low16].to_u64()
+        if cnt == 0u64 { continue }
+        let run_end: u64 = run_start + cnt
+        ids_buf.clear()
+        for j in run_start..run_end { ids_buf.push(ids_flat[j]) }
+        run_start = run_end
+        if cnt > 1u64 { ids_buf.sort() }
+        // Deduplicate defensively (in case two chunks somehow carried the same id).
+        let w: u64 = 1u64
+        let prev: u32 = ids_buf[0]
+        for j in 1u64..ids_buf.len() {
+            let v: u32 = ids_buf[j]
+            if v != prev {
+                ids_buf[w] = v
+                prev = v
+                w += 1u32.to_u64()
+            }
+        }
+        if w < ids_buf.len() { ids_buf.truncate(w) }
+
+        let tri: u32 = high_bits | low16.to_u32()
+        let doc_freq: u32 = w.to_u32()
+        let rel_off: u32 = postings.len().to_u32()
+        let use_bitset: bool = file_count >= 8u32 && w * 8u64 >= file_count.to_u64()
+        if use_bitset {
+            bs_buf.clear()
+            bs_buf.resize(bitset_bytes, 0u8)
+            let bs_mut: [u8] = bs_buf.slice_mut(0u64, bitset_bytes)
+            for id in ids_buf {
+                let bi: u64 = (id >> 3).to_u64()
+                bs_mut[bi] = bs_mut[bi] | (1u8 << (id & 7u32).to_u8())
+            }
+            postings.push_bytes(bs_buf.view_of())
+            let blen: u32 = bitset_bytes.to_u32()
+            dir_entries.push((tri, DIR_KIND_BITSET | doc_freq, rel_off, blen))
+        } else {
+            pack_ids_into(ids_buf.view_of(), mut postings)
+            let blen: u32 = (postings.len().to_u32()) - rel_off
+            dir_entries.push((tri, doc_freq, rel_off, blen))
+        }
+        postings_count += w
+    }
+    EncodedShard {
+        bucket: bucket,
+        trigram_count: dir_entries.len().to_u32(),
+        postings_count: postings_count,
+        dir_entries: move dir_entries,
+        postings: std.bytes.Bytes.into_vec(move postings),
+    }
+}

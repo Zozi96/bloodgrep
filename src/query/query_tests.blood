@@ -136,3 +136,16 @@ test "long literals are accepted" {
     for _i in 0..5000 { long.push("x") }
     assert matches(long, Rules { fixed: true }, long)?
 }
+
+test "zero-copy and whole-buffer paths match line-by-line semantics" {
+    let sc: regex.Scratch = regex.Scratch.new()
+    let q_lit: Query = compile("needle", Rules { fixed: true, word: true })?
+    assert has_fast_literal(q_lit) && is_whole_buf_safe(q_lit) && !uses_pike(q_lit)
+    let buf: [u8] = b"preneedle\nneedle_x\n  needle!\n"
+    assert find_in_buf_from(q_lit, buf, 0u64, true, mut sc) == .Some((21u64, 27u64))
+    let q_icase: Query = compile("kiosk", Rules { fixed: true, icase: true })?
+    assert find_bytes_scratch(q_icase, std.bytes.of_str("a \u{212a}io\u{17f}k b"), mut sc) is .Some(_)
+    let q_anch: Query = compile("^needle", Rules {})?
+    assert !is_whole_buf_safe(q_anch)
+}
+

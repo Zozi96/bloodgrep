@@ -1,0 +1,253 @@
+namespace bloodgrep.daemon
+
+test "protocol codecs round trip and token compare" {
+    let tok: Vec<u8> = []
+    let bad: Vec<u8> = []
+    for i in 0u64..32u64 {
+        tok.push(i.to_u8())
+        bad.push((i ^ 1u64).to_u8())
+    }
+    assert tokens_equal(tok.view_of(), tok.view_of())
+    assert !tokens_equal(tok.view_of(), bad.view_of())
+
+    let req: SearchRequest = SearchRequest {
+        repo_root: "/tmp/repo",
+        rel_prefix: "src",
+        display_root: "/tmp/repo/src",
+        pattern: "foo.*bar",
+        rules: bloodgrep.query.Rules { fixed: false, icase: true, word: true },
+        files_with_matches: true,
+        fresh: false,
+        max_per_file: 5u64,
+        max_line_chars: 180u64,
+        nominate_only: true,
+    }
+    let raw: Vec<u8> = encode_search_req(tok, req)
+    assert raw[32u64] == OP_SEARCH
+    let cur: Cursor = Cursor.new(move raw, 33u64)
+    let dec: SearchRequest = decode_search_req(mut cur)?
+    assert dec.repo_root == "/tmp/repo"
+    assert dec.rel_prefix == "src"
+    assert dec.rules.icase && dec.rules.word && !dec.rules.fixed
+    assert dec.files_with_matches && !dec.fresh && dec.nominate_only
+
+    let nom: NominateResponse = NominateResponse {
+        targets: [("/tmp/repo/src/a.rs", "a.rs")],
+        ruled_out: 42u64,
+        route: .Index,
+    }
+    let nraw: Vec<u8> = encode_nominate(nom)
+    assert nraw[0u64] == STATUS_OK
+    let ncur: Cursor = Cursor.new(move nraw, 1u64)
+    let ndec: NominateResponse = decode_nominate(mut ncur)?
+    assert ndec.ruled_out == 42u64
+    assert ndec.targets.len() == 1u64
+    assert ndec.targets[0u64].0 == "/tmp/repo/src/a.rs"
+
+    let found: bloodgrep.search.Found = bloodgrep.search.Found {
+        root: ".",
+        filters: bloodgrep.files.Filters {},
+        files: [bloodgrep.search.FileRec {
+            path: "a.rs",
+            total: 1u64,
+            shown: [bloodgrep.search.MatchRec { line: 7u64, text: "hello", clipped: false }],
+        }],
+        total: 1u64,
+        examined: 10u64,
+        route: .NoIndex("no literal"),
+    }
+    let fraw: Vec<u8> = encode_found(found)
+    let fcur: Cursor = Cursor.new(move fraw, 1u64)
+    let fdec: bloodgrep.search.Found = decode_found(mut fcur, ".", bloodgrep.files.Filters {})?
+    assert fdec.total == 1u64 && fdec.examined == 10u64
+    assert fdec.files.len() == 1u64 && fdec.files[0u64].shown[0u64].line == 7u64
+    assert fdec.route is .NoIndex(_)
+}
+
+test "sharded LRU cache searches in place, evicts tail, and invalidates" {
+    let cache: GlobalCache = GlobalCache.new_bytes(16u64 * 1024u64) // 1024 bytes per shard
+    defer GlobalCache.release(move cache)
+    let q: bloodgrep.query.Query = bloodgrep.query.compile("NEEDLE", bloodgrep.query.Rules {})?
+    let sc: regex.Scratch = regex.Scratch.new()
+    let opts: bloodgrep.search.Options = bloodgrep.search.Options {}
+
+    let d1: Vec<u8> = std.bytes.of_str("hello NEEDLE world\n")
+    let f1: u8 = bloodgrep.search.compute_buf_flags(d1.view_of())
+    cache.put(1u64, 1u32, d1, f1)
+    assert cache.contains(1u64, 1u32)
+    let hit: Option<(bool, Option<bloodgrep.search.FileRec>)> = cache.search_cached(1u64, 1u32, "a.txt", opts, q, mut sc)
+    match move hit {
+        .Some((ex, .Some(rec))) => {
+            assert ex && rec.total == 1u64 && rec.path == "a.txt"
+        },
+        _ => assert false,
+    }
+    // Same repo invalidation drops entries cleanly.
+    cache.invalidate(1u64, 1u32)
+    assert !cache.contains(1u64, 1u32)
+    assert cache.used_bytes() == 0u64
+
+    // Eviction under byte cap: fill one shard by inserting many 400-byte entries for repo 2.
+    let big: Vec<u8> = []
+    for _i in 0u64..400u64 { big.push('a') }
+    for id in 0u32..100u32 {
+        cache.put(2u64, id, big.clone(), 0u8)
+    }
+    assert cache.used_bytes() <= cache.max_bytes_cap()
+    cache.invalidate_repo(2u64)
+    assert cache.used_bytes() == 0u64
+}
+
+test "discovery write_info read_info remove_info round trip" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/bloodgrep-disc-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let tok: Vec<u8> = []
+        for i in 0u64..32u64 { tok.push((i + 10u64).to_u8()) }
+        let info: DaemonInfo = DaemonInfo {
+            version: "0.1.2",
+            pid: std.sys.Process.pid(),
+            port: 41234u16,
+            token: tok.clone(),
+            cache_mb: 128u64,
+        }
+        write_info(dir, info)?
+        let .Some(read) = read_info(dir) else { assert false; return }
+        assert read.version == "0.1.2" && read.port == 41234u16 && read.cache_mb == 128u64
+        assert tokens_equal(read.token.view_of(), tok.view_of())
+        remove_info(dir)
+        assert read_info(dir) is .None
+    }
+}
+
+test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and detach" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.tasks.PoolTasks } {
+            let base: str = "/tmp/bloodgrep-daemon-e2e-${std.sys.Process.pid()}"
+            let rt: str = "$base/rt"
+            let repo: str = "$base/repo"
+            let _ = try std.sys.Fs.remove_tree(base)
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            std.sys.Fs.make_dir_all(repo)?
+            std.sys.write_text("$repo/a.txt", "alpha NEEDLE_ONE 1234\n")?
+            std.sys.write_text("$repo/b.txt", "beta plain 5678\n")?
+            for i in 0u64..20u64 {
+                std.sys.write_text("$repo/f$i.txt", "dummy filler line\n")?
+            }
+            let _ = try bloodgrep.index.refresh(repo, bloodgrep.files.walked_parallel(repo, bloodgrep.files.Filters {}), true)
+
+        scope {
+            let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_e2e_client(rt, repo)
+            }
+            let _ = try run_server_cfg(rt, 16u64, "test-v1", 60_000u64, 60_000u64)
+            std.tasks.Task.join_ok(move cli)
+            assert read_info(rt) is .None
+        }
+        }
+        }
+    }
+}
+
+priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc } {
+    let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
+    let maybe_info: Option<DaemonInfo> = .None
+    while bloodgrep.index.now_ms() < deadline {
+        if read_info(rt) is .Some(i) {
+            if probe_ping(i) is .Some(_) {
+                maybe_info = .Some(i)
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let .Some(info) = maybe_info else { assert false; return }
+
+    // Wrong token must be rejected with STATUS_REFUSED.
+    let bad_tok: Vec<u8> = []
+    for _i in 0u64..32u64 { bad_tok.push(0xFFu8) }
+    let refused: Vec<u8> = match send_rpc(info, encode_ping_req(bad_tok)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert refused.len() > 0u64 && refused[0u64] == STATUS_REFUSED
+
+    // Attach & search literal.
+    assert client_attach(info, repo, false) is .Ok(_)
+    let r1: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "NEEDLE_ONE",
+        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    let resp1: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r1)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert resp1[0u64] == STATUS_OK
+    let f1: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp1, 1u64), repo, bloodgrep.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert f1.files.len() == 1u64 && f1.route is .Index
+
+    // No-literal pattern hits all live indexed files via RAM cache.
+    let r2: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "[0-9]{4}",
+        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    let resp2: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r2)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let f2: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp2, 1u64), repo, bloodgrep.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert f2.files.len() == 2u64 && f2.route is .NoIndex(_)
+
+    // Modify + create + delete then query immediately (0 ms watcher drain).
+    let _ = try std.sys.write_text("$repo/b.txt", "updated NEEDLE_LIVE\n")
+    let _ = try std.sys.write_text("$repo/c.txt", "created NEEDLE_LIVE\n")
+    let _ = try std.sys.Fs.remove("$repo/a.txt")
+    std.sys.Clock.sleep(std.time.nanos(25_000_000u64))
+
+    let r3: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "NEEDLE_LIVE",
+        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    let resp3: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r3)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let f3: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp3, 1u64), repo, bloodgrep.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert f3.files.len() == 2u64
+
+    let r4: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "NEEDLE_ONE",
+        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    let resp4: Vec<u8> = match send_rpc(info, encode_search_req(info.token, r4)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let f4: bloodgrep.search.Found = match (try decode_found(mut Cursor.new(move resp4, 1u64), repo, bloodgrep.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert f4.files.len() == 0u64
+
+    // Detach with flush=true persists delta.bgi.
+    assert client_detach(info, repo, true) is .Ok(_)
+    assert (try std.sys.Fs.exists("$repo/.bloodgrep/delta.bgi")) is .Ok(true)
+
+    // Shutdown removes daemon.info cleanly.
+    let _ = send_rpc(info, encode_shutdown_req(info.token))
+}

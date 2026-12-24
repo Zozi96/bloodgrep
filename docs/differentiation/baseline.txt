@@ -1,0 +1,259 @@
+== build ==
+ok: built spoor.main -> ./spoor
+built ./spoor
+build exit=0
+spoor 0.1.0
+== blood test ==
+query-v2 test scope=workspace
+spoor.uninstall.execute keeps binary when symlink cannot be removed (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in spoor:spoor.uninstall.execute keeps binary when symlink cannot be removed#e3a59bb0f695 (src/uninstall/uninstall_tests.blood:405)
+2 != 0
+
+  rerun: blood test 'spoor.uninstall.execute keeps binary when symlink cannot be removed' --engine native
+listed=0 picked=83 executed=50 passed=82 failed=1 skipped=0 refused=0 cached=33
+bloodtest exit=1
+== test_cli.sh ==
+ok   scan exit 0 on match
+ok   needle in main.rs
+ok   needle in lib.rs
+ok   needle in readme (UTF-8)
+ok   needle in keep.log (negation)
+ok   needle in spaced path
+ok   ignored dir excluded
+ok   ignored log excluded
+ok   binary not examined
+ok   no match exit 1
+ok   bad flag exit 2
+ok   missing pattern exit 2
+ok   bad mcp timeout exit 2
+ok   mcp exit 0 when the last line has no newline
+ok   mcp answers a last line with no newline
+ok   refused pattern exit 2
+ok   refusal names the pattern bytes
+ok   refusal bytes do not move under -i
+ok   json shape
+ok   files-only says what the file cap leaves out
+ok   files-only with room for all has no notice
+ok   a scan of a small repo is declared
+ok   slow search is still running
+ok   a scan is declared before it is over
+ok   --scan with --index exit 2
+ok   --scan with --index conflict is explained
+ok   --index with --scan exit 2
+ok   index extra positional exit 2
+ok   index extra positional is explained
+ok   status extra positional exit 2
+ok   status extra positional is explained
+ok   drop extra positional exit 2
+ok   drop extra positional is explained
+ok   search of a missing folder exit 2
+ok   search of a missing folder is explained
+ok   search --json of a missing folder exit 2
+ok   search --json of a missing folder emits no JSON
+ok   search --json of a missing folder is explained
+ok   missing search folder is not created
+ok   index non-ASCII name exit 0
+ok   non-ASCII name --index exit 0
+ok   non-ASCII name --index finds file
+ok   non-ASCII name --scan exit 0
+ok   non-ASCII name --scan finds file
+ok   Latin-1 line is searched
+ok   bad byte inside a match
+ok   index exit 0
+ok   index file inside repo
+ok   indexed search exit 0
+ok   indexed finds planted file
+ok   indexed respects gitignore
+ok   index finds POSIX class
+ok   index equals scan for POSIX class
+ok   index finds Unicode property
+ok   index equals scan for Unicode property
+ok   index finds word edges
+ok   index equals scan for word edges
+ok   index finds extended mode
+ok   index equals scan for extended mode
+ok   index finds hex escape
+ok   index equals scan for hex escape
+ok   index finds unicode escape
+ok   index equals scan for unicode escape
+ok   index finds accented ignore-case
+ok   index equals scan for accented ignore-case
+ok   index finds accented literal ignore-case
+ok   index equals scan for accented literal ignore-case
+ok   index finds ignore-case class intersection
+ok   index equals scan for ignore-case class intersection
+ok   index finds ignore-case class with double negation
+ok   index equals scan for ignore-case class with double negation
+ok   index finds ignore-case whole word
+ok   index equals scan for ignore-case whole word
+ok   index finds literal metacharacters
+ok   index equals scan for literal metacharacters
+ok   index finds ignore-case word with many s and k
+ok   index equals scan for ignore-case word with many s and k
+ok   index finds ignore-case word with s and k
+ok   index equals scan for ignore-case word with s and k
+ok   ignore-case word with s and k uses the index
+ok   index finds Latin-1 line
+ok   index equals scan for Latin-1 line
+ok   Latin-1 line uses the index
+ok   index finds bad byte inside a match
+ok   index equals scan for bad byte inside a match
+ok   index finds replacement character
+ok   index equals scan for replacement character
+ok   index finds escaped replacement character
+ok   index equals scan for escaped replacement character
+ok   index finds literal replacement character
+ok   index equals scan for literal replacement character
+ok   text around a replacement character uses the index
+ok   index finds replacement character as one branch
+ok   index equals scan for replacement character as one branch
+ok   freshness: modified file found
+ok   freshness: new file found
+ok   freshness: deleted file gone (exit 1)
+ok   status pending zero after index
+ok   copied index is refused
+ok   copied index is rebuilt
+ok   copied index is used afterwards
+ok   second of two index runs exit 0
+ok   first of two index runs exit 0
+ok   index is used after two runs
+ok   drop exit 0
+ok   drop removes everything
+ok   status exit 1 without index
+FAIL binary file is remembered: missing [files: 2 (1 binary), 0 stale entries]
+FAIL only the unreadable file is pending: missing [pending: +1 new, ~0 changed, -0 gone (2 unchanged)]
+ok   file made readable is found
+ok   indexed file is found
+ok   binary file is not reported
+ok   another spelling uses the index
+ok   nothing left to index
+ok   index runs that failed beside searches
+ok   index runs that failed beside drops
+FAIL drop that cannot delete exit 1: expected [1] got [0]
+chmod: cannot access '/tmp/tmp.jfd7LMhry1/spell/.spoor': No such file or directory
+chmod: cannot access '/tmp/tmp.jfd7LMhry1/spell/.spoor/lock': No such file or directory
+FAIL index with a foreign lock exit 1: expected [1] got [0]
+FAIL foreign lock was replaced
+ok   status of an unreadable .spoor
+FAIL drop of an unreadable .spoor exit 1: expected [1] got [0]
+chmod: cannot access '/tmp/tmp.jfd7LMhry1/spell/.spoor': No such file or directory
+ok   index with a made-up folder hides nothing
+FAIL unknown full path is explained: missing [cannot tell the full path]
+ok   index through a link exit 1
+ok   drop through a link exit 1
+ok   file behind the link is untouched
+ok   search beside a link scans
+ok   search beside a hard-linked delta.bgi scans
+ok   index beside a hard-linked delta.bgi exit 0
+ok   file hard-linked as delta.bgi is untouched
+ok   search beside a sym-linked delta.bgi scans
+ok   index beside a sym-linked delta.bgi exit 0
+ok   file sym-linked as delta.bgi is untouched
+ok   index is used once the links are gone
+ok   'status' keeps an odd root on one line
+ok   'search SPOOR_ODD_NEEDLE --index' keeps an odd root on one line
+ok   'index' keeps an odd root on one line
+ok   'index' keeps an odd root on one line
+ok   'index --rebuild' keeps an odd root on one line
+ok   'status' keeps an odd root on one line
+ok   'search SPOOR_ODD_NEEDLE' keeps an odd root on one line
+ok   'drop' keeps an odd root on one line
+ok   'drop' keeps an odd root on one line
+ok   'nonsense' keeps an odd root on one line
+ok   a file name like a scope line gets ./
+ok   index of a missing folder exit 1
+ok   missing folder is not created
+ok   uninstall bad option exit 2
+ok   uninstall extra arg exit 2
+ok   uninstall --dry-run exit 0
+ok   uninstall --dry-run lists symlink
+ok   uninstall --dry-run lists binary
+ok   uninstall --dry-run notes foreign file
+ok   uninstall --dry-run leaves everything intact
+ok   uninstall non-TTY without --yes exit 1
+ok   uninstall non-TTY hints --yes
+ok   uninstall non-TTY leaves files intact
+FAIL uninstall with read-only symlink dir exit 1: expected [1] got [0]
+FAIL uninstall removed binary after symlink failure
+FAIL uninstall --yes via symlink exit 0: expected [0] got [127]
+ok   uninstall --yes removes symlink and binary
+ok   uninstall leaves foreign file untouched
+ok   uninstall -y via symlink exit 0
+ok   uninstall -y removes symlink and binary
+ok   uninstall keeps odd dir on one line
+ok   -l has no match count
+ok   -l has no scope line
+ok   -l has no omitted notice
+ok   live index exit 0
+ok   daemon status exit 0 when running
+ok   daemon status lists live repo
+ok   daemon search finds initial file
+ok   subdir parent-index matches --scan
+ok   daemon watcher sees modified file
+ok   daemon watcher sees created file
+ok   daemon watcher drops deleted file
+ok   --no-daemon reads disk base.bgi
+ok   --fresh finds live file
+ok   --hidden declares scanning
+ok   daemon stop exit 0
+ok   daemon status exit 1 after stop
+ok   --no-daemon sees modified edit flushed on daemon stop
+ok   --no-daemon sees created file flushed on daemon stop
+ok   --no-daemon without --fresh misses unindexed subdir file
+ok   --no-daemon --fresh subdir exit 0
+ok   --no-daemon --fresh subdir finds new file
+ok   --no-daemon --fresh subdir uses the index
+ok   --no-daemon --fresh dot-subdir exit 0
+ok   --no-daemon --fresh dot-subdir finds new file
+ok   parity daemon==no-daemon+fresh==scan (subdir)
+ok   -- separator leading-dash exit 0
+ok   -- separator leading-dash finds file
+ok   bracket leading-dash finds file
+ok   legacy v0.1.x index.db does not crash
+ok   legacy index falls back and finds
+ok   daemon finds file before rename
+ok   daemon finds file under renamed dir
+ok   daemon drops old renamed path
+ok   daemon sees edit under build/
+ok   daemon drops stale build/ content
+ok   setup leaves undecodable config untouched
+ok   parity daemon==no-daemon==scan (live repo)
+ok   daemon resists idle/slowloris/oversized flood (issue #4)
+ok   client deadlines recover from wedged daemon (issue #4)
+CLI TESTS FAILED
+cli exit=1
+== test_integrations.py ==
+ok   manifests valid and templates byte-for-byte in sync
+ok   setup, dry-run, idempotency, doctor, and remove work for all 6 agents + Grok Desktop
+ok   OpenCode V1 preservation and project-scope setup/doctor/remove work
+ok   Hermes flow-style YAML enabled lists roundtrip and unsupported forms are refused cleanly
+ok   uninstall removes integrations by default and respects --keep-integrations
+ok   hooks (all 6 agents, threshold, dedup, live OpenCode JS & Hermes Python plugins) work
+ALL INTEGRATION TESTS PASSED
+integrations exit=0
+== test_install.sh ==
+ok   happy path install
+ok   re-install over existing binary
+ok   corrupted checksum rejected
+ok   missing checksum entry rejected
+ok   duplicate checksum entries rejected
+ok   symlink entry rejected
+ok   path traversal entry rejected
+ok   extra archive entry rejected
+ok   existing directory destination refused
+ok   invalid version and repo rejected
+ok   SPOOR_INSTALL_DIR respected
+ok   glob entry rejected with matching file in CWD
+ok   trailing newline entry rejected
+ok   hardlink entry rejected
+ok   setuid entry rejected
+ok   unset HOME rejected
+ok   colon in archive filename handled safely
+ok   leading-dash archive filename handled safely
+ok   existing symlink destination replaced without touching target
+ok   auto-setup with zero detected agents exits cleanly
+ok   auto-setup configures detected agents
+ok   --no-setup skips agent auto-configuration
+ALL INSTALL TESTS PASSED
+install exit=0
+DONE

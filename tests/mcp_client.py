@@ -326,12 +326,17 @@ def main():
     assert r["isError"] is True and r["content"][0]["text"].startswith("graph: "), r
     print("ok   graph(mode='explore') combines symbol context within 1000 tokens and rejects missing target")
 
-    # edit_code placeholder returns clear pending-integration error until integrator wires spoor.edit.
+    # edit_code returns a dry-run Edit Plan by default on multi-file ops and rejects bad ops.
     send({"jsonrpc": "2.0", "id": 61, "method": "tools/call",
-          "params": {"name": "edit_code", "arguments": {"op": "rename_symbol", "path": fixture, "old_name": "a", "new_name": "b"}}})
+          "params": {"name": "edit_code", "arguments": {"op": "rename_symbol", "path": fixture, "old_name": "helper", "new_name": "helper_v2", "json": True}}})
     r = recv()["result"]
-    assert r["isError"] is True and "edit_code engine wiring pending integration" in r["content"][0]["text"], r
-    print("ok   edit_code placeholder returns pending integration error")
+    ed = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and ed["schema"] == "spoor.edit/v1" and ed["dry_run"] is True and ed["applied"] is False, ed
+    send({"jsonrpc": "2.0", "id": 61, "method": "tools/call",
+          "params": {"name": "edit_code", "arguments": {"op": "bogus_op", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is True and r["content"][0]["text"].startswith("edit_code: "), r
+    print("ok   edit_code returns live dry-run Edit Plan and rejects invalid op")
 
     # Old un-consolidated tool names are rejected as unknown tools (-32602).
     for old_tool in ("find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"):

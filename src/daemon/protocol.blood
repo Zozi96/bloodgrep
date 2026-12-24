@@ -30,6 +30,8 @@ pub const OP_FIND_FILES: u8 = 15u8
 pub const OP_CHANGES: u8 = 17u8
 /// Execute a warm `<5ms` Code Graph query against the daemon's cached CSR `GraphSnapshot`.
 pub const OP_GRAPH: u8 = 18u8
+/// Synchronously re-index touched files into `overlay`, `graph_overlay`, `GlobalCache`, `Journal`, and `Memory` after a Structured Edit.
+pub const OP_APPLY_REFRESH: u8 = 19u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -233,6 +235,16 @@ pub struct GraphRequest {
 pub struct GraphResponse {
     pub ok: bool,
     pub body: str,
+}
+
+pub struct ApplyRefreshRequest {
+    pub repo_root: str,
+    pub touched_rels: Vec<str>,
+}
+
+pub struct ApplyRefreshResponse {
+    pub refreshed: u64 = 0,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
 }
 
 // ---------------- low-level framing ----------------
@@ -1042,6 +1054,33 @@ pub fn decode_graph_resp(mut c: Cursor) -> GraphResponse fails { ProtoError } {
     let ok: bool = c.u8()? != 0u8
     let body: str = c.str()?
     GraphResponse { ok: ok, body: body }
+}
+
+pub fn encode_apply_refresh_req(token: Vec<u8>, repo_root: str, touched_rels: Vec<str>) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_APPLY_REFRESH)
+    put_str(mut b, repo_root)
+    put_str_vec(mut b, touched_rels)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_apply_refresh_req(mut c: Cursor) -> ApplyRefreshRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let touched_rels: Vec<str> = c.str_vec_max(65536u64)?
+    ApplyRefreshRequest { repo_root: repo_root, touched_rels: move touched_rels }
+}
+
+pub fn encode_apply_refresh_resp(resp: ApplyRefreshResponse) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    b.push_byte(STATUS_OK)
+    b.push_u64_le(resp.refreshed)
+    encode_watched(mut b, resp.watched)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_apply_refresh_resp(mut c: Cursor) -> ApplyRefreshResponse fails { ProtoError } {
+    let refreshed: u64 = c.u64()?
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    ApplyRefreshResponse { refreshed: refreshed, watched: watched }
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

@@ -569,13 +569,14 @@ def run_axis2(spoor, tmp, env_base, repo7k, runs):
                     last = r
                 latencies[label] = {
                     "ok": not last["is_error"],
+                    "first_call_ms": round(wr["ms"], 2),
                     "median_ms": round(statistics.median(times), 2),
                     "min_ms": round(min(times), 2),
                     "max_ms": round(max(times), 2),
                     "bytes": last["bytes"],
                     "tokens": last["tokens"],
                 }
-                print(f"  [graph/large7k] {label:18}: median={latencies[label]['median_ms']}ms ({last['bytes']}B, ok={not last['is_error']})", flush=True)
+                print(f"  [graph/large7k] {label:18}: first={latencies[label]['first_call_ms']}ms median={latencies[label]['median_ms']}ms ({last['bytes']}B, ok={not last['is_error']})", flush=True)
         finally:
             mcp.close()
 

@@ -21,12 +21,7 @@ Measured 2026-12-24 on Linux x86-64 (remote VM), median of 7 runs with
 
 Measured **2026-12-24** via [`bench/bench_v03.py`](bench/bench_v03.py)
 (**0 LLM tokens**, deterministic generated polyglot corpora `.py`/`.rs`/`.ts`/`.go`/`.java`,
-isolated `SPOOR_CACHE_DIR` and `SPOOR_RUNTIME_DIR`, median of 7 runs after 1 warmup).
-Axes 1 & 2 below were measured on `feat/v0.3-roadmap` commit **`ca46f34`**
-(pre-integration Wave 4 baseline; binary reports `spoor 0.2.0` prior to the
-`mcp-consolidate` version bump to `0.3.0`). Axes 3 & 4 final post-integration
-numbers (with `edit_code` enabled and `--post-consolidate` 7-tool MCP schema)
-are marked as pending placeholders for the final integrator rerun:
+isolated `SPOOR_CACHE_DIR` and `SPOOR_RUNTIME_DIR`, median of 7 runs after 1 warmup):
 
 ```sh
 python3 bench/bench_v03.py ./spoor --post-consolidate --json out.json --markdown out.md
@@ -36,7 +31,7 @@ python3 bench/bench_v03.py ./spoor --post-consolidate --json out.json --markdown
 
 - **OS / Arch:** `Linux 6.18.65 (x86_64)`
 - **CPU / RAM:** `Intel(R) Xeon(R) CPU @ 2.30GHz` (4 vCPUs), 15.6 GiB RAM
-- **spoor:** `spoor 0.2.0` (`ca46f34`, Blood **0.0.22** `--release`; Python `3.12.16`)
+- **spoor:** `spoor 0.3.0` (`feat/v0.3-roadmap`, Blood **0.0.22** `--release`; Python `3.12.16`)
 - **Installed rivals:** `rg` (ripgrep 14.1.0), `find` (GNU findutils 4.9.0)
 - **Not installed (skipped):** `bgrep`, `tgrep`, `fd`, `bfd`, `codegraph`, `graphify`, `codebase-memory-mcp`, `serena`
 
@@ -44,21 +39,21 @@ python3 bench/bench_v03.py ./spoor --post-consolidate --json out.json --markdown
 
 | Corpus | Query | `spoor` daemon | `spoor` disk | `spoor --scan` | `rg` | Files (`spoor` / `rg`) |
 |---|---|---:|---:|---:|---:|---:|
-| `small500` | `Q1_needle` (`ZQX_NEEDLE_SYMBOL`) | 4.51 | **4.05** | 9.70 | 13.42 | 5 / 5 |
-| `small500` | `Q2_regex` (`(def\|fn\|function\|func) [a-z_]+_handler`) | **4.55** | 5.04 | 8.58 | 13.75 | 10 / 10 |
-| `small500` | `Q3_broad` (`compute_total`) | **6.33** | 8.02 | 9.24 | 16.01 | 500 / 500 |
-| `small500` | `Q4_nolit` (`[0-9]{4}`) | **5.97** | 7.73 | 8.58 | 15.66 | 500 / 500 |
-| `small500` | `Q5_zero` (`// def fake(`) | 4.13 | **3.50** | 9.10 | 13.44 | 0 / 0 |
-| `large7k` | `Q1_needle` (`ZQX_NEEDLE_SYMBOL`) | 4.44 | **3.95** | 40.32 | 43.05 | 5 / 5 |
-| `large7k` | `Q2_regex` (`(def\|fn\|function\|func) [a-z_]+_handler`) | **5.26** | 6.10 | 37.46 | 41.31 | 140 / 140 |
-| `large7k` | `Q3_broad` (`compute_total`) | **20.07** | 41.83 | 45.28 | 93.87 | 7000 / 7000 |
-| `large7k` | `Q4_nolit` (`[0-9]{4}`) | **19.29** | 46.46 | 46.88 | 116.50 | 7000 / 7000 |
-| `large7k` | `Q5_zero` (`// def fake(`) | 4.38 | **3.50** | 34.14 | 38.00 | 0 / 0 |
+| `small500` | `Q1_needle` (`ZQX_NEEDLE_SYMBOL`) | 4.25 | **3.57** | 7.73 | 11.64 | 5 / 5 |
+| `small500` | `Q2_regex` (`(def\|fn\|function\|func) [a-z_]+_handler`) | **4.37** | 4.56 | 8.16 | 20.36 | 10 / 10 |
+| `small500` | `Q3_broad` (`compute_total`) | **8.43** | 13.01 | 14.75 | 27.02 | 500 / 500 |
+| `small500` | `Q4_nolit` (`[0-9]{4}`) | **9.64** | 12.96 | 15.93 | 31.68 | 500 / 500 |
+| `small500` | `Q5_zero` (`// def fake(`) | **7.16** | 9.04 | 23.06 | 23.44 | 0 / 0 |
+| `large7k` | `Q1_needle` (`ZQX_NEEDLE_SYMBOL`) | 7.30 | **5.61** | 61.88 | 57.89 | 5 / 5 |
+| `large7k` | `Q2_regex` (`(def\|fn\|function\|func) [a-z_]+_handler`) | **5.12** | 5.34 | 39.53 | 40.07 | 140 / 140 |
+| `large7k` | `Q3_broad` (`compute_total`) | **19.36** | 38.97 | 45.02 | 105.89 | 7000 / 7000 |
+| `large7k` | `Q4_nolit` (`[0-9]{4}`) | **18.98** | 39.68 | 45.47 | 120.01 | 7000 / 7000 |
+| `large7k` | `Q5_zero` (`// def fake(`) | 4.40 | **3.81** | 35.81 | 35.91 | 0 / 0 |
 
 | Corpus | `spoor files` (RAM) | `find` | `fd` | `bfd` |
 |---|---:|---:|---:|---:|
-| `small500` | 5.53 ms | **5.52 ms** | not installed | not installed |
-| `large7k` | 15.08 ms | **10.94 ms** | not installed | not installed |
+| `small500` | **7.24 ms** | 7.47 ms | not installed | not installed |
+| `large7k` | 13.61 ms | **10.12 ms** | not installed | not installed |
 
 **JSON `v2` vs `v1` vs `rg -n` (`large7k`, default 2,000-tok `spoor` budget vs unbounded `rg -n`):**
 
@@ -68,62 +63,62 @@ python3 bench/bench_v03.py ./spoor --post-consolidate --json out.json --markdown
 | `regex_handler` | 6,821 / 1,706 | 7,844 / 1,961 | −13.0% | 11,900 / 2,975 |
 | `broad_helper_10` | 7,769 / 1,943 | 7,922 / 1,981 | −1.9% | 38,198 / 9,550 |
 
-Notes: on `large7k`, `spoor --scan` beats `rg` on every query (5/5) and
-`spoor` daemon/disk hit exact file-count parity against `rg -l` (10/10 across
+Notes: `spoor` daemon/disk hit exact file-count parity against `rg -l` (10/10 across
 both corpora). On `needle_ZQX`, compact `spoor.search/v2` cuts JSON overhead
 by **47.3%** versus `v1` (`806 B` vs `1,530 B`).
 
 ### Axis 2 — Code Graph, Indexing & Live Consistency (`large7k`, 0 LLM tokens)
 
-- **Cold single-pass build:** **392.6 ms** (ADR-0006 limit ≤ 2,000 ms: PASS)
+- **Cold single-pass build:** **217.1 ms** (ADR-0006 limit ≤ 2,000 ms: PASS)
 - **Disk footprint:** `base.bgi` 769,040 B + `graph.bgi` 1,207,637 B = **1,976,677 B (1.89 MiB)** (limit ≤ 25 MiB: PASS)
 - **User-cache isolation (no `<repo>/.spoor/`):** PASS
-- **Parallel `spoor status`:** 40.14 ms
-- **Daemon RSS:** `VmRSS` 16,268 kB / `RssAnon` 10,548 kB
+- **Parallel `spoor status`:** 35.24 ms
+- **Daemon RSS:** `VmRSS` 16,436 kB / `RssAnon` 10,120 kB
 - **PipesHub 7-mutation incremental consistency:** **7/7** (all 7 checks match clean `--rebuild`)
 
-| Warm MCP Graph Query | Median (ms) | Min–Max (ms) | Bytes / Tokens | `<5 ms` |
-|---|---:|---:|---:|---|
-| `explore` | **1.94** | 1.24–4.86 | 833 B / 209 t | PASS |
-| `impact` | **1.90** | 1.79–2.64 | 11,393 B / 2,849 t | PASS |
-| `call_path` | **1.83** | 1.33–7.83 | 683 B / 171 t | PASS |
-| `file_deps_cycles` | **2.33** | 2.16–2.71 | 125 B / 32 t | PASS |
-| `dead_code` | **4.48** | 4.23–4.88 | 9,141 B / 2,286 t | PASS |
-| `arch_map` | **10.76** | 10.47–11.91 | 6,753 B / 1,689 t | OVER |
+| Warm MCP Graph Query | First call (ms) | Warm median (ms) | Min–Max (ms) | Bytes / Tokens | `<5 ms` (warm) |
+|---|---:|---:|---:|---:|---|
+| `explore` | 5.93 | **1.66** | 1.54–2.33 | 833 B / 209 t | PASS |
+| `impact` | 3.03 | **2.28** | 2.00–2.63 | 11,393 B / 2,849 t | PASS |
+| `call_path` | 2.31 | **1.70** | 1.59–1.92 | 683 B / 171 t | PASS |
+| `file_deps_cycles` | 2.86 | **2.53** | 2.42–2.65 | 125 B / 32 t | PASS |
+| `dead_code` | 4.90 | **4.66** | 4.34–5.28 | 9,141 B / 2,286 t | PASS |
+| `arch_map`¹ | 9.31 | **1.70** | 1.47–1.89 | 6,753 B / 1,689 t | PASS |
+
+1. First `arch_map` call computes 15-iteration fixed-point PageRank + label-propagation communities over 7,000 files / 14,000 defs (`9.31 ms`); the daemon caches the rendered result per `(top_k, budget, json)` (`1.70 ms` warm median) and invalidates the cache synchronously on any watcher event, reconcile, compaction, or `OP_APPLY_REFRESH` edit.
 
 ### Axis 3 — Structured Edits & Deletion Safety
 
-_Pending Wave 4 integration — run `python3 bench/bench_v03.py ./spoor --post-consolidate` after `edit_code` is merged and overwrite this subsection with the measured output._
-
 | Operation | OK | Latency (ms) | Tokens | Notes |
 |---|---|---:|---:|---|
-| `rename_dry_run` | TBD | TBD | TBD | pending `edit_code` integration |
-| `rename_apply` | TBD | TBD | TBD | pending `edit_code` integration |
-| `edit_symbol` | TBD | TBD | TBD | pending `edit_code` integration |
-| `atomic_rollback` | TBD | TBD | TBD | pending `edit_code` integration |
-| `deletion_dangling_detection` | TBD | TBD | TBD | pending `edit_code` integration |
+| `rename_dry_run` | PASS | 6.36 | 148 | `unchanged=True` (zero disk writes) |
+| `rename_apply` | PASS | 17.34 | 148 | atomic apply + sync `OP_APPLY_REFRESH` (tiny 2-file fixture = 41 t raw) |
+| `edit_symbol` | PASS | 8.12 | 75 | `expected_hash` verified (tiny single-fn fixture = 22 t raw) |
+| `atomic_rollback` | PASS | 0.50 | — | `refused=True`, `preserved=True` on stale `expected_hash` |
+| `deletion_dangling_detection` | PASS | 11.56 | 158 | `workspace_changes(mode="dangling")` post-delete |
 
 ### Axis 4 — 15-Task MCP Deterministic Eval (incl. `tools/list` schema overhead)
 
-_Pre-consolidation baseline measured on `ca46f34` with `--skip-edits` (11 temporary tools, `21,373 B` / `5,344 tok` schema overhead: **13/15 passed**, 0 failed, 2 skipped, `1,947` output tok + `5,344` schema tok = `7,291` total tok, `215.4 ms`). Pending final post-integration `--post-consolidate` rerun (7 consolidated tools, 15/15 active) — integrator overwrites this table._
+- **Tools exposed:** **7** polymorphic tools (`10,417 B` / **2,605 tok** schema overhead — **−51.3%** vs 11-tool pre-consolidation `21,373 B` / `5,344 tok`)
+- **Result:** **15/15 passed** (0 failed, 0 skipped), **15 calls**, `1,942` output tok + `2,605` schema tok = **`4,547` total tok**, **`199.54 ms`** total
 
-| # | Task | Pre-consolidate (`ca46f34`, `--skip-edits`) | Tokens | ms |
+| # | Task | Status | Tokens | ms |
 |---:|---|---|---:|---:|
-| 1 | search needle (v2) | PASS | 211 | 6.52 |
-| 2 | search regex + glob | PASS | 180 | 3.19 |
-| 3 | search context (-C 1) | PASS | 96 | 7.80 |
-| 4 | search multiline (-U) | PASS | 103 | 2.39 |
-| 5 | search boolean expr | PASS | 80 | 2.40 |
-| 6 | search near-miss | PASS | 89 | 5.51 |
-| 7 | find_files (daemon RAM) | PASS | 48 | 1.63 |
-| 8 | read_code (symbol + hash) | PASS | 77 | 1.87 |
-| 9 | graph explore | PASS | 385 | 6.47 |
-| 10 | graph impact (N-hop) | PASS | 230 | 13.60 |
-| 11 | graph call_path | PASS | 238 | 1.11 |
-| 12 | graph file_deps (cycles) | PASS | 52 | 6.74 |
-| 13 | workspace_changes (dangling) | PASS | 158 | 156.22 |
-| 14 | edit_code (rename dry-run) | SKIPPED (`--skip-edits`) | 0 | 0.00 |
-| 15 | edit_code (edit_symbol) | SKIPPED (`--skip-edits`) | 0 | 0.00 |
+| 1 | search needle (v2) | PASS | 211 | 6.16 |
+| 2 | search regex + glob | PASS | 180 | 3.77 |
+| 3 | search context (-C 1) | PASS | 96 | 8.35 |
+| 4 | search multiline (-U) | PASS | 103 | 2.42 |
+| 5 | search boolean expr | PASS | 80 | 2.72 |
+| 6 | search near-miss | PASS | 89 | 6.01 |
+| 7 | find_files (daemon RAM) | PASS | 48 | 1.83 |
+| 8 | read_code (symbol + hash) | PASS | 77 | 2.38 |
+| 9 | graph explore | PASS | 165 | 1.90 |
+| 10 | graph impact (N-hop) | PASS | 230 | 1.33 |
+| 11 | graph call_path | PASS | 238 | 1.49 |
+| 12 | graph file_deps (cycles) | PASS | 52 | 1.16 |
+| 13 | workspace_changes (dangling) | PASS | 158 | 138.58 |
+| 14 | edit_code (rename dry-run) | PASS | 148 | 2.96 |
+| 15 | edit_code (edit_symbol) | PASS | 67 | 18.48 |
 
 ## v0.2.0 agent benchmarks (§6)
 

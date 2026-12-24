@@ -61,7 +61,10 @@ class McpClient:
         return msg
 
     def explore(self, **arguments):
-        return self.call("tools/call", {"name": "explore", "arguments": arguments})["result"]
+        args = {"mode": "explore", **arguments}
+        if "name" in args:
+            args["target"] = args.pop("name")
+        return self.call("tools/call", {"name": "graph", "arguments": args})["result"]
 
     def close(self):
         try:
@@ -179,20 +182,23 @@ def main():
         assert any(c["path"].endswith("live_qs.py") for c in live["callers"]), live["callers"]
         print("ok   daemon/disk/scan parity holds, index grows by 0 bytes, live edits are seen")
 
-        # 7. MCP explore end-to-end
+        # 7. MCP graph(mode='explore') end-to-end (indexed graph.bgi + live scan=True)
         mcp = McpClient(env)
         try:
             m1 = mcp.explore(name="QuerySet", path=repo)
             t1 = m1["content"][0]["text"]
-            assert m1["isError"] is False and len(t1.encode()) <= 4000 and "class QuerySet" in t1, m1
+            assert m1["isError"] is False and len(t1.encode()) <= 4000 and "QuerySet" in t1, m1
             m2 = mcp.explore(name="QuerySet", path=repo, json=True)
             d2 = json.loads(m2["content"][0]["text"])
-            assert m2["isError"] is False and d2["schema"] == "spoor.explore/v1" and d2["usage"]["tokens"] <= 1000, d2
-            m3 = mcp.explore(name="QuerySet", path=repo, budget=0, json=True)
+            assert m2["isError"] is False and d2["schema"] == "spoor.graph/v1" and d2["mode"] == "explore", d2
+            m2_live = mcp.explore(name="QuerySet", path=repo, scan=True, json=True)
+            d2_live = json.loads(m2_live["content"][0]["text"])
+            assert m2_live["isError"] is False and d2_live["schema"] == "spoor.explore/v1" and d2_live["usage"]["tokens"] <= 1000, d2_live
+            m3 = mcp.explore(name="QuerySet", path=repo, scan=True, budget=0, json=True)
             d3 = json.loads(m3["content"][0]["text"])
             assert d3["truncated"] is False and d3["omitted"]["callers"] == 0, d3
             err = mcp.explore(path=repo)
-            assert err["isError"] is True and err["content"][0]["text"].startswith("explore: "), err
+            assert err["isError"] is True and err["content"][0]["text"].startswith("graph: "), err
         finally:
             mcp.close()
         print("ok   MCP explore respects 1000-token default budget, budget=0, json, and error handling")

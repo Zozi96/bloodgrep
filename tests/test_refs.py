@@ -61,7 +61,12 @@ class McpClient:
         return msg
 
     def find_references(self, **arguments):
-        return self.call("tools/call", {"name": "find_references", "arguments": arguments})["result"]
+        args = dict(arguments)
+        if "mode" not in args:
+            args["mode"] = "refs"
+        if "name" in args:
+            args["target"] = args.pop("name")
+        return self.call("tools/call", {"name": "graph", "arguments": args})["result"]
 
     def close(self):
         try:
@@ -235,9 +240,9 @@ def main():
             assert m2["isError"] is False and "3 definitions across 3 files" in m2["content"][0]["text"], m2
             m3 = mcp.find_references(name="save", path=repo, mode="callees", json=True)
             assert m3["isError"] is False and json.loads(m3["content"][0]["text"])["mode"] == "callees", m3
-            for bad in ({}, {"name": "save", "path": repo, "mode": "impact"}, {"name": "save", "path": repo, "scan": True, "index": True}):
+            for bad in ({}, {"name": "save", "path": repo, "mode": "bogus"}, {"name": "save", "path": repo, "scan": True, "index": True}):
                 err = mcp.find_references(**bad)
-                assert err["isError"] is True and err["content"][0]["text"].startswith("find_references: "), (bad, err)
+                assert err["isError"] is True and err["content"][0]["text"].startswith("graph: "), (bad, err)
         finally:
             mcp.close()
         print("ok   MCP find_references supports refs, callers, callees, and error handling")

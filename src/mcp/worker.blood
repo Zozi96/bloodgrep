@@ -1002,9 +1002,65 @@ priv fn batch_reply(id: std.json.Value, first: spoor.batch.Query, also: std.json
 }
 
 /// Run one tools/call edit_code request, in the worker.
-/// Placeholder until `integrator` connects `spoor.edit`.
-priv fn edit_reply(id: std.json.Value, _args: std.json.Value, _version: str) -> str {
-    tool_error(id, "edit_code", "edit_code engine wiring pending integration")
+priv fn edit_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let op: str = member(args, "op").as_str() ?? member(args, "mode").as_str() ?? ""
+    if op != "rename_symbol" && op != "batch_replace" && op != "edit_symbol" && op != "insert_after_symbol" {
+        return tool_error(id, "edit_code", spoor.budget.one_line("'op' must be rename_symbol, batch_replace, edit_symbol, or insert_after_symbol, not '$op'"))
+    }
+    let is_multi: bool = op == "rename_symbol" || op == "batch_replace"
+    let dry_run: bool = member(args, "dry_run").as_bool() ?? is_multi
+    let confirm: bool = member(args, "confirm").as_bool() ?? false
+    let path: str = member(args, "path").as_str() ?? ""
+    let file: str = member(args, "file").as_str() ?? ""
+    let old_name: str = member(args, "old_name").as_str() ?? member(args, "symbol").as_str() ?? ""
+    let new_name: str = member(args, "new_name").as_str() ?? member(args, "replacement").as_str() ?? ""
+    let symbol: str = member(args, "symbol").as_str() ?? member(args, "old_name").as_str() ?? ""
+    let new_body: str = member(args, "new_body").as_str() ?? member(args, "content").as_str() ?? ""
+    let content: str = member(args, "content").as_str() ?? member(args, "new_body").as_str() ?? ""
+    let expected_hash: str = member(args, "expected_hash").as_str() ?? ""
+    let json: bool = member(args, "json").as_bool() ?? false
+    let expected_hashes: Map<str, str> = Map.new()
+    let eh_val: std.json.Value = member(args, "expected_hashes")
+    match eh_val {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            for i in 0u64..n {
+                let k: str = std.buf.get(keys, i).clone()
+                if std.buf.get(values, i).as_str() is .Some(hv) {
+                    expected_hashes.insert(k, hv)
+                }
+            }
+        },
+        _ => (),
+    }
+    let req: spoor.edit.EditRequest = spoor.edit.EditRequest {
+        version: version.clone(),
+        op: op,
+        root: if path.len() > 0u64 { path } else { "." },
+        file: file,
+        old_name: old_name,
+        new_name: new_name,
+        pattern: member(args, "pattern").as_str() ?? "",
+        replacement: member(args, "replacement").as_str() ?? "",
+        fixed: member(args, "fixed").as_bool() ?? false,
+        globs: str_array(args, "globs"),
+        types: str_array(args, "types"),
+        types_not: str_array(args, "types_not"),
+        symbol: symbol,
+        new_body: new_body,
+        content: content,
+        expected_hash: expected_hash,
+        expected_hashes: move expected_hashes,
+        include_strings: member(args, "include_strings").as_bool() ?? false,
+        include_comments: member(args, "include_comments").as_bool() ?? false,
+        dry_run: dry_run,
+        confirm: confirm,
+        no_daemon: member(args, "no_daemon").as_bool() ?? false,
+    }
+    let res: spoor.edit.EditResult = spoor.edit.run_edit(req)
+    let out: str = spoor.edit.render_edit(res, json)
+    let is_err: bool = res.error.len() > 0u64
+    tool_result(id, [out], is_err)
 }
 
 /// Run one tools/call index_manage request (`status`, `build`, or `drop`), in the worker.

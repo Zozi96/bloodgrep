@@ -93,7 +93,10 @@ class McpClient:
         return msg
 
     def find_symbol(self, **arguments):
-        msg = self.call("tools/call", {"name": "find_symbol", "arguments": arguments})
+        args = {"mode": "def", **arguments}
+        if "name" in args:
+            args["target"] = args.pop("name")
+        msg = self.call("tools/call", {"name": "graph", "arguments": args})
         return msg["result"]
 
     def close(self):
@@ -403,7 +406,7 @@ def main():
                 {"outline": True, "path": repo},
             ):
                 err = mcp.find_symbol(**bad_args)
-                assert err["isError"] is True and err["content"][0]["text"].startswith("find_symbol: "), (bad_args, err)
+                assert err["isError"] is True and err["content"][0]["text"].startswith("graph: "), (bad_args, err)
         finally:
             mcp.close()
         print("ok   MCP find_symbol supports lookup, outline, pagination, mentions, near-miss, and errors")

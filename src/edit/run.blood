@@ -1,0 +1,352 @@
+namespace spoor.edit
+
+// Shared Structured Edit runner for both CLI (`spoor rename|replace|edit`) and
+// MCP (`edit_code`), wiring candidate gathering, `GraphSnapshot` Edge Confidence,
+// tiered safety, live `lstat` ident refresh, atomic apply/rollback, synchronous
+// post-edit daemon refresh (`OP_APPLY_REFRESH`), and post-edit Dangling
+// Reference verification (ADR-0006 §6).
+
+pub struct EditRequest {
+    pub version: str,
+    /// `"rename_symbol" | "batch_replace" | "edit_symbol" | "insert_after_symbol"`.
+    pub op: str,
+    pub root: str = ".",
+    pub file: str = "",
+    pub old_name: str = "",
+    pub new_name: str = "",
+    pub pattern: str = "",
+    pub replacement: str = "",
+    pub fixed: bool = false,
+    pub globs: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub types_not: Vec<str> = [],
+    pub symbol: str = "",
+    pub new_body: str = "",
+    pub content: str = "",
+    pub expected_hash: str = "",
+    pub expected_hashes: Map<str, str> = Map.new(),
+    pub include_strings: bool = false,
+    pub include_comments: bool = false,
+    pub dry_run: bool = true,
+    pub confirm: bool = false,
+    pub no_daemon: bool = false,
+}
+
+/// Run a complete Structured Edit lifecycle: plan, refresh live `FileIdent`s,
+/// apply atomically (unless `dry_run`), synchronously refresh the daemon
+/// (`OP_APPLY_REFRESH`), and check for post-edit Dangling References.
+pub fn run_edit(req: EditRequest) -> EditResult needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    if req.op == "rename_symbol" {
+        return run_rename_symbol(req)
+    }
+    if req.op == "batch_replace" {
+        return run_batch_replace(req)
+    }
+    if req.op == "edit_symbol" || req.op == "insert_after_symbol" {
+        return run_single_file_edit(req)
+    }
+    error_result(req.op, req.dry_run, "unknown edit op '${req.op}'; expected rename_symbol, batch_replace, edit_symbol, or insert_after_symbol")
+}
+
+priv fn load_graph_snapshot_opt(repo_root: str) -> Option<spoor.graph.GraphSnapshot> needs { std.sys.Fs, std.sys.Env } {
+    let idx_dir: str = spoor.index.dir_of(repo_root)
+    let res = try spoor.index.open_base_map_in(repo_root, idx_dir)
+    match move res {
+        .Err(_) => .None,
+        .Ok((base_map, base_hdr)) => {
+            let base_tag: u64 = base_hdr.header_hash
+            let _ = try std.ReadMap.close(move base_map)
+            let snap: spoor.graph.GraphSnapshot = spoor.graph.load_snapshot(idx_dir, base_tag)
+            if snap.valid { .Some(move snap) } else { .None }
+        },
+    }
+}
+
+priv fn gather_edit_files(
+    version: str,
+    root: str,
+    pattern: str,
+    rules: spoor.query.Rules,
+    filters: spoor.files.Filters,
+    no_daemon: bool,
+) -> std.Result<(Option<str>, Vec<(str, str, Vec<u8>)>), str> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(s) = st else {
+        return .Err("no file or folder at $root")
+    }
+    if s.kind == std.sys.FileKind.File {
+        let bytes: Vec<u8> = match (try std.sys.Fs.read(root)) {
+            .Ok(b) => move b,
+            .Err(_) => return .Err("cannot read $root"),
+        }
+        let repo_opt: Option<str> = .None
+        let rel: str = spoor.files.normalize_sep(root)
+        if spoor.index.find_index_root(root) is .Some((rr, rp)) {
+            repo_opt = .Some(rr)
+            if rp.len() > 0u64 { rel = rp }
+        }
+        return .Ok((repo_opt, [(rel, root.clone(), move bytes)]))
+    }
+    if s.kind != std.sys.FileKind.Dir {
+        return .Err("not a regular file or folder: $root")
+    }
+    let repo_opt: Option<str> = .None
+    let rel_prefix: str = ""
+    if spoor.index.find_index_root(root) is .Some((rr, rp)) {
+        repo_opt = .Some(rr.clone())
+        rel_prefix = rp.clone()
+        if !no_daemon && pattern.len() > 0u64 {
+            let _ = spoor.daemon.ensure_running(version, .None)
+            let opts: spoor.search.Options = spoor.search.Options { filters: filters.clone() }
+            if move spoor.daemon.try_nominate(version, rr, rp, root, pattern, rules, opts) is .Ok(nom) {
+                let out: Vec<(str, str, Vec<u8>)> = Vec.with_capacity(nom.targets.len())
+                for (abspath, display) in nom.targets {
+                    let rel: str = display_to_repo_rel(display, root, rel_prefix)
+                    if (try std.sys.Fs.read(abspath)) is .Ok(bytes) {
+                        if !spoor.files.is_binary(bytes.view_of()) {
+                            out.push((rel, abspath.clone(), move bytes))
+                        }
+                    }
+                }
+                return .Ok((repo_opt, move out))
+            }
+        }
+    }
+    let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, filters)
+    let out: Vec<(str, str, Vec<u8>)> = Vec.with_capacity(walked.len())
+    for w in walked {
+        let rel: str = if rel_prefix.len() > 0u64 { "$rel_prefix/${w.rel}" } else { w.rel.clone() }
+        if (try std.sys.Fs.read(w.abspath)) is .Ok(bytes) {
+            if !spoor.files.is_binary(bytes.view_of()) {
+                out.push((rel, w.abspath.clone(), move bytes))
+            }
+        }
+    }
+    .Ok((repo_opt, move out))
+}
+
+priv fn display_to_repo_rel(display: str, root: str, rel_prefix: str) -> str {
+    let norm_d: str = spoor.files.normalize_sep(display)
+    let norm_r: str = spoor.files.normalize_sep(root)
+    let sub: str = if norm_r != "." && norm_r != "/" && norm_d.starts_with("$norm_r/") {
+        norm_d[norm_r.len() + 1u64..norm_d.len()].clone()
+    } else {
+        norm_d
+    }
+    while sub.starts_with("./") { sub = sub[2u64..sub.len()].clone() }
+    if rel_prefix.len() > 0u64 && !sub.starts_with("$rel_prefix/") {
+        "$rel_prefix/$sub"
+    } else {
+        sub
+    }
+}
+
+priv fn collect_post_dangling(
+    version: str,
+    root: str,
+    repo_opt: Option<str>,
+    removed_defs: Vec<str>,
+    no_daemon: bool,
+) -> Vec<spoor.changes.DanglingRef> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    if removed_defs.len() == 0u64 { return [] }
+    let scan_root: str = match repo_opt {
+        .Some(rr) => rr.clone(),
+        .None => {
+            let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+            if st is .Some(s) && s.kind == std.sys.FileKind.Dir { root.clone() } else { return [] }
+        },
+    }
+    let candidates: Vec<(str, Vec<u8>)> = []
+    let seen_paths: Set<str> = Set.new()
+    let used_daemon: bool = false
+    if repo_opt is .Some(rr) && !no_daemon {
+        for def_name in removed_defs {
+            if move spoor.daemon.try_nominate(version, rr, "", rr, def_name, spoor.query.Rules { fixed: true, word: true }, spoor.search.Options {}) is .Ok(nom) {
+                used_daemon = true
+                for (abspath, display) in nom.targets {
+                    let rel: str = display_to_repo_rel(display, rr, "")
+                    if !seen_paths.insert(rel.clone()) { continue }
+                    if (try std.sys.Fs.read(abspath)) is .Ok(bytes) {
+                        if !spoor.files.is_binary(bytes.view_of()) {
+                            candidates.push((rel, move bytes))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !used_daemon {
+        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(scan_root, spoor.files.Filters {})
+        for w in walked {
+            if !seen_paths.insert(w.rel.clone()) { continue }
+            if (try std.sys.Fs.read(w.abspath)) is .Ok(bytes) {
+                if !spoor.files.is_binary(bytes.view_of()) {
+                    candidates.push((w.rel.clone(), move bytes))
+                }
+            }
+        }
+    }
+    if candidates.len() == 0u64 { return [] }
+    let dr: spoor.changes.ChangesResult = spoor.changes.find_dangling_refs(scan_root, [], removed_defs, candidates, 2000u64)
+    move dr.dangling
+}
+
+priv fn run_rename_symbol(req: EditRequest) -> EditResult needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let old_name: str = if req.old_name.len() > 0u64 { req.old_name.clone() } else { req.symbol.clone() }
+    let new_name: str = if req.new_name.len() > 0u64 { req.new_name.clone() } else { req.replacement.clone() }
+    let filters: spoor.files.Filters = spoor.files.Filters {
+        globs: req.globs.clone(),
+        types: req.types.clone(),
+        types_not: req.types_not.clone(),
+    }
+    let (repo_opt, files) = match gather_edit_files(req.version, req.root, old_name, spoor.query.Rules { fixed: true, word: true }, filters, req.no_daemon) {
+        .Ok(pair) => move pair,
+        .Err(why) => return error_result("rename_symbol", req.dry_run, why),
+    }
+    let snap_opt: Option<spoor.graph.GraphSnapshot> = match repo_opt {
+        .Some(rr) => load_graph_snapshot_opt(rr),
+        .None => .None,
+    }
+    let eff_hashes: Map<str, str> = req.expected_hashes.clone()
+    if !req.dry_run && eff_hashes.len() == 0u64 {
+        if req.confirm {
+            for (rel, _abs, bytes) in files {
+                eff_hashes.insert(rel.clone(), spoor.read.format_hash_hex(spoor.read.content_hash(bytes.view_of())))
+            }
+        } else if req.expected_hash.len() > 0u64 && files.len() == 1u64 {
+            eff_hashes.insert(files[0u64].0.clone(), req.expected_hash.clone())
+        }
+    }
+    let plan: EditPlan = plan_rename_symbol(
+        req.root,
+        old_name,
+        new_name,
+        files,
+        snap_opt,
+        req.include_strings,
+        req.include_comments,
+        req.dry_run,
+        eff_hashes,
+    )
+    if !plan.dry_run && plan.error.len() == 0u64 {
+        if plan.files.len() > 1u64 && !req.confirm && req.expected_hashes.len() == 0u64 {
+            plan.dry_run = true
+            plan.error = "multi-file rename_symbol requires confirm=true (or --apply) to apply ${plan.files.len()} files"
+        } else {
+            refresh_plan_idents(mut plan)
+        }
+    }
+    let res: EditResult = execute_edit(move plan, false, "", [], [])
+    if res.applied {
+        if repo_opt is .Some(rr) && !req.no_daemon {
+            let _ = spoor.daemon.try_apply_refresh(req.version, rr, res.changed_files)
+        }
+        res.dangling = collect_post_dangling(req.version, req.root, repo_opt, [old_name], req.no_daemon)
+    }
+    res
+}
+
+priv fn run_batch_replace(req: EditRequest) -> EditResult needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let filters: spoor.files.Filters = spoor.files.Filters {
+        globs: req.globs.clone(),
+        types: req.types.clone(),
+        types_not: req.types_not.clone(),
+    }
+    let (repo_opt, files) = match gather_edit_files(req.version, req.root, req.pattern, spoor.query.Rules { fixed: req.fixed }, filters, req.no_daemon) {
+        .Ok(pair) => move pair,
+        .Err(why) => return error_result("batch_replace", req.dry_run, why),
+    }
+    let plan: EditPlan = plan_batch_replace(
+        req.root,
+        req.pattern,
+        req.replacement,
+        req.fixed,
+        req.globs,
+        req.types,
+        req.types_not,
+        files,
+        req.dry_run,
+    )
+    if !plan.dry_run && plan.error.len() == 0u64 {
+        if plan.files.len() > 1u64 && !req.confirm && req.expected_hashes.len() == 0u64 {
+            plan.dry_run = true
+            plan.error = "multi-file batch_replace requires confirm=true (or --apply) to apply ${plan.files.len()} files"
+        } else {
+            refresh_plan_idents(mut plan)
+        }
+    }
+    let req_hash: bool = !plan.dry_run && plan.files.len() == 1u64 && req.expected_hash.len() > 0u64
+    let res: EditResult = execute_edit(move plan, req_hash, req.expected_hash, [], [])
+    if res.applied {
+        if repo_opt is .Some(rr) && !req.no_daemon {
+            let _ = spoor.daemon.try_apply_refresh(req.version, rr, res.changed_files)
+        }
+    }
+    res
+}
+
+priv fn symbol_leaf_name(sym: str) -> str {
+    match std.bytes.rfind_byte(std.bytes.of_str(sym), '.') {
+        .Some(dot) => if dot + 1u64 < sym.len() { sym[dot + 1u64..sym.len()].clone() } else { sym.clone() },
+        .None => sym.clone(),
+    }
+}
+
+priv fn def_present_in_bytes(rel: str, bytes: [u8], leaf_name: str) -> bool {
+    let fg: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(rel, bytes)
+    for d in fg.defs {
+        if d.name == leaf_name { return true }
+    }
+    false
+}
+
+priv fn run_single_file_edit(req: EditRequest) -> EditResult needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let target_path: str = if req.file.len() > 0u64 { req.file.clone() } else { req.root.clone() }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(target_path)?) } catch { std.sys.IoError { .. } => .None }
+    if !(st is .Some(s) && s.kind == std.sys.FileKind.File) {
+        return error_result(req.op, req.dry_run, "no file at $target_path")
+    }
+    let data: Vec<u8> = match (try std.sys.Fs.read(target_path)) {
+        .Ok(b) => move b,
+        .Err(_) => return error_result(req.op, req.dry_run, "cannot read $target_path"),
+    }
+    let repo_opt: Option<str> = .None
+    let rel: str = spoor.files.normalize_sep(target_path)
+    if spoor.index.find_index_root(target_path) is .Some((rr, rp)) {
+        repo_opt = .Some(rr)
+        if rp.len() > 0u64 { rel = rp }
+    }
+    let repo_str: str = match repo_opt {
+        .Some(rr) => rr.clone(),
+        .None => ".",
+    }
+    let sym: str = if req.symbol.len() > 0u64 { req.symbol.clone() } else { req.old_name.clone() }
+    let plan: EditPlan = if req.op == "edit_symbol" {
+        let body: str = if req.new_body.len() > 0u64 { req.new_body.clone() } else { req.content.clone() }
+        plan_edit_symbol(repo_str, rel, target_path, data.view_of(), sym, body, req.expected_hash, req.dry_run)
+    } else {
+        let ins: str = if req.content.len() > 0u64 { req.content.clone() } else { req.new_body.clone() }
+        plan_insert_after_symbol(repo_str, rel, target_path, data.view_of(), sym, ins, req.expected_hash, req.dry_run)
+    }
+    let removed_defs: Vec<str> = []
+    if !plan.dry_run && plan.error.len() == 0u64 {
+        refresh_plan_idents(mut plan)
+        if req.op == "edit_symbol" && plan.files.len() == 1u64 {
+            let leaf: str = symbol_leaf_name(sym)
+            if def_present_in_bytes(rel, data.view_of(), leaf) && !def_present_in_bytes(rel, plan.files[0u64].new_bytes.view_of(), leaf) {
+                removed_defs.push(leaf)
+            }
+        }
+    }
+    let require_hash: bool = !req.dry_run
+    let res: EditResult = execute_edit(move plan, require_hash, req.expected_hash, [], [])
+    if res.applied {
+        if repo_opt is .Some(rr) && !req.no_daemon {
+            let _ = spoor.daemon.try_apply_refresh(req.version, rr, res.changed_files)
+        }
+        if removed_defs.len() > 0u64 {
+            res.dangling = collect_post_dangling(req.version, repo_str, repo_opt, removed_defs, req.no_daemon)
+        }
+    }
+    res
+}

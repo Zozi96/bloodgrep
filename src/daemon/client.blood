@@ -369,6 +369,31 @@ pub fn try_graph_with(
     }
 }
 
+/// Synchronously refresh touched files in a running daemon after a Structured Edit (`OP_APPLY_REFRESH = 19u8`).
+pub fn try_apply_refresh(
+    version: str,
+    repo_root: str,
+    touched_rels: Vec<str>,
+) -> std.Result<ApplyRefreshResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_apply_refresh_with(info, repo_root, touched_rels)
+}
+
+/// `Env`-free variant of `try_apply_refresh`.
+pub fn try_apply_refresh_with(
+    info: DaemonInfo,
+    repo_root: str,
+    touched_rels: Vec<str>,
+) -> std.Result<ApplyRefreshResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_apply_refresh_req(info.token, repo_root, touched_rels), CLIENT_SEARCH_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_apply_refresh_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
 /// Mark in a result of the daemon what `session` was sent before. Without
 /// an answer nothing is marked, and nothing will be remembered.
 pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, options: spoor.search.Options) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {

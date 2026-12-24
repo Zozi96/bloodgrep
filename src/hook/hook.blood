@@ -12,7 +12,7 @@ namespace spoor.hook
 //   Always fail open.
 // - SessionStart: never mutate repos or auto-index silently. If indexed, warm
 //   the daemon and emit a brief context note + hot map. If unindexed and
-//   >= 500 files, emit a hint suggesting `spoor index` / `index_repo`.
+//   >= 500 files, emit a hint suggesting `spoor index` / `index_manage`.
 
 priv const FILE_THRESHOLD: u64 = 500u64
 priv const PRE_TOOL_WALK_TIMEOUT_MS: u64 = 150u64
@@ -679,11 +679,11 @@ pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> st
     if repo_opt is .Some((repo_root, _)) {
         let _ = spoor.daemon.ensure_running(version, .None)
         let clean: str = spoor.budget.one_line(repo_root)
-        let base_head: str = "spoor index is active for $clean. Prefer search_code, find_files, read_code, explore, find_symbol, or find_references over grep/find."
+        let base_head: str = "spoor index is active for $clean. Prefer search_code, find_files, read_code, or graph over grep/find."
         let room: u64 = if HOTMAP_MAX_BYTES > base_head.len() + 25u64 { HOTMAP_MAX_BYTES - base_head.len() - 25u64 } else { 0u64 }
         let (live_files, hot) = build_hot_map(repo_root, room)
         let head: str = if live_files > 0u64 {
-            "spoor index is active for $clean ($live_files files). Prefer search_code, find_files, read_code, explore, find_symbol, or find_references over grep/find."
+            "spoor index is active for $clean ($live_files files). Prefer search_code, find_files, read_code, or graph over grep/find."
         } else {
             base_head
         }
@@ -695,7 +695,7 @@ pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> st
         return emit_session_context(agent, msg)
     }
     if spoor.files.reaches_file_threshold(dir, FILE_THRESHOLD, SESSION_WALK_TIMEOUT_MS) {
-        return emit_session_context(agent, "This repository has 500+ searchable files and no spoor index yet. Suggest or run `spoor index` (or the index_repo MCP tool) for fast indexed searches.")
+        return emit_session_context(agent, "This repository has 500+ searchable files and no spoor index yet. Suggest or run `spoor index` (or index_manage action='build') for fast indexed searches.")
     }
     emit_allow(agent)
 }

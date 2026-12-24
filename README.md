@@ -231,9 +231,9 @@ spoor dead [path] [--scope PREFIX]                      # unreferenced defs (w/ 
 spoor arch [path] [--top N]                             # Architecture Map (PageRank + communities)
 
 # Structured Edits (tiered safety, dry-run Edit Plans, rollback, sync refresh)
-spoor rename <old> <new> [path] [options]               # multi-file rename (dry-run default)
-spoor replace <find> <repl> [path] [-g GLOB] [options]  # scoped multi-file replace (dry-run default)
-spoor edit <file> <symbol> --expected-hash H [options]  # single-file edit w/ expected_hash
+spoor rename <old> <new> [path] [--apply] [--dry-run] [--json]  # multi-file rename (dry-run default)
+spoor replace <find> <repl> [path] [-F] [-g GLOB] [--apply]     # scoped multi-file replace (dry-run default)
+spoor edit <file> <symbol> --expected-hash H --body CODE [--insert-after] [--dry-run]  # single-file edit
 
 # Daemon, integrations & MCP
 spoor daemon start [--cache-mb N] | stop | status

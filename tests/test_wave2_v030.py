@@ -104,12 +104,12 @@ def main():
 
         mcp = McpClient(env)
         try:
-            # Verify 10 temporary MCP tools exposed
-            names = {t["name"] for t in mcp.call_raw("tools/list")["result"]["tools"]}
-            assert names == {
-                "search_code", "find_files", "read_code", "workspace_changes", "graph",
-                "find_symbol", "find_references", "explore",
-                "index_repo", "index_status", "drop_index",
+            # Verify 7 consolidated polymorphic MCP tools exposed
+            tl = mcp.call_raw("tools/list")["result"]["tools"]
+            names = {t["name"] for t in tl}
+            assert len(tl) == 7 and names == {
+                "search_code", "find_files", "read_code", "graph",
+                "workspace_changes", "edit_code", "index_manage",
             }, names
 
             # Put victim_py and keep_py into session Memory via search_code

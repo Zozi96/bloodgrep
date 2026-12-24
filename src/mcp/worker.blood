@@ -120,14 +120,10 @@ priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms:
     if name == "search_code" { return search_reply(id, args, version, limit_s, session_ms, session, mut sent) }
     if name == "find_files" { return files_reply(id, args, version) }
     if name == "read_code" { return read_reply(id, args, version, session, mut sent) }
+    if name == "graph" { return graph_reply(id, args, version, limit_s, session, mut sent) }
     if name == "workspace_changes" { return changes_reply(id, args, version) }
-    if name == "graph" { return graph_reply(id, args, version) }
-    if name == "find_symbol" { return symbol_reply(id, args, version, limit_s, session, mut sent) }
-    if name == "find_references" { return refs_reply(id, args, version, limit_s, session, mut sent) }
-    if name == "explore" { return explore_reply(id, args, version, limit_s, session, mut sent) }
-    if name == "index_repo" { return index_reply(id, args, version) }
-    if name == "index_status" { return status_reply(id, args) }
-    if name == "drop_index" { return drop_reply(id, args) }
+    if name == "edit_code" { return edit_reply(id, args, version) }
+    if name == "index_manage" { return index_manage_reply(id, args, version) }
     rpc_error(id, -32602, "unknown tool: $name")
 }
 
@@ -719,11 +715,52 @@ priv fn run_mcp_graph(
     tool_result(id, [body], false)
 }
 
-/// Run one tools/call graph request (temporary 11th tool; consolidated in Wave 4).
-priv fn graph_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+priv fn has_graph_file(root: str) -> bool needs { std.sys.Host } {
+    if spoor.index.find_index_root(root) is .Some((repo_root, _)) {
+        let gp: str = "${spoor.index.dir_of(repo_root)}/graph.bgi"
+        return (try std.sys.Fs.stat(gp)) is .Ok(_)
+    }
+    false
+}
+
+/// Run one tools/call graph request across all 10 modes:
+/// explore, def, refs, callers, callees, impact, call_path, file_deps, dead_code, arch_map.
+priv fn graph_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let mode: str = member(args, "mode").as_str() ?? ""
-    if mode != "explore" && mode != "impact" && mode != "call_path" && mode != "file_deps" && mode != "dead_code" && mode != "arch_map" {
-        return tool_error(id, "graph", spoor.budget.one_line("'mode' must be explore, impact, call_path, file_deps, dead_code, or arch_map, not '$mode'"))
+    if mode == "def" { return symbol_reply(id, args, version, limit_s, own_session, mut sent) }
+    if mode == "refs" || mode == "callers" || mode == "callees" {
+        return refs_reply(id, args, mode, version, limit_s, own_session, mut sent)
+    }
+    if mode == "explore" {
+        let target: str = member(args, "target").as_str() ?? ""
+        if target.len() == 0u64 {
+            return tool_error(id, "graph", "argument 'target' is required for mode 'explore'")
+        }
+        let scan: bool = member(args, "scan").as_bool() ?? false
+        let want_index: bool = member(args, "index").as_bool() ?? false
+        if scan && want_index { return tool_error(id, "graph", "'scan' and 'index' conflict; pass only one") }
+        let hidden: bool = member(args, "hidden").as_bool() ?? false
+        let no_ignore: bool = member(args, "no_ignore").as_bool() ?? false
+        let include_noise: bool = member(args, "include_noise").as_bool() ?? false
+        let fresh: bool = member(args, "fresh").as_bool() ?? false
+        let named: str = member(args, "session").as_str() ?? ""
+        let seen_raw: str = member(args, "seen").as_str() ?? ""
+        let path: str = member(args, "path").as_str() ?? ""
+        let root: str = if path.len() > 0u64 { path } else { "." }
+        let use_live: bool = scan || hidden || no_ignore || include_noise || fresh || named.len() > 0u64 || seen_raw.len() > 0u64
+        if !use_live && has_graph_file(root) {
+            let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+            if st is .Some(s) && s.kind == std.sys.FileKind.Dir {
+                let budget: u64 = member(args, "budget").as_u64() ?? spoor.explore.DEFAULT_BUDGET
+                let json: bool = member(args, "json").as_bool() ?? false
+                let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+                return run_mcp_graph(id, "graph", version, root, "explore", target, "", "", 0u64, false, budget, json, no_daemon)
+            }
+        }
+        return explore_reply(id, args, version, limit_s, own_session, mut sent)
+    }
+    if mode != "impact" && mode != "call_path" && mode != "file_deps" && mode != "dead_code" && mode != "arch_map" {
+        return tool_error(id, "graph", spoor.budget.one_line("'mode' must be explore, def, refs, callers, callees, impact, call_path, file_deps, dead_code, or arch_map, not '$mode'"))
     }
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0u64 { path } else { "." }
@@ -739,8 +776,8 @@ priv fn graph_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     let budget: u64 = member(args, "budget").as_u64() ?? 2000u64
     let json: bool = member(args, "json").as_bool() ?? false
     let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
-    if (mode == "explore" || (mode == "impact" && !changed)) && target.len() == 0u64 {
-        return tool_error(id, "graph", "argument 'target' is required for mode '$mode'")
+    if mode == "impact" && !changed && target.len() == 0u64 {
+        return tool_error(id, "graph", "argument 'target' is required for mode 'impact'")
     }
     if mode == "call_path" && (target.len() == 0u64 || target2.len() == 0u64) {
         return tool_error(id, "graph", "arguments 'target' and 'to' are required for mode 'call_path'")
@@ -748,28 +785,28 @@ priv fn graph_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     run_mcp_graph(id, "graph", version, root, mode, target, target2, submode, param_u64, changed, budget, json, no_daemon)
 }
 
-/// Run one tools/call find_symbol request, in the worker.
+/// Run one tools/call graph(mode='def') request, in the worker.
 priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let outline: bool = member(args, "outline").as_bool() ?? false
-    let name: str = member(args, "name").as_str() ?? ""
+    let name: str = member(args, "target").as_str() ?? ""
     let path: str = member(args, "path").as_str() ?? ""
     if outline {
-        if name.len() > 0 { return tool_error(id, "find_symbol", "'outline' lists every definition in one file; omit 'name'") }
-        if path.len() == 0 { return tool_error(id, "find_symbol", "'outline' requires 'path' pointing to a file") }
+        if name.len() > 0 { return tool_error(id, "graph", "'outline' lists every definition in one file; omit 'target'") }
+        if path.len() == 0 { return tool_error(id, "graph", "'outline' requires 'path' pointing to a file") }
     } else if name.len() == 0 {
-        return tool_error(id, "find_symbol", "argument 'name' is required (or pass outline=true with a file path)")
+        return tool_error(id, "graph", "argument 'target' is required for mode 'def' (or pass outline=true with a file path)")
     }
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
-    if scan && index { return tool_error(id, "find_symbol", "'scan' and 'index' conflict; pass only one") }
+    if scan && index { return tool_error(id, "graph", "'scan' and 'index' conflict; pass only one") }
     let named: str = member(args, "session").as_str() ?? ""
-    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "find_symbol", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "graph", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
     let session: str = if named.len() > 0 { named } else { own_session.clone() }
     let seen_raw: str = member(args, "seen").as_str() ?? ""
     let seen_val: spoor.budget.Seen = if seen_raw.len() == 0u64 {
         .Refs
     } else {
-        let .Some(s) = spoor.budget.parse_seen(seen_raw) else { return tool_error(id, "find_symbol", spoor.budget.one_line("'seen' is refs, delta or full, not $seen_raw")) }
+        let .Some(s) = spoor.budget.parse_seen(seen_raw) else { return tool_error(id, "graph", spoor.budget.one_line("'seen' is refs, delta or full, not $seen_raw")) }
         s
     }
     let w: spoor.define.Wanted = spoor.define.Wanted {
@@ -795,11 +832,11 @@ priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, lim
         "auto" => .Auto,
         "on" => .On,
         "off" => .Off,
-        other => return tool_error(id, "find_symbol", spoor.budget.one_line("'overview' is auto, on or off, not $other")),
+        other => return tool_error(id, "graph", spoor.budget.one_line("'overview' is auto, on or off, not $other")),
     }
     let token: str = member(args, "cursor").as_str() ?? ""
     if token.len() > 0 { w.cursor = .Some(token) }
-    let a: spoor.define.Answer = try { spoor.define.run(w)? } catch { spoor.define.Refused { why } => return tool_error(id, "find_symbol", spoor.budget.one_line(why)) }
+    let a: spoor.define.Answer = try { spoor.define.run(w)? } catch { spoor.define.Refused { why } => return tool_error(id, "graph", spoor.budget.one_line(why)) }
     for s in a.page.served { sent.push(s.clone()) }
     let texts: Vec<str> = [a.page.text.clone()]
     for n in a.notes { texts.push(n.clone()) }
@@ -807,21 +844,21 @@ priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     tool_result(id, texts, false)
 }
 
-/// Run one tools/call find_references request, in the worker.
-priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
-    let name: str = member(args, "name").as_str() ?? ""
-    if name.len() == 0 { return tool_error(id, "find_references", "argument 'name' is required") }
-    let mode: spoor.refs.Mode = match member(args, "mode").as_str() ?? "refs" {
+/// Run one tools/call graph(mode='refs'|'callers'|'callees') request, in the worker.
+priv fn refs_reply(id: std.json.Value, args: std.json.Value, mode_str: str, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let name: str = member(args, "target").as_str() ?? ""
+    if name.len() == 0 { return tool_error(id, "graph", "argument 'target' is required for mode '$mode_str'") }
+    let mode: spoor.refs.Mode = match mode_str {
         "refs" => .Refs,
         "callers" => .Callers,
         "callees" => .Callees,
-        other => return tool_error(id, "find_references", spoor.budget.one_line("'mode' is refs, callers or callees, not $other")),
+        other => return tool_error(id, "graph", spoor.budget.one_line("'mode' is refs, callers or callees, not $other")),
     }
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
-    if scan && index { return tool_error(id, "find_references", "'scan' and 'index' conflict; pass only one") }
+    if scan && index { return tool_error(id, "graph", "'scan' and 'index' conflict; pass only one") }
     let named: str = member(args, "session").as_str() ?? ""
-    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "find_references", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "graph", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
     let session: str = if named.len() > 0 { named } else { own_session.clone() }
     let path: str = member(args, "path").as_str() ?? ""
     let w: spoor.refs.Wanted = spoor.refs.Wanted {
@@ -848,7 +885,7 @@ priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit
     w.shape.max_files = member(args, "max_files").as_u64() ?? w.shape.max_files
     w.options.max_per_file = member(args, "max_per_file").as_u64() ?? w.options.max_per_file
     w.options.max_line_chars = member(args, "max_line_chars").as_u64() ?? w.options.max_line_chars
-    let a: spoor.refs.Answer = try { spoor.refs.run(w)? } catch { spoor.refs.Refused { why } => return tool_error(id, "find_references", spoor.budget.one_line(why)) }
+    let a: spoor.refs.Answer = try { spoor.refs.run(w)? } catch { spoor.refs.Refused { why } => return tool_error(id, "graph", spoor.budget.one_line(why)) }
     for s in a.served { sent.push(s.clone()) }
     let texts: Vec<str> = [a.text.clone()]
     for n in a.notes { texts.push(n.clone()) }
@@ -856,15 +893,15 @@ priv fn refs_reply(id: std.json.Value, args: std.json.Value, version: str, limit
     tool_result(id, texts, false)
 }
 
-/// Run one tools/call explore request, in the worker.
+/// Run one query-time graph(mode='explore') request, in the worker.
 priv fn explore_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64, own_session: str, mut sent: Vec<spoor.search.Served>) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
-    let name: str = member(args, "name").as_str() ?? ""
-    if name.len() == 0 { return tool_error(id, "explore", "argument 'name' is required") }
+    let name: str = member(args, "target").as_str() ?? ""
+    if name.len() == 0 { return tool_error(id, "graph", "argument 'target' is required for mode 'explore'") }
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
-    if scan && index { return tool_error(id, "explore", "'scan' and 'index' conflict; pass only one") }
+    if scan && index { return tool_error(id, "graph", "'scan' and 'index' conflict; pass only one") }
     let named: str = member(args, "session").as_str() ?? ""
-    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "explore", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
+    if named.len() > spoor.daemon.SESSION_MAX { return tool_error(id, "graph", "'session' is a name of at most ${spoor.daemon.SESSION_MAX} bytes") }
     let session: str = if named.len() > 0 { named } else { own_session.clone() }
     let path: str = member(args, "path").as_str() ?? ""
     let shape: spoor.budget.Shape = spoor.budget.Shape { json: member(args, "json").as_bool() ?? false }
@@ -890,7 +927,7 @@ priv fn explore_reply(id: std.json.Value, args: std.json.Value, version: str, li
         session: session,
     }
     w.options.max_line_chars = member(args, "max_line_chars").as_u64() ?? w.options.max_line_chars
-    let a: spoor.explore.Answer = try { spoor.explore.run(w)? } catch { spoor.explore.Refused { why } => return tool_error(id, "explore", spoor.budget.one_line(why)) }
+    let a: spoor.explore.Answer = try { spoor.explore.run(w)? } catch { spoor.explore.Refused { why } => return tool_error(id, "graph", spoor.budget.one_line(why)) }
     for s in a.served { sent.push(s.clone()) }
     let texts: Vec<str> = [a.text.clone()]
     for n in a.notes { texts.push(n.clone()) }
@@ -964,6 +1001,21 @@ priv fn batch_reply(id: std.json.Value, first: spoor.batch.Query, also: std.json
     tool_result(id, texts, failed == queries.len())
 }
 
+/// Run one tools/call edit_code request, in the worker.
+/// Placeholder until `integrator` connects `spoor.edit`.
+priv fn edit_reply(id: std.json.Value, _args: std.json.Value, _version: str) -> str {
+    tool_error(id, "edit_code", "edit_code engine wiring pending integration")
+}
+
+/// Run one tools/call index_manage request (`status`, `build`, or `drop`), in the worker.
+priv fn index_manage_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let action: str = member(args, "action").as_str() ?? ""
+    if action == "status" { return status_reply(id, args) }
+    if action == "build" { return index_reply(id, args, version) }
+    if action == "drop" { return drop_reply(id, args) }
+    tool_error(id, "index_manage", spoor.budget.one_line("'action' must be status, build, or drop, not '$action'"))
+}
+
 priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
@@ -974,7 +1026,7 @@ priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     let r: spoor.index.Refreshed = try {
         spoor.index.refresh_mode(root, spoor.files.walked_parallel(root, spoor.files.Filters { hidden: true }), rebuild, local)?
     } catch { spoor.index.Unusable { why: w } => {
-        return tool_error(id, "index_repo", spoor.budget.one_line(w))
+        return tool_error(id, "index_manage", spoor.budget.one_line(w))
     } }
     spoor.daemon.notify_indexed(version, root, !no_daemon)
     let ms: u64 = (std.sys.Clock.now() / 1000000) - t0
@@ -1032,7 +1084,7 @@ priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.
     let root: str = if path.len() > 0 { path } else { "." }
     spoor.daemon.notify_dropped(root)
     let had: bool = try { spoor.index.drop(root)? } catch { spoor.index.Unusable { why: w } => {
-        return tool_error(id, "drop_index", spoor.budget.one_line(w))
+        return tool_error(id, "index_manage", spoor.budget.one_line(w))
     } }
     let msg: str = if had { "dropped index for $root" } else { "no index present for $root" }
     tool_result(id, [spoor.budget.one_line(msg)], false)

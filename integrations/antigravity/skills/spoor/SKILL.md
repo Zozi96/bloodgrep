@@ -10,24 +10,22 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
 
 ## Pick the interface
 
-- **MCP tools**, when available (pass `path` as an absolute path: the default is the server's working directory, which may not be your project):
+- **MCP tools (7 polymorphic tools)**, when available (pass `path` as an absolute path: the default is the server's working directory, which may not be your project):
   - `search_code` — full parity with `spoor search` (including `globs`, `types`, `types_not`, `before_context`, `after_context`, `context`, `multiline`, `must`, `must_not`, `near_lines`, `expr`, `files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `budget`, `json`, and `schema`: defaults to compact `spoor.search/v2`, pass `"v1"` for legacy), plus `cursor`, `order`, `overview`, `also`, `modified_since`, `changed_this_session`, `seen`, and `session`.
   - `find_files` — zero-walk filename, path substring/fuzzy, glob, and type discovery straight from daemon RAM on indexed repos (`"schema":"spoor.files/v1"` with `json: true`).
-  - `read_code` — **Surgical Read** of a targeted line range, `<file>#L<line>` anchor window, enclosing function, named symbol body, or file outline with 64-bit FNV-1a content hashes, sharing Session memory with `search_code` (`"schema":"spoor.read/v1"` with `json: true`).
-  - `find_symbol` — where a plain name is defined (`name`, case-sensitive) or every definition in one file (`outline: true` with a file `path`), computed at query time with 0 index bytes (`"schema":"spoor.symbols/v1"` with `json: true`).
-  - `find_references` — classified references (`mode: "refs"`), approximate callers grouped by enclosing function (`mode: "callers"`), or approximate callees inside matching definitions (`mode: "callees"`), with ambiguity disclosed (`"schema":"spoor.refs/v1"` with `json: true`).
-  - `explore` — understand a symbol before editing it in one budgeted call (default 1,000 tokens / 4,000 bytes): definitions, callable callees, approximate callers, and key references (`"schema":"spoor.explore/v1"` with `json: true`).
-  - `index_repo` — build or refresh the spoor Index (user-cache `~/.cache/spoor/<repo-hash>/` by default, or `<repo>/.spoor/` with `--local`) and notify the daemon.
-  - `index_status` — inspect Index health, pending changes, and daemon status.
-  - `drop_index` — detach from the daemon and delete the repository's Index.
+  - `read_code` — **Surgical Read** of a targeted line range, `<file>#L<line>` anchor window, enclosing function, named symbol body, or file outline with 64-bit FNV-1a content hashes, sharing **Session** memory with `search_code` (`"schema":"spoor.read/v1"` with `json: true`).
+  - `graph` — **Code Graph** and symbol queries with 0 LLM tokens and explicit **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). `mode`: `explore` (uses `graph.bgi` when indexed; pass `scan`/`session`/`seen` for query-time **Session** memory view), `def` (with `outline: true` for file outlines), `refs`, `callers`, `callees`, `impact` (N-hop + `changed: true`), `call_path` (`target` → `to`), `file_deps` (`deps_mode`: `importers|dependencies|cycles|all`), `dead_code` (notes dynamic-dispatch/entrypoint limits), and `arch_map` (**Architecture Map** hubs + communities).
+  - `workspace_changes` — live daemon **Journal** diffs: `mode: "files"` (added/modified/deleted paths), `mode: "symbols"` (added/signature-changed/deleted **Definitions**), or `mode: "dangling"` (**Dangling References** to deleted files or removed **Definitions**).
+  - `edit_code` — **Structured Edits** (`op`: `rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol`). Multi-file ops default to `dry_run: true` returning an **Edit Plan** and require `confirm: true` to apply with atomic rollback; single-file ops require `expected_hash` from `read_code`. Every applied edit refreshes the **Index**/**Code Graph** synchronously and checks for **Dangling References**.
+  - `index_manage` — `action: "status"` (inspect **Index** health, pending changes, daemon status), `action: "build"` (build/refresh **Index** in user cache `~/.cache/spoor/<repo-hash>/` by default, or `<repo>/.spoor/` with `local: true`), or `action: "drop"` (detach and delete **Index**).
 - **`spoor` CLI** otherwise, or when running directly in the shell.
 - **Neither**: installing runs a script from the internet or builds from source, so ask the user first, then follow [references/setup.md](references/setup.md). Until then use your usual search tool.
 
-If a `PreToolUse` hook redirects a built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` call in an indexed or large repository (500+ searchable files), run the exact MCP call or `spoor` command suggested in the hook message. On indexed repos, `SessionStart` warms the daemon and may include a compact `hot map` (< 250 tokens) — it **never auto-indexes silently**. Editing a widely referenced Tier 1 Definition (15+ files), removing or renaming a referenced Definition, or deleting a referenced source file (`rm`/`git rm`/`apply_patch`) emits a strictly advisory (`allow`, never blocking) fan-out or **Dangling Reference** note.
+If a `PreToolUse` hook redirects a built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` call in an indexed or large repository (500+ searchable files), run the exact MCP call or `spoor` command suggested in the hook message. On indexed repos, `SessionStart` warms the daemon and may include a compact `hot map` (< 250 tokens) — it **never auto-indexes silently**. Editing a widely referenced Tier 1 **Definition** (15+ files), removing or renaming a referenced **Definition**, or deleting a referenced source file (`rm`/`git rm`/`apply_patch`) emits a strictly advisory (`allow`, never blocking) fan-out or **Dangling Reference** note.
 
 To connect or verify integrations across Claude Code, Antigravity, Codex, OpenCode, Grok Build, and Hermes Agent (`spoor setup`, `spoor doctor`), or to uninstall spoor (`spoor uninstall`), follow [references/setup.md](references/setup.md).
 
-## Search, Find, and Read
+## Search, Find, Read, Graph, and Edit
 
 ```sh
 spoor search 'fn \w+_handler' <path>              # regex
@@ -44,9 +42,18 @@ spoor refs parse_datetime <path>                  # classified references, group
 spoor callers parse_datetime <path>               # approximate callers by name (ambiguity noted)
 spoor callees parse_datetime <path>               # approximate body callees (ambiguity noted)
 spoor explore QuerySet <path>                     # defs + callers + callees + refs (1,000 tok default)
+spoor impact core_leaf <path> --hops 3            # bounded multi-hop blast radius (--changed for Journal)
+spoor path main core_leaf <path>                  # shortest call path over graph.bgi
+spoor deps <path> --mode cycles                   # importers, dependencies, or Tarjan SCC cycles
+spoor dead <path>                                 # unreferenced definitions (caveat always shown)
+spoor arch <path> --top 10                        # Architecture Map (hubs + module communities)
+spoor changes <path> --mode files                 # Journaled added/modified/deleted (or symbols|dangling)
+spoor rename old_fn new_fn <path>                 # Edit Plan preview (--apply to write with rollback)
+spoor replace 'old' 'new' <path> -t py            # scoped batch_replace preview (--apply to write)
+spoor edit file.py --symbol fn --expected-hash H  # single-file Surgical Read-matched edit
 ```
 
-`-i` ignores case, `-w` matches whole words, `-U` enables multiline matching, `-g`/`--glob` filters paths (leading `!` negates), `-t`/`--type` and `-T`/`--type-not` filter by language/file type, and `-A`/`-B`/`-C` add Budget-bounded context lines (excluded from match counts). `--json` defaults to `spoor.search/v1` on the CLI (`--schema v2` opts into compact v2) and compact `spoor.search/v2` in MCP `search_code` (`schema: "v1"` opts into legacy v1). `<path>` is one folder or one file. `spoor def` accepts `--json` (`"schema":"spoor.symbols/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, `--cursor`, `--overview`/`--no-overview`, and the same index/filter flags; Tier 2 languages are labeled low confidence, and prose/data yield none. `spoor refs`, `spoor callers`, and `spoor callees` accept `--json` (`"schema":"spoor.refs/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, and the same index/filter flags; results match by name without type resolution and always state how many definitions exist.
+`-i` ignores case, `-w` matches whole words, `-U` enables multiline matching, `-g`/`--glob` filters paths (leading `!` negates), `-t`/`--type` and `-T`/`--type-not` filter by language/file type, and `-A`/`-B`/`-C` add **Budget**-bounded context lines (excluded from match counts). `--json` defaults to `spoor.search/v1` on the CLI (`--schema v2` opts into compact v2) and compact `spoor.search/v2` in MCP `search_code` (`schema: "v1"` opts into legacy v1). `<path>` is one folder or one file. `spoor def` accepts `--json` (`"schema":"spoor.symbols/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, `--cursor`, `--overview`/`--no-overview`, and the same index/filter flags; Tier 2 languages are labeled low confidence, and prose/data yield none. `spoor refs`, `spoor callers`, and `spoor callees` accept `--json` (`"schema":"spoor.refs/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, and the same index/filter flags; results match by name without type resolution and always state how many definitions exist. `spoor explore --graph`, `spoor impact`, `spoor path`, `spoor deps`, `spoor dead`, and `spoor arch` query the persistent zero-token **Code Graph** (`graph.bgi` + live `graph_delta.bgi`).
 
 Patterns are close to ripgrep's, with these differences from what you may expect:
 
@@ -99,7 +106,7 @@ spoor search old_name <path> --files-only --budget 0 --max-files 0
 - **Several searches in one call** share one budget and do not repeat each other's lines: `also: [{"pattern": "..."}]` in MCP, `--also PATTERN` on the CLI, up to 10 in all.
 - **Boolean and proximity queries:** `--and TERM`, `--not TERM`, `--near N`, or `--expr 'A AND B NOT C'` (`A NEAR/N B`).
 - **Recent work:** `modified_since: "2h"` (`--modified-since 2h`) or `changed_this_session: true` (`--changed-this-session`) search only files that changed. `order: "recent"` (`--order recent`) puts them first.
-- **A search or read you repeat:** in MCP (`search_code`, `read_code`, `explore`, `find_symbol`, `find_references`), lines you were already sent come back as references, which leaves more room for new ones. `seen: "delta"` only counts them, `seen: "full"` sends everything again.
+- **A search or read you repeat:** in MCP (`search_code`, `read_code`, `graph` in `def`/`refs`/`callers`/`callees` or live `explore` mode), lines you were already sent come back as references, which leaves more room for new ones. `seen: "delta"` only counts them, `seen: "full"` sends everything again.
 - **In a subagent,** pass a `session` name of its own with every call, or `seen: "full"`. Otherwise you can get references to lines that only another agent was sent.
 
 On the CLI, nothing is held back unless you pass `--json --session NAME` (or `--session NAME` on `spoor read`).

@@ -37,7 +37,7 @@ For agent-delegated setup prompts, the full capability matrix, and manual step-b
 
 ## Connect the MCP server
 
-`spoor mcp` is a stdio server exposing MCP tools with annotations: `search_code` (full CLI parity; compact `spoor.search/v2` JSON default, `schema: "v1"` opt-in), `find_files` (zero-walk file finder over daemon RAM), `read_code` (Surgical Read with content hashes and shared Session memory), `find_symbol` (definitions and file outlines at query time), `find_references` (classified references and approximate callers/callees by name), `explore` (combined definitions, callers, callees, and references in a 1,000-token budget), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
+`spoor mcp` is a stdio server exposing **7 polymorphic MCP tools** with annotations: `search_code` (full CLI parity; compact `spoor.search/v2` JSON default, `schema: "v1"` opt-in), `find_files` (zero-walk file finder over daemon RAM), `read_code` (**Surgical Read** with content hashes and shared **Session** memory), `graph` (`mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map` with explicit **Edge Confidence**), `workspace_changes` (`mode`: `files`, `symbols`, `dangling`), `edit_code` (`op`: `rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol` with tiered safety and rollback), and `index_manage` (`action`: `status`, `build`, `drop`). Most hosts take this shape:
 
 ```json
 { "mcpServers": { "spoor": { "command": "/absolute/path/to/spoor", "args": ["mcp"] } } }
@@ -45,7 +45,7 @@ For agent-delegated setup prompts, the full capability matrix, and manual step-b
 
 Use the absolute path of the binary: hosts started from a desktop often do not see the shell's `PATH`. Most hosts load new servers only after a restart.
 
-The server stops a search after 10 seconds (`index_repo` gets at least 60 seconds) and returns an error without results. Index the repo first; if it is so large that searches still time out, use `"args": ["mcp", "--timeout", "30"]`. The CLI has no time limit.
+The server stops a search after 10 seconds (`edit_code` and `index_manage` get at least 60 seconds) and returns an error without results. Index the repo first; if it is so large that searches still time out, use `"args": ["mcp", "--timeout", "30"]`. The CLI has no time limit.
 
 ## Check that it works
 
@@ -53,7 +53,7 @@ The server stops a search after 10 seconds (`index_repo` gets at least 60 second
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | spoor mcp
 ```
 
-The reply is one line of JSON listing `search_code`, `find_files`, `read_code`, `find_symbol`, `find_references`, `explore`, `index_repo`, `index_status`, and `drop_index`.
+The reply is one line of JSON listing the 7 tools: `search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, and `index_manage`.
 
 ## Uninstall
 

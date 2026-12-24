@@ -7,7 +7,7 @@
   `path`, `deps` (importers/dependencies/cycles via iterative Tarjan),
   `dead` (with dynamic-dispatch/reflection/entrypoint caveat),
   `arch` (PageRank hubs + module communities), `changes --mode symbols`
-- MCP temporary 11th tool `graph` + `workspace_changes(mode='symbols')`
+- MCP 7 consolidated tools (`graph` + `workspace_changes(mode='symbols')`)
 - Hard ADR-0006 guardrail benchmark on 7,000-file synthetic polyglot repo:
   `base.bgi + graph.bgi <= 25 MB`, single-pass cold build `<= 2 s`, warm daemon queries `< 5 ms`.
 """
@@ -201,17 +201,24 @@ def test_primitives_and_7_mutations(tmp, env):
     assert {d["name"] for d in live_dead["definitions"]} == {d["name"] for d in reb_dead["definitions"]}, (live_dead, reb_dead)
     print("ok   7-mutation PipesHub incremental consistency (live GraphOverlay == clean --rebuild)")
 
-    # 3. MCP 11th tool `graph` + `workspace_changes(mode='symbols')`
+    # 3. MCP 7 consolidated tools + `graph` + `workspace_changes(mode='symbols')`
     mcp = McpClient(env)
     try:
-        names = {t["name"] for t in mcp.call_raw("tools/list")["result"]["tools"]}
-        assert "graph" in names and len(names) == 11, names
+        tl = mcp.call_raw("tools/list")["result"]["tools"]
+        names = {t["name"] for t in tl}
+        assert len(tl) == 7 and names == {
+            "search_code", "find_files", "read_code", "graph",
+            "workspace_changes", "edit_code", "index_manage",
+        }, names
+        gex = mcp.tool("graph", mode="explore", target="main", path=repo, json=True)
+        assert not gex["isError"], gex
+        assert json.loads(gex["content"][0]["text"])["schema"] == "spoor.graph/v1"
         gm = mcp.tool("graph", mode="call_path", target="main", to="core_leaf", path=repo, json=True)
         assert not gm["isError"], gm
         assert json.loads(gm["content"][0]["text"])["hops"] == 2
         sm = mcp.tool("workspace_changes", mode="symbols", path=repo, json=True)
         assert not sm["isError"], sm
-        print("ok   MCP 11 tools + graph + workspace_changes(mode='symbols')")
+        print("ok   MCP 7 tools + graph(explore, call_path) + workspace_changes(mode='symbols')")
     finally:
         mcp.close()
 

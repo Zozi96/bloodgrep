@@ -1,6 +1,6 @@
 # 0006: spoor v0.3 architecture, zero-token Code Graph, structured edits, and roadmap
 
-- **Status:** Proposed (architecture and roadmap agreed; not yet implemented)
+- **Status:** Accepted (implemented in v0.3.0)
 - **Date:** 2026-12-24
 - **Extends:** [0001-modular-layout.md](0001-modular-layout.md), [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md), [0005-agent-output-contract-and-ranking.md](0005-agent-output-contract-and-ranking.md)
 

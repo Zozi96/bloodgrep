@@ -7,8 +7,8 @@
 - Boolean & proximity expressions (`--and`, `--not`, `--near`, `--expr`) with Index Nomination
 - `spoor files` & MCP `find_files` (zero-walk daemon + walk fallback)
 - `spoor read` & MCP `read_code` (range, anchor, enclosing, symbol, outline, hashes)
-- MCP temporary 9 tools, `search_code` defaulting to `spoor.search/v2` (and `schema='v1'` opt-in)
-- Unified daemon `Memory` across `search_code`, `read_code`, `find_symbol`, `find_references`, `explore`
+- MCP 7 consolidated tools, `search_code` defaulting to `spoor.search/v2` (and `schema='v1'` opt-in)
+- Unified daemon `Memory` across `search_code`, `read_code`, and `graph` (`def`, `refs`, `callers`, `callees`, `explore`)
 """
 
 import json
@@ -228,14 +228,14 @@ def main():
             assert "omitted defs" in ro.stdout, ro.stdout
         print("ok   spoor read (daemon cache + enclosing + outline nit)")
 
-        # 8. MCP 9 tools, default v2 schema, v1 opt-in, find_files, read_code, unified Memory
+        # 8. MCP 7 tools, default v2 schema, v1 opt-in, find_files, read_code, unified Memory
         mcp = McpClient(env)
         try:
             tl = mcp.call_raw("tools/list")["result"]["tools"]
             names = {t["name"] for t in tl}
-            assert names == {
-                "search_code", "find_files", "read_code", "workspace_changes", "graph", "find_symbol",
-                "find_references", "explore", "index_repo", "index_status", "drop_index",
+            assert len(tl) == 7 and names == {
+                "search_code", "find_files", "read_code", "graph",
+                "workspace_changes", "edit_code", "index_manage",
             }, names
 
             # search_code json=True defaults to spoor.search/v2
@@ -263,21 +263,19 @@ def main():
             assert ffd["source"] == "daemon" and ffd["files"][0]["path"] == "src/alpha.rs", ffd
 
             # Unified Memory: read_code a single line already returned by search_code -> collapsed as in_context!
-            # Wait: call ping or another tool first? No, the previous search_code call already flushed its Served
-            # when find_files ran! Wait - find_files runs in same worker, so s2/s1/se were ALREADY remembered!
             target_py = os.path.join(repo, "src", "app.py")
             sp = mcp.tool("search_code", pattern="WAVE1_ALPHA", path=repo, globs=["src/app.py"], json=True)
             assert not sp["isError"], sp
-            # Flush via ping/find_files so worker executes daemon.remember() for sp
+            # Flush via find_files so worker executes daemon.remember() for sp
             _ = mcp.tool("find_files", query="app", path=repo)
             rc = mcp.tool("read_code", path=f"{target_py}:3-3", json=True)
             assert not rc["isError"], rc
             rcd = json.loads(rc["content"][0]["text"])
             assert rcd.get("in_context") is True, rcd
-            print("ok   MCP 11 tools + default v2 + expr + find_files + cross-tool search_code->read_code Memory")
+            print("ok   MCP 7 tools + default v2 + expr + find_files + cross-tool search_code->read_code Memory")
 
-            # Also verify find_symbol/find_references/explore accept session and share Memory changed_since_sent
-            ex1 = mcp.tool("explore", name="pay", path=repo, json=True)
+            # Also verify graph(mode='explore') with session shares Memory changed_since_sent
+            ex1 = mcp.tool("graph", mode="explore", target="pay", path=repo, session="wave1", json=True)
             assert not ex1["isError"], ex1
             # Modify src/app.py slightly and let watcher observe it
             with open(target_py, "w") as f:
@@ -291,11 +289,11 @@ def main():
                     "    return Shop().pay(10)\n"
                 )
             time.sleep(0.2)
-            ex2 = mcp.tool("explore", name="pay", path=repo)
+            ex2 = mcp.tool("graph", mode="explore", target="pay", path=repo, session="wave1")
             assert not ex2["isError"], ex2
             ex2_all = "\n".join(c["text"] for c in ex2["content"])
             assert "changed since it was sent" in ex2_all, ex2_all
-            print("ok   unified Memory changed_since_sent in explore")
+            print("ok   unified Memory changed_since_sent in graph(mode='explore')")
         finally:
             mcp.close()
 

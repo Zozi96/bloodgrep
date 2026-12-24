@@ -661,6 +661,110 @@ pub fn Scan.statement_end(s: Scan, from: u64) -> u64 {
     i
 }
 
+// ---------------- Java ----------------
+
+priv const JAVA_MODIFIERS: [str; 14] = [
+    "public", "private", "protected", "static", "final", "abstract", "synchronized", "native", "default", "strictfp",
+    "sealed", "transient", "volatile", "non-sealed",
+]
+
+/// Words that a `(` can follow without a method of that name.
+priv const JAVA_WORDS: [str; 18] = [
+    "if", "for", "while", "switch", "catch", "synchronized", "try", "return", "throw", "yield", "assert", "new",
+    "super", "this", "case", "default", "else", "instanceof",
+]
+
+priv const JAVA_BEFORE_SKIP: [str; 11] = [
+    "new", "return", "throw", "case", "yield", "extends", "implements", "permits", "throws", "package", "import",
+]
+
+pub fn Scan.java(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    // `package` and `import` declarations declare no symbol in outlines.
+    if !s.in_type() && s.is_one(from, to, ["package", "import"]) {
+        let i: u64 = to
+        while i < s.c.len() && s.c[i] != ';' { i += 1 }
+        return i
+    }
+    let at_annotation: bool = from > 0 && s.c[from - 1] == '@'
+    // `@interface MyAnn {` declares an annotation type.
+    if at_annotation && s.is_word(from, to, "interface") {
+        let (a, b) = s.next_word(to)
+        if b > a {
+            let i: u64 = skip_space(s.c, b)
+            if s.has(i, "{<;") {
+                s.java_mods = 0
+                return s.define(a, b, "interface", .Some(.Members))
+            }
+        }
+        return to
+    }
+    // Skip `@Override`, `@SuppressWarnings(...)`, etc.
+    if at_annotation { return to }
+    let at_member_level: bool = s.in_type() && s.level == s.floor()
+    if at_member_level {
+        if s.is_word(from, to, "static") { s.java_mods = s.java_mods | 1u8 }
+        if s.is_word(from, to, "final") { s.java_mods = s.java_mods | 2u8 }
+    }
+    let modified: bool = s.word_to > s.word_from && s.is_one(s.word_from, s.word_to, JAVA_MODIFIERS)
+    if s.is_one(from, to, ["class", "interface", "enum", "record"]) && (first || modified || s.has_last("{};)>") || s.level == s.floor()) {
+        // Avoid `Foo.class` (already skipped in Scan.word) and `new` expressions.
+        let (a, b) = s.next_word(to)
+        if b > a && !s.is_one(a, b, ["extends", "implements", "permits"]) {
+            let i: u64 = skip_space(s.c, b)
+            let w: u64 = s.word_end(i)
+            if s.has(i, "{<(;") || s.is_one(i, w, ["extends", "implements", "permits"]) {
+                s.java_mods = 0
+                return s.define(a, b, s.text(from, to), .Some(.Members))
+            }
+        }
+        return to
+    }
+    if !at_member_level { return to }
+    if s.is_one(from, to, JAVA_MODIFIERS) || s.is_one(from, to, JAVA_WORDS) { return to }
+    let after: u64 = skip_space(s.c, to)
+    // Constant field: `static final Type NAME = ...;` or `static final Type NAME;`
+    if s.java_mods == 3u8 {
+        let is_first_const: bool = s.has_last("a>]") && (s.binds(after) || s.byte(after) == ';')
+        let is_next_const: bool = s.last == ',' && s.binds(after)
+        if (is_first_const || is_next_const) && !(s.word_to > s.word_from && s.is_one(s.word_from, s.word_to, JAVA_BEFORE_SKIP)) {
+            return s.define(from, to, "constant", .None)
+        }
+    }
+    if s.byte(after) != '(' { return to }
+    if s.word_to > s.word_from && s.is_one(s.word_from, s.word_to, JAVA_BEFORE_SKIP) { return to }
+    let (x, y) = s.around()
+    let builds: bool = y > x && s.text(from, to) == s.text(x, y)
+    if !(builds || s.has_last("a>]")) { return to }
+    let end: u64 = s.past_group(after)
+    if end == after { return to }
+    let body: u64 = s.java_body(end)
+    if body == 0 { return to }
+    s.java_mods = 0
+    if s.byte(body) == '{' {
+        s.define(from, to, "method", .Some(.Code))
+    } else {
+        s.define(from, to, "method", .None)
+    }
+    body
+}
+
+/// The `{` or `;` ending a Java method/constructor header after optional
+/// `throws ...` or annotation `default ...` clauses. 0 if none.
+pub fn Scan.java_body(s: Scan, from: u64) -> u64 {
+    let i: u64 = skip_space(s.c, from)
+    if s.is_word(i, s.word_end(i), "throws") {
+        i = skip_space(s.c, s.word_end(i))
+        while i < s.c.len() && !s.has(i, "{;}") { i += 1 }
+    }
+    if s.is_word(i, s.word_end(i), "default") {
+        while i < s.c.len() && !s.has(i, ";}") {
+            i = if s.has(i, "([{") { std.num.max(s.past_group(i), i + 1) } else { i + 1 }
+        }
+        return if s.byte(i) == ';' { i } else { 0 }
+    }
+    if s.byte(i) == '{' || s.byte(i) == ';' { i } else { 0 }
+}
+
 // ---------------- C and C++ ----------------
 
 /// Words that a `(` can follow without a function of that name.

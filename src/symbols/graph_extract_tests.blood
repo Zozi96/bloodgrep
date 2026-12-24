@@ -1,0 +1,350 @@
+namespace spoor.symbols
+
+priv fn find_def(facts: FileGraphFacts, name: str) -> Option<GraphDefFact> {
+    for d in facts.defs {
+        if d.name == name { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn must_def(facts: FileGraphFacts, name: str) -> GraphDefFact {
+    match find_def(facts, name) {
+        .Some(d) => d,
+        .None => {
+            assert false
+            GraphDefFact { name: "", kind: "", enclosing: "", line: 0, end_line: 0, sig_hash: 0, exported: false }
+        },
+    }
+}
+
+priv fn has_import(facts: FileGraphFacts, target: str, sym: str) -> bool {
+    for imp in facts.imports {
+        if imp.raw_target == target && imp.symbol == sym { return true }
+    }
+    false
+}
+
+priv fn has_inherit(facts: FileGraphFacts, child: str, parent: str) -> bool {
+    for inh in facts.inherits {
+        if inh.child == child && inh.parent == parent { return true }
+    }
+    false
+}
+
+priv fn has_call(facts: FileGraphFacts, caller: str, callee: str, qual: str) -> bool {
+    for c in facts.calls {
+        if c.caller == caller && c.callee == callee && c.qualifier == qual { return true }
+    }
+    false
+}
+
+priv fn any_call_named(facts: FileGraphFacts, callee: str) -> bool {
+    for c in facts.calls {
+        if c.callee == callee { return true }
+    }
+    false
+}
+
+test "graph_extract: python imports, classes, inheritance, calls, and sig_hash" {
+    let py: str = r#"import os.path
+from pkg.sub import (
+    alpha as a,
+    beta,
+)
+MAX_SIZE = 10
+class Child(Base, pkg.Mixin):
+    """helper() inside docstring"""
+    # fake() inside comment
+    def run(self, x):
+        if x:
+            return helper(x)
+        return self.inner(x)
+    def _inner(self, y):
+        return util.format(y)
+def helper(v):
+    return v + 1
+"#
+    let f: FileGraphFacts = extract_file_graph("app/service.py", std.bytes.of_str(py))
+    assert f.lang == "python"
+    assert has_import(f, "os.path", "")
+    assert has_import(f, "pkg.sub", "alpha")
+    assert has_import(f, "pkg.sub", "beta")
+    assert has_inherit(f, "Child", "Base")
+    assert has_inherit(f, "Child", "Mixin")
+    assert has_call(f, "Child.run", "helper", "")
+    assert has_call(f, "Child.run", "inner", "")
+    assert has_call(f, "Child._inner", "format", "util")
+    assert !any_call_named(f, "fake")
+    assert !any_call_named(f, "if")
+    assert !any_call_named(f, "run")
+
+    let run_def: GraphDefFact = must_def(f, "run")
+    assert run_def.kind == "method" && run_def.enclosing == "Child" && run_def.exported
+    assert run_def.line == 10 && run_def.end_line >= 13
+    let inner_def: GraphDefFact = must_def(f, "_inner")
+    assert !inner_def.exported
+
+    // sig_hash ignores inline comments, leading/trailing spaces, and body edits.
+    let same_sig: str = "def  compute( a , b = 1 ) :  # comment\n    return a - b\n"
+    let base_sig: str = "def  compute( a , b = 1 ) :\n    return a + b\n"
+    let diff_sig: str = "def compute(a, b=2):\n    return a + b\n"
+    let f1: FileGraphFacts = extract_file_graph("s.py", std.bytes.of_str(base_sig))
+    let f2: FileGraphFacts = extract_file_graph("s.py", std.bytes.of_str(same_sig))
+    let f3: FileGraphFacts = extract_file_graph("s.py", std.bytes.of_str(diff_sig))
+    let h1: u64 = must_def(f1, "compute").sig_hash
+    let h2: u64 = must_def(f2, "compute").sig_hash
+    let h3: u64 = must_def(f3, "compute").sig_hash
+    assert h1 == h2
+    assert h1 != h3
+}
+
+test "graph_extract: ts/js imports, exports, inheritance, regex, and calls" {
+    let ts: str = r#"import DefaultThing, { foo, bar as b } from './utils';
+import * as ns from './ns';
+const legacy = require('./legacy');
+export { reexp } from './re';
+export class Service extends Base implements Runner {
+  private secret(): void { helper(); }
+  public start(x: number): void {
+    const re = /fake(1)/g;
+    if (x > 0) {
+      foo(x);
+      this.secret();
+      ns.ping(x);
+    }
+  }
+}
+export const run = (n: number) => {
+  return build(n);
+};
+function internal() {
+  return 0;
+}
+"#
+    let f: FileGraphFacts = extract_file_graph("src/app.ts", std.bytes.of_str(ts))
+    assert f.lang == "typescript"
+    assert has_import(f, "./utils", "default")
+    assert has_import(f, "./utils", "foo")
+    assert has_import(f, "./utils", "bar")
+    assert has_import(f, "./ns", "")
+    assert has_import(f, "./legacy", "")
+    assert has_import(f, "./re", "reexp")
+    assert has_inherit(f, "Service", "Base")
+    assert has_inherit(f, "Service", "Runner")
+    assert must_def(f, "Service").exported
+    assert !must_def(f, "secret").exported
+    assert must_def(f, "start").exported
+    assert must_def(f, "run").exported
+    assert !must_def(f, "internal").exported
+    assert has_call(f, "Service.start", "foo", "")
+    assert has_call(f, "Service.start", "secret", "")
+    assert has_call(f, "Service.start", "ping", "ns")
+    assert has_call(f, "run", "build", "")
+    assert !any_call_named(f, "fake")
+    assert !any_call_named(f, "if")
+}
+
+test "graph_extract: rust use trees, impl inheritance, visibility, and calls" {
+    let rs: str = r##"use crate::io::{read_all, write_all as wr, sub::open};
+mod helpers;
+pub trait Payer {
+    fn pay(&self) -> u64;
+}
+pub struct Order {
+    total: u64,
+}
+impl Payer for Order {
+    fn pay(&self) -> u64 {
+        let s = r#"fake()"#;
+        helpers::charge::<u64>(self.total)
+    }
+}
+fn local() {
+    read_all();
+}
+"##
+    let f: FileGraphFacts = extract_file_graph("src/order.rs", std.bytes.of_str(rs))
+    assert f.lang == "rust"
+    assert has_import(f, "crate::io::read_all", "read_all")
+    assert has_import(f, "crate::io::write_all", "write_all")
+    assert has_import(f, "crate::io::sub::open", "open")
+    assert has_import(f, "helpers", "")
+    assert has_inherit(f, "Order", "Payer")
+    assert must_def(f, "Order").exported
+    assert !must_def(f, "local").exported
+    assert has_call(f, "Order.pay", "charge", "helpers")
+    assert has_call(f, "local", "read_all", "")
+    assert !any_call_named(f, "fake")
+}
+
+test "graph_extract: go imports, receiver methods, embedded interfaces, and calls" {
+    let go: str = r#"package billing
+import (
+    "fmt"
+    alias "net/http"
+)
+type Payer interface {
+    fmt.Stringer
+    Pay(n int) error
+}
+type Tree struct {
+    root int
+}
+func (t *Tree) Pay(n int) error {
+    return helper(t.root)
+}
+func New() *Tree {
+    fmt.Println("fake()")
+    return &Tree{}
+}
+func privFn() {}
+"#
+    let f: FileGraphFacts = extract_file_graph("billing/tree.go", std.bytes.of_str(go))
+    assert f.lang == "go"
+    assert has_import(f, "fmt", "")
+    assert has_import(f, "net/http", "")
+    assert has_inherit(f, "Payer", "Stringer")
+    assert must_def(f, "New").exported
+    assert !must_def(f, "privFn").exported
+    let pay_def: GraphDefFact = must_def(f, "Pay")
+    assert pay_def.kind == "method"
+    assert has_call(f, "Tree.Pay", "helper", "")
+    assert has_call(f, "New", "Println", "fmt")
+    assert !any_call_named(f, "fake")
+}
+
+test "graph_extract: java imports, extends/implements, constants, text blocks, and calls" {
+    let java: str = r#"package com.example.shop;
+import java.util.List;
+import static com.example.Util.send;
+import com.example.model.*;
+public class Worker extends Base implements Runner, Closeable {
+    public static final int LIMIT = 5;
+    public Worker() {
+        super();
+    }
+    public void pay(int n) {
+        String s = """
+            fake(123);
+            """;
+        // skipped()
+        synchronized (this) {
+            send(n);
+            util.log(n);
+        }
+    }
+    private void internal() {
+        pay(1);
+    }
+}
+"#
+    let f: FileGraphFacts = extract_file_graph("Worker.java", std.bytes.of_str(java))
+    assert f.lang == "java"
+    assert has_import(f, "java.util.List", "List")
+    assert has_import(f, "com.example.Util.send", "send")
+    assert has_import(f, "com.example.model.*", "")
+    assert has_inherit(f, "Worker", "Base")
+    assert has_inherit(f, "Worker", "Runner")
+    assert has_inherit(f, "Worker", "Closeable")
+    assert must_def(f, "Worker").exported
+    assert must_def(f, "LIMIT").kind == "constant"
+    assert must_def(f, "pay").enclosing == "Worker"
+    assert !must_def(f, "internal").exported
+    assert has_call(f, "Worker.pay", "send", "")
+    assert has_call(f, "Worker.pay", "log", "util")
+    assert has_call(f, "Worker.internal", "pay", "")
+    assert !any_call_named(f, "fake")
+    assert !any_call_named(f, "skipped")
+    assert !any_call_named(f, "super")
+    assert !any_call_named(f, "synchronized")
+}
+
+test "graph_extract: blood and c/cpp facts and comment/string exclusion" {
+    let bl: str = r##"namespace demo
+pub trait Payer {
+    fn pay(x: u64) -> bool
+}
+pub struct Order { pub n: u64 }
+impl Payer for Order {
+    fn pay(x: u64) -> bool {
+        let s = r#"fake()"#;
+        helper(x)
+    }
+}
+priv fn helper(v: u64) -> bool { v > 0 }
+"##
+    let fb: FileGraphFacts = extract_file_graph("demo.blood", std.bytes.of_str(bl))
+    assert fb.lang == "blood"
+    assert has_inherit(fb, "Order", "Payer")
+    assert must_def(fb, "Order").exported
+    assert !must_def(fb, "helper").exported
+    assert has_call(fb, "Order.pay", "helper", "")
+    assert !any_call_named(fb, "fake")
+
+    let cpp: str = r#"#include "local.h"
+#include <vector>
+class Child : public Base {
+public:
+    void run(int x);
+};
+static void helper(int x) {}
+void Child::run(int x) {
+    // skipped()
+    std::sort(x);
+    helper(x);
+}
+"#
+    let fc: FileGraphFacts = extract_file_graph("child.cpp", std.bytes.of_str(cpp))
+    assert fc.lang == "cpp"
+    assert has_import(fc, "local.h", "")
+    assert has_import(fc, "vector", "")
+    assert has_inherit(fc, "Child", "Base")
+    assert !must_def(fc, "helper").exported
+    assert has_call(fc, "Child.run", "sort", "std")
+    assert has_call(fc, "Child.run", "helper", "")
+    assert !any_call_named(fc, "skipped")
+}
+
+test "graph_extract: remaining tier-1 and tier-2 smoke coverage" {
+    let cs: FileGraphFacts = extract_file_graph("A.cs", std.bytes.of_str("using System.IO;\npublic class Svc : Base {\n  public void Run() { Log(1); }\n}\n"))
+    assert cs.lang == "csharp" && has_import(cs, "System.IO", "") && has_inherit(cs, "Svc", "Base") && has_call(cs, "Svc.Run", "Log", "")
+
+    let rb: FileGraphFacts = extract_file_graph("a.rb", std.bytes.of_str("require 'json'\nclass Child < Base\n  def go\n    work(1)\n  end\nend\n"))
+    assert rb.lang == "ruby" && has_import(rb, "json", "") && has_inherit(rb, "Child", "Base") && has_call(rb, "Child.go", "work", "")
+
+    let php: FileGraphFacts = extract_file_graph("a.php", std.bytes.of_str("<?php\nuse App\\Util;\nclass Svc extends Base {\n  public function run() { helper(); }\n}\n"))
+    assert php.lang == "php" && has_import(php, "App\\Util", "Util") && has_inherit(php, "Svc", "Base") && has_call(php, "Svc.run", "helper", "")
+
+    let kt: FileGraphFacts = extract_file_graph("A.kt", std.bytes.of_str("import pkg.Foo\nclass Svc : Base() {\n  fun run() { helper() }\n}\n"))
+    assert kt.lang == "kotlin" && has_import(kt, "pkg.Foo", "Foo") && has_inherit(kt, "Svc", "Base") && has_call(kt, "Svc.run", "helper", "")
+
+    let sw: FileGraphFacts = extract_file_graph("A.swift", std.bytes.of_str("import Foundation\nclass Svc: Base {\n  func run() { helper() }\n}\n"))
+    assert sw.lang == "swift" && has_import(sw, "Foundation", "") && has_inherit(sw, "Svc", "Base") && has_call(sw, "Svc.run", "helper", "")
+
+    let sh: FileGraphFacts = extract_file_graph("a.sh", std.bytes.of_str("source ./lib.sh\ndeploy() {\n  echo ok\n}\n"))
+    assert sh.lang == "shell" && has_import(sh, "./lib.sh", "") && find_def(sh, "deploy") is .Some(_)
+
+    let ps: FileGraphFacts = extract_file_graph("a.ps1", std.bytes.of_str("Import-Module MyMod\nfunction Get-Thing {\n  Join-Path($$a)\n}\n"))
+    assert ps.lang == "powershell" && has_import(ps, "MyMod", "") && find_def(ps, "Get-Thing") is .Some(_) && has_call(ps, "Get-Thing", "Join-Path", "")
+
+    let lua: FileGraphFacts = extract_file_graph("a.lua", std.bytes.of_str("function M.open(x)\n  helper(x)\nend\n"))
+    assert lua.lang == "lua" && find_def(lua, "open") is .Some(_) && any_call_named(lua, "helper")
+}
+
+test "graph_extract: binary and prose files bail out empty, large buffer stays fast" {
+    assert extract_file_graph("README.md", std.bytes.of_str("def fake():\n    call()\n")).lang == ""
+    assert extract_file_graph("data.json", std.bytes.of_str("{\"a\": 1}")).defs.len() == 0
+    assert extract_file_graph("empty.py", []).defs.len() == 0
+    let bin: Vec<u8> = ['d', 'e', 'f', ' ', 'f', 0u8, '(', ')']
+    assert extract_file_graph("bin.py", bin.view_of()).lang == ""
+
+    // Single-pass speed smoke: 200 functions (~12 KiB) extracted cleanly.
+    let buf: Vec<u8> = []
+    let chunk: Vec<u8> = std.bytes.of_str("def fn_item(x):\n    return helper(x)\n")
+    for _k in 0..200 {
+        for b in chunk { buf.push(b) }
+    }
+    let big: FileGraphFacts = extract_file_graph("big.py", buf.view_of())
+    assert big.defs.len() == 200
+    assert big.calls.len() == 200
+}

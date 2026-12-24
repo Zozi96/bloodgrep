@@ -1,0 +1,2644 @@
+namespace spoor.symbols
+
+// Single-pass zero-token Code Graph fact extractor (ADR-0006 §4).
+//
+// Scans raw file bytes directly in one linear pass without copying the file
+// or allocating per-byte lexical tag arrays, producing Definitions (with body
+// `end_line`, visibility/export flag, and normalized FNV-1a 64-bit `sig_hash`),
+// imports, inheritance/impl edges, and call edges for `spoor.graph`.
+
+pub struct GraphDefFact {
+    pub name: str,
+    pub kind: str,
+    pub enclosing: str,
+    pub line: u32,
+    pub end_line: u32,
+    pub sig_hash: u64,
+    pub exported: bool,
+}
+
+pub struct GraphImportFact {
+    pub raw_target: str,
+    pub symbol: str,
+    pub line: u32,
+}
+
+pub struct GraphInheritFact {
+    pub child: str,
+    pub parent: str,
+    pub line: u32,
+}
+
+pub struct GraphCallFact {
+    pub caller: str,
+    pub callee: str,
+    pub qualifier: str,
+    pub line: u32,
+}
+
+pub struct FileGraphFacts {
+    pub lang: str,
+    pub defs: Vec<GraphDefFact>,
+    pub imports: Vec<GraphImportFact>,
+    pub inherits: Vec<GraphInheritFact>,
+    pub calls: Vec<GraphCallFact>,
+}
+
+/// Extract Code Graph facts from `data` in a single linear pass.
+/// Returns empty `FileGraphFacts` immediately for `.None`, prose/data, and
+/// binary files (NUL byte in the leading 8 KiB).
+pub fn extract_file_graph(path: str, data: [u8]) -> FileGraphFacts {
+    if data.len == 0 {
+        return empty_facts()
+    }
+    let (lang, lang_name) = language_of(path, data)
+    if lang == .None {
+        return empty_facts()
+    }
+    let probe: u64 = std.num.min(data.len, 8192)
+    if std.bytes.find_byte(data, 0, probe, 0u8) < probe {
+        return empty_facts()
+    }
+    let gx: GraphScan = GraphScan {
+        d: data,
+        lang: lang,
+        lang_name: lang_name,
+    }
+    gx.run()
+    (move gx).finish()
+}
+
+priv fn empty_facts() -> FileGraphFacts {
+    FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+}
+
+@derive(Copy, Eq)
+priv enum GKind {
+    Members
+    Bare
+    Same
+    Code
+    Other
+}
+
+priv struct GScope {
+    holds: GKind,
+    name: str,
+    within: str,
+    level: u64,
+    def_idx: Option<u64>,
+    is_interface: bool = false,
+}
+
+priv struct GraphScan {
+    d: [u8],
+    lang: Language,
+    lang_name: str,
+    defs: Vec<GraphDefFact> = [],
+    imports: Vec<GraphImportFact> = [],
+    inherits: Vec<GraphInheritFact> = [],
+    calls: Vec<GraphCallFact> = [],
+    scopes: Vec<GScope> = [],
+    pending: Option<GScope> = .None,
+    /// Open `(` and `[`.
+    level: u64 = 0,
+    indent: u64 = 0,
+    line: u32 = 1,
+    last_code_line: u32 = 1,
+    line_start: u64 = 0,
+    fresh: bool = true,
+    /// Previous non-blank punctuation or `'a'` for a word.
+    last: u8 = 0,
+    word_from: u64 = 0,
+    word_to: u64 = 0,
+    /// Modifier flags reset on `;`, `{`, `}`, or emitting a declaration.
+    /// Bit 0 = public/export, Bit 1 = private/internal/protected, Bit 2 = static, Bit 3 = final.
+    mods: u8 = 0,
+    /// Go `const (`, `var (`, `type (` block state.
+    go_group: str = "",
+    go_group_level: u64 = 0,
+    /// Python bound top-level names so rebinding is not re-emitted.
+    bound: Set<str> = Set.new(),
+    /// JS/TS template literal `${` open-brace depths.
+    holes: Vec<u64> = [],
+    /// Pending heredoc terminators begun on the current line (Ruby/PHP/Shell).
+    heredocs: Vec<Vec<u8>> = [],
+    /// Reusable buffer for normalized signature hashing.
+    sig_buf: Vec<u8> = [],
+    /// Cached brace-floor for `last` check in JS regex heuristic.
+    last_word_end: u64 = 0,
+    /// Pending `#if` stack for C/C++/C# so paired branches keep balanced scopes.
+    branches: Vec<(Vec<GScope>, u64)> = [],
+}
+
+priv const MOD_PUB: u8 = 1u8
+priv const MOD_PRIV: u8 = 2u8
+priv const MOD_STATIC: u8 = 4u8
+priv const MOD_FINAL: u8 = 8u8
+
+priv const MAX_SIG_BYTES: u64 = 512
+
+priv fn GraphScan.run(mut g: GraphScan) {
+    let n: u64 = g.d.len
+    let i: u64 = 0
+    let indented: bool = g.lang == .Python || g.lang == .Ruby
+    let is_cpp_fam: bool = g.lang is .C | .Cpp | .CSharp
+    if g.lang == .Php {
+        i = g.skip_php_markup(0)
+    }
+    while i < n {
+        let c: u8 = g.d[i]
+        if c == '\n' {
+            g.line += 1
+            i += 1
+            if g.heredocs.len() > 0 {
+                i = g.skip_heredocs(i)
+            }
+            g.line_start = i
+            g.fresh = true
+            if g.lang == .Ruby {
+                if at(g.d, i, "=begin") {
+                    i = g.advance_counting(i, past(g.d, i, "\n=end"))
+                } else if at(g.d, i, "__END__") {
+                    break
+                }
+            }
+            continue
+        }
+        if c <= ' ' {
+            i += 1
+            continue
+        }
+        // PHP closing tag -> skip markup until next `<?php` / `<?=`.
+        if g.lang == .Php && at(g.d, i, "?>") {
+            i = g.skip_php_markup(i)
+            continue
+        }
+        // C/C++/C# preprocessor directives (extract `#include` for C/C++).
+        if g.fresh && c == '#' && is_cpp_fam {
+            i = g.handle_directive(i)
+            continue
+        }
+        // Comments.
+        if starts_comment(g.d, i, g.lang) {
+            let end: u64 = line_end(g.d, i)
+            if g.lang == .Php { end = std.num.min(end, std.bytes.find(g.d, i, n, "?>")) }
+            i = end
+            continue
+        }
+        if g.lang == .Powershell && at(g.d, i, "<#") {
+            i = g.advance_counting(i, past(g.d, i + 2, "#>"))
+            continue
+        }
+        if c == '/' && at(g.d, i, "/*") && !(g.lang is .Python | .Ruby | .Blood | .Powershell | .Shell | .Hashes | .Dashes) {
+            i = g.advance_counting(i, comment_end(g.d, i, g.lang is .Rust | .Kotlin | .Swift))
+            continue
+        }
+        // Strings and character literals.
+        if (c == 'r' || c == 'b') && (g.lang == .Rust || g.lang == .Blood) && (i == 0 || !is_name(g.d[i - 1])) {
+            let end: u64 = raw_end(g.d, i)
+            if end > i {
+                i = g.advance_counting(i, end)
+                g.last = '"'
+                g.word_to = g.word_from
+                g.fresh = false
+                continue
+            }
+        }
+        if g.lang == .Powershell || g.lang == .Shell {
+            let esc: u8 = escape_of(g.lang)
+            if c == esc {
+                i += 1
+                if i < n && g.d[i] != '\n' { i += 1 }
+                continue
+            }
+            if c == '`' {
+                i += 1
+                continue
+            }
+            if c == '"' || c == '\'' {
+                i = g.advance_counting(i, quoted_end(g.d, i, esc))
+                g.last = '"'
+                g.fresh = false
+                continue
+            }
+            if c == '@' && g.lang == .Powershell {
+                let end: u64 = here_string_end(g.d, i)
+                if end > i {
+                    i = g.advance_counting(i, end)
+                    g.last = '"'
+                    g.fresh = false
+                    continue
+                }
+            }
+        }
+        if c == '\'' && (g.lang is .C | .Cpp) && in_number(g.d, i) {
+            i += 1
+            continue
+        }
+        if c == '"' && (g.lang is .CSharp | .C | .Cpp) {
+            let end: u64 = if g.lang == .CSharp { csharp_string_end(g.d, i) } else { cpp_string_end(g.d, i) }
+            i = g.advance_counting(i, end)
+            g.last = '"'
+            g.word_to = g.word_from
+            g.fresh = false
+            continue
+        }
+        if c == '"' || c == '\'' {
+            if at(g.d, i, if c == '"' { "\"\"\"" } else { "'''" }) && (g.lang == .Python || c == '"' && (g.lang is .Kotlin | .Swift | .Java | .Slashes)) {
+                i = g.advance_counting(i, triple_end(g.d, i, g.lang != .Kotlin))
+                g.last = '"'
+                g.word_to = g.word_from
+                g.fresh = false
+                continue
+            }
+            if c == '\'' && (g.lang == .Rust || g.lang == .Swift) {
+                let end: u64 = if g.lang == .Rust { char_end(g.d, i) } else { i + 1 }
+                i = g.advance_counting(i, end)
+                g.last = '\''
+                g.fresh = false
+                continue
+            }
+            i = g.advance_counting(i, string_end(g.d, i, g.lang == .Php || g.lang == .Rust))
+            g.last = '"'
+            g.word_to = g.word_from
+            g.fresh = false
+            continue
+        }
+        if c == '`' {
+            if g.lang == .Script {
+                i = g.skip_template(i + 1)
+            } else if g.lang == .Go {
+                i = g.advance_counting(i, std.num.min(std.bytes.find_byte(g.d, i + 1, n, '`') + 1, n))
+            } else if g.lang == .Kotlin || g.lang == .Swift {
+                i = g.advance_counting(i, string_end(g.d, i, false))
+            } else {
+                i = g.advance_counting(i, string_end(g.d, i, false))
+            }
+            g.last = '"'
+            g.fresh = false
+            continue
+        }
+        if g.holes.len() > 0 && (c == '{' || c == '}') {
+            let last_h: u64 = g.holes.len() - 1
+            if c == '{' {
+                g.holes[last_h] += 1
+            } else if g.holes[last_h] == 0 {
+                let _ = try g.holes.pop()
+                i = g.skip_template(i + 1)
+                g.last = '"'
+                continue
+            } else {
+                g.holes[last_h] -= 1
+            }
+        }
+        if c == '/' && g.lang == .Script && g.regex_can_start() {
+            let end: u64 = regex_end(g.d, i)
+            if end > i {
+                i = end
+                g.last = '"'
+                g.word_to = g.word_from
+                g.fresh = false
+                continue
+            }
+        }
+        if c == '<' && (g.lang is .Ruby | .Php | .Shell) && at(g.d, i, "<<") {
+            let (end, mark) = heredoc_mark(g.d, i, g.lang)
+            if mark.len() > 0 {
+                g.heredocs.push(move mark)
+                i = end
+                g.fresh = false
+                continue
+            }
+            i += 2
+            g.last = '<'
+            g.fresh = false
+            continue
+        }
+        let first: bool = g.fresh
+        g.fresh = false
+        if first && indented {
+            g.dedent(i, i - g.line_start)
+        }
+        g.last_code_line = g.line
+        // Shell dot-source: `. ./lib.sh` or PowerShell `. ./lib.ps1`.
+        if first && c == '.' && (g.lang == .Shell || g.lang == .Powershell) && i + 1 < n && g.d[i + 1] <= ' ' {
+            i = g.handle_dot_source(i + 1)
+            continue
+        }
+        if is_name(c) || (c == '$' && g.lang == .Script) {
+            let orig_i: u64 = i
+            let to: u64 = g.word_end(i)
+            if c >= '0' && c <= '9' {
+                g.last = '0'
+                g.word_to = g.word_from
+                i = to
+                continue
+            }
+            let next: u64 = g.handle_word(i, to, first)
+            if next > to {
+                // Handler consumed header/import/statement; advance line counter accurately.
+                i = g.advance_counting(to, next)
+                if g.d[next - 1] == '\n' {
+                    g.line_start = next
+                    g.fresh = true
+                }
+            } else {
+                i = to
+            }
+            g.last = 'a'
+            g.word_from = orig_i
+            g.word_to = to
+            g.last_word_end = to
+            if next > to {
+                // If handler jumped past a terminator char, reflect it in `last`.
+                let prev_ch: u8 = g.d[next - 1]
+                if prev_ch == ';' || prev_ch == '}' || prev_ch == ')' || prev_ch == '\n' || prev_ch == '{' {
+                    g.last = if prev_ch == '\n' { 0 } else { prev_ch }
+                    g.word_to = g.word_from
+                }
+            }
+            continue
+        }
+        g.punctuation(c)
+        g.last = c
+        g.word_to = g.word_from
+        i += 1
+    }
+}
+
+priv fn GraphScan.finish(move g: GraphScan) -> FileGraphFacts {
+    while g.scopes.len() > 0 {
+        if (try g.scopes.pop()) is .Ok(sp) {
+            g.close_scope(sp, g.last_code_line)
+        }
+    }
+    FileGraphFacts {
+        lang: g.lang_name,
+        defs: move g.defs,
+        imports: move g.imports,
+        inherits: move g.inherits,
+        calls: move g.calls,
+    }
+}
+
+// ---------------- low-level cursor & lex helpers ----------------
+
+priv fn GraphScan.advance_counting(mut g: GraphScan, from: u64, to: u64) -> u64 {
+    let stop: u64 = std.num.min(to, g.d.len)
+    if stop <= from { return stop }
+    let nl: u64 = std.bytes.count_byte(g.d[from..stop], '\n')
+    if nl > 0 {
+        g.line += nl.to_u32()
+        let k: u64 = stop
+        while k > from && g.d[k - 1] != '\n' { k -= 1 }
+        g.line_start = k
+    }
+    stop
+}
+
+priv fn GraphScan.skip_php_markup(mut g: GraphScan, from: u64) -> u64 {
+    let n: u64 = g.d.len
+    let i: u64 = from
+    while i < n {
+        let p: u64 = std.bytes.find(g.d, i, n, "<?")
+        if p >= n { return g.advance_counting(from, n) }
+        let len: u64 = if at(g.d, p, "<?php") { 5 } else if at(g.d, p, "<?=") { 3 } else { 0 }
+        if len > 0 { return g.advance_counting(from, p + len) }
+        i = p + 2
+    }
+    g.advance_counting(from, n)
+}
+
+priv fn GraphScan.skip_heredocs(mut g: GraphScan, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = g.d.len
+    let marks: Vec<Vec<u8>> = g.heredocs.clone()
+    g.heredocs.clear()
+    for mark in marks {
+        let l: u64 = i
+        while l < n {
+            if ends_heredoc(g.d, l, mark, g.lang == .Shell) {
+                let stop: u64 = skip_blanks(g.d, l) + mark.len()
+                i = g.advance_counting(i, stop)
+                break
+            }
+            l = line_end(g.d, l) + 1
+        }
+    }
+    i
+}
+
+priv fn GraphScan.skip_template(mut g: GraphScan, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = g.d.len
+    while i < n {
+        let c: u8 = g.d[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '\n' {
+            g.line += 1
+            i += 1
+            g.line_start = i
+            continue
+        }
+        if c == '`' { return i + 1 }
+        if c == '$' && i + 1 < n && g.d[i + 1] == '{' {
+            g.holes.push(0)
+            return i + 2
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn GraphScan.regex_can_start(g: GraphScan) -> bool {
+    let c: u8 = g.last
+    if c == 0 { return true }
+    if c == 'a' {
+        return g.word_to > g.word_from && one_of(g.d[g.word_from..g.last_word_end], BEFORE_REGEX)
+    }
+    std.bytes.find_byte("(,=:[!&|?{;+-*%~^", 0, 17, c) < 17
+}
+
+priv fn GraphScan.punctuation(mut g: GraphScan, ch: u8) {
+    match ch {
+        '(' | '[' => { g.level += 1 },
+        ')' | ']' => {
+            if g.level > g.floor() { g.level -= 1 }
+            if g.level < g.go_group_level {
+                g.go_group = ""
+                g.go_group_level = 0
+            }
+        },
+        '{' => {
+            g.mods = 0
+            if g.lang == .Python || g.lang == .Ruby { return }
+            let sp: GScope = GScope { holds: .Other, name: "", within: "", level: g.level, def_idx: .None }
+            if g.pending is .Some(p) && p.level == g.level {
+                sp = p.clone()
+                g.pending = .None
+            }
+            g.scopes.push(move sp)
+        },
+        '}' => {
+            g.mods = 0
+            if g.lang == .Python || g.lang == .Ruby { return }
+            g.pending = .None
+            if (try g.scopes.pop()) is .Ok(sp) {
+                g.close_scope(sp, g.line)
+                g.level = sp.level
+            }
+        },
+        ';' => {
+            g.mods = 0
+            if g.pending is .Some(p) && p.level == g.level { g.pending = .None }
+        },
+        _ => (),
+    }
+}
+
+priv fn GraphScan.close_scope(mut g: GraphScan, sp: GScope, end_line: u32) {
+    if sp.def_idx is .Some(idx) && idx < g.defs.len() {
+        let dl: u32 = g.defs[idx].line
+        g.defs[idx].end_line = if end_line >= dl { end_line } else { dl }
+    }
+}
+
+priv fn GraphScan.dedent(mut g: GraphScan, i: u64, indent: u64) {
+    if g.lang == .Python && g.level > 0 {
+        let w: [u8] = g.d[i..g.word_end(i)]
+        if !std.bytes.eq(w, "def") && !std.bytes.eq(w, "class") { return }
+        g.level = 0
+    }
+    g.indent = indent
+    while g.scopes.len() > 0 && g.scopes[g.scopes.len() - 1].level >= indent {
+        if (try g.scopes.pop()) is .Ok(sp) {
+            g.close_scope(sp, g.last_code_line)
+        }
+    }
+}
+
+priv fn GraphScan.floor(g: GraphScan) -> u64 {
+    if g.scopes.len() > 0 && g.lang != .Python && g.lang != .Ruby {
+        g.scopes[g.scopes.len() - 1].level
+    } else {
+        0
+    }
+}
+
+priv fn GraphScan.holds(g: GraphScan) -> GKind {
+    if g.scopes.len() > 0 { g.scopes[g.scopes.len() - 1].holds } else { .Same }
+}
+
+priv fn GraphScan.in_type(g: GraphScan) -> bool { g.holds() is .Members | .Bare }
+
+priv fn GraphScan.in_open(g: GraphScan) -> bool {
+    g.holds() is .Members | .Same && (g.lang == .Ruby || g.level == g.floor())
+}
+
+priv fn GraphScan.around_type(g: GraphScan) -> str {
+    let i: u64 = g.scopes.len()
+    while i > 0 {
+        i -= 1
+        if !(g.scopes[i].holds is .Members | .Bare) { break }
+        if g.scopes[i].name.len() > 0 { return g.scopes[i].name.clone() }
+    }
+    ""
+}
+
+priv fn GraphScan.enclosing_caller(g: GraphScan) -> str {
+    let i: u64 = g.scopes.len()
+    while i > 0 {
+        i -= 1
+        if g.scopes[i].holds == .Code && g.scopes[i].name.len() > 0 {
+            if g.scopes[i].within.len() > 0 {
+                return "${g.scopes[i].within}.${g.scopes[i].name}"
+            }
+            return g.scopes[i].name.clone()
+        }
+    }
+    ""
+}
+
+priv fn GraphScan.byte(g: GraphScan, i: u64) -> u8 { if i < g.d.len { g.d[i] } else { 0 } }
+
+priv fn GraphScan.has(g: GraphScan, i: u64, chars: str) -> bool {
+    let c: u8 = g.byte(i)
+    for b in std.bytes.of_str(chars) { if b == c { return true } }
+    false
+}
+
+priv fn GraphScan.has_last(g: GraphScan, chars: str) -> bool {
+    for b in std.bytes.of_str(chars) { if b == g.last { return true } }
+    false
+}
+
+priv fn GraphScan.word_end(g: GraphScan, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = g.d.len
+    while i < n && (is_name(g.d[i]) || g.d[i] == '$' && g.lang == .Script) { i += 1 }
+    i
+}
+
+priv fn GraphScan.next_word(g: GraphScan, from: u64) -> (u64, u64) {
+    let i: u64 = skip_blanks(g.d, from)
+    let c: u8 = g.byte(i)
+    if c >= '0' && c <= '9' { return (i, i) }
+    (i, g.word_end(i))
+}
+
+priv fn GraphScan.beyond(g: GraphScan, from: u64) -> u64 { skip_blanks(g.d, from) }
+
+priv fn GraphScan.is_word(g: GraphScan, from: u64, to: u64, text: str) -> bool {
+    std.bytes.eq(g.d[from..to], text)
+}
+
+priv fn GraphScan.is_one(g: GraphScan, from: u64, to: u64, words: [str]) -> bool {
+    one_of(g.d[from..to], words)
+}
+
+priv fn GraphScan.text(g: GraphScan, from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(g.d[from..to])
+}
+
+priv fn GraphScan.binds(g: GraphScan, i: u64) -> bool {
+    g.byte(i) == '=' && !g.has(i + 1, "=>~")
+}
+
+priv fn GraphScan.past_group(g: GraphScan, from: u64) -> u64 {
+    past_group_in(g.d, from)
+}
+
+priv fn GraphScan.past_angles(g: GraphScan, from: u64) -> u64 {
+    past_angles_in(g.d, from)
+}
+
+/// FNV-1a 64-bit hash over normalized signature header bytes (inline comments
+/// stripped, leading/trailing whitespace trimmed, whitespace runs collapsed to `' '`).
+priv fn GraphScan.sig_hash_span(mut g: GraphScan, from: u64, to: u64) -> u64 {
+    g.sig_buf.clear()
+    let i: u64 = from
+    let stop: u64 = std.num.min(to, g.d.len)
+    if stop > from + MAX_SIG_BYTES { stop = from + MAX_SIG_BYTES }
+    let started: bool = false
+    let pending_sp: bool = false
+    while i < stop {
+        let c: u8 = g.d[i]
+        if starts_comment(g.d, i, g.lang) {
+            i = line_end(g.d, i)
+            pending_sp = started
+            continue
+        }
+        if c == '/' && at(g.d, i, "/*") && !(g.lang is .Python | .Ruby | .Blood | .Powershell | .Shell | .Hashes | .Dashes) {
+            i = comment_end(g.d, i, g.lang is .Rust | .Kotlin | .Swift)
+            pending_sp = started
+            continue
+        }
+        if c <= ' ' {
+            pending_sp = started
+            i += 1
+            continue
+        }
+        if pending_sp {
+            g.sig_buf.push(' ')
+            pending_sp = false
+        }
+        g.sig_buf.push(c)
+        started = true
+        i += 1
+    }
+    std.hash.fnv1a(g.sig_buf.view_of())
+}
+
+/// Find end of a declaration signature header starting at `from`.
+priv fn GraphScan.sig_end(g: GraphScan, from: u64, kind: str) -> u64 {
+    let n: u64 = g.d.len
+    let stop: u64 = std.num.min(n, from + MAX_SIG_BYTES)
+    let single_line: bool = kind == "constant" || kind == "variable" || kind == "type" || kind == "property"
+    let i: u64 = from
+    let depth: u64 = 0
+    while i < stop {
+        let c: u8 = g.d[i]
+        if c == '(' || c == '[' {
+            depth += 1
+        } else if (c == ')' || c == ']') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            if single_line && c == '\n' { return i }
+            if g.lang == .Python && c == ':' { return i + 1 }
+            if g.lang == .Ruby && (c == '\n' || c == ';' || (c == '=' && !g.has(i + 1, "=>~"))) { return i }
+            if c == '{' || c == ';' || c == '}' { return i }
+            if c == '\n' && (g.lang is .Blood | .Kotlin | .Swift) && g.scopes.len() > 0 && g.scopes[g.scopes.len() - 1].is_interface { return i }
+            if (g.lang is .Script | .CSharp) && c == '=' && g.byte(i + 1) == '>' { return i + 2 }
+        }
+        i += 1
+    }
+    stop
+}
+
+priv fn GraphScan.emit_def(
+    mut g: GraphScan,
+    name_from: u64,
+    name_to: u64,
+    kind: str,
+    holds: Option<GKind>,
+    enclosing: str,
+    exported: bool,
+    is_interface: bool,
+) -> u64 {
+    let name: str = g.text(name_from, name_to)
+    let s_end: u64 = g.sig_end(g.line_start, kind)
+    let sh: u64 = g.sig_hash_span(g.line_start, s_end)
+    let idx: u64 = g.defs.len()
+    g.defs.push(GraphDefFact {
+        name: name.clone(),
+        kind: kind.clone(),
+        enclosing: enclosing.clone(),
+        line: g.line,
+        end_line: g.line,
+        sig_hash: sh,
+        exported: exported,
+    })
+    g.pending = .None
+    if holds is .Some(h) {
+        let sp: GScope = GScope {
+            holds: h,
+            name: name,
+            within: enclosing.clone(),
+            level: if g.lang == .Python || g.lang == .Ruby { g.indent } else { g.level },
+            def_idx: .Some(idx),
+            is_interface: is_interface,
+        }
+        if g.lang == .Python || g.lang == .Ruby {
+            g.scopes.push(sp)
+        } else {
+            g.pending = .Some(sp)
+        }
+    }
+    idx
+}
+
+priv fn GraphScan.push_anon_scope(mut g: GraphScan, name: str, holds: GKind) {
+    g.pending = .None
+    let sp: GScope = GScope {
+        holds: holds,
+        name: name.clone(),
+        within: "",
+        level: if g.lang == .Python || g.lang == .Ruby { g.indent } else { g.level },
+        def_idx: .None,
+    }
+    if g.lang == .Python || g.lang == .Ruby {
+        g.scopes.push(sp)
+    } else {
+        g.pending = .Some(sp)
+    }
+}
+
+priv fn GraphScan.emit_import(mut g: GraphScan, target: str, symbol: str) {
+    let t: str = target.trim()
+    if t.len() == 0 { return }
+    g.imports.push(GraphImportFact { raw_target: t, symbol: symbol.trim(), line: g.line })
+}
+
+priv fn GraphScan.emit_inherit(mut g: GraphScan, child: str, parent: str) {
+    let c: str = child.trim()
+    let p: str = parent.trim()
+    if c.len() == 0 || p.len() == 0 || p == "object" || p == "Object" { return }
+    g.inherits.push(GraphInheritFact { child: c, parent: p, line: g.line })
+}
+
+priv fn GraphScan.emit_call(mut g: GraphScan, pos: u64, to: u64) {
+    if g.lang == .Shell { return }
+    if g.lang == .Powershell && pos > 0 && g.d[pos - 1] == '-' { return }
+    let w: [u8] = g.d[pos..to]
+    let has_dot: bool = dot_or_arrow_or_colon_before(g.d, pos, g.line_start)
+    if !has_dot && is_call_keyword(w, g.lang) { return }
+    if !g.is_call_after(to) { return }
+    let callee: str = std.text.from_utf8_lossy(w)
+    let qual: str = if has_dot { graph_qualifier_before(g.d, pos, g.line_start) } else { "" }
+    let caller: str = g.enclosing_caller()
+    g.calls.push(GraphCallFact { caller: caller, callee: callee, qualifier: qual, line: g.line })
+}
+
+priv fn GraphScan.is_call_after(g: GraphScan, end: u64) -> bool {
+    let i: u64 = skip_blanks(g.d, end)
+    let n: u64 = g.d.len
+    if i >= n { return false }
+    if i + 2 < n && g.d[i] == ':' && g.d[i + 1] == ':' && g.d[i + 2] == '<' {
+        let p: u64 = past_angles_in(g.d, i + 2)
+        if p > i + 2 { i = skip_blanks(g.d, p) }
+    } else if g.d[i] == '<' {
+        let p: u64 = past_angles_in(g.d, i)
+        if p > i { i = skip_blanks(g.d, p) }
+    } else if g.d[i] == '[' && (g.lang == .Go || g.lang == .Python) {
+        let p: u64 = past_group_in(g.d, i)
+        if p > i { i = skip_blanks(g.d, p) }
+    }
+    i < n && g.d[i] == '('
+}
+
+priv fn dot_or_arrow_or_colon_before(d: [u8], pos: u64, floor: u64) -> bool {
+    let k: u64 = pos
+    while k > floor && (d[k - 1] == ' ' || d[k - 1] == '\t') { k -= 1 }
+    if k <= floor { return false }
+    if d[k - 1] == '.' { return true }
+    if k >= floor + 2 && ((d[k - 1] == '>' && d[k - 2] == '-') || (d[k - 1] == ':' && d[k - 2] == ':')) { return true }
+    false
+}
+
+priv fn graph_qualifier_before(d: [u8], pos: u64, floor: u64) -> str {
+    let k: u64 = pos
+    while k > floor && (d[k - 1] == ' ' || d[k - 1] == '\t') { k -= 1 }
+    if k <= floor { return "" }
+    if d[k - 1] == '.' {
+        k -= 1
+    } else if k >= floor + 2 && ((d[k - 1] == '>' && d[k - 2] == '-') || (d[k - 1] == ':' && d[k - 2] == ':')) {
+        k -= 2
+    } else {
+        return ""
+    }
+    while k > floor && (d[k - 1] == ' ' || d[k - 1] == '\t') { k -= 1 }
+    let e: u64 = k
+    while k > floor && is_name(d[k - 1]) { k -= 1 }
+    if e == k { return "" }
+    let q: [u8] = d[k..e]
+    if q[0] >= '0' && q[0] <= '9' { return "" }
+    if one_of(q, ["self", "this", "cls", "super", "Self", "crate"]) { return "" }
+    std.text.from_utf8_lossy(q)
+}
+
+priv fn simple_type_name(raw: [u8]) -> str {
+    let end: u64 = raw.len
+    while end > 0 && raw[end - 1] <= ' ' { end -= 1 }
+    let i: u64 = end
+    while i > 0 && is_name(raw[i - 1]) { i -= 1 }
+    std.text.from_utf8_lossy(raw[i..end])
+}
+
+priv fn last_segment(s: str, sep: u8) -> str {
+    let bs: [u8] = std.bytes.of_str(s)
+    let i: u64 = bs.len
+    while i > 0 && bs[i - 1] != sep { i -= 1 }
+    std.text.from_utf8_lossy(bs[i..bs.len])
+}
+
+priv fn is_upper_ascii(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn is_all_caps(d: [u8], from: u64, to: u64) -> bool {
+    let upper: bool = false
+    for c in d[from..to] {
+        if c >= 'a' && c <= 'z' { return false }
+        if c >= 'A' && c <= 'Z' { upper = true }
+    }
+    upper
+}
+
+priv fn strip_quotes(d: [u8], from: u64, to: u64) -> str {
+    let a: u64 = from
+    let b: u64 = to
+    if b > a + 1 && ((d[a] == '"' && d[b - 1] == '"') || (d[a] == '\'' && d[b - 1] == '\'')) {
+        a += 1
+        b -= 1
+    }
+    std.text.from_utf8_lossy(d[a..b])
+}
+
+// ---------------- preprocessor directives (C/C++/C#) ----------------
+
+priv fn GraphScan.handle_directive(mut g: GraphScan, from: u64) -> u64 {
+    let n: u64 = g.d.len
+    let (a, b) = g.next_word(from + 1)
+    let end: u64 = line_end(g.d, from)
+    if (g.lang is .C | .Cpp) && g.is_word(a, b, "include") {
+        let k: u64 = skip_blanks(g.d, b)
+        if k < end && (g.d[k] == '"' || g.d[k] == '<') {
+            let close: u8 = if g.d[k] == '"' { '"' } else { '>' }
+            let e: u64 = std.bytes.find_byte(g.d, k + 1, end, close)
+            if e < end && e > k + 1 {
+                g.emit_import(g.text(k + 1, e), "")
+            }
+        }
+    } else if g.is_one(a, b, ["if", "ifdef", "ifndef"]) {
+        g.branches.push((g.scopes.clone(), g.level))
+    } else if g.is_word(a, b, "endif") {
+        let _ = try g.branches.pop()
+    } else if g.is_one(a, b, ["else", "elif", "elifdef", "elifndef"]) && g.branches.len() > 0 {
+        let (sc, lv) = g.branches[g.branches.len() - 1].clone()
+        g.scopes = sc
+        g.level = lv
+        g.pending = .None
+    }
+    // Skip continuation lines ending with `\`.
+    let line_s: u64 = from
+    loop {
+        let last_ch: u64 = end
+        while last_ch > line_s && g.d[last_ch - 1] <= ' ' { last_ch -= 1 }
+        if end >= n || last_ch == line_s || g.d[last_ch - 1] != '\\' { break }
+        line_s = end + 1
+        end = line_end(g.d, line_s)
+    }
+    g.advance_counting(from, end)
+}
+
+priv fn GraphScan.handle_dot_source(mut g: GraphScan, from: u64) -> u64 {
+    let end: u64 = line_end(g.d, from)
+    let k: u64 = skip_blanks(g.d, from)
+    let p_end: u64 = k
+    while p_end < end && g.d[p_end] > ' ' && g.d[p_end] != ';' && g.d[p_end] != '#' { p_end += 1 }
+    if p_end > k {
+        g.emit_import(strip_quotes(g.d, k, p_end), "")
+    }
+    g.fresh = false
+    p_end
+}
+
+// ---------------- per-language word dispatch ----------------
+
+priv fn GraphScan.handle_word(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    match g.lang {
+        .Python => g.g_python(from, to, first),
+        .Script => g.g_script(from, to, first),
+        .Go => g.g_go(from, to, first),
+        .Rust => g.g_rust(from, to, first),
+        .Java => g.g_java(from, to, first),
+        .Blood => g.g_blood(from, to, first),
+        .C | .Cpp => g.g_c(from, to, first),
+        .CSharp => g.g_csharp(from, to, first),
+        .Ruby => g.g_ruby(from, to, first),
+        .Php => g.g_php(from, to),
+        .Kotlin => g.g_kotlin(from, to),
+        .Swift => g.g_swift(from, to),
+        .Powershell => g.g_powershell(from, to, first),
+        .Shell => g.g_shell(from, to, first),
+        .Slashes | .Hashes | .Dashes => g.g_generic(from, to, first),
+        .None => to,
+    }
+}
+
+// ---------------- Python ----------------
+
+priv fn GraphScan.g_python(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if first && g.is_word(from, to, "import") {
+        return g.py_import(to)
+    }
+    if first && g.is_word(from, to, "from") {
+        return g.py_from_import(to)
+    }
+    let (a, b) = g.next_word(to)
+    if b > a {
+        let after: u64 = g.beyond(b)
+        if g.is_word(from, to, "def") && g.has(after, "([") {
+            let enc: str = g.around_type()
+            let name: str = g.text(a, b)
+            let exported: bool = !name.starts_with("_")
+            let _ = g.emit_def(a, b, if enc.len() > 0 { "method" } else { "function" }, .Some(.Code), enc, exported, false)
+            return g.skip_py_header(b)
+        }
+        if g.is_word(from, to, "class") && g.has(after, "(:[") {
+            let enc: str = g.around_type()
+            let name: str = g.text(a, b)
+            let exported: bool = !name.starts_with("_")
+            let _ = g.emit_def(a, b, "class", .Some(.Members), enc, exported, false)
+            if g.byte(after) == '(' {
+                let close: u64 = g.past_group(after)
+                if close > after + 1 {
+                    g.parse_base_list(name, after + 1, close - 1, false)
+                    return close
+                }
+            }
+            return b
+        }
+        if first && g.is_word(from, to, "type") && (g.has(after, "[") || g.binds(after)) {
+            let name: str = g.text(a, b)
+            let _ = g.emit_def(a, b, "type", .None, "", !name.starts_with("_"), false)
+            return b
+        }
+    }
+    if first && g.scopes.len() == 0 && g.level == 0 {
+        if g.binds(a) || (g.byte(a) == ':' && !g.is_one(from, to, ["else", "try", "finally", "except"])) {
+            let name: str = g.text(from, to)
+            if g.bound.insert(name.clone()) {
+                let kind: str = if is_all_caps(g.d, from, to) { "constant" } else { "variable" }
+                let _ = g.emit_def(from, to, kind, .None, "", !name.starts_with("_"), false)
+            }
+            return to
+        }
+    }
+    // Avoid treating `x.def` or attribute declarations as calls only if not `(`.
+    if !(g.last == '.' && g.is_one(from, to, ["class", "def"])) {
+        g.emit_call(from, to)
+    }
+    to
+}
+
+priv fn GraphScan.skip_py_header(g: GraphScan, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = g.d.len
+    let stop: u64 = std.num.min(n, from + MAX_SIG_BYTES)
+    while i < stop {
+        let c: u8 = g.d[i]
+        if c == '(' || c == '[' || c == '{' {
+            let p: u64 = g.past_group(i)
+            if p > i {
+                i = p
+                continue
+            }
+        }
+        if c == ':' { return i + 1 }
+        if c == '#' { return line_end(g.d, i) }
+        i += 1
+    }
+    from
+}
+
+priv fn GraphScan.py_import(mut g: GraphScan, from: u64) -> u64 {
+    let end: u64 = line_end(g.d, from)
+    let i: u64 = from
+    while i < end {
+        i = skip_blanks(g.d, i)
+        if i >= end || g.d[i] == '#' || g.d[i] == ';' { break }
+        let mod_s: u64 = i
+        while i < end && (is_name(g.d[i]) || g.d[i] == '.') { i += 1 }
+        if i > mod_s {
+            g.emit_import(g.text(mod_s, i), "")
+        }
+        while i < end && g.d[i] != ',' && g.d[i] != '#' && g.d[i] != ';' { i += 1 }
+        if i < end && g.d[i] == ',' { i += 1 }
+    }
+    end
+}
+
+priv fn GraphScan.py_from_import(mut g: GraphScan, from: u64) -> u64 {
+    let end: u64 = line_end(g.d, from)
+    let i: u64 = skip_blanks(g.d, from)
+    let mod_s: u64 = i
+    while i < end && (is_name(g.d[i]) || g.d[i] == '.') { i += 1 }
+    if i == mod_s { return from }
+    let mod_name: str = g.text(mod_s, i)
+    i = skip_blanks(g.d, i)
+    let imp_e: u64 = g.word_end(i)
+    if !g.is_word(i, imp_e, "import") { return from }
+    i = skip_blanks(g.d, imp_e)
+    let stop: u64 = end
+    if g.byte(i) == '(' {
+        let close: u64 = g.past_group(i)
+        if close > i + 1 {
+            i += 1
+            stop = close - 1
+        }
+    }
+    while i < stop {
+        let c: u8 = g.d[i]
+        if c == '#' {
+            i = line_end(g.d, i)
+            continue
+        }
+        if c <= ' ' || c == ',' || c == '\\' {
+            i += 1
+            continue
+        }
+        if c == '*' {
+            g.emit_import(mod_name.clone(), "")
+            i += 1
+            continue
+        }
+        if is_name(c) {
+            let e: u64 = g.word_end(i)
+            let sym: str = g.text(i, e)
+            g.emit_import(mod_name.clone(), sym)
+            i = skip_blanks(g.d, e)
+            // Skip `as alias`.
+            let ae: u64 = g.word_end(i)
+            if g.is_word(i, ae, "as") {
+                let (_, be) = g.next_word(ae)
+                i = be
+            }
+            continue
+        }
+        i += 1
+    }
+    std.num.max(end, std.num.min(stop + 1, g.d.len))
+}
+
+priv fn GraphScan.parse_base_list(mut g: GraphScan, child: str, from: u64, to: u64, skip_access: bool) {
+    let i: u64 = from
+    let seg_start: u64 = from
+    let depth: u64 = 0
+    while i <= to {
+        let at_end: bool = i == to
+        let c: u8 = if at_end { ',' } else { g.d[i] }
+        if c == '<' || c == '(' || c == '[' {
+            depth += 1
+        } else if (c == '>' || c == ')' || c == ']') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && (c == ',' || c == ';') {
+            let s: u64 = seg_start
+            let e: u64 = i
+            while s < e && g.d[s] <= ' ' { s += 1 }
+            while e > s && g.d[e - 1] <= ' ' { e -= 1 }
+            if e > s && std.bytes.find_byte(g.d, s, e, '=') >= e {
+                // Trim access qualifiers (`public`, `private`, `protected`, `virtual`) and generic args.
+                let k: u64 = s
+                if skip_access {
+                    loop {
+                        let w_e: u64 = g.word_end(k)
+                        if w_e > k && g.is_one(k, w_e, ["public", "private", "protected", "virtual"]) {
+                            k = skip_blanks(g.d, w_e)
+                        } else {
+                            break
+                        }
+                    }
+                }
+                let cut: u64 = k
+                while cut < e && g.d[cut] != '<' && g.d[cut] != '(' && g.d[cut] != '[' { cut += 1 }
+                let parent: str = simple_type_name(g.d[k..cut])
+                if parent.len() > 0 && !one_of(std.bytes.of_str(parent), ["where", "Send", "Sync", "Sized", "Clone", "Copy", "Debug"]) {
+                    g.emit_inherit(child.clone(), parent)
+                }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+}
+
+// ---------------- JavaScript / TypeScript ----------------
+
+priv fn GraphScan.g_script(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if g.is_word(from, to, "export") {
+        g.mods = g.mods | MOD_PUB
+        // Re-export: `export { a, b } from './mod'` or `export * from './mod'`.
+        let k: u64 = skip_blanks(g.d, to)
+        if g.byte(k) == '{' || g.byte(k) == '*' {
+            let r: u64 = g.js_import_or_reexport(to, true)
+            if r > to { return r }
+        }
+        return to
+    }
+    if g.is_word(from, to, "import") && g.byte(g.beyond(to)) != '(' {
+        return g.js_import_or_reexport(to, false)
+    }
+    if g.is_word(from, to, "require") && g.byte(g.beyond(to)) == '(' {
+        let lp: u64 = g.beyond(to)
+        let q: u64 = skip_blanks(g.d, lp + 1)
+        if q < g.d.len && (g.d[q] == '"' || g.d[q] == '\'') {
+            let qe: u64 = std.bytes.find_byte(g.d, q + 1, line_end(g.d, q), g.d[q])
+            if qe > q + 1 && qe < g.d.len {
+                g.emit_import(g.text(q + 1, qe), "")
+            }
+        }
+        return to
+    }
+    if g.is_word(from, to, "default") { return to }
+    if g.is_word(from, to, "private") || g.is_word(from, to, "protected") {
+        g.mods = g.mods | MOD_PRIV
+        return to
+    }
+    if g.is_word(from, to, "public") {
+        g.mods = g.mods | MOD_PUB
+        return to
+    }
+    let exported: bool = (g.mods & MOD_PUB) != 0u8
+    let (a, b) = g.next_word(to)
+    if g.is_word(from, to, "function") {
+        if g.byte(a) == '*' {
+            let (x, y) = g.next_word(a + 1)
+            a = x
+            b = y
+        }
+        if b > a && g.has(g.beyond(b), "(<") {
+            let _ = g.emit_def(a, b, "function", .Some(.Code), "", exported, false)
+            g.mods = 0
+            return g.skip_brace_header(b)
+        }
+        return to
+    }
+    if b > a {
+        let i: u64 = skip_space(g.d, b)
+        let e: u64 = g.word_end(i)
+        if g.is_word(from, to, "class") && (g.has(i, "{<") && !g.is_word(a, b, "extends") || g.is_one(i, e, ["extends", "implements"])) {
+            let cls: str = g.text(a, b)
+            let _ = g.emit_def(a, b, "class", .Some(.Members), g.around_type(), exported, false)
+            g.mods = 0
+            return g.parse_extends_implements(cls, i)
+        }
+        if g.is_word(from, to, "interface") && (g.has(i, "{<") || g.is_word(i, e, "extends")) {
+            let iface: str = g.text(a, b)
+            let _ = g.emit_def(a, b, "interface", .Some(.Members), g.around_type(), exported, true)
+            g.mods = 0
+            return g.parse_extends_implements(iface, i)
+        }
+        if g.is_word(from, to, "enum") && g.byte(i) == '{' {
+            let _ = g.emit_def(a, b, "enum", .Some(.Other), g.around_type(), exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_one(from, to, ["namespace", "module"]) && g.has(i, "{.") {
+            let _ = g.emit_def(a, b, "module", .Some(.Same), "", exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_word(from, to, "type") && (first || g.has_last(";{}") || exported) && (g.binds(i) || g.byte(i) == '<') {
+            let _ = g.emit_def(a, b, "type", .None, "", exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_one(from, to, ["const", "let", "var"]) && !g.is_word(a, b, "enum") {
+            let eq: u64 = g.js_value_eq(b)
+            if eq > 0 && g.js_is_callable(eq) {
+                let _ = g.emit_def(a, b, "function", .Some(.Code), "", exported, false)
+                g.mods = 0
+                return g.skip_js_arrow_header(eq)
+            }
+            if g.in_open() {
+                let kind: str = if g.is_word(from, to, "const") { "constant" } else { "variable" }
+                let _ = g.emit_def(a, b, kind, .None, g.around_type(), exported, false)
+                g.mods = 0
+            }
+            return b
+        }
+    }
+    if g.is_one(from, to, SCRIPT_WORDS) { return to }
+    let member: bool = g.in_type() && g.level == g.floor()
+    if member && g.has(to, "(<") {
+        let p: u64 = to
+        if g.byte(p) == '<' { p = g.past_angles(p) }
+        if g.byte(p) == '(' {
+            let close: u64 = g.past_group(p)
+            if close > p {
+                let after: u64 = g.beyond(close)
+                if g.byte(after) == '{' || g.byte(after) == ':' || g.byte(after) == ';' {
+                    let enc: str = g.around_type()
+                    let is_pub: bool = (g.mods & MOD_PRIV) == 0u8
+                    let has_body: bool = g.byte(after) == '{' || (g.byte(after) == ':' && g.js_has_body_after_colon(after + 1))
+                    let _ = g.emit_def(from, to, "method", if has_body { .Some(.Code) } else { .None }, enc, is_pub, false)
+                    g.mods = 0
+                    return g.skip_brace_header(close)
+                }
+            }
+        }
+    }
+    if g.last != '.' || g.is_call_after(to) {
+        g.emit_call(from, to)
+    }
+    to
+}
+
+priv fn GraphScan.js_import_or_reexport(mut g: GraphScan, from: u64, is_export: bool) -> u64 {
+    let n: u64 = g.d.len
+    let stop: u64 = std.num.min(n, from + MAX_SIG_BYTES)
+    let i: u64 = skip_space(g.d, from)
+    if !is_export && g.is_word(i, g.word_end(i), "type") {
+        let after_t: u64 = skip_space(g.d, g.word_end(i))
+        if g.has(after_t, "{*") || is_name(g.byte(after_t)) {
+            i = after_t
+        }
+    }
+    let named: Vec<str> = []
+    let has_default: bool = false
+    let cur: u64 = i
+    // Side-effect import: `import './foo'`
+    if g.byte(cur) == '"' || g.byte(cur) == '\'' {
+        let qe: u64 = std.bytes.find_byte(g.d, cur + 1, line_end(g.d, cur), g.d[cur])
+        if qe < n && qe > cur + 1 {
+            g.emit_import(g.text(cur + 1, qe), "")
+            return qe + 1
+        }
+        return from
+    }
+    let found_from: bool = false
+    while cur < stop {
+        let c: u8 = g.d[cur]
+        if c == ';' { break }
+        if c == '{' {
+            let close: u64 = g.past_group(cur)
+            if close <= cur { break }
+            let k: u64 = cur + 1
+            while k < close - 1 {
+                if is_name(g.d[k]) {
+                    let e: u64 = g.word_end(k)
+                    if !g.is_word(k, e, "type") || g.byte(skip_blanks(g.d, e)) == ',' || g.byte(skip_blanks(g.d, e)) == '}' {
+                        named.push(g.text(k, e))
+                    }
+                    k = skip_blanks(g.d, e)
+                    let ae: u64 = g.word_end(k)
+                    if g.is_word(k, ae, "as") {
+                        let (_, be) = g.next_word(ae)
+                        k = be
+                    }
+                } else {
+                    k += 1
+                }
+            }
+            cur = close
+            continue
+        }
+        if is_name(c) {
+            let e: u64 = g.word_end(cur)
+            if g.is_word(cur, e, "from") {
+                cur = skip_space(g.d, e)
+                found_from = true
+                break
+            }
+            if !is_export && cur == i && !g.is_word(cur, e, "as") {
+                has_default = true
+            }
+            cur = e
+            continue
+        }
+        if c == '*' {
+            cur += 1
+            continue
+        }
+        cur += 1
+    }
+    if !found_from { return from }
+    if cur < n && (g.d[cur] == '"' || g.d[cur] == '\'') {
+        let qe: u64 = std.bytes.find_byte(g.d, cur + 1, line_end(g.d, cur), g.d[cur])
+        if qe < n && qe > cur + 1 {
+            let target: str = g.text(cur + 1, qe)
+            if has_default {
+                g.emit_import(target.clone(), "default")
+            }
+            for sym in named {
+                g.emit_import(target.clone(), sym.clone())
+            }
+            if !has_default && named.len() == 0 {
+                g.emit_import(target, "")
+            }
+            return qe + 1
+        }
+    }
+    from
+}
+
+priv fn GraphScan.js_value_eq(g: GraphScan, from: u64) -> u64 {
+    let i: u64 = g.beyond(from)
+    if g.binds(i) { return i + 1 }
+    if g.byte(i) != ':' { return 0 }
+    i += 1
+    let stop: u64 = std.num.min(g.d.len, i + MAX_SIG_BYTES)
+    while i < stop {
+        if g.binds(i) { return i + 1 }
+        if g.has(i, "([{") {
+            let p: u64 = g.past_group(i)
+            i = if p > i { p } else { i + 1 }
+        } else if g.has(i, ";,)}") {
+            return 0
+        } else if g.byte(i) == '=' {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    0
+}
+
+priv fn GraphScan.js_is_callable(g: GraphScan, from: u64) -> bool {
+    let i: u64 = skip_space(g.d, from)
+    let e: u64 = g.word_end(i)
+    if g.is_word(i, e, "async") {
+        i = skip_space(g.d, e)
+        e = g.word_end(i)
+    }
+    if g.is_word(i, e, "function") { return true }
+    if e > i {
+        let a: u64 = g.beyond(e)
+        return g.byte(a) == '=' && g.byte(a + 1) == '>'
+    }
+    if g.byte(i) == '<' { i = skip_space(g.d, g.past_angles(i)) }
+    if g.byte(i) != '(' { return false }
+    let after: u64 = g.beyond(g.past_group(i))
+    if g.byte(after) == '=' && g.byte(after + 1) == '>' { return true }
+    if g.byte(after) != ':' { return false }
+    let stop: u64 = std.num.min(g.d.len, after + MAX_SIG_BYTES)
+    let k: u64 = after + 1
+    while k < stop && !g.has(k, ";,)\n") {
+        if g.byte(k) == '=' && g.byte(k + 1) == '>' { return true }
+        k = if g.has(k, "([{") { std.num.max(g.past_group(k), k + 1) } else { k + 1 }
+    }
+    false
+}
+
+priv fn GraphScan.js_has_body_after_colon(g: GraphScan, from: u64) -> bool {
+    let i: u64 = skip_space(g.d, from)
+    if g.byte(i) == '{' { i = g.past_group(i) }
+    while i < g.d.len && !g.has(i, ";\n") {
+        if g.byte(i) == '{' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn GraphScan.skip_js_arrow_header(g: GraphScan, from: u64) -> u64 {
+    let i: u64 = skip_space(g.d, from)
+    let stop: u64 = std.num.min(g.d.len, i + MAX_SIG_BYTES)
+    while i < stop {
+        if g.has(i, "([") {
+            let p: u64 = g.past_group(i)
+            i = if p > i { p } else { i + 1 }
+            continue
+        }
+        if g.byte(i) == '=' && g.byte(i + 1) == '>' {
+            let after: u64 = skip_space(g.d, i + 2)
+            return if g.byte(after) == '{' { after } else { i + 2 }
+        }
+        if g.byte(i) == '{' { return i }
+        if g.byte(i) == ';' { return i }
+        i += 1
+    }
+    from
+}
+
+priv fn GraphScan.skip_brace_header(g: GraphScan, from: u64) -> u64 {
+    let i: u64 = from
+    let stop: u64 = std.num.min(g.d.len, from + MAX_SIG_BYTES)
+    while i < stop {
+        let c: u8 = g.d[i]
+        if c == '(' || c == '[' {
+            let p: u64 = g.past_group(i)
+            if p > i {
+                i = p
+                continue
+            }
+        }
+        if c == '{' || c == ';' || c == '}' { return i }
+        if c == '\n' && (g.lang is .Blood | .Kotlin | .Swift) {
+            let nx: u64 = skip_blanks(g.d, i + 1)
+            if g.byte(nx) != '{' && !g.is_one(nx, g.word_end(nx), ["where", "needs"]) { return i }
+        }
+        i += 1
+    }
+    from
+}
+
+priv fn GraphScan.parse_extends_implements(mut g: GraphScan, child: str, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = g.d.len
+    if g.byte(i) == '<' {
+        let p: u64 = g.past_angles(i)
+        if p > i { i = skip_space(g.d, p) }
+    }
+    if g.byte(i) == '(' {
+        let p: u64 = g.past_group(i)
+        if p > i { i = skip_space(g.d, p) }
+    }
+    let in_clause: bool = false
+    while i < n && !g.has(i, "{;") {
+        if g.d[i] == '<' {
+            let p: u64 = g.past_angles(i)
+            i = if p > i { p } else { i + 1 }
+            continue
+        }
+        if is_name(g.d[i]) {
+            let e: u64 = g.word_end(i)
+            if g.is_one(i, e, ["extends", "implements"]) {
+                in_clause = true
+                i = e
+                continue
+            }
+            if g.is_one(i, e, ["permits", "where"]) {
+                in_clause = false
+                i = e
+                continue
+            }
+            if in_clause {
+                // Collect qualified name `pkg.Base`, take last identifier.
+                let q_end: u64 = e
+                while g.byte(q_end) == '.' {
+                    let nw: u64 = g.word_end(q_end + 1)
+                    if nw == q_end + 1 { break }
+                    q_end = nw
+                }
+                g.emit_inherit(child.clone(), simple_type_name(g.d[i..q_end]))
+                i = q_end
+                continue
+            }
+            i = e
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+// ---------------- Go ----------------
+
+priv fn GraphScan.g_go(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if first && g.is_word(from, to, "import") {
+        return g.go_import(to)
+    }
+    let (a, b) = g.next_word(to)
+    if g.is_word(from, to, "func") && (from == 0 || g.d[from - 1] == '\n') {
+        g.scopes.clear()
+        g.level = 0
+        g.go_group = ""
+        g.go_group_level = 0
+        if b > a && g.has(b, "([") {
+            let name: str = g.text(a, b)
+            let _ = g.emit_def(a, b, "function", .Some(.Code), "", is_upper_ascii(g.d[a]), false)
+            return g.skip_brace_header(b)
+        }
+        if g.byte(a) == '(' {
+            let close: u64 = g.past_group(a)
+            let recv: str = g.go_receiver(a + 1, close)
+            let (m, n) = g.next_word(close)
+            if n > m && g.byte(n) == '(' {
+                let _ = g.emit_def(m, n, "method", .Some(.Code), recv, is_upper_ascii(g.d[m]), false)
+                return g.skip_brace_header(n)
+            }
+        }
+        return to
+    }
+    if g.go_group.len() > 0 && g.level == g.go_group_level && g.holds() == .Same && first {
+        return g.go_spec(g.go_group.clone(), from, to)
+    }
+    if first && g.is_one(from, to, ["type", "const", "var"]) {
+        let kind: str = if g.is_word(from, to, "type") { "type" } else if g.is_word(from, to, "const") { "constant" } else { "variable" }
+        if g.byte(a) == '(' && g.holds() == .Same {
+            g.go_group = kind
+            g.go_group_level = g.level + 1
+            return to
+        }
+        if b > a { return g.go_spec(kind, a, b) }
+        return to
+    }
+    if g.holds() == .Bare && g.level == g.floor() && (first || g.has_last("{;")) {
+        if g.byte(to) == '(' {
+            let enc: str = g.around_type()
+            let _ = g.emit_def(from, to, "method", .None, enc, is_upper_ascii(g.d[from]), false)
+            return to
+        }
+        // Embedded interface inside Go interface definition.
+        let enc: str = g.around_type()
+        let q_end: u64 = to
+        while g.byte(q_end) == '.' {
+            let nw: u64 = g.word_end(q_end + 1)
+            if nw == q_end + 1 { break }
+            q_end = nw
+        }
+        let after_q: u64 = g.beyond(q_end)
+        if enc.len() > 0 && (g.byte(after_q) == '\n' || g.byte(after_q) == ';' || g.byte(after_q) == '}') {
+            g.emit_inherit(enc, simple_type_name(g.d[from..q_end]))
+            return q_end
+        }
+    }
+    g.emit_call(from, to)
+    to
+}
+
+priv fn GraphScan.go_import(mut g: GraphScan, from: u64) -> u64 {
+    let i: u64 = skip_blanks(g.d, from)
+    let stop: u64 = line_end(g.d, from)
+    if g.byte(i) == '(' {
+        let close: u64 = g.past_group(i)
+        if close > i + 1 {
+            i += 1
+            stop = close - 1
+        }
+    }
+    while i < stop {
+        let c: u8 = g.d[i]
+        if c == '/' && at(g.d, i, "//") {
+            i = line_end(g.d, i)
+            continue
+        }
+        if c == '"' || c == '`' {
+            let qe: u64 = std.bytes.find_byte(g.d, i + 1, line_end(g.d, i), c)
+            if qe < g.d.len && qe > i + 1 {
+                g.emit_import(g.text(i + 1, qe), "")
+                i = qe + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    std.num.min(stop + 1, g.d.len)
+}
+
+priv fn GraphScan.go_receiver(g: GraphScan, from: u64, end: u64) -> str {
+    let i: u64 = from
+    let best_s: u64 = 0
+    let best_e: u64 = 0
+    while i < end && g.d[i] != '[' {
+        if is_name(g.d[i]) {
+            best_s = i
+            best_e = g.word_end(i)
+            i = best_e
+        } else {
+            i += 1
+        }
+    }
+    if best_e > best_s { g.text(best_s, best_e) } else { "" }
+}
+
+priv fn GraphScan.go_spec(mut g: GraphScan, kind: str, from: u64, to: u64) -> u64 {
+    let exp: bool = is_upper_ascii(g.d[from])
+    if kind == "type" {
+        let i: u64 = g.beyond(to)
+        if g.byte(i) == '[' { i = g.beyond(g.past_group(i)) }
+        if g.byte(i) == '=' { i = g.beyond(i + 1) }
+        let e: u64 = g.word_end(i)
+        if g.is_word(i, e, "struct") {
+            let _ = g.emit_def(from, to, "struct", .Some(.Other), "", exp, false)
+            return e
+        }
+        if g.is_word(i, e, "interface") {
+            let _ = g.emit_def(from, to, "interface", .Some(.Bare), "", exp, true)
+            return e
+        }
+        let _ = g.emit_def(from, to, "type", .None, "", exp, false)
+        return to
+    }
+    if g.holds() != .Same { return to }
+    if !g.is_word(from, to, "_") {
+        let _ = g.emit_def(from, to, kind, .None, "", exp, false)
+    }
+    to
+}
+
+// ---------------- Rust ----------------
+
+priv fn GraphScan.g_rust(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if g.last == '#' && from > 0 && g.d[from - 1] == '#' { return to }
+    if g.is_word(from, to, "pub") {
+        g.mods = g.mods | MOD_PUB
+        let k: u64 = g.beyond(to)
+        if g.byte(k) == '(' {
+            let close: u64 = g.past_group(k)
+            if close > k { return close }
+        }
+        return to
+    }
+    if g.is_word(from, to, "use") {
+        let exported: bool = (g.mods & MOD_PUB) != 0u8
+        g.mods = 0
+        let _ = exported
+        return g.rust_use(to)
+    }
+    if g.is_word(from, to, "impl") && (first || g.has_last("};") || (g.word_to > g.word_from && g.is_one(g.word_from, g.last_word_end, ["unsafe", "default"]))) {
+        g.mods = 0
+        return g.rust_or_blood_impl(to, false)
+    }
+    if g.is_word(from, to, "macro_rules") && g.byte(to) == '!' {
+        let (x, y) = g.next_word(to + 1)
+        if y > x {
+            let _ = g.emit_def(x, y, "macro", .None, "", (g.mods & MOD_PUB) != 0u8, false)
+            g.mods = 0
+            return y
+        }
+        return to
+    }
+    let exported: bool = (g.mods & MOD_PUB) != 0u8
+    let (a, b) = g.next_word(to)
+    if b > a {
+        let after: u64 = g.beyond(b)
+        if g.is_word(from, to, "fn") && g.has(after, "(<") {
+            let enc: str = g.around_type()
+            let _ = g.emit_def(a, b, if enc.len() > 0 { "method" } else { "function" }, .Some(.Code), enc, exported, false)
+            g.mods = 0
+            return g.skip_brace_header(b)
+        }
+        if g.is_one(from, to, ["struct", "enum"]) {
+            let _ = g.emit_def(a, b, g.text(from, to), .Some(.Other), g.around_type(), exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_word(from, to, "union") && g.has(after, "{<") {
+            let _ = g.emit_def(a, b, "union", .Some(.Other), g.around_type(), exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_word(from, to, "trait") {
+            let tname: str = g.text(a, b)
+            let _ = g.emit_def(a, b, "trait", .Some(.Members), g.around_type(), exported, true)
+            g.mods = 0
+            // Parse supertraits `: A + B`.
+            let k: u64 = after
+            if g.byte(k) == '<' { k = skip_space(g.d, g.past_angles(k)) }
+            if g.byte(k) == ':' {
+                let b_end: u64 = k + 1
+                while b_end < g.d.len && !g.has(b_end, "{;") { b_end += 1 }
+                g.parse_plus_traits(tname, k + 1, b_end)
+                return b_end
+            }
+            return b
+        }
+        if g.is_word(from, to, "type") && g.has(after, "=<;:") {
+            let _ = g.emit_def(a, b, "type", .None, g.around_type(), exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_word(from, to, "mod") && g.has(after, "{;") {
+            if g.byte(after) == ';' {
+                g.emit_import(g.text(a, b), "")
+                g.mods = 0
+                return after + 1
+            }
+            let _ = g.emit_def(a, b, "module", .Some(.Same), "", exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_one(from, to, ["const", "static"]) && g.last != '*' && g.last != '<' && g.last != ',' && g.in_open() {
+            if g.is_word(a, b, "mut") {
+                let (x, y) = g.next_word(b)
+                a = x
+                b = y
+                after = g.beyond(b)
+            }
+            if b > a && g.byte(after) == ':' && !g.is_word(a, b, "_") {
+                let kind: str = if g.is_word(from, to, "const") { "constant" } else { "variable" }
+                let _ = g.emit_def(a, b, kind, .None, g.around_type(), exported, false)
+                g.mods = 0
+                return b
+            }
+        }
+    }
+    if !(g.is_one(from, to, ["async", "unsafe", "extern", "default", "move"])) {
+        g.mods = 0
+    }
+    g.emit_call(from, to)
+    to
+}
+
+priv fn GraphScan.rust_use(mut g: GraphScan, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = g.d.len
+    let stop: u64 = i
+    while stop < n && g.d[stop] != ';' { stop += 1 }
+    g.parse_rust_use_tree(i, stop, "")
+    if stop < n { stop + 1 } else { stop }
+}
+
+priv fn GraphScan.parse_rust_use_tree(mut g: GraphScan, t_from: u64, t_to: u64, prefix: str) {
+    let i: u64 = t_from
+    let seg_start: u64 = t_from
+    let depth: u64 = 0
+    while i <= t_to {
+        let at_end: bool = i == t_to
+        let c: u8 = if at_end { ',' } else { g.d[i] }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && c == ',' {
+            let s: u64 = seg_start
+            let e: u64 = i
+            while s < e && g.d[s] <= ' ' { s += 1 }
+            while e > s && g.d[e - 1] <= ' ' { e -= 1 }
+            if e > s {
+                let brace: u64 = std.bytes.find_byte(g.d, s, e, '{')
+                if brace < e {
+                    let close: u64 = e
+                    while close > brace && g.d[close - 1] != '}' { close -= 1 }
+                    if close > brace + 1 {
+                        let sub_p: str = std.text.from_utf8_lossy(g.d[s..brace]).trim()
+                        let next_p: str = if prefix.len() > 0 { "$prefix$sub_p" } else { sub_p }
+                        g.parse_rust_use_tree(brace + 1, close - 1, next_p)
+                    }
+                } else {
+                    // Strip trailing `as alias`.
+                    let raw: str = std.text.from_utf8_lossy(g.d[s..e]).trim()
+                    let as_pos: u64 = std.bytes.find(std.bytes.of_str(raw), 0, raw.len(), " as ")
+                    let item: str = if as_pos < raw.len() { raw[0..as_pos].trim() } else { raw }
+                    let full: str = if prefix.len() > 0 { "$prefix$item" } else { item }
+                    let sym: str = if full.ends_with("*") || full == "self" || full.ends_with("::self") {
+                        ""
+                    } else {
+                        last_segment(full, ':')
+                    }
+                    g.emit_import(full, sym)
+                }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+}
+
+priv fn GraphScan.parse_plus_traits(mut g: GraphScan, child: str, from: u64, to: u64) {
+    let i: u64 = from
+    let seg_start: u64 = from
+    let depth: u64 = 0
+    while i <= to {
+        let at_end: bool = i == to
+        let c: u8 = if at_end { '+' } else { g.d[i] }
+        if c == '<' || c == '(' || c == '[' {
+            depth += 1
+        } else if (c == '>' || c == ')' || c == ']') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && (c == '+' || c == '{' || c == ';') {
+            let s: u64 = seg_start
+            let e: u64 = i
+            while s < e && g.d[s] <= ' ' { s += 1 }
+            while e > s && g.d[e - 1] <= ' ' { e -= 1 }
+            let cut: u64 = s
+            while cut < e && g.d[cut] != '<' && g.d[cut] != '(' { cut += 1 }
+            let parent: str = simple_type_name(g.d[s..cut])
+            if parent.len() > 0 && !one_of(std.bytes.of_str(parent), ["Send", "Sync", "Sized", "Clone", "Copy", "Debug", "where"]) {
+                g.emit_inherit(child.clone(), parent)
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+}
+
+priv fn GraphScan.rust_or_blood_impl(mut g: GraphScan, from: u64, dots: bool) -> u64 {
+    let i: u64 = skip_space(g.d, from)
+    if g.byte(i) == '<' { i = g.past_angles(i) }
+    let trait_name: str = ""
+    let target_name: str = ""
+    let saw_for: bool = false
+    let done: bool = false
+    let stop: u64 = std.num.min(g.d.len, from + MAX_SIG_BYTES)
+    while i < stop && g.d[i] != '{' && g.d[i] != ';' {
+        if g.d[i] == '<' {
+            i = std.num.max(g.past_angles(i), i + 1)
+            continue
+        }
+        if g.d[i] == '(' || g.d[i] == '[' {
+            i = std.num.max(g.past_group(i), i + 1)
+            continue
+        }
+        if !is_name(g.d[i]) {
+            i += 1
+            continue
+        }
+        let e: u64 = g.word_end(i)
+        if g.is_word(i, e, "for") {
+            trait_name = target_name
+            target_name = ""
+            saw_for = true
+        } else if g.is_word(i, e, "where") || (dots && g.is_word(i, e, "needs")) {
+            done = true
+        } else if !done && !g.is_one(i, e, ["dyn", "mut", "const"]) && (i == 0 || g.d[i - 1] != '\'') {
+            target_name = g.text(i, e)
+        }
+        i = e
+    }
+    if saw_for && trait_name.len() > 0 && target_name.len() > 0 {
+        g.emit_inherit(target_name.clone(), trait_name)
+    }
+    g.push_anon_scope(target_name, .Members)
+    i
+}
+
+// ---------------- Java ----------------
+
+priv fn GraphScan.g_java(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if !g.in_type() && g.is_word(from, to, "package") {
+        let i: u64 = to
+        while i < g.d.len && g.d[i] != ';' { i += 1 }
+        return i
+    }
+    if !g.in_type() && g.is_word(from, to, "import") {
+        return g.java_import(to)
+    }
+    let at_ann: bool = from > 0 && g.d[from - 1] == '@'
+    if at_ann && g.is_word(from, to, "interface") {
+        let (a, b) = g.next_word(to)
+        if b > a && g.has(skip_space(g.d, b), "{<;") {
+            let exp: bool = (g.mods & MOD_PUB) != 0u8
+            let _ = g.emit_def(a, b, "interface", .Some(.Members), g.around_type(), exp, true)
+            g.mods = 0
+            return b
+        }
+        return to
+    }
+    if at_ann { return to }
+    if g.is_word(from, to, "public") {
+        g.mods = g.mods | MOD_PUB
+        return to
+    }
+    if g.is_word(from, to, "private") || g.is_word(from, to, "protected") {
+        g.mods = g.mods | MOD_PRIV
+        return to
+    }
+    let at_member: bool = g.in_type() && g.level == g.floor()
+    if at_member {
+        if g.is_word(from, to, "static") {
+            g.mods = g.mods | MOD_STATIC
+            return to
+        }
+        if g.is_word(from, to, "final") {
+            g.mods = g.mods | MOD_FINAL
+            return to
+        }
+    }
+    if g.is_one(from, to, ["class", "interface", "enum", "record"]) && (first || g.has_last("{};)>") || g.level == g.floor()) {
+        let (a, b) = g.next_word(to)
+        if b > a && !g.is_one(a, b, ["extends", "implements", "permits"]) {
+            let i: u64 = skip_space(g.d, b)
+            let w: u64 = g.word_end(i)
+            if g.has(i, "{<(;") || g.is_one(i, w, ["extends", "implements", "permits"]) {
+                let tname: str = g.text(a, b)
+                let is_iface: bool = g.is_word(from, to, "interface")
+                let exp: bool = (g.mods & MOD_PUB) != 0u8
+                let _ = g.emit_def(a, b, g.text(from, to), .Some(.Members), g.around_type(), exp, is_iface)
+                g.mods = 0
+                return g.parse_extends_implements(tname, i)
+            }
+        }
+        return to
+    }
+    if at_member && !g.is_one(from, to, JAVA_MODIFIERS) && !g.is_one(from, to, JAVA_WORDS) {
+        let after: u64 = skip_space(g.d, to)
+        let sf: u8 = MOD_STATIC | MOD_FINAL
+        if (g.mods & sf) == sf {
+            let first_c: bool = g.has_last("a>]") && (g.binds(after) || g.byte(after) == ';')
+            let next_c: bool = g.last == ',' && g.binds(after)
+            if (first_c || next_c) && !(g.word_to > g.word_from && g.is_one(g.word_from, g.last_word_end, JAVA_BEFORE_SKIP)) {
+                let exp: bool = (g.mods & MOD_PUB) != 0u8
+                let _ = g.emit_def(from, to, "constant", .None, g.around_type(), exp, false)
+                return to
+            }
+        }
+        if g.byte(after) == '(' && !(g.word_to > g.word_from && g.is_one(g.word_from, g.last_word_end, JAVA_BEFORE_SKIP)) {
+            let enc: str = g.around_type()
+            let builds: bool = enc.len() > 0 && g.text(from, to) == enc
+            if builds || g.has_last("a>]") {
+                let close: u64 = g.past_group(after)
+                if close > after {
+                    let body: u64 = g.java_body_pos(close)
+                    if body > 0 {
+                        let in_iface: bool = g.scopes.len() > 0 && g.scopes[g.scopes.len() - 1].is_interface
+                        let exp: bool = (g.mods & MOD_PUB) != 0u8 || (in_iface && (g.mods & MOD_PRIV) == 0u8)
+                        let has_body: bool = g.byte(body) == '{'
+                        let _ = g.emit_def(from, to, "method", if has_body { .Some(.Code) } else { .None }, enc, exp, false)
+                        g.mods = 0
+                        return body
+                    }
+                }
+            }
+        }
+    }
+    if !(g.is_one(from, to, JAVA_MODIFIERS)) {
+        g.mods = g.mods & (MOD_STATIC | MOD_FINAL)
+    }
+    g.emit_call(from, to)
+    to
+}
+
+priv fn GraphScan.java_import(mut g: GraphScan, from: u64) -> u64 {
+    let i: u64 = skip_blanks(g.d, from)
+    let st_e: u64 = g.word_end(i)
+    if g.is_word(i, st_e, "static") { i = skip_blanks(g.d, st_e) }
+    let start: u64 = i
+    while i < g.d.len && g.d[i] != ';' && g.d[i] != '\n' && g.d[i] > ' ' { i += 1 }
+    if i > start {
+        let target: str = g.text(start, i)
+        let sym: str = if target.ends_with(".*") { "" } else { last_segment(target, '.') }
+        g.emit_import(target, sym)
+    }
+    while i < g.d.len && g.d[i] != ';' && g.d[i] != '\n' { i += 1 }
+    i
+}
+
+priv fn GraphScan.java_body_pos(g: GraphScan, from: u64) -> u64 {
+    let i: u64 = skip_space(g.d, from)
+    if g.is_word(i, g.word_end(i), "throws") {
+        i = skip_space(g.d, g.word_end(i))
+        while i < g.d.len && !g.has(i, "{;}") { i += 1 }
+    }
+    if g.is_word(i, g.word_end(i), "default") {
+        while i < g.d.len && !g.has(i, ";}") {
+            i = if g.has(i, "([{") { std.num.max(g.past_group(i), i + 1) } else { i + 1 }
+        }
+        return if g.byte(i) == ';' { i } else { 0 }
+    }
+    if g.byte(i) == '{' || g.byte(i) == ';' { i } else { 0 }
+}
+
+// ---------------- Blood ----------------
+
+priv fn GraphScan.g_blood(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if g.last == '#' && from > 0 && g.d[from - 1] == '#' { return to }
+    if g.is_word(from, to, "pub") {
+        g.mods = g.mods | MOD_PUB
+        return to
+    }
+    if g.is_word(from, to, "priv") {
+        g.mods = g.mods | MOD_PRIV
+        return to
+    }
+    if g.is_word(from, to, "impl") {
+        g.mods = 0
+        return g.rust_or_blood_impl(to, true)
+    }
+    let exported: bool = (g.mods & MOD_PUB) != 0u8
+    let (a, b) = g.next_word(to)
+    if b > a && (first || g.has_last("){};") || (g.word_to > g.word_from && g.is_one(g.word_from, g.last_word_end, ["pub", "priv", "linear", "extern"]))) {
+        if g.is_word(from, to, "fn") {
+            let on: str = g.around_type()
+            while g.byte(b) == '.' {
+                on = g.text(a, b)
+                a = b + 1
+                b = g.word_end(a)
+            }
+            if g.byte(b) == '#' && g.is_word(a, b, "r") {
+                a = b + 1
+                b = g.word_end(a)
+            }
+            if b > a && g.has(b, "(<") {
+                let _ = g.emit_def(a, b, if on.len() > 0 { "method" } else { "function" }, .Some(.Code), on, exported, false)
+                g.mods = 0
+                return g.skip_brace_header(b)
+            }
+            return to
+        }
+        if g.is_one(from, to, ["struct", "enum"]) {
+            let _ = g.emit_def(a, b, g.text(from, to), .Some(.Other), "", exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_one(from, to, ["trait", "service"]) {
+            let _ = g.emit_def(a, b, g.text(from, to), .Some(.Members), "", exported, g.is_word(from, to, "trait"))
+            g.mods = 0
+            return b
+        }
+        if g.is_word(from, to, "type") && g.has(g.beyond(b), "=<") {
+            let _ = g.emit_def(a, b, "type", .None, "", exported, false)
+            g.mods = 0
+            return b
+        }
+        if g.is_word(from, to, "const") && g.in_open() && g.has(g.beyond(b), ":=") {
+            let _ = g.emit_def(a, b, "constant", .None, "", exported, false)
+            g.mods = 0
+            return b
+        }
+    }
+    if !(g.is_one(from, to, ["linear", "extern"])) {
+        g.mods = 0
+    }
+    g.emit_call(from, to)
+    to
+}
+
+// ---------------- C and C++ ----------------
+
+priv fn GraphScan.g_c(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if g.is_word(from, to, "static") {
+        g.mods = g.mods | MOD_STATIC
+        return to
+    }
+    if g.is_word(from, to, "template") {
+        return g.past_angles(skip_space(g.d, to))
+    }
+    if g.is_word(from, to, "namespace") {
+        let (a, b) = g.next_word(to)
+        let k: u64 = skip_space(g.d, to)
+        let last_s: u64 = 0
+        let last_e: u64 = 0
+        while is_name(g.byte(k)) || g.byte(k) == ':' {
+            if is_name(g.d[k]) {
+                last_s = k
+                last_e = g.word_end(k)
+                k = last_e
+            } else {
+                k += 1
+            }
+            k = skip_space(g.d, k)
+        }
+        let _ = (a, b)
+        if g.byte(k) == '{' {
+            if last_e > last_s {
+                let _ = g.emit_def(last_s, last_e, "module", .Some(.Same), "", true, false)
+            } else {
+                g.push_anon_scope("", .Same)
+            }
+            return k
+        }
+        return to
+    }
+    if g.is_word(from, to, "using") {
+        let (a, b) = g.next_word(to)
+        if b > a && g.binds(skip_space(g.d, b)) {
+            let _ = g.emit_def(a, b, "type", .None, g.around_type(), true, false)
+            return b
+        }
+        return to
+    }
+    if g.is_one(from, to, ["struct", "union", "enum", "class"]) {
+        let i: u64 = skip_space(g.d, to)
+        let (a, b) = g.next_word(to)
+        if g.is_word(from, to, "enum") && g.is_one(a, b, ["class", "struct"]) {
+            let (x, y) = g.next_word(b)
+            a = x
+            b = y
+        }
+        if b > a {
+            let after: u64 = skip_space(g.d, b)
+            if g.is_word(after, g.word_end(after), "final") { after = skip_space(g.d, g.word_end(after)) }
+            let is_def: bool = g.byte(after) == '{' || g.byte(after) == ':'
+            if is_def {
+                let tname: str = g.text(a, b)
+                let holds: GKind = if g.is_word(from, to, "enum") { .Other } else { .Members }
+                let _ = g.emit_def(a, b, g.text(from, to), .Some(holds), g.around_type(), true, false)
+                g.mods = 0
+                if g.byte(after) == ':' {
+                    let b_end: u64 = after + 1
+                    while b_end < g.d.len && !g.has(b_end, "{;") { b_end += 1 }
+                    g.parse_base_list(tname, after + 1, b_end, true)
+                    return b_end
+                }
+                return after
+            }
+        }
+        let _ = i
+        return to
+    }
+    if g.is_word(from, to, "typedef") {
+        let i: u64 = skip_space(g.d, to)
+        let last_s: u64 = 0
+        let last_e: u64 = 0
+        while i < g.d.len && g.d[i] != ';' && g.d[i] != '=' {
+            if g.d[i] == '{' {
+                i = past_group_in(g.d, i)
+                continue
+            }
+            if is_name(g.d[i]) {
+                last_s = i
+                last_e = g.word_end(i)
+                i = last_e
+                continue
+            }
+            i += 1
+        }
+        if last_e > last_s && g.byte(i) == ';' {
+            let _ = g.emit_def(last_s, last_e, "type", .None, g.around_type(), true, false)
+        }
+        return to
+    }
+    if g.in_open() && !g.is_one(from, to, C_WORDS) {
+        // Qualified `Shop::pay(` or class/top-level function with `{` body.
+        let enc: str = g.around_type()
+        let a: u64 = from
+        let b: u64 = to
+        while at(g.d, g.past_angles(b), "::") {
+            let nx: u64 = skip_space(g.d, g.past_angles(b) + 2)
+            let nw: u64 = g.word_end(nx)
+            if nw == nx { break }
+            enc = g.text(a, b)
+            a = nx
+            b = nw
+        }
+        let p: u64 = skip_space(g.d, b)
+        if g.byte(p) == '(' && !g.is_one(a, b, C_WORDS) {
+            let builds: bool = enc.len() > 0 && g.text(a, b) == enc
+            let has_type: bool = (g.word_to > g.word_from && !g.is_one(g.word_from, g.last_word_end, C_NO_TYPES)) || g.has_last("*&>") || (g.last == ')' && !first)
+            if builds || enc.len() > 0 || has_type {
+                let close: u64 = g.past_group(p)
+                if close > p {
+                    let body: u64 = g.c_body_pos(close, builds)
+                    if body > 0 {
+                        let exp: bool = (g.mods & MOD_STATIC) == 0u8
+                        let _ = g.emit_def(a, b, if enc.len() > 0 { "method" } else { "function" }, .Some(.Code), enc, exp, false)
+                        g.mods = 0
+                        return body
+                    }
+                }
+            }
+        }
+    }
+    g.emit_call(from, to)
+    to
+}
+
+priv fn GraphScan.c_body_pos(g: GraphScan, from: u64, builds: bool) -> u64 {
+    let i: u64 = skip_space(g.d, from)
+    let n: u64 = g.d.len
+    let stop: u64 = std.num.min(n, from + MAX_SIG_BYTES)
+    while i < stop {
+        if g.d[i] == '{' { return i }
+        if at(g.d, i, "->") {
+            while i < stop && !g.has(i, "{;}") { i += 1 }
+            return if g.byte(i) == '{' { i } else { 0 }
+        }
+        if g.d[i] == ':' {
+            if !builds { return 0 }
+            while i < stop && !g.has(i, "{;") {
+                if g.d[i] == '(' {
+                    i = std.num.max(g.past_group(i), i + 1)
+                } else {
+                    i += 1
+                }
+            }
+            return if g.byte(i) == '{' { i } else { 0 }
+        }
+        if is_name(g.d[i]) {
+            let e: u64 = g.word_end(i)
+            if !g.is_one(i, e, ["const", "volatile", "noexcept", "override", "final"]) { return 0 }
+            i = skip_space(g.d, e)
+            if g.byte(i) == '(' { i = std.num.max(g.past_group(i), i + 1) }
+        } else if g.d[i] == '&' {
+            i += 1
+        } else {
+            return 0
+        }
+        i = skip_space(g.d, i)
+    }
+    0
+}
+
+// ---------------- C# ----------------
+
+priv fn GraphScan.g_csharp(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if from > 0 && g.d[from - 1] == '@' { return to }
+    if g.is_word(from, to, "using") && !g.in_type() && g.byte(g.beyond(to)) != '(' {
+        let i: u64 = skip_blanks(g.d, to)
+        if g.is_word(i, g.word_end(i), "static") { i = skip_blanks(g.d, g.word_end(i)) }
+        let start: u64 = i
+        while i < g.d.len && g.d[i] != ';' && g.d[i] != '\n' {
+            if g.d[i] == '=' { start = skip_blanks(g.d, i + 1) }
+            i += 1
+        }
+        if i > start { g.emit_import(g.text(start, i), "") }
+        return i
+    }
+    if g.is_word(from, to, "public") { g.mods = g.mods | MOD_PUB; return to }
+    if g.is_word(from, to, "private") || g.is_word(from, to, "internal") || g.is_word(from, to, "protected") { g.mods = g.mods | MOD_PRIV; return to }
+    if g.is_word(from, to, "namespace") {
+        g.push_anon_scope("", .Same)
+        g.mods = 0
+        return to
+    }
+    if g.is_one(from, to, ["class", "interface", "struct", "enum", "record"]) && (first || g.has_last("{};]") || g.level == g.floor()) {
+        let (a, b) = g.next_word(to)
+        if g.is_word(from, to, "record") && g.is_one(a, b, ["struct", "class"]) {
+            let (x, y) = g.next_word(b)
+            a = x
+            b = y
+        }
+        if b > a && !g.is_word(a, b, "where") {
+            let i: u64 = skip_space(g.d, b)
+            if g.has(i, "{:<(;") || g.is_word(i, g.word_end(i), "where") {
+                let tname: str = g.text(a, b)
+                let holds: GKind = if g.is_word(from, to, "enum") { .Other } else { .Members }
+                let exp: bool = (g.mods & MOD_PUB) != 0u8
+                let _ = g.emit_def(a, b, g.text(from, to), .Some(holds), g.around_type(), exp, g.is_word(from, to, "interface"))
+                g.mods = 0
+                if g.byte(i) == '<' { i = skip_space(g.d, g.past_angles(i)) }
+                if g.byte(i) == '(' { i = skip_space(g.d, g.past_group(i)) }
+                if g.byte(i) == ':' {
+                    let b_end: u64 = i + 1
+                    while b_end < g.d.len && !g.has(b_end, "{;") {
+                        if g.is_word(b_end, g.word_end(b_end), "where") { break }
+                        b_end += 1
+                    }
+                    g.parse_base_list(tname, i + 1, b_end, false)
+                    return b_end
+                }
+                return b
+            }
+        }
+        return to
+    }
+    if g.in_type() && g.level == g.floor() && !g.is_one(from, to, CSHARP_MODIFIERS) && !g.is_one(from, to, CSHARP_WORDS) {
+        let p: u64 = skip_space(g.d, g.past_angles(to))
+        if g.byte(p) == '(' {
+            let enc: str = g.around_type()
+            let builds: bool = g.last != '~' && enc.len() > 0 && g.text(from, to) == enc
+            if builds || g.has_last("a>]?*)") {
+                let close: u64 = g.past_group(p)
+                let after: u64 = skip_space(g.d, close)
+                if g.byte(after) == ':' {
+                    while after < g.d.len && !g.has(after, "{;") && !at(g.d, after, "=>") {
+                        after = if g.d[after] == '(' { std.num.max(g.past_group(after), after + 1) } else { after + 1 }
+                    }
+                }
+                if g.byte(after) == '{' || at(g.d, after, "=>") {
+                    let exp: bool = (g.mods & MOD_PUB) != 0u8
+                    let is_brace: bool = g.byte(after) == '{'
+                    let _ = g.emit_def(from, to, "method", if is_brace { .Some(.Code) } else { .None }, enc, exp, false)
+                    g.mods = 0
+                    return after
+                }
+            }
+        }
+    }
+    g.emit_call(from, to)
+    to
+}
+
+// ---------------- Ruby ----------------
+
+priv fn GraphScan.g_ruby(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if first && g.is_one(from, to, ["require", "require_relative"]) {
+        let k: u64 = skip_blanks(g.d, to)
+        if g.byte(k) == '(' { k = skip_blanks(g.d, k + 1) }
+        if k < g.d.len && (g.d[k] == '"' || g.d[k] == '\'') {
+            let qe: u64 = std.bytes.find_byte(g.d, k + 1, line_end(g.d, k), g.d[k])
+            if qe < g.d.len && qe > k + 1 {
+                g.emit_import(g.text(k + 1, qe), "")
+                return qe + 1
+            }
+        }
+        return to
+    }
+    let (a, b) = g.next_word(to)
+    if g.is_word(from, to, "def") {
+        while b > a && g.byte(b) == '.' {
+            a = b + 1
+            b = g.word_end(a)
+        }
+        if b > a {
+            if g.has(b, "?!") || (g.byte(b) == '=' && g.byte(b + 1) == '(') { b += 1 }
+            let enc: str = g.around_type()
+            let name: str = g.text(a, b)
+            let _ = g.emit_def(a, b, if enc.len() > 0 { "method" } else { "function" }, .Some(.Code), enc, !name.starts_with("_"), false)
+            return line_end(g.d, b)
+        }
+        return to
+    }
+    if (first || g.last == ';') && g.is_one(from, to, ["class", "module"]) {
+        while b > a && g.byte(b) == ':' && g.byte(b + 1) == ':' {
+            a = b + 2
+            b = g.word_end(a)
+        }
+        if b > a {
+            let tname: str = g.text(a, b)
+            let is_cls: bool = g.is_word(from, to, "class")
+            let _ = g.emit_def(a, b, if is_cls { "class" } else { "module" }, .Some(.Members), g.around_type(), true, false)
+            let after: u64 = g.beyond(b)
+            if is_cls && g.byte(after) == '<' && g.byte(after + 1) != '<' {
+                let k: u64 = skip_blanks(g.d, after + 1)
+                let pe: u64 = k
+                while pe < g.d.len && (is_name(g.d[pe]) || g.d[pe] == ':') { pe += 1 }
+                if pe > k {
+                    g.emit_inherit(tname, last_segment(g.text(k, pe), ':'))
+                }
+            }
+            return b
+        }
+        return to
+    }
+    if first && is_upper_ascii(g.d[from]) && g.in_open() && g.binds(a) {
+        let _ = g.emit_def(from, to, "constant", .None, g.around_type(), true, false)
+        return to
+    }
+    g.emit_call(from, to)
+    to
+}
+
+// ---------------- PHP ----------------
+
+priv fn GraphScan.g_php(mut g: GraphScan, from: u64, to: u64) -> u64 {
+    if g.last == '>' && from > 0 && g.d[from - 1] == '>' {
+        g.emit_call(from, to)
+        return to
+    }
+    if g.is_word(from, to, "public") { g.mods = g.mods | MOD_PUB; return to }
+    if g.is_word(from, to, "private") || g.is_word(from, to, "protected") { g.mods = g.mods | MOD_PRIV; return to }
+    if !g.in_type() && g.is_word(from, to, "use") {
+        let start: u64 = skip_blanks(g.d, to)
+        let i: u64 = start
+        while i < g.d.len && g.d[i] != ';' && g.d[i] != '\n' && g.d[i] > ' ' { i += 1 }
+        if i > start {
+            let target: str = g.text(start, i)
+            g.emit_import(target.clone(), last_segment(target, '\\'))
+        }
+        while i < g.d.len && g.d[i] != ';' && g.d[i] != '\n' { i += 1 }
+        return i
+    }
+    if g.is_one(from, to, ["require", "require_once", "include", "include_once"]) {
+        let k: u64 = skip_blanks(g.d, to)
+        if g.byte(k) == '(' { k = skip_blanks(g.d, k + 1) }
+        if k < g.d.len && (g.d[k] == '"' || g.d[k] == '\'') {
+            let qe: u64 = std.bytes.find_byte(g.d, k + 1, line_end(g.d, k), g.d[k])
+            if qe < g.d.len && qe > k + 1 {
+                g.emit_import(g.text(k + 1, qe), "")
+                return qe + 1
+            }
+        }
+        return to
+    }
+    let (a, b) = g.next_word(to)
+    if g.is_word(from, to, "function") {
+        if g.byte(a) == '&' {
+            let (x, y) = g.next_word(a + 1)
+            a = x
+            b = y
+        }
+        if b > a && g.byte(g.beyond(b)) == '(' {
+            let enc: str = g.around_type()
+            let exp: bool = (g.mods & MOD_PRIV) == 0u8
+            let _ = g.emit_def(a, b, if enc.len() > 0 { "method" } else { "function" }, .Some(.Code), enc, exp, false)
+            g.mods = 0
+            return g.skip_brace_header(b)
+        }
+        return to
+    }
+    if g.is_one(from, to, ["class", "interface", "trait", "enum"]) && b > a && !g.is_one(a, b, ["extends", "implements"]) {
+        let i: u64 = skip_space(g.d, b)
+        if g.has(i, "{:") || g.is_one(i, g.word_end(i), ["extends", "implements"]) {
+            let tname: str = g.text(a, b)
+            let _ = g.emit_def(a, b, g.text(from, to), .Some(.Members), g.around_type(), true, g.is_word(from, to, "interface"))
+            g.mods = 0
+            return g.parse_extends_implements(tname, i)
+        }
+        return to
+    }
+    g.emit_call(from, to)
+    to
+}
+
+// ---------------- Kotlin ----------------
+
+priv fn GraphScan.g_kotlin(mut g: GraphScan, from: u64, to: u64) -> u64 {
+    if !g.in_type() && g.is_word(from, to, "import") {
+        let start: u64 = skip_blanks(g.d, to)
+        let i: u64 = start
+        while i < g.d.len && g.d[i] != ';' && g.d[i] != '\n' && g.d[i] > ' ' { i += 1 }
+        if i > start {
+            let target: str = g.text(start, i)
+            let sym: str = if target.ends_with(".*") { "" } else { last_segment(target, '.') }
+            g.emit_import(target, sym)
+        }
+        return line_end(g.d, i)
+    }
+    if g.is_word(from, to, "private") || g.is_word(from, to, "internal") || g.is_word(from, to, "protected") {
+        g.mods = g.mods | MOD_PRIV
+        return to
+    }
+    if g.is_word(from, to, "public") { g.mods = g.mods | MOD_PUB; return to }
+    let exp: bool = (g.mods & MOD_PRIV) == 0u8
+    if g.is_word(from, to, "fun") {
+        let i: u64 = g.beyond(to)
+        if g.byte(i) == '<' { i = g.past_angles(i) }
+        let (a, b) = g.next_word(i)
+        if b > a && !g.is_word(a, b, "interface") {
+            let on: str = g.around_type()
+            loop {
+                i = b
+                if g.byte(i) == '<' { i = g.past_angles(i) }
+                if g.byte(i) == '?' { i += 1 }
+                if g.byte(i) != '.' { break }
+                on = g.text(a, b)
+                let (x, y) = g.next_word(i + 1)
+                a = x
+                b = y
+                if b <= a { return to }
+            }
+            if g.byte(g.beyond(i)) == '(' {
+                let _ = g.emit_def(a, b, if on.len() > 0 { "method" } else { "function" }, .Some(.Code), on, exp, false)
+                g.mods = 0
+                return g.skip_brace_header(i)
+            }
+        }
+        return to
+    }
+    if g.is_one(from, to, ["class", "interface", "object"]) {
+        let (a, b) = g.next_word(to)
+        if b > a && !g.is_word(a, b, "where") {
+            let tname: str = g.text(a, b)
+            let kind: str = if g.word_to > g.word_from && g.is_word(g.word_from, g.last_word_end, "enum") { "enum" } else { g.text(from, to) }
+            let _ = g.emit_def(a, b, kind, .Some(.Members), g.around_type(), exp, g.is_word(from, to, "interface"))
+            g.mods = 0
+            let i: u64 = skip_space(g.d, b)
+            if g.byte(i) == '<' { i = skip_space(g.d, g.past_angles(i)) }
+            if g.byte(i) == '(' { i = skip_space(g.d, g.past_group(i)) }
+            if g.byte(i) == ':' {
+                let b_end: u64 = i + 1
+                while b_end < g.d.len && !g.has(b_end, "{;\n") { b_end += 1 }
+                g.parse_base_list(tname, i + 1, b_end, false)
+                return b_end
+            }
+            return b
+        }
+        return to
+    }
+    if g.is_word(from, to, "typealias") {
+        let (a, b) = g.next_word(to)
+        if b > a {
+            let _ = g.emit_def(a, b, "type", .None, g.around_type(), exp, false)
+            g.mods = 0
+            return b
+        }
+    }
+    g.emit_call(from, to)
+    to
+}
+
+// ---------------- Swift ----------------
+
+priv fn GraphScan.g_swift(mut g: GraphScan, from: u64, to: u64) -> u64 {
+    if !g.in_type() && g.is_word(from, to, "import") {
+        let (a, b) = g.next_word(to)
+        if b > a { g.emit_import(g.text(a, b), "") }
+        return line_end(g.d, to)
+    }
+    if g.is_word(from, to, "private") || g.is_word(from, to, "fileprivate") {
+        g.mods = g.mods | MOD_PRIV
+        return to
+    }
+    if g.is_word(from, to, "public") || g.is_word(from, to, "open") {
+        g.mods = g.mods | MOD_PUB
+        return to
+    }
+    let exp: bool = (g.mods & MOD_PRIV) == 0u8
+    let (a, b) = g.next_word(to)
+    let after: u64 = g.beyond(b)
+    if g.is_word(from, to, "func") && b > a && g.has(after, "(<") {
+        let enc: str = g.around_type()
+        let _ = g.emit_def(a, b, if enc.len() > 0 { "method" } else { "function" }, .Some(.Code), enc, exp, false)
+        g.mods = 0
+        return g.skip_brace_header(b)
+    }
+    if g.is_word(from, to, "init") && g.in_type() && g.level == g.floor() && g.has(to, "?!(") {
+        let enc: str = g.around_type()
+        let _ = g.emit_def(from, to, "method", .Some(.Code), enc, exp, false)
+        g.mods = 0
+        return g.skip_brace_header(to)
+    }
+    if g.is_one(from, to, ["class", "struct", "enum", "protocol", "actor"]) && b > a && !g.is_one(a, b, ["func", "var", "let", "subscript"]) {
+        let tname: str = g.text(a, b)
+        let _ = g.emit_def(a, b, g.text(from, to), .Some(.Members), g.around_type(), exp, g.is_word(from, to, "protocol"))
+        g.mods = 0
+        let i: u64 = skip_space(g.d, b)
+        if g.byte(i) == '<' { i = skip_space(g.d, g.past_angles(i)) }
+        if g.byte(i) == ':' {
+            let b_end: u64 = i + 1
+            while b_end < g.d.len && !g.has(b_end, "{;\n") { b_end += 1 }
+            g.parse_base_list(tname, i + 1, b_end, false)
+            return b_end
+        }
+        return b
+    }
+    if g.is_word(from, to, "extension") && b > a {
+        while g.byte(b) == '.' {
+            a = b + 1
+            b = g.word_end(a)
+        }
+        let tname: str = g.text(a, b)
+        let i: u64 = skip_space(g.d, b)
+        if g.byte(i) == ':' {
+            let b_end: u64 = i + 1
+            while b_end < g.d.len && !g.has(b_end, "{;\n") { b_end += 1 }
+            g.parse_base_list(tname.clone(), i + 1, b_end, false)
+        }
+        g.push_anon_scope(tname, .Members)
+        return b
+    }
+    if g.is_one(from, to, ["typealias", "associatedtype"]) && b > a {
+        let _ = g.emit_def(a, b, "type", .None, g.around_type(), exp, false)
+        g.mods = 0
+        return b
+    }
+    g.emit_call(from, to)
+    to
+}
+
+// ---------------- PowerShell & Shell ----------------
+
+priv fn GraphScan.g_powershell(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    let end: u64 = dashed_end(g.d, from)
+    if first && std.text.ascii_lower_str(g.text(from, end)) == "import-module" {
+        let k: u64 = skip_blanks(g.d, end)
+        let e: u64 = k
+        while e < g.d.len && g.d[e] > ' ' && g.d[e] != ';' && g.d[e] != '#' { e += 1 }
+        if e > k { g.emit_import(strip_quotes(g.d, k, e), "") }
+        return e
+    }
+    if end > to || (from > 0 && g.has(from - 1, "-:@")) {
+        g.emit_call(from, end)
+        return end
+    }
+    let word: str = std.text.ascii_lower_str(g.text(from, to))
+    if first && word == "using" {
+        let (a, b) = g.next_word(to)
+        if std.text.ascii_lower_str(g.text(a, b)) == "module" {
+            let (m, n) = g.next_word(b)
+            if n > m { g.emit_import(g.text(m, n), "") }
+        }
+        return line_end(g.d, to)
+    }
+    if first || g.has_last("{}();]") {
+        let a: u64 = g.beyond(to)
+        let b: u64 = dashed_end(g.d, a)
+        if word == "function" || word == "filter" || word == "workflow" {
+            while b > a && g.byte(b) == ':' {
+                a = b + 1
+                b = dashed_end(g.d, a)
+            }
+            if b > a && g.has(skip_space(g.d, b), "{(") {
+                let _ = g.emit_def(a, b, "function", .Some(.Code), "", true, false)
+                return g.skip_brace_header(b)
+            }
+        }
+        if (word == "class" || word == "enum") && b > a && g.has(skip_space(g.d, b), "{:") {
+            let tname: str = g.text(a, b)
+            let _ = g.emit_def(a, b, word, .Some(if word == "class" { .Members } else { .Other }), "", true, false)
+            let i: u64 = skip_space(g.d, b)
+            if g.byte(i) == ':' {
+                let b_end: u64 = i + 1
+                while b_end < g.d.len && !g.has(b_end, "{\n") { b_end += 1 }
+                g.parse_base_list(tname, i + 1, b_end, false)
+                return b_end
+            }
+            return b
+        }
+    }
+    g.emit_call(from, end)
+    end
+}
+
+priv fn GraphScan.g_shell(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    let end: u64 = dashed_end(g.d, from)
+    if from > 0 && g.d[from - 1] == '-' { return end }
+    if first && g.is_word(from, end, "source") {
+        return g.handle_dot_source(end)
+    }
+    if !(first || g.has_last("{}();&|") || (g.word_to > g.word_from && g.is_one(g.word_from, g.last_word_end, ["then", "do", "else"]))) {
+        return end
+    }
+    let a: u64 = from
+    let b: u64 = end
+    let declared: bool = g.is_word(from, end, "function")
+    if declared {
+        a = g.beyond(end)
+        b = dashed_end(g.d, a)
+        if b == a { return end }
+    }
+    if g.byte(a) >= '0' && g.byte(a) <= '9' { return end }
+    let i: u64 = g.beyond(b)
+    if g.byte(i) == '(' {
+        i = g.beyond(i + 1)
+        if g.byte(i) != ')' { return end }
+        i += 1
+    } else if !declared {
+        return end
+    }
+    if g.byte(skip_space(g.d, i)) == '{' {
+        let _ = g.emit_def(a, b, "function", .Some(.Code), "", true, false)
+        return skip_space(g.d, i)
+    }
+    end
+}
+
+// ---------------- Tier 2 generic ----------------
+
+priv fn GraphScan.g_generic(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 {
+    if first || (g.word_to > g.word_from && g.is_one(g.word_from, g.last_word_end, GENERIC_MODIFIERS)) {
+        for (word, kind) in GENERIC {
+            if !g.is_word(from, to, word) { continue }
+            let (a, b) = g.next_word(to)
+            while b > a && (g.byte(b) == '.' || (g.byte(b) == ':' && g.lang == .Dashes)) && g.word_end(b + 1) > b + 1 {
+                a = b + 1
+                b = g.word_end(a)
+            }
+            if b == a || (word == "enum" && g.is_word(a, b, "class")) { return to }
+            let after: u64 = g.beyond(b)
+            if g.has(after, "*&;,).") && word != "package" { return to }
+            let e: u64 = g.word_end(after)
+            if e > after && !g.is_one(after, e, GENERIC_AFTER) { return to }
+            let _ = g.emit_def(a, b, kind.clone(), .None, "", true, false)
+            return b
+        }
+    }
+    g.emit_call(from, to)
+    to
+}

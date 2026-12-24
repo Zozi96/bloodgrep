@@ -113,7 +113,7 @@ priv fn lex_internal(d: [u8], lang: Language, want_tags: bool) -> (Vec<u8>, Vec<
             continue
         }
         if c == '"' || c == '\'' {
-            if at(d, i, if c == '"' { "\"\"\"" } else { "'''" }) && (lang == .Python || c == '"' && (lang is .Kotlin | .Swift | .Slashes)) {
+            if at(d, i, if c == '"' { "\"\"\"" } else { "'''" }) && (lang == .Python || c == '"' && (lang is .Kotlin | .Swift | .Java | .Slashes)) {
                 i = blank_to(mut out, mut tags, i, triple_end(d, i, lang != .Kotlin), LEX_STRING)
                 continue
             }
@@ -197,7 +197,7 @@ priv fn starts_comment(d: [u8], i: u64, lang: Language) -> bool {
         .Powershell => d[i] == '#' && (i == 0 || !is_name(d[i - 1])),
         .Dashes => at(d, i, "--"),
         .Php => at(d, i, "//") || d[i] == '#' && !at(d, i, "#["),
-        .Go | .Rust | .Script | .Kotlin | .Swift | .Blood | .CSharp | .C | .Cpp | .Slashes => at(d, i, "//"),
+        .Go | .Rust | .Script | .Kotlin | .Swift | .Blood | .CSharp | .Java | .C | .Cpp | .Slashes => at(d, i, "//"),
         .None => false,
     }
 }

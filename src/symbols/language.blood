@@ -22,6 +22,7 @@ pub enum Language {
     /// The Bourne family: sh, bash and zsh.
     Shell
     CSharp
+    Java
     /// C, and headers: those of C++ are `.h` files as well.
     C
     Cpp
@@ -52,7 +53,7 @@ priv const EXTENSIONS: [(str, Language, str); 61] = [
     (".kt", .Kotlin, "kotlin"), (".kts", .Kotlin, "kotlin"), (".swift", .Swift, "swift"), (".blood", .Blood, "blood"),
     (".ps1", .Powershell, "powershell"), (".psm1", .Powershell, "powershell"), (".psd1", .Powershell, "powershell"),
     (".sh", .Shell, "shell"), (".bash", .Shell, "shell"), (".zsh", .Shell, "shell"),
-    (".java", .Slashes, "java"), (".cs", .CSharp, "csharp"), (".scala", .Slashes, "scala"), (".dart", .Slashes, "dart"),
+    (".java", .Java, "java"), (".cs", .CSharp, "csharp"), (".scala", .Slashes, "scala"), (".dart", .Slashes, "dart"),
     (".groovy", .Slashes, "groovy"), (".gradle", .Slashes, "groovy"), (".zig", .Slashes, "zig"), (".proto", .Slashes, "protobuf"),
     (".c", .C, "c"), (".h", .C, "c"), (".cc", .Cpp, "cpp"), (".cpp", .Cpp, "cpp"), (".cxx", .Cpp, "cpp"),
     (".hh", .Cpp, "cpp"), (".hpp", .Cpp, "cpp"), (".hxx", .Cpp, "cpp"), (".m", .Slashes, "objective-c"), (".mm", .Slashes, "objective-c"),

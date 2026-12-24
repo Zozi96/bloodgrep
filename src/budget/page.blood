@@ -61,6 +61,7 @@ pub fn request(pattern: str, rules: spoor.query.Rules, q: spoor.query.Query, roo
         max_per_file: options.max_per_file,
         max_line_chars: options.max_line_chars,
         symbols: if options.definitions is .Some(name) { if name.len() > 0 { "name" } else { "outline" } } else { "" },
+        schema: if shape.schema == .V2 { "v2" } else { "" },
     })
     let cursor: Option<spoor.contract.Cursor> = .None
     if token is .Some(t) { cursor = .Some(spoor.contract.open_cursor(t, search)?) }
@@ -115,7 +116,11 @@ pub fn present_page(move found: spoor.search.Found, asked: Request) -> Paged {
         if b.drifted { t.beside += DRIFTED.len() }
         if !asked.shape.json { for n in context_notes(best.context, asked.shape) { t.beside += n.len() } }
         if asked.shape.json || (r.reserved > 0 || budget == std.u64.MAX) && t.inline && !asked.shape.files_with_matches {
-            paged.text = stamped(best.text, best.notice, t, asked.shape.json, "")
+            paged.text = if asked.shape.json && asked.shape.schema == .V2 {
+                stamped_v2(best.text, best.notice, t, true, "")
+            } else {
+                stamped(best.text, best.notice, t, asked.shape.json, "")
+            }
         } else {
             paged.stats = stats_of(t, best.text)
         }
@@ -339,7 +344,16 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
         window: r.window, query: r.query, pattern: r.pattern.clone(), bare: r.bare,
         context: context, shape: r.shape.clone(),
     }
-    if r.shape.json { return Fitted { text: if r.symbols is .Some(name) { json_symbols(b.found, work, c, x, name) } else { json_document(b.found, work, c, x) }, notice: "", n: n, files: held.len(), context: context, left_out: c.omitted_matches > 0 || c.omitted_files > 0 } }
+    if r.shape.json {
+        let doc: str = if r.symbols is .Some(name) {
+            json_symbols(b.found, work, c, x, name)
+        } else if r.shape.schema == .V2 {
+            json_document_v2(b.found, work, c, x)
+        } else {
+            json_document(b.found, work, c, x)
+        }
+        return Fitted { text: doc, notice: "", n: n, files: held.len(), context: context, left_out: c.omitted_matches > 0 || c.omitted_files > 0 }
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let what: str = if r.symbols is .Some(_) { "definitions" } else { "matches" }
     if r.symbols is .Some(name) && scoped { out.push_str(symbols_head(b.found, name)) }

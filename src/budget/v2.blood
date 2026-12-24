@@ -1,0 +1,231 @@
+namespace spoor.budget
+
+// Compact JSON v2 (`spoor.search/v2`, ADR-0006 §1) and context-line
+// rendering helpers (`-A`/`-B`/`-C`). Preserves every honesty invariant:
+// `total_matches`, `files`, and any non-zero `omitted`, cursor (`next`),
+// `partial`, `changed_since_sent`, or `cut_short` signal are always emitted.
+
+/// Render one text output line with `:` for matches or `-` for context lines
+/// (e.g. `L39- prev line` vs `L40: match line`).
+pub fn render_text_line(line_no: u64, text: str, is_ctx: bool) -> str {
+    let sep: str = if is_ctx { "-" } else { ":" }
+    "L$line_no$sep ${one_line(text)}"
+}
+
+/// Budget-trim notice for omitted context lines (empty string when 0).
+pub fn render_ctx_note(omitted_ctx: u64) -> str {
+    if omitted_ctx == 0 { return "" }
+    if omitted_ctx == 1 { return "(+1 context line omitted by budget)" }
+    "(+$omitted_ctx context lines omitted by budget)"
+}
+
+/// Emit a single `spoor.search/v2` match object without a `<path>#L<line>` `id`.
+/// Omits `ctx`, `clipped`, and `repeats` unless non-default.
+pub fn json_match_v2(mut w: std.json.Writer, line_no: u64, text: str, clipped: bool, repeats: u64, is_ctx: bool) {
+    w.begin_object()
+    w.field_u64("l", line_no)
+    w.field_str("t", text)
+    if is_ctx { w.field_bool("ctx", true) }
+    if clipped { w.field_bool("clipped", true) }
+    if repeats > 0 { w.field_u64("repeats", repeats) }
+    w.end_object()
+}
+
+/// Emit a single `spoor.search/v1` match object with an optional `ctx` marker.
+pub fn json_match_v1(mut w: std.json.Writer, path: str, line_no: u64, text: str, clipped: bool, repeats: u64, handles: bool, is_ctx: bool) {
+    w.begin_object()
+    w.field_u64("line", line_no)
+    w.field_str("text", text)
+    if is_ctx { w.field_bool("ctx", true) }
+    if clipped { w.field_bool("clipped", true) }
+    if handles { w.field_str("id", spoor.contract.handle(path, line_no)) }
+    if repeats > 0 { w.field_u64("repeats", repeats) }
+    w.end_object()
+}
+
+/// Compact JSON contract `spoor.search/v2` (ADR-0006 §1).
+/// Groups matches per file, omits per-match `id` handles, and trims default
+/// small-needle metadata while keeping all honesty counters.
+priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, c: Counts, x: Extras) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if x.query > 0 {
+        w.field_u64("query", x.query)
+        w.field_str("pattern", x.pattern)
+    } else {
+        w.field_str("schema", spoor.contract.SCHEMA_V2)
+    }
+    w.key("files")
+    w.begin_array()
+    let changed_files: u64 = 0
+    for f in work {
+        if f.sent == .Changed { changed_files += 1 }
+        // Count emitted matching lines (once `MatchRec.context` lands, exclude `m.context`).
+        let emitted: u64 = 0
+        let elsewhere: bool = false
+        let known: Vec<u64> = []
+        for m in f.shown {
+            if m.in_context {
+                known.push(m.line)
+                continue
+            }
+            if m.same_as > 0 {
+                elsewhere = true
+                continue
+            }
+            emitted += 1
+        }
+        w.begin_object()
+        w.field_str("path", f.path)
+        if f.total != emitted { w.field_u64("total", f.total) }
+        if f.sent == .Changed {
+            w.field_bool("changed", true)
+        } else if f.sent == .Unproven {
+            w.field_str("sent", "unproven")
+        }
+        w.key("matches")
+        w.begin_array()
+        for m in f.shown {
+            if m.in_context || m.same_as > 0 { continue }
+            json_match_v2(mut w, m.line, m.text, m.clipped, m.repeats, false)
+        }
+        w.end_array()
+        if known.len() > 0 {
+            w.key("in_context")
+            w.begin_array()
+            for s in spans(known) { w.str(s) }
+            w.end_array()
+        }
+        if elsewhere {
+            w.key("shown_elsewhere")
+            w.begin_array()
+            for m in f.shown {
+                if m.same_as == 0 || m.in_context { continue }
+                w.begin_object()
+                w.field_u64("l", m.line)
+                w.field_u64("q", m.same_as)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("total_matches", found.total)
+    let truncated: bool = c.omitted_matches > 0 || c.omitted_files > 0
+    if found.files.len() != work.len() || x.earlier_matches > 0 {
+        w.field_u64("total_files", found.files.len())
+    }
+    if found.total == 0 {
+        w.field_u64("examined_files", found.examined)
+    }
+    if truncated || x.earlier_matches > 0 {
+        w.field_u64("shown_matches", c.shown_matches)
+    }
+    if c.omitted_matches > 0 { w.field_u64("omitted_matches", c.omitted_matches) }
+    if c.omitted_files > 0 { w.field_u64("omitted_files", c.omitted_files) }
+    if truncated { w.field_bool("truncated", true) }
+    if found.cut_short { w.field_bool("cut_short", true) }
+    if !x.bare { json_scope_v2(mut w, found.root, found.filters) }
+    if x.window.active() { json_window_v2(mut w, found, x.window) }
+    if x.earlier_matches > 0 { w.field_u64("earlier_matches", x.earlier_matches) }
+    if x.uncollected_matches > 0 { w.field_u64("uncollected_matches", x.uncollected_matches) }
+    if x.drifted { w.field_bool("cursor_drift", true) }
+    let changed_total: u64 = std.num.max(x.context.changed, changed_files)
+    if changed_total > 0 { w.field_u64("changed_since_sent", changed_total) }
+    if has_groups(x.rollup) {
+        w.key("rollup")
+        w.begin_object()
+        if x.rollup.dirs.len() > 0 { json_groups(mut w, "by_dir", "dir", x.rollup.dirs, x, "matches") }
+        if x.rollup.exts.len() > 0 { json_groups(mut w, "by_ext", "ext", x.rollup.exts, x, "matches") }
+        if x.rollup.files.len() > 0 { json_groups(mut w, "top_files", "path", x.rollup.files, x, "matches") }
+        w.end_object()
+    }
+    if x.explained.diagnostics is .Some(d) {
+        json_diagnostics_v2(mut w, d)
+        if d.partial { w.field_bool("partial", true) }
+    }
+    json_suggestions(mut w, x.explained.suggestions, "pattern", "matches")
+    if x.context.matches > 0 || x.context.unverified > 0 || (x.shape.session && !x.context.verified) {
+        json_context_v2(mut w, x.context, x.shape)
+    }
+    if x.next.len() > 0 { w.field_str("next", x.next) }
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+/// Emit `roots` / `filters` only when non-default.
+pub fn json_scope_v2(mut w: std.json.Writer, root: str, filters: spoor.files.Filters) {
+    if root.len() > 0 && root != "." {
+        w.key("roots")
+        w.begin_array()
+        w.str(root)
+        w.end_array()
+    }
+    if filters.hidden || filters.no_ignore || filters.include_noise {
+        w.key("filters")
+        w.begin_object()
+        if filters.hidden { w.field_bool("hidden", true) }
+        if filters.no_ignore { w.field_bool("no_ignore", true) }
+        if filters.include_noise { w.field_bool("include_noise", true) }
+        w.end_object()
+    }
+}
+
+priv fn json_window_v2(mut w: std.json.Writer, found: spoor.search.Found, window: spoor.search.Window) {
+    w.key("window")
+    w.begin_object()
+    if window.since_ns > 0 { w.field_u64("modified_since_ms", (window.since_ns / 1000000).to_u64()) }
+    if window.session {
+        w.key("session")
+        w.begin_object()
+        w.field_u64("since_ms", spoor.search.session_start(found, window))
+        if found.watched.since_ms > 0 { w.field_u64("watched_since_ms", found.watched.since_ms) }
+        w.field_bool("complete", spoor.search.session_complete(found, window))
+        w.end_object()
+    }
+    if found.older.files > 0 { w.field_u64("left_out_files", found.older.files) }
+    if found.older.matches > 0 { w.field_u64("left_out_matches", found.older.matches) }
+    w.end_object()
+}
+
+priv fn json_diagnostics_v2(mut w: std.json.Writer, d: spoor.explain.Diagnostics) {
+    let has_skipped: bool = d.left_out.ignored + d.left_out.hidden + d.left_out.noise + d.binary + d.unreadable + d.outside > 0
+    let clean_index: bool = d.index == .Live || d.index == .Current
+    if clean_index && d.why.len() == 0 && !has_skipped && !d.partial { return }
+    w.key("diagnostics")
+    w.begin_object()
+    w.field_str("route", if d.by_index { "index" } else { "scan" })
+    if d.why.len() > 0 { w.field_str("why", d.why) }
+    if !clean_index { w.field_str("index", d.index.name()) }
+    if d.index == .Stale {
+        w.key("behind")
+        w.begin_object()
+        if d.behind.added > 0 { w.field_u64("added", d.behind.added) }
+        if d.behind.changed > 0 { w.field_u64("changed", d.behind.changed) }
+        if d.behind.gone > 0 { w.field_u64("gone", d.behind.gone) }
+        w.end_object()
+    }
+    if has_skipped {
+        w.key("skipped")
+        w.begin_object()
+        for (reason, n) in [("ignored", d.left_out.ignored), ("hidden", d.left_out.hidden), ("noise", d.left_out.noise), ("binary", d.binary), ("unreadable", d.unreadable), ("outside_path", d.outside)] {
+            if n > 0 { w.field_u64(reason, n) }
+        }
+        w.end_object()
+    }
+    if d.partial { w.field_bool("partial", true) }
+    w.end_object()
+}
+
+priv fn json_context_v2(mut w: std.json.Writer, c: Context, shape: Shape) {
+    w.key("session")
+    w.begin_object()
+    w.field_str("seen", shape.seen.name())
+    w.field_bool("verified", c.verified)
+    if c.matches > 0 { w.field_u64("in_context_matches", c.matches) }
+    if c.files > 0 { w.field_u64("in_context_files", c.files) }
+    if c.unverified > 0 { w.field_u64("unverified_files", c.unverified) }
+    w.end_object()
+}

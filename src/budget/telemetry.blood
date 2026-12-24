@@ -40,11 +40,25 @@ pub fn tokens(bytes: u64) -> u64 { (bytes + 3) / 4 }
 /// `page`, a JSON document or a text, with its stamp. Only here is it known
 /// how long the page is, and the stamp counts itself.
 pub fn stamped(page: str, notice: str, t: Telemetry, json: bool, extra: str) -> str {
+    stamped_mode(page, notice, t, json, extra, false)
+}
+
+/// Like `stamped`, omitting clean/default `freshness` and zero `usage` fields for `spoor.search/v2`.
+pub fn stamped_v2(page: str, notice: str, t: Telemetry, json: bool, extra: str) -> str {
+    stamped_mode(page, notice, t, json, extra, true)
+}
+
+priv fn stamped_mode(page: str, notice: str, t: Telemetry, json: bool, extra: str, v2: bool) -> str {
     let guess: u64 = tokens(page.len() + t.beside)
     let out: str = page.clone()
     // The number of tokens can only grow by a digit or so.
     for _try in 0..4 {
-        out = if json { join_json(page, "$extra${json_stamp(t, guess)}") } else { before_notice(page, notice, "stats: ${stats(t, guess)}\n") }
+        out = if json {
+            let stamp: str = if v2 { json_stamp_v2(t, guess) } else { json_stamp(t, guess) }
+            join_json(page, "$extra$stamp")
+        } else {
+            before_notice(page, notice, "stats: ${stats(t, guess)}\n")
+        }
         let real: u64 = tokens(out.len() + t.beside)
         if real == guess { break }
         guess = real
@@ -66,14 +80,41 @@ priv fn before_notice(page: str, notice: str, line: str) -> str {
 
 priv fn json_stamp(t: Telemetry, total: u64) -> str { "${if t.mixed { "" } else { json_fresh(t.fresh) }},\"usage\":{\"tokens\":$total,${json_cost(t)}}" }
 
+priv fn json_stamp_v2(t: Telemetry, total: u64) -> str {
+    let fr: str = if t.mixed { "" } else { json_fresh_v2(t.fresh) }
+    "$fr,\"usage\":{\"tokens\":$total${json_cost_v2(t)}}"
+}
+
 priv fn json_fresh(f: spoor.explain.Freshness) -> str {
     let known: str = if f.updated_ms > 0 { ",\"age_s\":${f.age_s},\"generation\":\"${generation(f)}\"" } else { "" }
     ",\"freshness\":{\"index\":\"${f.index.name()}\"$known}"
 }
 
+priv fn json_fresh_v2(f: spoor.explain.Freshness) -> str {
+    if f.index == .Live || f.index == .Current { return "" }
+    json_fresh(f)
+}
+
 priv fn json_cost(t: Telemetry) -> str {
     let explained: str = if t.explain_ms is .Some(ms) { ",\"explain_ms\":$ms" } else { "" }
     "\"search_ms\":${t.search_ms}$explained,\"ruled_out_files\":${t.ruled_out}"
+}
+
+priv fn json_cost_v2(t: Telemetry) -> str {
+    let out: str = ""
+    if t.search_ms > 0 { out.push(",\"search_ms\":${t.search_ms}") }
+    if t.explain_ms is .Some(ms) { out.push(",\"explain_ms\":$ms") }
+    if t.ruled_out > 0 { out.push(",\"ruled_out_files\":${t.ruled_out}") }
+    out
+}
+
+priv fn json_batch_cost_v2(t: Telemetry) -> str {
+    let parts: Vec<str> = []
+    if t.search_ms > 0 { parts.push("\"search_ms\":${t.search_ms}") }
+    if t.explain_ms is .Some(ms) { parts.push("\"explain_ms\":$ms") }
+    if t.ruled_out > 0 { parts.push("\"ruled_out_files\":${t.ruled_out}") }
+    if parts.len() == 0 { return "" }
+    ",\"usage\":{${std.text.join(parts, ",")}}"
 }
 
 /// Shorter than the number: it is compared, not calculated with.

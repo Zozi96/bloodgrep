@@ -27,6 +27,27 @@ namespace spoor.budget
 // pathological-scope vector shrinking (same residual the Prometheus
 // PR #143 declared).
 
+@derive(Copy, Eq)
+pub enum SchemaVersion {
+    /// Legacy `spoor.search/v1` JSON contract (ADR-0005).
+    V1
+    /// Compact `spoor.search/v2` JSON contract (ADR-0006 §1).
+    V2
+}
+
+pub fn SchemaVersion.name(v: SchemaVersion) -> str {
+    match v {
+        .V1 => "v1",
+        .V2 => "v2",
+    }
+}
+
+pub fn parse_schema(text: str) -> Option<SchemaVersion> {
+    if text == "v1" { return .Some(.V1) }
+    if text == "v2" { return .Some(.V2) }
+    .None
+}
+
 pub struct Shape {
     pub json: bool = false,
     /// Paths and counts, without the matching lines.
@@ -40,6 +61,8 @@ pub struct Shape {
     pub seen: Seen = .Refs,
     /// The caller named the session or said what to do, and gets an answer.
     pub session: bool = false,
+    /// JSON schema version (`.V1` default for backward compatibility).
+    pub schema: SchemaVersion = .V1,
 }
 
 priv fn is_clean_ascii_path(path: str) -> bool {
@@ -198,7 +221,9 @@ priv fn render(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, shape
     let truncated: bool = omitted_matches > 0 || omitted_files > 0
     if shape.json {
         let c: Counts = Counts { shown_matches: shown_matches, omitted_matches: omitted_matches, omitted_files: omitted_files }
-        return Page { text: json_document(found, work, c, Extras {}), files: work.len(), notice: "" }
+        let x: Extras = Extras { shape: shape.clone() }
+        let text: str = if shape.schema == .V2 { json_document_v2(found, work, c, x) } else { json_document(found, work, c, x) }
+        return Page { text: text, files: work.len(), notice: "" }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for f in work {

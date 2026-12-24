@@ -1,0 +1,279 @@
+namespace spoor.budget
+
+// ---------- tests for spoor.search/v2 and context-line helpers ----------
+
+priv fn v2_has(v: std.json.Value, key: str) -> bool {
+    let _found: std.json.Value = v.get(key) catch { std.NotFound { .. } => return false }
+    true
+}
+
+/// Realistic multi-file result resembling a ~2,000-token `spoor.search/v1` page.
+priv fn realistic_multi_file(files: u64, each: u64) -> spoor.search.Found {
+    let dirs: [str; 4] = [
+        "src/services/authentication",
+        "src/handlers/session_manager",
+        "src/middleware/rate_limiter",
+        "src/storage/index_segment",
+    ]
+    let found: spoor.search.Found = spoor.search.Found {
+        root: ".",
+        filters: spoor.files.Filters {},
+        files: [],
+        total: files * each,
+        examined: 4200,
+        route: .Index,
+        listing: .Daemon,
+    }
+    for i in 0..files {
+        let dir: str = dirs[i % 4]
+        let f: spoor.search.FileRec = spoor.search.FileRec {
+            path: "$dir/token_validator_$i.rs",
+            total: each,
+            shown: [],
+        }
+        for l in 0..each {
+            f.shown.push(spoor.search.MatchRec {
+                line: 20 + l * 17,
+                text: "    let verified = validate_session_token(ctx, req_id, $i, $l)?;",
+                clipped: false,
+            })
+        }
+        found.files.push(move f)
+    }
+    found
+}
+
+/// Raw `rg -n` style byte length (`<path>:<line>:<text>\n`) for every shown match.
+priv fn raw_rg_bytes(found: spoor.search.Found) -> u64 {
+    let n: u64 = 0
+    for f in found.files {
+        for m in f.shown {
+            n += "${f.path}:${m.line}:${m.text}\n".len()
+        }
+    }
+    n
+}
+
+test "parse_schema and SchemaVersion default to V1" {
+    let s: Shape = Shape {}
+    assert s.schema == .V1
+    assert SchemaVersion.V1.name() == "v1" && SchemaVersion.V2.name() == "v2"
+    assert parse_schema("v1") == .Some(.V1)
+    assert parse_schema("v2") == .Some(.V2)
+    assert parse_schema("v3") is .None
+    assert parse_schema("") is .None
+}
+
+test "v2 groups matches per file, omits id and default envelope metadata" {
+    let found: spoor.search.Found = realistic_multi_file(1, 2)
+    let p: Paged = present_page(found.clone(), Request { shape: Shape { json: true, schema: .V2 } })
+    let v: std.json.Value = json_of(p)?
+    assert p.text.starts_with("{\"schema\":\"spoor.search/v2\",\"files\":[")
+    assert string(v, "schema") == "spoor.search/v2"
+    assert number(v, "total_matches") == 2
+    assert !v2_has(v, "roots") && !v2_has(v, "filters")
+    assert !v2_has(v, "diagnostics") && !v2_has(v, "suggestions")
+    assert !v2_has(v, "rollup") && !v2_has(v, "next")
+    assert !v2_has(v, "omitted_matches") && !v2_has(v, "omitted_files")
+    assert !v2_has(v, "truncated") && !v2_has(v, "examined_files")
+    assert !v2_has(v, "window") && !v2_has(v, "session") && !v2_has(v, "cut_short")
+    let f0: std.json.Value = v.get("files")?.at(0)?
+    assert !v2_has(f0, "total") && !v2_has(f0, "changed") && !v2_has(f0, "sent")
+    let m0: std.json.Value = f0.get("matches")?.at(0)?
+    assert number(m0, "l") == 20
+    assert string(m0, "t").contains("validate_session_token")
+    assert !v2_has(m0, "id") && !v2_has(m0, "ctx") && !v2_has(m0, "clipped") && !v2_has(m0, "defs") && !v2_has(m0, "repeats")
+    assert !p.text.contains("#L20")
+}
+
+test "v2 preserves honesty fields when non-default or non-zero" {
+    let found: spoor.search.Found = realistic_multi_file(2, 3)
+    found.root = "packages/core"
+    found.filters.hidden = true
+    found.cut_short = true
+    found.files[0].total = 7
+    found.total = 10
+    found.files[0].sent = .Changed
+    found.files[1].sent = .Unproven
+    found.files[0].shown[1].clipped = true
+    let d: spoor.explain.Diagnostics = spoor.explain.Diagnostics {
+        by_index: false,
+        index: .Stale,
+        behind: spoor.index.Behind { added: 1, changed: 2, gone: 0 },
+        examined: 4200,
+        binary: 3,
+        partial: true,
+    }
+    let req: Request = Request {
+        shape: Shape { json: true, schema: .V2, max_tokens: 0 },
+        explained: spoor.explain.Explained { diagnostics: .Some(d) },
+    }
+    let p: Paged = present_page(found, req)
+    let v: std.json.Value = json_of(p)?
+    assert number(v, "total_matches") == 10
+    assert number(v, "omitted_matches") == 4
+    assert number(v, "uncollected_matches") == 4
+    assert (v.get("truncated")?.as_bool() ?? false) == true
+    assert (v.get("cut_short")?.as_bool() ?? false) == true
+    assert (v.get("partial")?.as_bool() ?? false) == true
+    assert number(v, "changed_since_sent") == 1
+    assert v.get("roots")?.at(0)?.as_str() == .Some("packages/core")
+    assert (v.get("filters")?.get("hidden")?.as_bool() ?? false) == true
+    assert !v2_has(v.get("filters")?, "no_ignore")
+    let saw_f0: bool = false
+    let saw_f1: bool = false
+    for idx in 0u64..2u64 {
+        let fi: std.json.Value = v.get("files")?.at(idx)?
+        if string(fi, "path").ends_with("_0.rs") {
+            saw_f0 = true
+            assert number(fi, "total") == 7
+            assert (fi.get("changed")?.as_bool() ?? false) == true
+            assert (fi.get("matches")?.at(1)?.get("clipped")?.as_bool() ?? false) == true
+        } else if string(fi, "path").ends_with("_1.rs") {
+            saw_f1 = true
+            assert string(fi, "sent") == "unproven"
+        }
+    }
+    assert saw_f0 && saw_f1
+    let diag: std.json.Value = v.get("diagnostics")?
+    assert string(diag, "index") == "stale"
+    assert number(diag.get("behind")?, "changed") == 2
+    assert !v2_has(diag.get("behind")?, "gone")
+    assert number(diag.get("skipped")?, "binary") == 3
+    assert (diag.get("partial")?.as_bool() ?? false) == true
+}
+
+test "v2 telemetry omits clean freshness and zero usage fields" {
+    let live: Telemetry = Telemetry {
+        fresh: spoor.explain.Freshness { index: .Live, updated_ms: 5000, generation: 7, age_s: 2 },
+        search_ms: 4,
+        examined: 500,
+        ruled_out: 450,
+        inline: true,
+    }
+    let p_live: Paged = present_page(realistic_multi_file(1, 1), Request { shape: Shape { json: true, schema: .V2 }, telemetry: .Some(live) })
+    let vl: std.json.Value = json_of(p_live)?
+    assert !v2_has(vl, "freshness")
+    assert number(vl.get("usage")?, "tokens") == (p_live.text.len() + 3) / 4
+    assert number(vl.get("usage")?, "search_ms") == 4
+    assert number(vl.get("usage")?, "ruled_out_files") == 450
+
+    let stale: Telemetry = Telemetry {
+        fresh: spoor.explain.Freshness { index: .Stale, updated_ms: 5000, generation: 9, age_s: 12 },
+        search_ms: 0,
+        examined: 100,
+        ruled_out: 0,
+        inline: true,
+    }
+    let p_stale: Paged = present_page(realistic_multi_file(1, 1), Request { shape: Shape { json: true, schema: .V2 }, telemetry: .Some(stale) })
+    let vs: std.json.Value = json_of(p_stale)?
+    assert string(vs.get("freshness")?, "index") == "stale"
+    assert !v2_has(vs.get("usage")?, "search_ms")
+    assert !v2_has(vs.get("usage")?, "ruled_out_files")
+}
+
+test "v2 beats v1 by >= 20% on ~2000-token multi-file page and beats rg -n on multi-match file" {
+    // (a) Small needle: 3 matches in 1 realistic path (no telemetry stamp).
+    let small: spoor.search.Found = realistic_multi_file(1, 3)
+    let small_v1: str = present_page(small.clone(), Request { shape: Shape { json: true, schema: .V1, max_tokens: 0 } }).text
+    let small_v2: str = present_page(small, Request { shape: Shape { json: true, schema: .V2, max_tokens: 0 } }).text
+    assert small_v2.len() * 100 <= small_v1.len() * 65
+
+    // (a2) Typical multi-match single file (4 matches): v2 is strictly smaller than raw rg -n AND v1.
+    let single4: spoor.search.Found = realistic_multi_file(1, 4)
+    let single4_rg: u64 = raw_rg_bytes(single4.clone())
+    let single4_v1: str = present_page(single4.clone(), Request { shape: Shape { json: true, schema: .V1, max_tokens: 0 } }).text
+    let single4_v2: str = present_page(single4, Request { shape: Shape { json: true, schema: .V2, max_tokens: 0 } }).text
+    assert single4_v2.len() < single4_rg
+    assert single4_v2.len() * 100 <= single4_v1.len() * 65
+
+    // (b) 1-match short needle: v2 is less than half of v1.
+    let tiny: spoor.search.Found = spoor.search.Found {
+        root: ".",
+        filters: spoor.files.Filters {},
+        files: [spoor.search.FileRec { path: "src/a.rs", total: 1, shown: [spoor.search.MatchRec { line: 42, text: "fn needle() {}", clipped: false }] }],
+        total: 1,
+        examined: 100,
+        route: .Index,
+        listing: .Daemon,
+    }
+    let tiny_v1: str = present_page(tiny.clone(), Request { shape: Shape { json: true, schema: .V1, max_tokens: 0 } }).text
+    let tiny_v2: str = present_page(tiny, Request { shape: Shape { json: true, schema: .V2, max_tokens: 0 } }).text
+    assert tiny_v2.len() * 2 < tiny_v1.len()
+
+    // (c) Realistic ~2,000-token multi-file page: 12 files x 4 matches = 48 matches.
+    let multi: spoor.search.Found = realistic_multi_file(12, 4)
+    let v1_text: str = present_page(multi.clone(), Request { shape: Shape { json: true, schema: .V1, max_tokens: 0 } }).text
+    let v2_text: str = present_page(multi.clone(), Request { shape: Shape { json: true, schema: .V2, max_tokens: 0 } }).text
+    let v1_bytes: u64 = v1_text.len()
+    let v2_bytes: u64 = v2_text.len()
+    // v1 is ~2,000 tokens (6500..9500 bytes); v2 saves >= 20% in bytes and tokens.
+    assert v1_bytes >= 6500 && v1_bytes <= 9500
+    assert v2_bytes * 100 <= v1_bytes * 80
+    assert tokens(v2_bytes) * 100 <= tokens(v1_bytes) * 80
+    // Also verify v2 with live Telemetry stamp saves >= 20% vs v1 with same Telemetry.
+    let tel: Telemetry = Telemetry {
+        fresh: spoor.explain.Freshness { index: .Live, updated_ms: 5000, generation: 7, age_s: 3 },
+        search_ms: 4,
+        examined: 4200,
+        ruled_out: 4188,
+        inline: true,
+    }
+    let v1_tel: u64 = present_page(multi.clone(), Request { shape: Shape { json: true, schema: .V1, max_tokens: 0 }, telemetry: .Some(tel.clone()) }).text.len()
+    let v2_tel: u64 = present_page(multi, Request { shape: Shape { json: true, schema: .V2, max_tokens: 0 }, telemetry: .Some(tel) }).text.len()
+    assert v2_tel * 100 <= v1_tel * 80
+
+    // (d) With max_tokens=2000 on a large result, v2 fits strictly more matches.
+    let large: spoor.search.Found = realistic_multi_file(25, 4)
+    let p1: std.json.Value = json_of(present_page(large.clone(), Request { shape: Shape { json: true, schema: .V1, max_tokens: 2000 }, overview: .Off }))?
+    let p2: std.json.Value = json_of(present_page(large, Request { shape: Shape { json: true, schema: .V2, max_tokens: 2000 }, overview: .Off }))?
+    assert number(p2, "shown_matches") > number(p1, "shown_matches")
+}
+
+test "v2 present() and present_batch() keep schema and honesty invariants" {
+    let f: spoor.search.Found = realistic_multi_file(2, 2)
+    let raw: str = present(f, Shape { json: true, schema: .V2, max_tokens: 0 })
+    assert raw.starts_with("{\"schema\":\"spoor.search/v2\",\"files\":[") && !raw.contains("#L")
+    let parts: Vec<Part> = [part("a", 2), part("b", 2)]
+    for p in mut parts { p.request.shape.json = true }
+    let bp: Paged = present_batch(parts, Shape { json: true, schema: .V2, max_tokens: 0 }, cost(2))
+    let bv: std.json.Value = json_of(bp)?
+    assert string(bv, "schema") == "spoor.search/v2"
+    assert !v2_has(bv, "truncated") && !v2_has(bv, "freshness") && !v2_has(bv, "roots") && !v2_has(bv, "filters")
+    assert !bp.text.contains("#L")
+}
+
+test "v2 cursor fingerprint rejects mixing v1 and v2 cursors" {
+    let r1: Request = request("tok", spoor.query.Rules {}, spoor.query.compile("tok", spoor.query.Rules {})?, ".", spoor.search.Options {}, Shape { json: true, schema: .V1 }, spoor.rank.Order.Ranked, "", .Off, .None)?
+    let r2: Request = request("tok", spoor.query.Rules {}, spoor.query.compile("tok", spoor.query.Rules {})?, ".", spoor.search.Options {}, Shape { json: true, schema: .V2 }, spoor.rank.Order.Ranked, "", .Off, .None)?
+    assert r1.search != r2.search
+    let c2: str = spoor.contract.encode_cursor(spoor.contract.Cursor { search: r2.search, offset: 1 })
+    assert (try spoor.contract.open_cursor(c2, r1.search)).is_err()
+    assert (try spoor.contract.open_cursor(c2, r2.search)).is_ok()
+}
+
+test "context-line rendering helpers format text and json cleanly" {
+    assert render_text_line(39, "let prev = 1;", true) == "L39- let prev = 1;"
+    assert render_text_line(40, "let match = 2;", false) == "L40: let match = 2;"
+    assert render_text_line(41, "a\nb", true) == "L41- a\\u{a}b"
+
+    assert render_ctx_note(0) == ""
+    assert render_ctx_note(1) == "(+1 context line omitted by budget)"
+    assert render_ctx_note(5) == "(+5 context lines omitted by budget)"
+
+    let w2: std.json.Writer = std.json.Writer.new()
+    w2.begin_array()
+    json_match_v2(mut w2, 39, "prev", false, 0, true)
+    json_match_v2(mut w2, 40, "hit", true, 2, false)
+    w2.end_array()
+    let s2: str = std.json.Writer.finish(move w2)
+    assert s2 == "[{\"l\":39,\"t\":\"prev\",\"ctx\":true},{\"l\":40,\"t\":\"hit\",\"clipped\":true,\"repeats\":2}]"
+
+    let w1: std.json.Writer = std.json.Writer.new()
+    w1.begin_array()
+    json_match_v1(mut w1, "src/a.rs", 39, "prev", false, 0, true, true)
+    json_match_v1(mut w1, "src/a.rs", 40, "hit", false, 0, true, false)
+    w1.end_array()
+    let s1: str = std.json.Writer.finish(move w1)
+    assert s1 == "[{\"line\":39,\"text\":\"prev\",\"ctx\":true,\"id\":\"src/a.rs#L39\"},{\"line\":40,\"text\":\"hit\",\"id\":\"src/a.rs#L40\"}]"
+}

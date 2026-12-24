@@ -32,15 +32,18 @@ priv const ROUNDS: u64 = 4
 /// every query, so a line can count more than once.
 pub fn present_batch(move parts: Vec<Part>, shape: Shape, whole: Telemetry) -> Paged {
     let budget: u64 = budget_bytes(shape.max_tokens)
+    let v2: bool = shape.schema == .V2
     let same_scope: bool = one_scope(parts)
     let telemetry: Telemetry = whole.clone()
     let fresh: bool = one_freshness(parts)
     telemetry.mixed = !fresh
-    let scope: str = if shape.json && same_scope { scope_keys(parts) } else { "" }
+    let scope: str = if shape.json && same_scope { if v2 { scope_keys_v2(parts) } else { scope_keys(parts) } } else { "" }
     let sheets: Vec<Sheet> = []
     let paged: Paged = Paged { text: "", total: 0, drifted: false }
     for i in 0..parts.len() {
         let r: Request = parts[i].request.clone()
+        r.shape.json = shape.json
+        r.shape.schema = shape.schema
         r.query = i + 1
         r.pattern = parts[i].pattern.clone()
         r.bare = same_scope
@@ -51,7 +54,12 @@ pub fn present_batch(move parts: Vec<Part>, shape: Shape, whole: Telemetry) -> P
             s.head = "query ${i + 1}: ${one_line(parts[i].pattern)}\n"
             if !fresh && parts[i].request.telemetry is .Some(t) { s.head.push("  index ${age(t.fresh)}\n") }
         } else if parts[i].request.telemetry is .Some(t) {
-            s.tail = "${if fresh { "" } else { json_fresh(t.fresh) }},\"usage\":{${json_cost(t)}}"
+            if v2 {
+                let fr: str = if fresh { "" } else { json_fresh_v2(t.fresh) }
+                s.tail = "$fr${json_batch_cost_v2(t)}"
+            } else {
+                s.tail = "${if fresh { "" } else { json_fresh(t.fresh) }},\"usage\":{${json_cost(t)}}"
+            }
         }
         if parts[i].found.clone() is .Some(f) {
             paged.total += f.total
@@ -93,8 +101,10 @@ pub fn present_batch(move parts: Vec<Part>, shape: Shape, whole: Telemetry) -> P
         texts.push(if shape.json { join_json(pages[i].text, sheets[i].tail).trim() } else { "${sheets[i].head}${pages[i].text}" })
     }
     if shape.json {
-        let doc: str = "{\"schema\":\"${spoor.contract.SCHEMA}\",\"queries\":[${std.text.join(texts, ",")}],\"truncated\":$truncated$scope}\n"
-        paged.text = stamped(doc, "", telemetry, true, "")
+        let schema: str = if v2 { spoor.contract.SCHEMA_V2 } else { spoor.contract.SCHEMA }
+        let trunc: str = if v2 && !truncated { "" } else { ",\"truncated\":$truncated" }
+        let doc: str = "{\"schema\":\"$schema\",\"queries\":[${std.text.join(texts, ",")}]$trunc$scope}\n"
+        paged.text = if v2 { stamped_v2(doc, "", telemetry, true, "") } else { stamped(doc, "", telemetry, true, "") }
         return paged
     }
     for n in context_notes(paged.context, shape) { telemetry.beside += n.len() }
@@ -199,6 +209,20 @@ priv fn scope_keys(parts: Vec<Part>) -> str {
         json_scope(mut w, f.root, f.filters)
         w.end_object()
         let doc: str = std.json.Writer.finish(move w)
+        return ",${doc[1..doc.len() - 1]}"
+    }
+    ""
+}
+
+priv fn scope_keys_v2(parts: Vec<Part>) -> str {
+    for p in parts {
+        let .Some(f) = p.found.clone() else { continue }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        json_scope_v2(mut w, f.root, f.filters)
+        w.end_object()
+        let doc: str = std.json.Writer.finish(move w)
+        if doc.len() <= 2 { return "" }
         return ",${doc[1..doc.len() - 1]}"
     }
     ""

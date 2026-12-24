@@ -55,3 +55,7 @@ _Avoid_: Stats, debug info
 **Near Miss**:
 A name in the searched files that is likely the one meant by a **Query** that found nothing. It is suggested only after a search for it found matches.
 _Avoid_: Fuzzy match, typo
+
+**Definition**:
+A line recognized at query time as declaring a named class, type, function, method, module, macro, or top-level constant or variable, found in live file contents without adding anything to the **Index**.
+_Avoid_: Symbol table, AST node

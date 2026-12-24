@@ -35,7 +35,7 @@ For agent-delegated setup prompts, the full capability matrix, and manual step-b
 
 ## Connect the MCP server
 
-`spoor mcp` is a stdio server exposing four tools with MCP annotations: `search_code` (full CLI parity), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
+`spoor mcp` is a stdio server exposing five tools with MCP annotations: `search_code` (full CLI parity), `find_symbol` (definitions and file outlines at query time), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
 
 ```json
 { "mcpServers": { "spoor": { "command": "/absolute/path/to/spoor", "args": ["mcp"] } } }

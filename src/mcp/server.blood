@@ -74,7 +74,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use find_symbol to find where a class, function, method or other name is defined; use search_code for its uses. Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use find_symbol to find where a class, function, method or other name is defined (or with outline=true on a file path to list everything that file defines); use search_code for its uses. Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
@@ -181,11 +181,12 @@ priv fn tools(id: std.json.Value) -> str {
     // 2. find_symbol
     w.begin_object()
     w.field_str("name", "find_symbol")
-    w.field_str("description", "Find where a name is defined: classes, functions, methods, types, modules, and constants or variables outside of functions. Definitions are recognized in the files as they are now, in Python, Go, Rust, Ruby, PHP, JavaScript, TypeScript, Kotlin, Swift and Blood; in other languages they are marked as low confidence. When a name has several, it says how many of each kind, and which type each is in. Use search_code to find uses.")
+    w.field_str("description", "Find where a name is defined: classes, functions, methods, types, modules, and constants or variables outside of functions. Pass outline=true with a file path to list all definitions in that file in order. Definitions are recognized in the files as they are now, in Python, Go, Rust, Ruby, PHP, JavaScript, TypeScript, Kotlin, Swift and Blood; in other languages they are marked as low confidence. When a name has several, it says how many of each kind, and which type each is in. Use search_code to find uses.")
     write_annotations(mut w, true, false, true)
     let symbol_props: Vec<(str, str, str)> = [
-        ("name", "string", "The plain name, case-sensitive: QuerySet, save. Not a pattern, and without what it is in: filter, not QuerySet.filter"),
-        ("path", "string", "Repository root, folder or file to look in (absolute path recommended; default: current directory)"),
+        ("name", "string", "The plain name, case-sensitive: QuerySet, save. Not a pattern, and without what it is in: filter, not QuerySet.filter. Omit when outline is true"),
+        ("path", "string", "Repository root, folder or file to look in (absolute path recommended; default: current directory). Required and must be a file when outline is true"),
+        ("outline", "boolean", "List every definition in the single file at path, in file order; omit name when true"),
         ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
         ("max_per_file", "integer", "Definitions shown per file and page (default 5, 0 = all)"),
         ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
@@ -201,7 +202,7 @@ priv fn tools(id: std.json.Value) -> str {
         ("cursor", "string", "Continue a result, or open one group of its rollup: pass the cursor from the output and repeat every other argument except budget, max_files and json"),
         ("overview", "string", "Count definitions by folder, extension and top files: auto (default, when most files are left out), on, off"),
     ]
-    write_props(mut w, symbol_props, ["name"])
+    write_props(mut w, symbol_props, [])
     w.end_object()
 
     // 3. index_repo

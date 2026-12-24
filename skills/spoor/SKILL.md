@@ -12,6 +12,7 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
 
 - **MCP tools**, when available (pass `path` as an absolute path: the default is the server's working directory, which may not be your project):
   - `search_code` — full parity with `spoor search` (including `files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `budget`, and `json`), plus `cursor`, `order`, `overview`, `also`, `modified_since`, `changed_this_session`, `seen` and `session`.
+  - `find_symbol` — where a plain name is defined (`name`, case-sensitive) or every definition in one file (`outline: true` with a file `path`), computed at query time with 0 index bytes (`"schema":"spoor.symbols/v1"` with `json: true`).
   - `index_repo` — build or refresh `<repo>/.spoor/` and notify the daemon.
   - `index_status` — inspect index health, pending changes, and daemon status.
   - `drop_index` — detach from the daemon and delete `<repo>/.spoor/`.
@@ -28,9 +29,11 @@ To connect or verify integrations across Claude Code, Antigravity, Codex, OpenCo
 spoor search 'fn \w+_handler' <path>              # regex
 spoor search -F 'main(' <path>                    # literal text
 spoor search parse_config <path> --files-only     # each file with its number of matching lines
+spoor def QuerySet <path>                         # where a name is defined (0 index bytes)
+spoor def --outline <file>                        # all definitions in one file, in order
 ```
 
-`-i` ignores case, `-w` matches whole words, `--json` gives a stable, versioned format (`"schema":"spoor.search/v1"`) in which every match has an `id` such as `src/a.rs#L42`. `<path>` is one folder or one file. There is no glob or file-type filter, so narrow by naming a subfolder.
+`-i` ignores case, `-w` matches whole words, `--json` gives a stable, versioned format (`"schema":"spoor.search/v1"`) in which every match has an `id` such as `src/a.rs#L42`. `<path>` is one folder or one file. There is no glob or file-type filter, so narrow by naming a subfolder. `spoor def` accepts `--json` (`"schema":"spoor.symbols/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, `--cursor`, `--overview`/`--no-overview`, and the same index/filter flags; Tier 2 languages are labeled low confidence, and prose/data yield none. Use `search_code` / `spoor search` for uses.
 
 Patterns are close to ripgrep's, with these differences from what you may expect:
 

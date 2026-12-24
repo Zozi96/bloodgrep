@@ -10,6 +10,8 @@ spoor index <repo> [--rebuild] [--no-daemon]
     build or incrementally update the index
 spoor search <pattern> <repo> [options]
     search (indexed, via daemon by default)
+spoor def <name> [path] [options] | --outline <file>
+    where a name is defined, or what one file defines (computed at query time)
 spoor status <repo>
     index state + pending changes + daemon status
 spoor drop <repo>
@@ -20,7 +22,7 @@ spoor setup [--agent LIST|all] [--scope user|project]
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
 spoor mcp [--timeout 30]
-    MCP server on stdio (4 tools)
+    MCP server on stdio (5 tools)
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 ```
 

@@ -124,11 +124,14 @@ def main():
     r = recv()
     tools = r["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert set(by_name.keys()) == {"search_code", "index_repo", "index_status", "drop_index"}, tools
+    assert set(by_name.keys()) == {"search_code", "find_symbol", "index_repo", "index_status", "drop_index"}, tools
     assert "pattern" in by_name["search_code"]["inputSchema"]["required"], tools
     assert by_name["search_code"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["search_code"]
+    assert by_name["find_symbol"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["find_symbol"]
     assert by_name["index_repo"]["annotations"] == {
         "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["index_repo"]
@@ -143,7 +146,12 @@ def main():
               "max_files", "max_line_chars", "files_only", "files_with_matches",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
         assert p in sc_props, p
-    print("ok   tools/list exposes all 4 annotated tools with full search_code parity")
+    fs_props = by_name["find_symbol"]["inputSchema"]["properties"]
+    for p in ("name", "path", "outline", "budget", "max_per_file", "max_files", "max_line_chars",
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh",
+              "json", "cursor", "overview"):
+        assert p in fs_props, p
+    print("ok   tools/list exposes all 5 annotated tools with full search_code parity")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
@@ -252,6 +260,29 @@ def main():
     finally:
         os.remove(fresh)
     print("ok   windows, and a stamp on every result")
+
+    # find_symbol: definition lookup, file outline, and error validation.
+    send({"jsonrpc": "2.0", "id": 51, "method": "tools/call",
+          "params": {"name": "find_symbol", "arguments": {"name": "main", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is False and "main.rs" in r["content"][0]["text"] and "fn main" in r["content"][0]["text"], r
+    send({"jsonrpc": "2.0", "id": 52, "method": "tools/call",
+          "params": {"name": "find_symbol", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+    r = recv()["result"]
+    fdoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and fdoc["schema"] == "spoor.symbols/v1" and fdoc["total_definitions"] == 1, fdoc
+    main_rs = os.path.join(fixture, "src", "main.rs")
+    send({"jsonrpc": "2.0", "id": 53, "method": "tools/call",
+          "params": {"name": "find_symbol", "arguments": {"outline": True, "path": main_rs, "json": True}}})
+    r = recv()["result"]
+    odoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and odoc["outline"] is True and odoc["total_definitions"] >= 1, odoc
+    for bad in ({}, {"name": "main", "outline": True, "path": main_rs}, {"outline": True}, {"outline": True, "path": fixture}):
+        send({"jsonrpc": "2.0", "id": 54, "method": "tools/call",
+              "params": {"name": "find_symbol", "arguments": bad}})
+        r = recv()["result"]
+        assert r["isError"] is True and r["content"][0]["text"].startswith("find_symbol: "), (bad, r)
+    print("ok   find_symbol finds definitions, outlines files, and rejects bad arguments")
 
     # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",

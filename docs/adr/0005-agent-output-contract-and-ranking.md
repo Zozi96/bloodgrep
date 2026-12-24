@@ -203,3 +203,33 @@ The memory is in the daemon only and is never written to disk. It holds at most 
 - `tests/test_session.py` has only been run on Linux.
 
 New: `src/daemon/memory.blood` and `src/budget/context.blood`, both in existing modules, so the module graph is the same. The search reply has a new opcode (10). 11 to 13 recall, remember and forget.
+
+## 12. Definitions at query time (v0.2, N2)
+
+`spoor def` and the MCP `find_symbol` tool answer where a plain name is defined, or what a single file defines (`--outline` / `outline: true`), without adding a single byte to `<repo>/.spoor/`.
+
+### How files are picked
+
+A definition query uses the same routing as `search_code` except that when the daemon is available, `src/ask/ask.blood` calls `spoor.daemon.try_nominate` (existing `nominate_only` mode) instead of delegating regex matching. The index only names files containing the symbol text; the caller reads live files and runs the lexical scanner in `src/symbols/`. Outlines read only the requested file with no ignore/noise filtering. Nothing is cached between calls, so answers are never stale and the index stays unchanged.
+
+### Language tiers
+
+- **Tier 1** (language-specific patterns, solid confidence): Python, Go, Rust, Ruby, PHP, JavaScript/TypeScript, Kotlin, Swift, and Blood.
+- **Tier 2** (generic declaring-word patterns grouped by comment style — `//`, `#`, `--` — covering Java, C/C++, C#, Scala, Dart, Shell, Perl, Elixir, Lua, Haskell, SQL, and others): every match is marked `confidence: "low"` in JSON and `(low confidence)` in text.
+- **Prose and data** (`.md`, `.json`, unknown extensions without a recognized shebang): yield no definitions.
+
+`code_of` blanks comments, strings, raw/heredoc literals, and markup while preserving byte offsets so line numbers and column spans map directly back to the original file.
+
+### Surface and contract
+
+- CLI: `spoor def <name> [path] [options]` and `spoor def --outline <file> [options]`. Exit `0` when definitions are found, `1` when none (reporting mentions-without-definition and near-miss suggestions), `2` on usage error (pattern/path as name, `--scan --index`, directory passed to `--outline`, missing path).
+- MCP: `find_symbol` accepts `name` (plain case-sensitive identifier) or `outline: true` with a file `path`, plus the same budget, cap, filter, `json`, `cursor`, and `overview` options as `search_code`. `find_symbol` does not touch session memory because definition results are concise.
+- JSON contract `spoor.symbols/v1`: reuses the paging, token budget, stateless cursors, rollups, diagnostics, suggestions, freshness, and telemetry machinery of `spoor.search/v1`, with `total_definitions`, `kinds`, `files[].definitions[]` (`line`, `kind`, optional `in`, `name` when outline or suffixed Ruby name, `text`, optional `confidence: "low"`, `id`), and `mentions` when the name appears in files without a recognized definition.
+
+### Known limits
+
+- Lexical stripping and line/token patterns, not an AST: exotic macros, dynamically generated methods, or unusual formatting can be missed or misclassified, and Tier 2 results are explicitly marked low confidence.
+- Names are matched as plain identifiers without type resolution; ambiguous names always report the total count and breakdown by kind first.
+
+New: `src/symbols/` (`language.blood`, `code.blood`, `scan.blood`, `families.blood`, `symbols_tests.blood`), `src/define/define.blood`, `src/cli/def.blood`, `src/search/symbol.blood`, and `src/budget/symbols.blood`.
+

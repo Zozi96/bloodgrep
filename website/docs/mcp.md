@@ -1,16 +1,17 @@
 ---
-description: "The spoor MCP server: search_code, index_repo, index_status, drop_index, host config, and timeout behavior."
+description: "The spoor MCP server: search_code, find_symbol, index_repo, index_status, drop_index, host config, and timeout behavior."
 sidebar_position: 6
 ---
 
 # MCP server
 
-`spoor mcp` runs a Model Context Protocol server on stdio with four
+`spoor mcp` runs a Model Context Protocol server on stdio with five
 annotated tools:
 
 | Tool | Annotations | Purpose |
 |---|---|---|
 | `search_code` | read-only, idempotent | Full CLI parity: pattern, path, and every search flag (`files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`) |
+| `find_symbol` | read-only, idempotent | Where a plain name is defined at query time (0 index bytes), or `outline: true` with a file `path` to list all definitions in order (`spoor.symbols/v1` with `json: true`) |
 | `index_repo` | read-write, idempotent | Build or update `<repo>/.spoor/` and notify the daemon (60 s minimum timeout) |
 | `index_status` | read-only | Index state, pending changes, daemon attachment |
 | `drop_index` | destructive, idempotent | Detach from the daemon and delete `<repo>/.spoor/` |

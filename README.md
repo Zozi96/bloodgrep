@@ -7,7 +7,7 @@
 <p>
   <a href="#install"><img src="https://img.shields.io/badge/version-0.2.0-dc1f3a?style=flat-square" alt="version 0.2.0"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.22%20pre--alpha-d97706?style=flat-square" alt="Blood 0.0.22 pre-alpha"></a>
-  <a href="#mcp"><img src="https://img.shields.io/badge/MCP-4%20tools-06b6d4?style=flat-square" alt="MCP 4 tools"></a>
+  <a href="#mcp"><img src="https://img.shields.io/badge/MCP-5%20tools-06b6d4?style=flat-square" alt="MCP 5 tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/Agents-6%20native-8b5cf6?style=flat-square" alt="6 native coding agents"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/vs%20tgrep-1.5x%E2%80%9315.3x-10b981?style=flat-square" alt="1.5x to 15.3x faster than tgrep-serve"></a>
   <a href="#status--current-limits"><img src="https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x64%2Farm64-334155?style=flat-square" alt="Supported platforms"></a>
@@ -35,7 +35,7 @@
 >
 > - **Blood `0.0.22` is pre-alpha:** `spoor` is written 100% in [Blood](https://github.com/anomalyco/blood), a young pre-alpha language whose compiler and standard library evolve rapidly. `spoor` pins Blood **0.0.22** strictly; newer Blood releases may break source builds until updated. Use the prebuilt binary installer below if you do not plan to build from source.
 > - **Platform & CI coverage:** Prebuilt binaries and CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.22` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
-> - **Line-based text search (not AST or a full `rg` replacement):** No `--symbols` annotations yet, no context lines (`-A`/`-B`/`-C`), no glob/type filters (`-g`/`--glob`, `-t`/`--type`), no multiline (`-U`), and no PCRE lookaround/backreferences (regex cap `4,096 B`, `-F` literal cap `1 MiB`). Agent hooks automatically pass unsupported `grep`/`rg` commands through untouched.
+> - **Line-based text search (not AST or a full `rg` replacement):** Query-time lexical definitions (`spoor def` / `find_symbol`, 0 index bytes, no AST); no context lines (`-A`/`-B`/`-C`), no glob/type filters (`-g`/`--glob`, `-t`/`--type`), no multiline (`-U`), and no PCRE lookaround/backreferences (regex cap `4,096 B`, `-F` literal cap `1 MiB`). Agent hooks automatically pass unsupported `grep`/`rg` commands through untouched.
 > - **Index, freshness & cache boundaries:** Unindexed repos below **2,000 examinable files** **Scan** directly (once indexed, the **Index** is always used). Freshness relies on `mtime + size` — an edit that preserves both needs `spoor index --rebuild`. Broadened filters (`--hidden`, `--no-ignore`, `--include-noise`) and queries without **Required Text** degrade explicitly on `stderr`. The daemon's LRU RAM cache skips individual files larger than **4 MiB**.
 > - **Fast-moving agent schemas:** External coding-agent hook and plugin formats change quickly; run `spoor doctor` anytime to verify installed integrations.
 
@@ -63,7 +63,7 @@ Agents search code constantly and pay twice: in wall-clock time when every **Que
     </td>
     <td width="50%" valign="top">
       <strong>MCP + 6-Agent Native Suite</strong><br><br>
-      <code>spoor mcp</code> exposes 4 annotated tools with <code>initialize.instructions</code> and a killable worker timeout. <code>setup</code>, <code>doctor</code>, and <code>hook</code> wire 6 coding agents offline from one binary with reversible state tracking.
+      <code>spoor mcp</code> exposes 5 annotated tools with <code>initialize.instructions</code> and a killable worker timeout. <code>setup</code>, <code>doctor</code>, and <code>hook</code> wire 6 coding agents offline from one binary with reversible state tracking.
     </td>
   </tr>
 </table>
@@ -110,7 +110,7 @@ There are no custom C or Rust files: the regex engine, directory walker, and cro
 
 `spoor` ships embedded offline templates, intelligent `PreToolUse` redirection (only in indexed repos or repos with ≥2,000 examinable files), and non-mutating `SessionStart` daemon warm-up / index hints.
 
-| Agent | MCP (4 tools) | Skill | Rules | `PreToolUse` Redirect | `SessionStart` | Native Bundle |
+| Agent | MCP (5 tools) | Skill | Rules | `PreToolUse` Redirect | `SessionStart` | Native Bundle |
 |---|:---:|:---:|:---:|---|---|---|
 | **Claude Code** | `~/.claude.json` (`.mcp.json`) | `~/.claude/skills/spoor/` | `~/.claude/rules/spoor.md` | `Grep` + `Bash` | Warm / hint | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json` |
 | **Antigravity** | `mcp_config.json` | Plugin skill | `rules/AGENTS.md` | `run_command` + `grep_search` | `injectSteps` | `integrations/antigravity/` (root `hooks.json`) |
@@ -205,6 +205,7 @@ spoor search <pattern> <repo> --json --budget 4000
 spoor search -F 'fn main(' <repo> --scan      # force a plain parallel scan
 spoor search <pattern> <repo> --no-daemon     # read mmap base.bgi + delta.bgi directly
 spoor search <pattern> <repo> --fresh         # force parallel walk+stat freshness check
+spoor def <name> [path] | --outline <file>    # definitions at query time (0 index bytes)
 spoor status <repo>                           # index state + pending changes + daemon status
 spoor drop <repo>                             # detach from daemon and delete the index
 spoor daemon start [--cache-mb N] | stop | status
@@ -212,7 +213,7 @@ spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
-spoor mcp [--timeout 30]                      # MCP server on stdio (4 tools)
+spoor mcp [--timeout 30]                      # MCP server on stdio (5 tools)
 ```
 
 <a id="mcp"></a>
@@ -225,11 +226,12 @@ Point any MCP host at the binary:
 { "mcpServers": { "spoor": { "command": "spoor", "args": ["mcp"] } } }
 ```
 
-The server sets `initialize.instructions` and exposes four annotated tools:
+The server sets `initialize.instructions` and exposes five annotated tools:
 
 | Tool | Annotations | Description |
 |---|---|---|
 | **`search_code`** | `read-only` | Full CLI parity (`pattern`, `path`, `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`, `max_line_chars`, `files_only`, `files_with_matches`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`), plus `cursor`, `order` and `overview`. Results are ranked, and an empty one is explained (see [Empty results](#empty-results)). Linear-time DFA queries run through the global daemon for low-latency RAM execution; potentially expensive PikeVM queries only nominate candidate paths from the daemon and verify inside the killable `mcp-worker` subprocess so `--timeout` aborts cleanly. When a search cannot use the index, a second text block explains why. |
+| **`find_symbol`** | `read-only` | Finds where a plain name is defined at query time (0 index bytes; Tier 1: Python, Go, Rust, Ruby, PHP, JS/TS, Kotlin, Swift, Blood; Tier 2 marked low confidence), or lists every definition in one file with `outline: true`. Emits `spoor.symbols/v1` with `json: true`. |
 | **`index_repo`** | `idempotent` | Builds or updates `<repo>/.spoor/` and notifies the daemon (minimum `60 s` timeout). |
 | **`index_status`** | `read-only` | Inspects **Index** state, pending changes, and daemon status. |
 | **`drop_index`** | `destructive`, `idempotent` | Detaches from the daemon and deletes `<repo>/.spoor/`. |

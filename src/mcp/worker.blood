@@ -241,14 +241,20 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
 /// Run one tools/call find_symbol request, in the worker. It neither asks
 /// nor tells what the session has in context: what it sends is short.
 priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let outline: bool = member(args, "outline").as_bool() ?? false
     let name: str = member(args, "name").as_str() ?? ""
-    if name.len() == 0 { return tool_error(id, "find_symbol", "argument 'name' is required") }
+    let path: str = member(args, "path").as_str() ?? ""
+    if outline {
+        if name.len() > 0 { return tool_error(id, "find_symbol", "'outline' lists every definition in one file; omit 'name'") }
+        if path.len() == 0 { return tool_error(id, "find_symbol", "'outline' requires 'path' pointing to a file") }
+    } else if name.len() == 0 {
+        return tool_error(id, "find_symbol", "argument 'name' is required (or pass outline=true with a file path)")
+    }
     let scan: bool = member(args, "scan").as_bool() ?? false
     let index: bool = member(args, "index").as_bool() ?? false
     if scan && index { return tool_error(id, "find_symbol", "'scan' and 'index' conflict; pass only one") }
-    let path: str = member(args, "path").as_str() ?? ""
     let w: spoor.define.Wanted = spoor.define.Wanted {
-        version: version.clone(), name: name, root: if path.len() > 0 { path } else { "." },
+        version: version.clone(), name: if outline { "" } else { name }, root: if path.len() > 0 { path } else { "." },
         options: spoor.search.Options {
             filters: spoor.files.Filters {
                 include_noise: member(args, "include_noise").as_bool() ?? false,

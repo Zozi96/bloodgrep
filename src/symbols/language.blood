@@ -18,6 +18,9 @@ pub enum Language {
     Kotlin
     Swift
     Blood
+    Powershell
+    /// The Bourne family: sh, bash and zsh.
+    Shell
     /// Tier 2, by how its comments look: `//`, `#` or `--`.
     Slashes
     Hashes
@@ -35,7 +38,7 @@ pub fn solid(name: str) -> bool {
 }
 
 /// The extension, the language, and its name in results.
-priv const EXTENSIONS: [(str, Language, str); 58] = [
+priv const EXTENSIONS: [(str, Language, str); 61] = [
     (".py", .Python, "python"), (".pyi", .Python, "python"), (".pyw", .Python, "python"),
     (".go", .Go, "go"), (".rs", .Rust, "rust"),
     (".rb", .Ruby, "ruby"), (".rake", .Ruby, "ruby"), (".gemspec", .Ruby, "ruby"),
@@ -43,12 +46,13 @@ priv const EXTENSIONS: [(str, Language, str); 58] = [
     (".js", .Script, "javascript"), (".jsx", .Script, "javascript"), (".mjs", .Script, "javascript"), (".cjs", .Script, "javascript"),
     (".ts", .Script, "typescript"), (".tsx", .Script, "typescript"), (".mts", .Script, "typescript"), (".cts", .Script, "typescript"),
     (".kt", .Kotlin, "kotlin"), (".kts", .Kotlin, "kotlin"), (".swift", .Swift, "swift"), (".blood", .Blood, "blood"),
+    (".ps1", .Powershell, "powershell"), (".psm1", .Powershell, "powershell"), (".psd1", .Powershell, "powershell"),
+    (".sh", .Shell, "shell"), (".bash", .Shell, "shell"), (".zsh", .Shell, "shell"),
     (".java", .Slashes, "java"), (".cs", .Slashes, "csharp"), (".scala", .Slashes, "scala"), (".dart", .Slashes, "dart"),
     (".groovy", .Slashes, "groovy"), (".gradle", .Slashes, "groovy"), (".zig", .Slashes, "zig"), (".proto", .Slashes, "protobuf"),
     (".c", .Slashes, "c"), (".h", .Slashes, "c"), (".cc", .Slashes, "cpp"), (".cpp", .Slashes, "cpp"), (".cxx", .Slashes, "cpp"),
     (".hh", .Slashes, "cpp"), (".hpp", .Slashes, "cpp"), (".hxx", .Slashes, "cpp"), (".m", .Slashes, "objective-c"), (".mm", .Slashes, "objective-c"),
     (".sol", .Slashes, "solidity"), (".vue", .Slashes, "vue"), (".svelte", .Slashes, "svelte"),
-    (".sh", .Hashes, "shell"), (".bash", .Hashes, "shell"), (".zsh", .Hashes, "shell"),
     (".pl", .Hashes, "perl"), (".pm", .Hashes, "perl"), (".ex", .Hashes, "elixir"), (".exs", .Hashes, "elixir"),
     (".jl", .Hashes, "julia"), (".cr", .Hashes, "crystal"), (".nim", .Hashes, "nim"), (".r", .Hashes, "r"),
     (".lua", .Dashes, "lua"), (".hs", .Dashes, "haskell"), (".elm", .Dashes, "elm"), (".sql", .Dashes, "sql"),
@@ -57,7 +61,7 @@ priv const EXTENSIONS: [(str, Language, str); 58] = [
 /// What the first line of a script without an extension can name.
 priv const INTERPRETERS: [(str, Language, str); 6] = [
     ("python", .Python, "python"), ("ruby", .Ruby, "ruby"), ("php", .Php, "php"), ("node", .Script, "javascript"),
-    ("bash", .Hashes, "shell"), ("/sh", .Hashes, "shell"),
+    ("bash", .Shell, "shell"), ("/sh", .Shell, "shell"),
 ]
 
 /// The language of a file and its name (empty for `.None`).

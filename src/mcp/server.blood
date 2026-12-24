@@ -181,10 +181,10 @@ priv fn tools(id: std.json.Value) -> str {
     // 2. find_symbol
     w.begin_object()
     w.field_str("name", "find_symbol")
-    w.field_str("description", "Find where a name is defined: classes, functions, methods, types, modules, and constants or variables outside of functions. Pass outline=true with a file path to list all definitions in that file in order. Definitions are recognized in the files as they are now, in Python, Go, Rust, Ruby, PHP, JavaScript, TypeScript, Kotlin, Swift and Blood; in other languages they are marked as low confidence. When a name has several, it says how many of each kind, and which type each is in. Use search_code to find uses.")
+    w.field_str("description", "Find where a name is defined: classes, functions, methods, types, modules, and constants or variables outside of functions. Pass outline=true with a file path to list all definitions in that file in order. Definitions are recognized in the files as they are now, in Python, Go, Rust, Ruby, PHP, JavaScript, TypeScript, Kotlin, Swift, Blood, PowerShell and shell scripts; in other languages they are marked as low confidence. When a name has several, it says how many of each kind, and which type each is in. Use search_code to find uses.")
     write_annotations(mut w, true, false, true)
     let symbol_props: Vec<(str, str, str)> = [
-        ("name", "string", "The plain name, case-sensitive: QuerySet, save. Not a pattern, and without what it is in: filter, not QuerySet.filter. Omit when outline is true"),
+        ("name", "string", "The plain name, case-sensitive: QuerySet, save, Append-Path. Not a pattern, and without what it is in: filter, not QuerySet.filter. Omit when outline is true"),
         ("path", "string", "Repository root, folder or file to look in (absolute path recommended; default: current directory). Required and must be a file when outline is true"),
         ("outline", "boolean", "List every definition in the single file at path, in file order; omit name when true"),
         ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),

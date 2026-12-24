@@ -42,7 +42,7 @@ priv fn lex_internal(d: [u8], lang: Language, want_tags: bool) -> (Vec<u8>, Vec<
         let c: u8 = d[i]
         if c == '\n' {
             i += 1
-            for mark in docs { i = blank_heredoc(mut out, mut tags, d, i, mark) }
+            for mark in docs { i = blank_heredoc(mut out, mut tags, d, i, mark, lang == .Shell) }
             docs.clear()
             if lang == .Ruby {
                 if at(d, i, "=begin") { i = blank_to(mut out, mut tags, i, past(d, i, "\n=end"), LEX_COMMENT) }
@@ -65,7 +65,11 @@ priv fn lex_internal(d: [u8], lang: Language, want_tags: bool) -> (Vec<u8>, Vec<
             i = blank_to(mut out, mut tags, i, end, LEX_COMMENT)
             continue
         }
-        if c == '/' && at(d, i, "/*") && !(lang is .Python | .Ruby | .Blood | .Hashes | .Dashes) {
+        if lang == .Powershell && at(d, i, "<#") {
+            i = blank_to(mut out, mut tags, i, past(d, i + 2, "#>"), LEX_COMMENT)
+            continue
+        }
+        if c == '/' && at(d, i, "/*") && !(lang is .Python | .Ruby | .Blood | .Powershell | .Shell | .Hashes | .Dashes) {
             i = blank_to(mut out, mut tags, i, comment_end(d, i, lang is .Rust | .Kotlin | .Swift), LEX_COMMENT)
             continue
         }
@@ -74,6 +78,29 @@ priv fn lex_internal(d: [u8], lang: Language, want_tags: bool) -> (Vec<u8>, Vec<
             let end: u64 = if (lang == .Rust || lang == .Blood) && (i == 0 || !is_name(d[i - 1])) { raw_end(d, i) } else { i }
             i = if end > i { blank_to(mut out, mut tags, i, end, LEX_STRING) } else { i + 1 }
             continue
+        }
+        if lang == .Powershell || lang == .Shell {
+            let escape: u8 = escape_of(lang)
+            if c == escape {
+                // An escaped quote begins no string. A line break stays.
+                i += 1
+                if i < n && d[i] > ' ' && !is_name(d[i]) { i = blank_to(mut out, mut tags, i, i + 1, LEX_CODE) }
+                continue
+            }
+            if c == '`' {
+                // What is in backticks is run: code.
+                i += 1
+                continue
+            }
+            if c == '"' || c == '\'' {
+                i = blank_to(mut out, mut tags, i, quoted_end(d, i, escape), LEX_STRING)
+                continue
+            }
+            if c == '@' && lang == .Powershell {
+                let end: u64 = here_string_end(d, i)
+                i = if end > i { blank_to(mut out, mut tags, i, end, LEX_STRING) } else { i + 1 }
+                continue
+            }
         }
         if c == '"' || c == '\'' {
             if at(d, i, if c == '"' { "\"\"\"" } else { "'''" }) && (lang == .Python || c == '"' && (lang is .Kotlin | .Swift | .Slashes)) {
@@ -119,7 +146,7 @@ priv fn lex_internal(d: [u8], lang: Language, want_tags: bool) -> (Vec<u8>, Vec<
             i = if end > i { blank_to(mut out, mut tags, i, end, LEX_STRING) } else { i + 1 }
             continue
         }
-        if c == '<' && (lang == .Ruby || lang == .Php) && at(d, i, "<<") {
+        if c == '<' && (lang is .Ruby | .Php | .Shell) && at(d, i, "<<") {
             let (end, mark) = heredoc_mark(d, i, lang)
             if mark.len() > 0 {
                 docs.push(move mark)
@@ -155,7 +182,9 @@ priv fn starts_comment(d: [u8], i: u64, lang: Language) -> bool {
     match lang {
         .Python | .Ruby => d[i] == '#',
         // `$#` and `${#x}` in a shell are no comments.
-        .Hashes => d[i] == '#' && (i == 0 || d[i - 1] <= ' '),
+        .Hashes | .Shell => d[i] == '#' && (i == 0 || d[i - 1] <= ' '),
+        // `Get-Item a#b` has none either.
+        .Powershell => d[i] == '#' && (i == 0 || !is_name(d[i - 1])),
         .Dashes => at(d, i, "--"),
         .Php => at(d, i, "//") || d[i] == '#' && !at(d, i, "#["),
         .Go | .Rust | .Script | .Kotlin | .Swift | .Blood | .Slashes => at(d, i, "//"),
@@ -196,6 +225,55 @@ priv fn string_end(d: [u8], from: u64, lines: bool) -> u64 {
         i += 1
     }
     d.len
+}
+
+/// What makes the next character a plain one.
+priv fn escape_of(lang: Language) -> u8 { if lang == .Powershell { '`' } else { '\\' } }
+
+/// The end of a string in a shell or in PowerShell. These go on over lines,
+/// single quotes know no escapes, and `"$(f "x")"` has strings inside. One
+/// that does not end within reach ends with its line.
+priv fn quoted_end(d: [u8], from: u64, escape: u8) -> u64 {
+    let limit: u64 = std.num.min(d.len, from + REACH)
+    if d[from] == '\'' {
+        // Only `$'...'` has escapes, in a shell.
+        if escape == '\\' && from > 0 && d[from - 1] == '$' { return string_end(d, from, false) }
+        let end: u64 = std.bytes.find_byte(d, from + 1, limit, '\'')
+        return if end < limit { end + 1 } else { line_end(d, from) }
+    }
+    // The `"` and `(` that are open.
+    let open: Vec<u8> = ['"']
+    let i: u64 = from + 1
+    while i < limit {
+        let c: u8 = d[i]
+        let quoted: bool = open[open.len() - 1] == '"'
+        if c == escape {
+            i += 2
+            continue
+        }
+        if quoted && at(d, i, "$(") {
+            open.push('(')
+            i += 1
+        } else if !quoted && (c == '"' || c == '(') {
+            open.push(c)
+        } else if c == '"' || c == ')' && !quoted {
+            let _ = try open.pop()
+            if open.len() == 0 { return i + 1 }
+        } else if c == '\'' && !quoted {
+            i = std.bytes.find_byte(d, i + 1, limit, '\'')
+        }
+        i += 1
+    }
+    line_end(d, from)
+}
+
+/// The end of the PowerShell here-string that `@"` or `@'` at the end of a
+/// line begins, or `from` if there is none.
+priv fn here_string_end(d: [u8], from: u64) -> u64 {
+    if from + 1 >= d.len || d[from + 1] != '"' && d[from + 1] != '\'' { return from }
+    let i: u64 = skip_blanks(d, from + 2)
+    if i < d.len && d[i] != '\n' && d[i] != '\r' { return from }
+    past(d, i, if d[from + 1] == '"' { "\n\"@" } else { "\n'@" })
 }
 
 priv fn triple_end(d: [u8], from: u64, escapes: bool) -> u64 {
@@ -304,6 +382,13 @@ priv fn heredoc_mark(d: [u8], i: u64, lang: Language) -> (u64, Vec<u8>) {
         k += 1
         while k < d.len && d[k] == ' ' { k += 1 }
         sure = true
+    } else if lang == .Shell {
+        // `<<<` takes a string. A mark counts if a line has nothing else.
+        if k < d.len && d[k] == '<' { return (i, []) }
+        if k < d.len && d[k] == '-' { k += 1 }
+        k = skip_blanks(d, k)
+        if k < d.len && d[k] == '\\' { k += 1 }
+        sure = true
     } else if k < d.len && (d[k] == '~' || d[k] == '-') {
         k += 1
         sure = true
@@ -318,21 +403,23 @@ priv fn heredoc_mark(d: [u8], i: u64, lang: Language) -> (u64, Vec<u8>) {
     if quoted && k < d.len { k += 1 }
     let l: u64 = line_end(d, k) + 1
     while l < d.len {
-        if ends_heredoc(d, l, mark) { return (k, mark) }
+        if ends_heredoc(d, l, mark, lang == .Shell) { return (k, mark) }
         l = line_end(d, l) + 1
     }
     (i, [])
 }
 
-priv fn ends_heredoc(d: [u8], line: u64, mark: Vec<u8>) -> bool {
+/// `alone` if nothing may follow the mark on its line.
+priv fn ends_heredoc(d: [u8], line: u64, mark: Vec<u8>, alone: bool) -> bool {
     let i: u64 = skip_blanks(d, line)
-    i + mark.len() <= d.len && std.bytes.eq(d[i..i + mark.len()], mark) && (i + mark.len() == d.len || !is_name(d[i + mark.len()]))
+    let end: u64 = i + mark.len()
+    end <= d.len && std.bytes.eq(d[i..end], mark) && (end == d.len || (if alone { d[end] == '\n' || d[end] == '\r' } else { !is_name(d[end]) }))
 }
 
-priv fn blank_heredoc(mut out: Vec<u8>, mut tags: Vec<u8>, d: [u8], from: u64, mark: Vec<u8>) -> u64 {
+priv fn blank_heredoc(mut out: Vec<u8>, mut tags: Vec<u8>, d: [u8], from: u64, mark: Vec<u8>, alone: bool) -> u64 {
     let l: u64 = from
     while l < d.len {
-        if ends_heredoc(d, l, mark) { return blank_to(mut out, mut tags, from, skip_blanks(d, l) + mark.len(), LEX_STRING) }
+        if ends_heredoc(d, l, mark, alone) { return blank_to(mut out, mut tags, from, skip_blanks(d, l) + mark.len(), LEX_STRING) }
         l = line_end(d, l) + 1
     }
     from
@@ -377,6 +464,52 @@ priv fn skip_space(d: [u8], from: u64) -> u64 {
 
 @inline
 priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9') || c >= 128 }
+
+/// Are names written with hyphens inside, as in `Append-Path`? Elsewhere a
+/// hyphen is a minus.
+priv fn dashed(lang: Language) -> bool { lang is .Powershell | .Shell }
+
+priv fn has_dash(name: [u8]) -> bool { std.bytes.find_byte(name, 0, name.len, '-') < name.len }
+
+/// The end of the name at `from`, with the hyphens inside it.
+priv fn dashed_end(d: [u8], from: u64) -> u64 {
+    let end: u64 = from
+    let i: u64 = from
+    loop {
+        while i < d.len && is_name(d[i]) { i += 1 }
+        if i == end { return end }
+        end = i
+        while i < d.len && d[i] == '-' { i += 1 }
+        if i == end || i >= d.len || !is_name(d[i]) { return end }
+    }
+}
+
+/// Is `from..to` a whole word? With `dashes`, `Path` in `Append-Path` is none.
+priv fn is_whole(d: [u8], from: u64, to: u64, dashes: bool) -> bool {
+    if from > 0 && is_name(d[from - 1]) || to < d.len && is_name(d[to]) && is_name(d[to - 1]) { return false }
+    if !dashes { return true }
+    // The whole run of names and hyphens around it.
+    let start: u64 = from
+    let i: u64 = from
+    while i > 0 && (is_name(d[i - 1]) || d[i - 1] == '-') {
+        i -= 1
+        if d[i] != '-' { start = i }
+    }
+    if start == from && dashed_end(d, from) <= to { return true }
+    in_value(d, start)
+}
+
+/// Is the name at `from` a variable or a member? A hyphen ends those: in
+/// `$count-1`, `$script:count-1`, `${name-none}` and `$list.Count-1`.
+priv fn in_value(d: [u8], from: u64) -> bool {
+    let i: u64 = from
+    if i > 0 && d[i - 1] == ':' {
+        i -= 1
+        while i > 0 && is_name(d[i - 1]) { i -= 1 }
+    }
+    if i > 0 && d[i - 1] == '{' { i -= 1 }
+    i > 0 && (d[i - 1] == '$' || d[i - 1] == '.')
+}
 
 priv fn one_of(word: [u8], words: [str]) -> bool {
     for w in words { if std.bytes.eq(word, w) { return true } }

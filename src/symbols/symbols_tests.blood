@@ -351,10 +351,92 @@ test "fn fake()" { assert pay(1) }
     assert only_uses("a.blood", "pay", "pub fn other(pay: u64) {\n    pay(1)\n    x.pay()\n    // fn pay()\n    let pay = 1\n}\n")
 }
 
+test "powershell: definitions, and what is none" {
+    let text: str = r#"#requires -Version 5
+<# function Fake {}
+function Fake {} #>
+using module Shop
+$Limit = 3
+function Append-Path {
+    param([string]$Path)
+    $s = "function Fake { `" $(Get-Item "x") {"
+    function Get-Inner { 1 }
+    Append-Path $Path
+}
+Function script:Save-Order([int]$Id)
+{
+    $dir = 'C:\'
+}
+function global:prompt { "PS> " }
+filter Select-Big { if ($_ -gt 1) { $_ } }
+workflow Start-All { }
+class Order : Base {
+    [int]$Total
+    [void] Pay() { }
+}
+[Flags()] enum Mode
+{
+    Open
+}
+$text = @"
+function Fake { don't }
+"@
+$other = 'one
+function Fake {}
+'
+function Last { }
+"#
+    for path in ["a.ps1", "a.psm1", "a.psd1"] { same(outline(path, text), "6 function Append-Path\n9 function Get-Inner\n12 function Save-Order\n16 function prompt\n17 function Select-Big\n18 function Start-All\n19 class Order\n23 enum Mode\n33 function Last") }
+    assert listed("a.ps1", text, "Path") == "" && listed("a.ps1", text, "Append-Path") == "6 function Append-Path"
+    assert only_uses("a.ps1", "Pay", "Pay 1\n$$x.Pay()\n$$Pay = 1\n# function Pay {}\n'function Pay {}'\nWrite-Output function Pay {}\nGet-Thing -Filter Pay {}\nGet-Function Pay {}\n$$function:Pay\nfunction Pay-Order {}\nfunction Pay\n")
+    let (lang, name) = language_of("a.PS1", [])
+    assert lang == .Powershell && name == "powershell" && lang.solid() && solid(name)
+}
+
+test "shell: definitions, and what is none" {
+    let text: str = r#"#!/bin/bash
+LIMIT=3
+deploy() {
+  local name="x" # function fake {
+  inner () { :; }
+  echo "it's $(cat "a b") \" \$("
+}
+cite ()
+{
+  echo cite
+}
+function build {
+  rm -rf out/*
+}
+function stop() { :; }
+function start ()   # begins
+{
+  :
+}
+git-sync() { :; }
+if true; then late() { :; }; fi
+cat <<EOF
+fake() {
+don't
+EOF
+awk '
+function fake(x) {
+}
+fake() {
+' file
+echo 'a'\''b' it\'s "${#name}"
+last() { :; }
+"#
+    for path in ["a.sh", "a.bash", "a.zsh", "run"] { same(outline(path, text), "3 function deploy\n5 function inner\n8 function cite\n12 function build\n15 function stop\n16 function start\n20 function git-sync\n21 function late\n32 function last") }
+    assert only_uses("a.sh", "pay", "pay 1\npay=1\n$$(pay)\necho pay () {\n# pay() {\necho 'pay() {'\necho function pay {\nx --pay\nexport pay=2\npay-all() { :; }\nx=pay\n./pay\nfunction pay\n")
+    let (lang, name) = language_of("a.sh", [])
+    assert lang == .Shell && name == "shell" && lang.solid() && solid(name)
+}
+
 test "tier 2 knows declaring words only, and data has no definitions" {
     same(outline("A.java", "public final class Shop extends Base {\n  // class Fake\n  void pay() {}\n  enum Status { OPEN }\n}\ninterface Payer {}\n"), "1 class Shop\n4 enum Status\n6 interface Payer")
     same(outline("a.cpp", "struct point;\nstruct point *next;\nenum class Color { Red };\nnamespace shop {\nclass Shop : public Base {\n/* class Fake {} */\n"), "3 class Color\n4 module shop\n5 class Shop")
-    same(outline("a.sh", "deploy() {\n  echo deploy # function fake\n}\nfunction build {\n"), "1 function deploy\n4 function build")
+    same(outline("a.pl", "sub deploy {\n  1; # sub fake\n}\n"), "1 function deploy")
     same(outline("a.lua", "function M.open(x)\nlocal function shut()\n-- function fake()\n"), "1 function open\n2 function shut")
     same(outline("a.ex", "defmodule Shop.Order do\n  def pay(x), do: x\nend\n"), "1 module Order\n2 function pay")
     for path in ["a.md", "a.json", "a.yml", "a.txt", "Makefile", "a.html"] { assert outline(path, "class Shop {\ndef pay():\nname = 1\n") == "" }
@@ -365,8 +447,8 @@ test "tier 2 knows declaring words only, and data has no definitions" {
 }
 
 test "broken files are read to their end" {
-    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '"] {
-        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.sh", "a.lua"] {
+    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "<#", "@\"\n", "\"$$(", "$$'", "a-", "function a:", "<<-A\n", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '"] {
+        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.sh", "a.ps1", "a.lua"] {
             let _ = outline(path, text)
             let _ = outline(path, "<?php $text")
             let _ = outline(path, "class A { $text")
@@ -378,6 +460,6 @@ test "broken files are read to their end" {
 }
 
 test "names that can be asked for" {
-    for name in ["pay", "_x", "$$el", "valid?", "total=", "año"] { assert is_symbol(name) }
-    for name in ["", "a.b", "A::b", "a b", "def pay", "3d", "?", "a|b", "pay("] { assert !is_symbol(name) }
+    for name in ["pay", "_x", "$$el", "valid?", "total=", "año", "Append-Path", "a-b-c"] { assert is_symbol(name) }
+    for name in ["", "a.b", "A::b", "a b", "def pay", "3d", "?", "a|b", "pay(", "-", "-pay", "pay-", "pay-?"] { assert !is_symbol(name) }
 }

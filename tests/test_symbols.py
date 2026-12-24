@@ -174,12 +174,14 @@ def populate_repo(repo):
         "namespace demo\n"
         "pub fn pay(n: u64) -> u64 { n }\n"
     ))
-    # Tier 2: Java and Shell (low confidence)
+    # Tier 2: Java and Perl (low confidence)
     write(repo, "Worker.java", (
         "class Worker {\n"
         "    public void pay(int n) {}\n"
         "}\n"
     ))
+    write(repo, "run.pl", "sub pay {\n    return 1;\n}\n")
+    # Tier 1: Shell
     write(repo, "run.sh", (
         "#!/bin/sh\n"
         "pay() {\n"
@@ -214,7 +216,7 @@ def main():
         assert "method in Cart" in out, out
         assert "method in Billing" in out, out
         assert "Worker.java" not in out, out
-        assert "run.sh" in out and "(low confidence)" in out, out
+        assert "run.sh" in out and "run.pl" in out and "(low confidence)" in out, out
         assert "README.md" not in out and "data.json" not in out, out
         assert "# def pay()" not in out and '"""def pay()' not in out, out
         print("ok   spoor def finds Tier 1 + Tier 2 definitions and excludes prose/comments/strings")
@@ -225,13 +227,14 @@ def main():
         doc = json.loads(rj.stdout)
         assert doc["schema"] == "spoor.symbols/v1", doc
         assert doc["name"] == "pay", doc
-        assert doc["total_definitions"] == 10, doc  # 2 py + 1 rs + 1 ts + 1 rb + 1 php + 1 kt + 1 swift + 1 blood + 1 sh
-        assert doc["total_files"] == 9, doc
-        assert doc["shown_definitions"] == 10 and doc["omitted_definitions"] == 0 and doc["truncated"] is False, doc
+        assert doc["total_definitions"] == 11, doc  # 2 py + 1 rs + 1 ts + 1 rb + 1 php + 1 kt + 1 swift + 1 blood + 1 sh + 1 pl
+        assert doc["total_files"] == 10, doc
+        assert doc["shown_definitions"] == 11 and doc["omitted_definitions"] == 0 and doc["truncated"] is False, doc
         assert isinstance(doc["kinds"], dict) and doc["kinds"].get("method", 0) >= 6, doc
         assert "usage" in doc and "freshness" in doc, doc
         by_base = {os.path.basename(f["path"]): f for f in doc["files"]}
-        assert by_base["run.sh"]["definitions"][0].get("confidence") == "low", by_base["run.sh"]
+        assert by_base["run.pl"]["definitions"][0].get("confidence") == "low", by_base["run.pl"]
+        assert "confidence" not in by_base["run.sh"]["definitions"][0], by_base["run.sh"]
         assert "confidence" not in by_base["shop.py"]["definitions"][0], by_base["shop.py"]
         assert "README.md" not in by_base and "data.json" not in by_base, by_base.keys()
         rw = run_cli(["def", "Worker", repo, "--json"], env)
@@ -325,7 +328,7 @@ def main():
         rs = run_cli(["def", "pay", repo, "--scan", "--json"], env)
         assert rd.returncode == 0 and rnd.returncode == 0 and rs.returncode == 0
         ddoc, nddoc, sdoc = json.loads(rd.stdout), json.loads(rnd.stdout), json.loads(rs.stdout)
-        assert ddoc["total_definitions"] == nddoc["total_definitions"] == sdoc["total_definitions"] == 10
+        assert ddoc["total_definitions"] == nddoc["total_definitions"] == sdoc["total_definitions"] == 11
         assert def_tuples(ddoc) == def_tuples(nddoc) == def_tuples(sdoc)
 
         after_bytes = dir_size(spoor_dir)
@@ -348,9 +351,9 @@ def main():
         mcp = McpClient(env)
         try:
             res = mcp.find_symbol(name="pay", path=repo)
-            assert res["isError"] is False and "definitions of pay: 10" in res["content"][0]["text"], res
+            assert res["isError"] is False and "definitions of pay: 11" in res["content"][0]["text"], res
             res_j = mcp.find_symbol(name="pay", path=repo, json=True)
-            assert res_j["isError"] is False and json.loads(res_j["content"][0]["text"])["total_definitions"] == 10, res_j
+            assert res_j["isError"] is False and json.loads(res_j["content"][0]["text"])["total_definitions"] == 11, res_j
 
             out_j = mcp.find_symbol(outline=True, path=shop_py, json=True)
             assert out_j["isError"] is False

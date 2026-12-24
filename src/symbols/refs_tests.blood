@@ -106,3 +106,28 @@ test "prose files classify mentions as text" {
     let md: str = "# QuerySet\nSee QuerySet docs.\n"
     assert ref_lines("README.md", md, "QuerySet") == "1 text\n2 text"
 }
+
+test "a hyphen inside a name does not split it, in powershell and shells" {
+    let ps: str = r#"function Append-Path {
+    param($Path)
+    if ($Path -eq (Get-Root)) { Join-Path ($Path) }
+}
+Append-Path $x
+Append-Path-All
+# Append-Path
+$Path-1
+$script:Path-1
+Get-Item -Path (1)
+"#
+    assert ref_lines("a.ps1", ps, "Append-Path") == "1 definition\n5 reference\n7 comment"
+    assert ref_lines("a.ps1", ps, "Path") == "2 reference in Append-Path\n3 reference in Append-Path\n8 reference\n9 reference\n10 reference"
+    assert ref_lines("a.ps1", ps, "Append") == ""
+    let cals: Vec<str> = callee_names("a.ps1", ps, "Append-Path")
+    assert cals.len() == 1 && cals[0] == "Join-Path:1"
+    let sh: str = "sync() {\n  git-sync\n}\ngit-sync() { sync; }\nx=$${sync-none}\n"
+    assert ref_lines("a.sh", sh, "sync") == "1 definition\n4 reference in git-sync\n5 reference"
+    assert ref_lines("a.sh", sh, "git-sync") == "2 reference in sync\n4 definition"
+    // Elsewhere it is a minus, unless the name asked for has one itself.
+    assert ref_lines("a.py", "x = total-tax\n", "tax") == "1 reference"
+    assert ref_lines("a.md", "Append-Path\nAppend-Path-All\n", "Append-Path") == "1 text"
+}

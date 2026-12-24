@@ -214,8 +214,8 @@ A definition query uses the same routing as `search_code` except that when the d
 
 ### Language tiers
 
-- **Tier 1** (language-specific patterns, solid confidence): Python, Go, Rust, Ruby, PHP, JavaScript/TypeScript, Kotlin, Swift, and Blood.
-- **Tier 2** (generic declaring-word patterns grouped by comment style — `//`, `#`, `--` — covering Java, C/C++, C#, Scala, Dart, Shell, Perl, Elixir, Lua, Haskell, SQL, and others): every match is marked `confidence: "low"` in JSON and `(low confidence)` in text.
+- **Tier 1** (language-specific patterns, solid confidence): Python, Go, Rust, Ruby, PHP, JavaScript/TypeScript, Kotlin, Swift, Blood, PowerShell, and Shell (`sh`/`bash`/`zsh`, functions only).
+- **Tier 2** (generic declaring-word patterns grouped by comment style — `//`, `#`, `--` — covering Java, C/C++, C#, Scala, Dart, Perl, Elixir, Lua, Haskell, SQL, and others): every match is marked `confidence: "low"` in JSON and `(low confidence)` in text.
 - **Prose and data** (`.md`, `.json`, unknown extensions without a recognized shebang): yield no definitions.
 
 `code_of` blanks comments, strings, raw/heredoc literals, and markup while preserving byte offsets so line numbers and column spans map directly back to the original file.
@@ -229,6 +229,8 @@ A definition query uses the same routing as `search_code` except that when the d
 ### Known limits
 
 - Lexical stripping and line/token patterns, not an AST: exotic macros, dynamically generated methods, or unusual formatting can be missed or misclassified, and Tier 2 results are explicitly marked low confidence.
+- Names may have hyphens inside (`Append-Path`). In PowerShell and Shell a hyphen joins a name, so `Path` is not found in `Append-Path`; in other languages it is a minus.
+- PowerShell and Shell commands are called without parentheses, so such calls are classified as `reference`, not `call`.
 - Names are matched as plain identifiers without type resolution; ambiguous names always report the total count and breakdown by kind first.
 
 New: `src/symbols/` (`language.blood`, `code.blood`, `scan.blood`, `families.blood`, `symbols_tests.blood`), `src/define/define.blood`, `src/cli/def.blood`, `src/search/symbol.blood`, and `src/budget/symbols.blood`.

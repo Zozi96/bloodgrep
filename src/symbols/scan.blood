@@ -197,24 +197,26 @@ priv fn past_group_in(c: [u8], from: u64) -> u64 {
 pub fn mentions(d: [u8], name: str) -> bool {
     let needle: Vec<u8> = std.bytes.of_str(name)
     if needle.len() == 0 { return true }
+    let dashes: bool = has_dash(needle)
     let i: u64 = 0
     while i < d.len {
         i = std.bytes.find(d, i, d.len, needle)
         if i >= d.len { return false }
         let end: u64 = i + needle.len()
-        if (i == 0 || !is_name(d[i - 1])) && (end == d.len || !is_name(d[end]) || !is_name(d[end - 1])) { return true }
+        if is_whole(d, i, end, dashes) { return true }
         i += 1
     }
     false
 }
 
-/// Can `name` be the name of a definition? `valid?` and `name=` are, in Ruby.
+/// Can `name` be the name of a definition? `valid?` and `name=` are, in Ruby,
+/// and `Append-Path` is in PowerShell and in a shell.
 pub fn is_symbol(name: str) -> bool {
     let d: Vec<u8> = std.bytes.of_str(name)
     let n: u64 = d.len()
     if n > 1 && (d[n - 1] == '?' || d[n - 1] == '!' || d[n - 1] == '=') { n -= 1 }
     if n == 0 || d[0] >= '0' && d[0] <= '9' { return false }
-    for i in 0..n { if !is_name(d[i]) && d[i] != '$' { return false } }
+    for i in 0..n { if !is_name(d[i]) && d[i] != '$' && !(d[i] == '-' && i > 0 && i + 1 < n) { return false } }
     true
 }
 
@@ -568,6 +570,8 @@ pub fn Scan.word(mut s: Scan, d: [u8], from: u64, to: u64, first: bool) -> u64 {
         .Kotlin => s.kotlin(from, to),
         .Swift => s.swift(from, to),
         .Blood => s.blood(from, to, first),
+        .Powershell => s.powershell(from, to, first),
+        .Shell => s.shell(from, to, first),
         .Slashes | .Hashes | .Dashes => s.generic(from, to, first),
         .None => to,
     }

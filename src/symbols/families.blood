@@ -518,6 +518,62 @@ pub fn Scan.blood(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
     to
 }
 
+// ---------------- PowerShell ----------------
+
+/// Its keywords can be written in any case: `Function` is as common.
+pub fn Scan.powershell(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    let end: u64 = dashed_end(s.c, from)
+    // `Get-Class` is one word, and `-Filter` is a parameter.
+    if end > to || from > 0 && s.has(from - 1, "-:@") { return end }
+    // Declarations begin a statement; `[Flags()] enum Mode` has more before.
+    if !(first || s.has_last("{}();]")) { return to }
+    let word: str = std.text.ascii_lower_str(s.text(from, to))
+    let a: u64 = s.beyond(to)
+    let b: u64 = dashed_end(s.c, a)
+    if word == "function" || word == "filter" || word == "workflow" {
+        // `function script:Save-Order` defines `Save-Order`.
+        while b > a && s.byte(b) == ':' {
+            a = b + 1
+            b = dashed_end(s.c, a)
+        }
+        if b == a || s.byte(a) >= '0' && s.byte(a) <= '9' { return to }
+        return if s.has(skip_space(s.c, b), "{(") { s.define(a, b, "function", .Some(.Code)) } else { to }
+    }
+    if (word == "class" || word == "enum") && b > a && b == s.word_end(a) && s.has(skip_space(s.c, b), "{:") {
+        return s.define(a, b, word, .Some(if word == "class" { .Members } else { .Other }))
+    }
+    to
+}
+
+// ---------------- shells ----------------
+
+/// Functions only: a variable is bound anew all over a script.
+pub fn Scan.shell(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    let end: u64 = dashed_end(s.c, from)
+    if from > 0 && s.c[from - 1] == '-' { return end }
+    // Where a command can begin.
+    if !(first || s.has_last("{}();&|") || s.is_one(s.word_from, s.word_to, ["then", "do", "else"])) { return end }
+    let a: u64 = from
+    let b: u64 = end
+    let declared: bool = s.is_word(from, end, "function")
+    if declared {
+        a = s.beyond(end)
+        b = dashed_end(s.c, a)
+        if b == a { return end }
+    }
+    if s.byte(a) >= '0' && s.byte(a) <= '9' { return end }
+    let i: u64 = s.beyond(b)
+    if s.byte(i) == '(' {
+        i = s.beyond(i + 1)
+        if s.byte(i) != ')' { return end }
+        i += 1
+    } else if !declared {
+        return end
+    }
+    // The `{` can be on a line of its own.
+    if s.byte(skip_space(s.c, i)) == '{' { s.define(a, b, "function", .Some(.Code)) } else { end }
+}
+
 // ---------------- tier 2 ----------------
 
 /// Words that declare a name in many languages, and as what.
@@ -555,7 +611,5 @@ pub fn Scan.generic(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
         if e > after && !s.is_one(after, e, GENERIC_AFTER) { return to }
         return s.define_in(a, b, kind, .None, 0, 0)
     }
-    // `deploy() {` in a shell
-    if first && s.lang == .Hashes && s.byte(to) == '(' && s.byte(to + 1) == ')' && s.byte(skip_space(s.c, to + 2)) == '{' { return s.define_in(from, to, "function", .None, 0, 0) }
     to
 }

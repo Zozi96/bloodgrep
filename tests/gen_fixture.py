@@ -25,7 +25,7 @@ def small(root):
     write(os.path.join(root, "src/lib.rs"),
           f"pub fn helper() -> i32 {{ 7 }} // {NEEDLE} lives here too\n")
     write(os.path.join(root, "docs/readme.md"),
-          f"# Título con acentos\n\nEl zorro marrón — {NEEDLE} en UTF-8: áéíóú ñ\n")
+          f"# Title with accents\n\nThe quick brown fox — {NEEDLE} in UTF-8: áéíóú ñ\n")
     write(os.path.join(root, "ignored/secret.rs"), f"// {NEEDLE} must NOT be found\n")
     write(os.path.join(root, "debug.log"), f"{NEEDLE} in an ignored log\n")
     write(os.path.join(root, "keep.log"), f"{NEEDLE} in a negated log (found)\n")

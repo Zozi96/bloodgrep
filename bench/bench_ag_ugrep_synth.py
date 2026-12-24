@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""Pasada suplementaria: ag y ugrep sobre el corpus sintetico-51k.
-Misma metodologia que bench_popular.py (mediana de 7, 1 warmup, modo -l).
-Motivo: ag/ugrep desaparecieron de /usr/bin a mitad de la corrida
-principal (reinicio del servicio/VM) y fueron reinstalados despues.
+"""Supplementary run: ag and ugrep over the synthetic-51k corpus.
+Same methodology as bench_popular.py (median of 7, 1 warmup, -l mode).
+Reason: ag/ugrep disappeared from /usr/bin midway through the main run
+(service/VM restart) and were reinstalled afterward.
 
-Uso: bench_ag_ugrep_synth.py [out.json] [--root DIR]
-El directorio del corpus también puede venir de BENCH_SYNTH_DIR
-(default: ~/bench-corpus-big, el mismo default que bench_popular.py)."""
+Usage: bench_ag_ugrep_synth.py [out.json] [--root DIR]
+The corpus directory can also come from BENCH_SYNTH_DIR
+(default: ~/bench-corpus-big, the same default as bench_popular.py)."""
 import argparse, json, os, statistics, subprocess, time
 
-_ap = argparse.ArgumentParser(description="Pasada suplementaria ag/ugrep sobre el corpus sintético")
+_ap = argparse.ArgumentParser(description="Supplementary ag/ugrep run on the synthetic corpus")
 _ap.add_argument("out", nargs="?", default="raw_ag_ugrep_synth.json")
 _ap.add_argument("--root", default=os.environ.get("BENCH_SYNTH_DIR", os.path.expanduser("~/bench-corpus-big")))
 _args = _ap.parse_args()
 
 ROOT = _args.root
 QUERIES = [
-    ("Q1-aguja", "ZQX_NEEDLE_SYMBOL", False),
-    ("Q2-regex-media", "fn [a-z_]+_handler", False),
-    ("Q3-ubicuo", "compute_total", False),
-    ("Q4-sin-literal", "[0-9]{4}", False),
-    ("Q5-fixed-mitad", "// def fake(", True),
+    ("Q1-needle", "ZQX_NEEDLE_SYMBOL", False),
+    ("Q2-regex-mid", "fn [a-z_]+_handler", False),
+    ("Q3-ubiquitous", "compute_total", False),
+    ("Q4-no-literal", "[0-9]{4}", False),
+    ("Q5-fixed-half", "// def fake(", True),
 ]
 EXCL = ["--exclude-dir=.git", "--exclude-dir=.bloodgrep", "--exclude-dir=.tgrep", "--exclude-dir=gen_ignored"]
 
@@ -59,4 +59,4 @@ for qlabel, pat, fixed in QUERIES:
 
 with open(_args.out, "w") as fh:
     json.dump(res, fh, indent=1)
-print("OK suplemento")
+print("OK supplementary")

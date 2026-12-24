@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Corpus sintético grande reproducible: 51,006 archivos .rs, ~200 MB.
+"""Large reproducible synthetic corpus: 51,006 .rs files, ~200 MB.
 
-Diseño de queries (verificable):
-- Q1 aguja:   ZQX_NEEDLE_SYMBOL          -> 6 archivos (i % 10201 == 0, i = 0..n-1)
-- Q2 regex media: fn [a-z_]+_handler     -> ~1,021 archivos (i % 50 == 0: `pub fn special_handler`)
-- Q3 ubicuo:  compute_total              -> 51,006 archivos (definición + llamada en todos)
-- Q4 sin literal: [0-9]{4}               -> 51,006 archivos (2024 / 1234 en todos)
-- Q5 fixed: // def fake(  (-F)           -> 0 archivos: las líneas generadas son
-  `// def fake_{i}(x):`, así que el literal exacto no aparece; la query mide
-  una búsqueda sin resultado (paridad en vacío entre herramientas).
-Ignorados: gen_ignored/skip.rs contiene la aguja (vía .gitignore, no debe contar).
-Uso: gen_corpus.py <dir> [n=51006]
+Query design (verifiable):
+- Q1 needle:      ZQX_NEEDLE_SYMBOL      -> 6 files (i % 10201 == 0, i = 0..n-1)
+- Q2 regex mid:   fn [a-z_]+_handler     -> ~1,021 files (i % 50 == 0: `pub fn special_handler`)
+- Q3 ubiquitous:  compute_total          -> 51,006 files (definition + call in all files)
+- Q4 no literal:  [0-9]{4}               -> 51,006 files (2024 / 1234 in all files)
+- Q5 fixed:       // def fake(  (-F)     -> 0 files: generated lines are
+  `// def fake_{i}(x):`, so the exact literal does not appear; the query
+  measures a zero-result search (empty-set parity across tools).
+Ignored: gen_ignored/skip.rs contains the needle (via .gitignore, must not count).
+Usage: gen_corpus.py <dir> [n=51006]
 """
 import os, sys
 root = sys.argv[1]; n = int(sys.argv[2]) if len(sys.argv) > 2 else 51006

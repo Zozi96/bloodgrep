@@ -15,11 +15,19 @@
   z-index: 0;
 }
 
+:global(html[data-theme='light']) .heroTrail {
+  opacity: 0.48;
+}
+
 @media screen and (max-width: 900px) {
   .heroTrail {
     opacity: 0.35;
     width: 240px;
     right: -2rem;
+  }
+
+  :global(html[data-theme='light']) .heroTrail {
+    opacity: 0.26;
   }
 }
 
@@ -87,7 +95,7 @@
 .heroWarning a {
   color: var(--sp-red-ink);
   text-decoration: underline;
-  text-decoration-color: rgba(240, 62, 86, 0.45);
+  text-decoration-color: var(--sp-red-underline);
   text-underline-offset: 3px;
   white-space: nowrap;
 }
@@ -99,7 +107,7 @@
 /* Field Trace Panel (replaces fake macOS traffic-light terminal) */
 .tracePanel {
   min-width: 0;
-  border: 1px solid #2c2828;
+  border: 1px solid var(--sp-border-strong);
   border-radius: 3px;
   background: var(--sp-code-bg);
   margin-top: 0.35rem;
@@ -138,8 +146,8 @@
   margin-inline-start: auto;
   flex: none;
   padding: 0.06rem 0.4rem;
-  background: var(--sp-red-stamp);
-  color: #0a0a0a;
+  background: var(--sp-stamp-bg);
+  color: var(--sp-stamp-fg);
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.05em;
@@ -187,7 +195,7 @@
 }
 
 .dim {
-  color: #8f8981;
+  color: var(--sp-ink-dim);
 }
 
 .traceFoot {
@@ -262,7 +270,7 @@
 .bandCopy a {
   color: var(--sp-red-ink);
   text-decoration: underline;
-  text-decoration-color: rgba(240, 62, 86, 0.45);
+  text-decoration-color: var(--sp-red-underline);
   text-underline-offset: 3px;
 }
 
@@ -297,7 +305,7 @@
 
 .railLink {
   color: var(--sp-red-ink);
-  text-decoration-color: rgba(240, 62, 86, 0.45);
+  text-decoration-color: var(--sp-red-underline);
   margin-top: 0.25rem;
 }
 
@@ -312,7 +320,7 @@
 
 .railLinkMuted {
   color: var(--sp-ink-3);
-  text-decoration-color: rgba(156, 150, 142, 0.4);
+  text-decoration-color: var(--sp-muted-underline);
 }
 
 .railLinkMuted:hover {

@@ -91,7 +91,7 @@
   padding: 0;
   background: transparent;
   border: 0;
-  color: #e6e2dc;
+  color: var(--sp-code-ink);
   font-family: var(--sp-font-mono);
   font-size: 0.78rem;
   line-height: 1.85;
@@ -123,7 +123,7 @@
   position: relative;
   display: inline-block;
   isolation: isolate;
-  color: #0a0a0a;
+  color: var(--sp-stamp-fg);
   font-weight: 700;
   background: transparent;
   padding-inline: 0.25ch;
@@ -137,7 +137,7 @@
   z-index: -1;
   inset: 0 -0.2ch;
   border-radius: 2px;
-  background: var(--sp-red-stamp);
+  background: var(--sp-stamp-bg);
   filter: url(#sp-stamp-ink-1);
   pointer-events: none;
 }
@@ -210,7 +210,7 @@
 }
 
 .tkFn {
-  color: #ffffff;
+  color: var(--sp-code-fn);
 }
 
 .tkStr {
@@ -218,7 +218,7 @@
 }
 
 .tkPunct {
-  color: #7e7973;
+  color: var(--sp-code-punct);
 }
 
 .foot {
@@ -238,7 +238,7 @@
 .sourceLink {
   color: var(--sp-red-ink);
   text-decoration: underline;
-  text-decoration-color: rgba(240, 62, 86, 0.45);
+  text-decoration-color: var(--sp-red-underline);
   text-underline-offset: 3px;
   white-space: nowrap;
 }

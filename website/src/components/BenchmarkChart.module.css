@@ -114,7 +114,7 @@
   padding: 0.8rem 0 0.5rem;
   font-size: 0.7rem;
   color: var(--sp-ink-3);
-  border-bottom: 1px solid #181616;
+  border-bottom: 1px solid var(--sp-border-subtle);
   letter-spacing: 0.02em;
 }
 
@@ -138,7 +138,7 @@
 
 .row {
   padding: 0.72rem 0;
-  border-bottom: 1px solid #171515;
+  border-bottom: 1px solid var(--sp-border-subtle);
 }
 
 .row:last-child {
@@ -177,7 +177,7 @@
   align-items: stretch;
   width: 100%;
   height: 13px;
-  border: 1px solid #282424;
+  border: 1px solid var(--sp-bar-track-border);
   background: var(--sp-ground);
   overflow: hidden;
 }
@@ -188,12 +188,12 @@
   background:
     repeating-linear-gradient(
       135deg,
-      rgba(10, 10, 10, 0.28) 0px,
-      rgba(10, 10, 10, 0.28) 1px,
+      var(--sp-bar-hatch) 0px,
+      var(--sp-bar-hatch) 1px,
       transparent 1px,
       transparent 3px
     ),
-    linear-gradient(90deg, #b8162e 0%, #dc1f3a 76%, #f03e56 100%);
+    var(--sp-bar-fill);
   transition: width 0.25s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -204,8 +204,8 @@
     -45deg,
     transparent,
     transparent 4px,
-    #1f1c1c 4px,
-    #1f1c1c 5px
+    var(--sp-void-hatch) 4px,
+    var(--sp-void-hatch) 5px
   );
 }
 
@@ -250,13 +250,13 @@
 }
 
 .sep {
-  color: #4f4944;
+  color: var(--sp-sep);
 }
 
 .detailLink {
   color: var(--sp-red-ink);
   text-decoration: underline;
-  text-decoration-color: rgba(240, 62, 86, 0.45);
+  text-decoration-color: var(--sp-red-underline);
   text-underline-offset: 3px;
   white-space: nowrap;
 }

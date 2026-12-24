@@ -1,6 +1,9 @@
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
-import {bloodSheetPrismTheme} from './src/theme/prismBloodTheme';
+import {
+  bloodSheetPrismDarkTheme,
+  bloodSheetPrismLightTheme,
+} from './src/theme/prismBloodTheme';
 
 const config: Config = {
   title: 'spoor',
@@ -25,13 +28,22 @@ const config: Config = {
       tagName: 'meta',
       attributes: {
         name: 'color-scheme',
-        content: 'dark',
+        content: 'light dark',
       },
     },
     {
       tagName: 'meta',
       attributes: {
         name: 'theme-color',
+        media: '(prefers-color-scheme: light)',
+        content: '#f5f2ec',
+      },
+    },
+    {
+      tagName: 'meta',
+      attributes: {
+        name: 'theme-color',
+        media: '(prefers-color-scheme: dark)',
         content: '#0a0a0a',
       },
     },
@@ -81,8 +93,8 @@ const config: Config = {
     image: 'img/social-card.png',
     colorMode: {
       defaultMode: 'dark',
-      disableSwitch: true,
-      respectPrefersColorScheme: false,
+      disableSwitch: false,
+      respectPrefersColorScheme: true,
     },
     navbar: {
       title: 'spoor',
@@ -108,7 +120,6 @@ const config: Config = {
       ],
     },
     footer: {
-      style: 'dark',
       links: [
         {
           title: 'Docs',
@@ -138,8 +149,8 @@ const config: Config = {
       copyright: `spoor is MIT licensed. Built with Blood, a pre-alpha language by Anomaly.`,
     },
     prism: {
-      theme: bloodSheetPrismTheme,
-      darkTheme: bloodSheetPrismTheme,
+      theme: bloodSheetPrismLightTheme,
+      darkTheme: bloodSheetPrismDarkTheme,
       additionalLanguages: ['bash', 'toml', 'json'],
     },
   } satisfies Preset.ThemeConfig,

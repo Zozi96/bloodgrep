@@ -106,7 +106,7 @@
 
 .commandBox:hover {
   border-color: var(--sp-red);
-  background: #110f0f;
+  background: var(--sp-code-bg-hover);
 }
 
 .commandBox:focus-visible {
@@ -135,7 +135,7 @@
 }
 
 .cmdTool {
-  color: #ffffff;
+  color: var(--sp-code-fn);
 }
 
 .cmdBlood {
@@ -156,7 +156,7 @@
 }
 
 .cmdOp {
-  color: #7e7973;
+  color: var(--sp-code-punct);
 }
 
 .copySlot {
@@ -190,8 +190,8 @@
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.06em;
-  color: #0a0a0a;
-  background: var(--sp-red-stamp);
+  color: var(--sp-stamp-fg);
+  background: var(--sp-stamp-bg);
   border-radius: 2px;
   isolation: isolate;
 }
@@ -225,7 +225,7 @@
 .links a {
   color: var(--sp-red-ink);
   text-decoration: underline;
-  text-decoration-color: rgba(240, 62, 86, 0.45);
+  text-decoration-color: var(--sp-red-underline);
   text-underline-offset: 3px;
   white-space: nowrap;
 }

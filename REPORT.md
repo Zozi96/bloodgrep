@@ -1,5 +1,12 @@
 # bloodgrep v0.1 — internal report
 
+> **Note (2026-12-23):** the benchmarks in this report have been
+> superseded by [BENCHMARKS.md](BENCHMARKS.md), which measures
+> bloodgrep against the popular search tools (ripgrep, grep, git
+> grep, ag, ugrep, tgrep) on a 51k-file synthetic corpus and a real
+> Django clone. This report is kept unchanged as the historical
+> record of the v0.1 build.
+
 Date: 2026-12-23 CST · VM Linux x86-64 · Blood 0.0.19 (#5e13f0cd), pinned.
 Status: v0.1 built, tested and measured locally. Local git repo only —
 no GitHub repo, no push, no publication (Zozi's call, as with FastScope).

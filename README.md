@@ -170,28 +170,46 @@ the repo also ships a `.claude-plugin/plugin.json` manifest and a
 
 ## Benchmarks
 
-Measured on the development VM (Linux x86-64), median of 7 runs, JSON
-output with budgets disabled, against a generated 51,006-file corpus
-(255 MB) and bloodgrep's own scan mode:
+Measured 2026-12-23 on the development VM (Linux x86-64, shared
+CPU), median of 7 runs, warm cache, `-l` mode, against the tools
+people actually reach for: ripgrep, GNU grep, git grep, ag, ugrep
+and tgrep (microsoft/tgrep, the other trigram-indexed grep). The
+bloodgrep binary measured is 0.1.0; the 0.1.2 release changes only
+CLI validation and docs, not the engine. Full methodology, parity
+notes and reproduction scripts: [BENCHMARKS.md](BENCHMARKS.md).
 
-| Query | Indexed | Scan | prometheus-kit (Rust) |
-|---|---|---|---|
-| `ZQX_NEEDLE_SYMBOL` (5 files match) | **430 ms** | 1,381 ms | 1,337 ms |
-| `fn [a-z_]+_handler` (3,065 files) | **814 ms** | 1,360 ms | 1,396 ms |
-| `def [a-z_]+\(` (49k files) | 1,811 ms | **1,641 ms** | 1,843 ms |
-| `compute_total` (51k files) | 2,575 ms | **2,183 ms** | 2,354 ms |
-| `[0-9]{4}` (no literal → declared scan) | 2,822 ms | 3,058 ms | 3,134 ms |
+Generated corpus, 51,008 files (ms):
 
-The pattern is the product in one table: the index wins exactly where
-agents live (selective symbol searches, 0.3–0.6× of scan) and loses on
-near-ubiquitous patterns, where verifying candidates costs more than
-scanning — which is why the scan is always there and degradations are
-declared. Cold index build for the 51k corpus: ~23–39 s (of which
-file-row inserts are 0.25 s; trigram generation and sorting dominate),
-index size 46 MB, incremental re-index 0.44 s with no changes and
-0.52 s with 10 files touched. Full methodology, the parity battery
-(indexed ≡ scan ≡ prometheus-kit on the Prometheus and hash-forge
-repos, 9/9 + 5/5 + 4/4 queries) and the design log are in REPORT.md.
+| Query | bg-index | bg-scan | rg | grep -r | git grep | ag | ugrep | tgrep-disk | tgrep-serve |
+|---|---|---|---|---|---|---|---|---|---|
+| `ZQX_NEEDLE_SYMBOL` (6 files) | 639 | 1,867 | 1,011 | 1,374 | 1,192 | 1,980 | 1,805 | 77 | **5** |
+| `fn [a-z_]+_handler` (1,021 files) | 431 | 1,726 | 1,203 | 1,368 | 1,385 | 3,162 | 1,103 | 104 | **13** |
+| `compute_total` (51,006 files) | 2,002 | 1,902 | 1,676 | **778** | 997 | 1,718 | 929 | 3,478 | 1,019 |
+| `[0-9]{4}` (51,006 files) | 1,489 | 1,470 | 2,202 | **1,302** | 1,489 | 2,616 | 1,120 | 3,798 | 1,531 |
+| `// def fake(` fixed (0 files) | 390 | 1,847 | 1,021 | 1,671 | 1,178 | 2,588 | 2,077 | 31 | **11** |
+
+Real Django clone, 7,109 files (ms):
+
+| Query | bg-index | bg-scan | rg | grep -r | git grep | ag | ugrep | tgrep-disk | tgrep-serve |
+|---|---|---|---|---|---|---|---|---|---|
+| `class QuerySet` (4 files) | 589 | 1,508 | 404 | 528 | **377** | 1,030 | 615 | 10 | **8** |
+| `def [a-z_]+_handler` (37 files) | **204** | 550 | 294 | 387 | 905 | 610 | 394 | 16 | **8** |
+| `from django` (2,300 files) | 324 | 589 | 308 | 267 | **177** | 468 | 275 | 126 | **30** |
+| `[0-9]{4}` (2,766 files) | 337 | 340 | **216** | 205 | 264 | 564 | 217 | 371 | **62** |
+| `def get` fixed (468 files) | **166** | 325 | 287 | 224 | 310 | 494 | 268 | 40 | **13** |
+
+The honest reading: tgrep's resident server is in another league
+(5–62 ms on selective queries) and even its disk mode beats
+bloodgrep-index there. bloodgrep-index does beat ripgrep on
+selective queries over the large corpus (639 vs 1,011 ms on the
+needle) — its index pays back after ~32–66 such searches — and on
+full output, and it wins on footprint: a 22.5 MB index vs tgrep's
+136.8 MB on the 51k corpus, no-change re-index in 0.09–0.8 s, and
+no resident process. On medium repos the speed edge mostly
+disappears, and scan mode is the slowest in the field. Result
+parity is total on the synthetic corpus; on Django the only lost
+matches are the default `*.min.*` noise filter (see
+[BENCHMARKS.md](BENCHMARKS.md)).
 
 ## Honest limits
 

@@ -100,8 +100,8 @@ const config: Config = {
           position: 'right',
         },
         {
-          href: 'https://github.com/Zozi96/bloodgrep/releases/tag/v0.2.1',
-          label: 'v0.2.1',
+          href: 'https://github.com/Zozi96/bloodgrep/releases/tag/v0.2.2',
+          label: 'v0.2.2',
           position: 'right',
           className: 'navbarVersionBadge',
         },

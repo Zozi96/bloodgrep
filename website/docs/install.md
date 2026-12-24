@@ -22,8 +22,8 @@ arm64, verifies its SHA-256 checksum against `SHA256SUMS.txt`, installs
 Customize version, destination, or setup behavior:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.2.1 --dir /usr/local/bin --no-setup
-# or: BLOODGREP_VERSION=0.2.1 BLOODGREP_INSTALL_DIR=/usr/local/bin BLOODGREP_NO_SETUP=1
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.2.2 --dir /usr/local/bin --no-setup
+# or: BLOODGREP_VERSION=0.2.2 BLOODGREP_INSTALL_DIR=/usr/local/bin BLOODGREP_NO_SETUP=1
 ```
 
 ## From source
@@ -42,7 +42,7 @@ filesystem watcher are Blood packages pinned in `package.lock`.
 ## Verify
 
 ```sh
-bloodgrep --version   # bloodgrep 0.2.1
+bloodgrep --version   # bloodgrep 0.2.2
 bloodgrep doctor      # audits binary, daemon, and agent integrations
 ```
 

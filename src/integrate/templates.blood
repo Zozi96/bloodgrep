@@ -190,7 +190,7 @@ pub const AGY_PLUGIN_JSON: str = r#"{
 // source: integrations/opencode/package.json
 pub const OPENCODE_PKG_JSON: str = r#"{
   "name": "opencode-bloodgrep",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zero-dependency OpenCode plugin integrating bloodgrep lifecycle and search redirection hooks",
   "type": "module",
   "main": "./index.js",
@@ -325,7 +325,7 @@ export default plugin;
 
 // source: integrations/hermes/plugin.yaml
 pub const HERMES_PLUGIN_YAML: str = r#"name: bloodgrep
-version: 0.2.1
+version: 0.2.2
 description: Indexed code search integration for Hermes Agent (pre_tool_call redirection and session-start daemon warm-up)
 provides_hooks:
   - pre_tool_call

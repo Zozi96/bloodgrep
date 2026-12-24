@@ -5,7 +5,7 @@
 <p><strong>Indexed code search built for coding agents, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
 
 <p>
-  <a href="#install"><img src="https://img.shields.io/badge/version-0.2.1-dc1f3a?style=flat-square" alt="version 0.2.1"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/version-0.2.2-dc1f3a?style=flat-square" alt="version 0.2.2"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.22%20pre--alpha-d97706?style=flat-square" alt="Blood 0.0.22 pre-alpha"></a>
   <a href="#mcp"><img src="https://img.shields.io/badge/MCP-4%20tools-06b6d4?style=flat-square" alt="MCP 4 tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/Agents-6%20native-8b5cf6?style=flat-square" alt="6 native coding agents"></a>
@@ -86,8 +86,8 @@ This downloads the latest release for **macOS arm64**, **Linux x86-64**, or **Li
 Customize the version, destination, or setup behavior with flags or environment variables:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.2.1 --dir /usr/local/bin --no-setup
-# or: BLOODGREP_VERSION=0.2.1 BLOODGREP_INSTALL_DIR=/usr/local/bin BLOODGREP_NO_SETUP=1
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.2.2 --dir /usr/local/bin --no-setup
+# or: BLOODGREP_VERSION=0.2.2 BLOODGREP_INSTALL_DIR=/usr/local/bin BLOODGREP_NO_SETUP=1
 ```
 
 <details>

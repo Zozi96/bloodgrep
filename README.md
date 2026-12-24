@@ -40,8 +40,8 @@ installs `bloodgrep` to `~/.local/bin/bloodgrep`.
 Customize the version or destination with environment variables or flags:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.1.1 --dir /usr/local/bin
-# or: BLOODGREP_VERSION=0.1.1 BLOODGREP_INSTALL_DIR=/usr/local/bin
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.1.2 --dir /usr/local/bin
+# or: BLOODGREP_VERSION=0.1.2 BLOODGREP_INSTALL_DIR=/usr/local/bin
 ```
 
 ### From source

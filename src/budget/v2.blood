@@ -81,6 +81,8 @@ priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileR
         if f.total != emitted { w.field_u64("total", f.total) }
         if f.sent == .Changed {
             w.field_bool("changed", true)
+        } else if f.sent == .Deleted {
+            w.field_bool("deleted", true)
         } else if f.sent == .Unproven {
             w.field_str("sent", "unproven")
         }
@@ -135,6 +137,12 @@ priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileR
     if x.drifted { w.field_bool("cursor_drift", true) }
     let changed_total: u64 = std.num.max(x.context.changed, changed_files)
     if changed_total > 0 { w.field_u64("changed_since_sent", changed_total) }
+    if found.deleted_since_sent.len() > 0 {
+        w.key("deleted_since_sent")
+        w.begin_array()
+        for p in found.deleted_since_sent { w.str(p) }
+        w.end_array()
+    }
     if has_groups(x.rollup) {
         w.key("rollup")
         w.begin_object()
@@ -148,7 +156,7 @@ priv fn json_document_v2(found: spoor.search.Found, work: Vec<spoor.search.FileR
         if d.partial { w.field_bool("partial", true) }
     }
     json_suggestions(mut w, x.explained.suggestions, "pattern", "matches")
-    if x.context.matches > 0 || x.context.unverified > 0 || (x.shape.session && !x.context.verified) {
+    if x.context.matches > 0 || x.context.unverified > 0 || x.context.deleted > 0 || (x.shape.session && !x.context.verified) {
         json_context_v2(mut w, x.context, x.shape)
     }
     if x.next.len() > 0 { w.field_str("next", x.next) }
@@ -246,6 +254,7 @@ priv fn json_context_v2(mut w: std.json.Writer, c: Context, shape: Shape) {
     w.field_bool("verified", c.verified)
     if c.matches > 0 { w.field_u64("in_context_matches", c.matches) }
     if c.files > 0 { w.field_u64("in_context_files", c.files) }
+    if c.deleted > 0 { w.field_u64("deleted_files", c.deleted) }
     if c.unverified > 0 { w.field_u64("unverified_files", c.unverified) }
     w.end_object()
 }

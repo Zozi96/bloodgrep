@@ -83,6 +83,12 @@ priv fn json_symbols(found: spoor.search.Found, work: Vec<spoor.search.FileRec>,
         w.end_object()
     }
     if x.explained.diagnostics is .Some(d) { json_diagnostics(mut w, d) }
+    if found.deleted_since_sent.len() > 0 {
+        w.key("deleted_since_sent")
+        w.begin_array()
+        for p in found.deleted_since_sent { w.str(p) }
+        w.end_array()
+    }
     json_suggestions(mut w, x.explained.suggestions, "name", "definitions")
     if x.next.len() > 0 { w.field_str("next", x.next) }
     w.end_object()

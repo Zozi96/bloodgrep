@@ -320,6 +320,32 @@ pub fn try_list_files(
     }
 }
 
+/// Fetch journaled added/modified/deleted entries since `since_ms` from an
+/// already-running daemon after a synchronous watcher drain. Never spawns a daemon.
+pub fn try_changes(
+    version: str,
+    repo_root: str,
+    since_ms: u64,
+) -> std.Result<ChangesResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_changes_with(info, repo_root, since_ms)
+}
+
+/// `Env`-free variant of `try_changes` safe to call inside worker threads.
+pub fn try_changes_with(
+    info: DaemonInfo,
+    repo_root: str,
+    since_ms: u64,
+) -> std.Result<ChangesResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_changes_req(info.token, repo_root, since_ms), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_changes_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
 /// Mark in a result of the daemon what `session` was sent before. Without
 /// an answer nothing is marked, and nothing will be remembered.
 pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, options: spoor.search.Options) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {

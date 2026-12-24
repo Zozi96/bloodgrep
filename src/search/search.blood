@@ -141,6 +141,8 @@ pub enum Sent {
     Changed
     /// Some lines, and nothing proves that they are still the same.
     Unproven
+    /// Some lines, and the file was deleted since.
+    Deleted
 }
 
 /// Whose memory a result was compared with.
@@ -207,6 +209,8 @@ pub struct Found {
     pub memory: Option<Memory> = .None,
     /// Only if definitions were asked for.
     pub mentions: Mentions = Mentions {},
+    /// Paths previously sent to this session that have since been deleted.
+    pub deleted_since_sent: Vec<str> = [],
 }
 
 /// Precomputed buffer classification flags stored in daemon LRU cache.

@@ -116,7 +116,16 @@ pub fn present_page(move found: spoor.search.Found, asked: Request) -> Paged {
     let b: Book = open_book(move found, r)
     let best: Fitted = if b.found.total == 0 && !r.shape.json {
         r.shape.max_tokens = std.num.max(room(r) / 4, 1)
-        Fitted { text: present(b.found, r.shape), notice: "", n: 0, files: 0 }
+        Fitted {
+            text: present(b.found, r.shape),
+            notice: "",
+            n: 0,
+            files: 0,
+            context: Context {
+                verified: b.found.memory is .Some(m) && m.watch != 0,
+                deleted: b.found.deleted_since_sent.len(),
+            },
+        }
     } else {
         best_page(b, r)
     }
@@ -298,7 +307,10 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
     let place: Map<u64, u64> = Map.new()
     let shown_matches: u64 = 0
     let new_files: u64 = 0
-    let context: Context = Context { verified: b.found.memory is .Some(m) && m.watch != 0 }
+    let context: Context = Context {
+        verified: b.found.memory is .Some(m) && m.watch != 0,
+        deleted: b.found.deleted_since_sent.len(),
+    }
     // For each file on the page, how many of its lines a delta leaves out.
     let held: Map<u64, u64> = Map.new()
     let with_known: Set<u64> = Set.new()
@@ -420,6 +432,7 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
         }
         out.push_str(" (${work[i].total} $what")
         if work[i].sent == .Changed { out.push_str(", changed since it was sent") }
+        if work[i].sent == .Deleted { out.push_str(", deleted since it was sent") }
         out.push_str(if left > 0 { ", +$left omitted)\n" } else { ")\n" })
         for m in work[i].shown {
             if m.in_context { continue }
@@ -450,6 +463,9 @@ priv fn render_page(b: Book, r: Request, n: u64, rollup: spoor.rank.Rollup, scop
     let ctx_note: str = render_ctx_note(omitted_ctx)
     if ctx_note.len() > 0 && !r.shape.files_with_matches {
         out.push_str("$ctx_note\n")
+    }
+    if b.found.deleted_since_sent.len() > 0 && !r.shape.files_with_matches {
+        out.push_str("deleted since sent: ${one_line(std.text.join(b.found.deleted_since_sent, ", "))}\n")
     }
     if scoped && !r.shape.files_with_matches {
         out.push_str("scope: ${b.found.examined} examined, ${b.found.files.len()} matched")

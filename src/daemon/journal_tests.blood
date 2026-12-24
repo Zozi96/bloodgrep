@@ -16,5 +16,58 @@ test "a journal owns up to what it did not watch or forgot" {
     assert next.changes.len() <= JOURNAL_MAX && next.changes.lookup("a.rs") is .None
     assert next.since_ms > 400 && next.changes.lookup("f${JOURNAL_MAX - 1}") is .Some(_)
     // Whatever is in the time it answers for is still there.
-    for i in next.since_ms - 400..JOURNAL_MAX { assert next.changes.contains("f$i") }
+    for i in next.since_ms - 400..JOURNAL_MAX {
+        assert next.changes.contains("f$i") && next.entries.contains("f$i")
+    }
+    assert next.entries.len() == next.changes.len()
+}
+
+test "journal records added, modified, and deleted with honest merge and since_ms filtering" {
+    let j: Journal = Journal.start(.None, 100)
+    assert j.note_kind("new.rs", .Added, 110, 0)
+    assert j.note_kind("new.rs", .Modified, 120, 42)
+    assert j.kind_of("new.rs") == .Some(.Added)
+    assert j.entries.lookup("new.rs") is .Some(en) && en.at_ms == 120 && en.old_file_id == 42
+
+    assert j.note_kind("old.rs", .Deleted, 130, 7)
+    assert j.kind_of("old.rs") == .Some(.Deleted)
+    assert j.entries.lookup("old.rs") is .Some(eo) && eo.old_file_id == 7
+
+    // Recreating a previously deleted file becomes Modified while preserving old_file_id.
+    assert j.note_kind("reborn.rs", .Deleted, 140, 9)
+    assert j.note_kind("reborn.rs", .Added, 150, 0)
+    assert j.kind_of("reborn.rs") == .Some(.Modified)
+    assert j.entries.lookup("reborn.rs") is .Some(er) && er.old_file_id == 9 && er.at_ms == 150
+
+    // Deleting a file added earlier in the session records Deleted honestly.
+    assert j.note_kind("temp.rs", .Added, 160, 0)
+    assert j.note_kind("temp.rs", .Deleted, 170, 11)
+    assert j.kind_of("temp.rs") == .Some(.Deleted)
+
+    let since140: Vec<ChangeEntry> = j.entries_since(140)
+    assert since140.len() == 2
+    assert since140[0].rel == "reborn.rs" && since140[0].kind == .Modified
+    assert since140[1].rel == "temp.rs" && since140[1].kind == .Deleted
+
+    let all: Vec<ChangeEntry> = j.entries_since(0)
+    assert all.len() == 4
+    assert ChangeKind.Added.name() == "added"
+    assert ChangeKind.Modified.name() == "modified"
+    assert ChangeKind.Deleted.name() == "deleted"
+
+    // Set aside + restart preserves entries and kinds.
+    let next: Journal = Journal.start(.Some(j.set_aside(200)), 300)
+    assert next.kind_of("old.rs") == .Some(.Deleted)
+    assert next.entries.len() == 4
+}
+
+test "journal eviction prunes deleted entries along with live ones" {
+    let j: Journal = Journal.start(.None, 1)
+    assert j.note_kind("gone_early.rs", .Deleted, 10, 5)
+    for i in 0..JOURNAL_MAX {
+        let _ = j.note_kind("f$i", .Modified, 100 + i, i.to_u32())
+    }
+    assert j.entries.len() <= JOURNAL_MAX && j.changes.len() == j.entries.len()
+    assert j.kind_of("gone_early.rs") is .None
+    assert j.since_ms > 100
 }

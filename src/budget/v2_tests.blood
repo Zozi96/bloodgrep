@@ -277,3 +277,27 @@ test "context-line rendering helpers format text and json cleanly" {
     let s1: str = std.json.Writer.finish(move w1)
     assert s1 == "[{\"line\":39,\"text\":\"prev\",\"ctx\":true,\"id\":\"src/a.rs#L39\"},{\"line\":40,\"text\":\"hit\",\"id\":\"src/a.rs#L40\"}]"
 }
+
+test "deleted_since_sent renders in v1, v2, and text only when non-empty" {
+    let clean: spoor.search.Found = realistic_multi_file(1, 1)
+    let p_clean_v1: Paged = present_page(clean.clone(), Request { shape: Shape { json: true, schema: .V1 } })
+    let p_clean_v2: Paged = present_page(clean.clone(), Request { shape: Shape { json: true, schema: .V2 } })
+    let p_clean_tx: Paged = present_page(clean, Request { shape: Shape { json: false } })
+    assert !p_clean_v1.text.contains("deleted_since_sent")
+    assert !p_clean_v2.text.contains("deleted_since_sent")
+    assert !p_clean_tx.text.contains("deleted since sent")
+
+    let dirty: spoor.search.Found = realistic_multi_file(1, 1)
+    dirty.memory = .Some(spoor.search.Memory { session: "s", repo: "/r", era: 1, watch: 7 })
+    dirty.deleted_since_sent = ["src/gone.rs"]
+    let p_v1: Paged = present_page(dirty.clone(), Request { shape: Shape { json: true, schema: .V1 } })
+    let p_v2: Paged = present_page(dirty.clone(), Request { shape: Shape { json: true, schema: .V2 } })
+    let p_tx: Paged = present_page(dirty, Request { shape: Shape { json: false } })
+    let j1: std.json.Value = json_of(p_v1)?
+    let j2: std.json.Value = json_of(p_v2)?
+    assert j1.get("deleted_since_sent")?.at(0)?.as_str() == .Some("src/gone.rs")
+    assert number(j1.get("session")?, "deleted_files") == 1
+    assert j2.get("deleted_since_sent")?.at(0)?.as_str() == .Some("src/gone.rs")
+    assert number(j2.get("session")?, "deleted_files") == 1
+    assert p_tx.text.contains("deleted since sent: src/gone.rs")
+}

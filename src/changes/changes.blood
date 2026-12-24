@@ -1,0 +1,665 @@
+namespace spoor.changes
+
+// Pure-Blood workspace change reporting (`workspace_changes` modes `files` and
+// `dangling`, ADR-0006 §3). Wave 3 extends this module with `symbols` diffs
+// backed by `graph.bgi`. Zero external dependencies, zero LLM tokens.
+
+pub const CHANGES_SCHEMA: str = "spoor.changes/v1"
+
+pub struct FileChange {
+    pub rel: str,
+    /// `"added"`, `"modified"`, or `"deleted"`.
+    pub kind: str,
+    pub at_ms: u64,
+}
+
+pub struct DanglingRef {
+    pub file: str,
+    pub line: u64,
+    pub target: str,
+    /// `"deleted_file"` or `"removed_definition"`.
+    pub target_kind: str,
+    pub snippet: str,
+    /// `"import_resolved"` or `"name_match"`.
+    pub confidence: str,
+}
+
+pub struct ChangesResult {
+    /// `"files"` or `"dangling"` (`"symbols"` added in Wave 3).
+    pub mode: str,
+    /// `"daemon"`, `"scan"`, or `"memory"`.
+    pub source: str,
+    pub began_ms: u64,
+    pub since_ms: u64,
+    pub complete: bool,
+    pub files: Vec<FileChange> = [],
+    pub dangling: Vec<DanglingRef> = [],
+    pub omitted: u64 = 0,
+    pub note: str = "",
+}
+
+/// Build a deterministic, budget-bounded `files` change summary from journal entries.
+pub fn build_file_changes(
+    entries: Vec<FileChange>,
+    began_ms: u64,
+    since_ms: u64,
+    complete: bool,
+    source: str,
+    budget_tokens: u64,
+) -> ChangesResult {
+    let sorted: Vec<FileChange> = entries.clone()
+    sorted.sort_by_key({ (fc: FileChange) -> str => "${fc.rel}\x00${fc.kind}\x00${fc.at_ms}" })
+    let kept: Vec<FileChange> = []
+    let omitted: u64 = 0u64
+    let budget_bytes: u64 = if budget_tokens > 0u64 { budget_tokens * 4u64 } else { std.u64.MAX }
+    let used: u64 = 128u64
+    for fc in sorted {
+        let est: u64 = fc.rel.len() + fc.kind.len() + 48u64
+        if budget_tokens > 0u64 && used + est > budget_bytes {
+            omitted += 1u64
+            continue
+        }
+        used += est
+        kept.push(fc.clone())
+    }
+    let notes: Vec<str> = []
+    if !complete {
+        notes.push("history before $since_ms ms may be incomplete")
+    }
+    if omitted > 0u64 {
+        notes.push("$omitted file changes omitted by budget")
+    }
+    ChangesResult {
+        mode: "files",
+        source: source.clone(),
+        began_ms: began_ms,
+        since_ms: since_ms,
+        complete: complete,
+        files: move kept,
+        dangling: [],
+        omitted: omitted,
+        note: std.text.join(notes, "; "),
+    }
+}
+
+priv struct PathKey {
+    text: str,
+    /// True for path-qualified or exact filename patterns (higher confidence on import lines).
+    qualified: bool,
+    /// True if match requires an import/include/require/use/mod line.
+    import_only: bool,
+    /// True if the token may be preceded by `/` (e.g. `./stem` or `../stem`).
+    allow_slash_prefix: bool,
+}
+
+priv struct DeletedTarget {
+    rel: str,
+    keys: Vec<PathKey>,
+}
+
+priv fn is_generic_stem(stem: str) -> bool {
+    let low: str = std.text.ascii_lower_str(stem)
+    low == "index" || low == "mod" || low == "__init__" || low == "main" || low == "lib" || low == "utils" || low == "util" || low == "init" || low == "common" || low == "types"
+}
+
+priv fn strip_ext(path: str) -> str {
+    let slash: u64 = path.len()
+    while slash > 0u64 && path.byte(slash - 1u64) != '/' { slash -= 1u64 }
+    let dot: u64 = path.len()
+    while dot > slash && path.byte(dot - 1u64) != '.' { dot -= 1u64 }
+    if dot > slash + 1u64 {
+        path[0u64..dot - 1u64].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn replace_char(s: str, from: u8, to: u8) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        if b[i] == from { b[i] = to }
+    }
+    std.text.from_utf8_slice(b.view_of()) ?? s.clone()
+}
+
+priv fn push_unique_key(mut keys: Vec<PathKey>, text: str, qualified: bool, import_only: bool, allow_slash_prefix: bool) {
+    if text.len() < 2u64 { return }
+    for existing in mut keys {
+        if existing.text == text {
+            if qualified { existing.qualified = true }
+            if !import_only { existing.import_only = false }
+            if allow_slash_prefix { existing.allow_slash_prefix = true }
+            return
+        }
+    }
+    keys.push(PathKey { text: text.clone(), qualified: qualified, import_only: import_only, allow_slash_prefix: allow_slash_prefix })
+}
+
+priv fn build_deleted_target(raw_rel: str) -> DeletedTarget {
+    let rel: str = spoor.files.normalize_sep(raw_rel)
+    while rel.starts_with("./") { rel = rel[2u64..rel.len()].clone() }
+    let keys: Vec<PathKey> = []
+    push_unique_key(mut keys, rel.clone(), true, false, false)
+
+    let rel_no_ext: str = strip_ext(rel)
+    let is_py_init: bool = rel.ends_with("/__init__.py") || rel == "__init__.py"
+    if rel_no_ext != rel && rel_no_ext.contains("/") {
+        push_unique_key(mut keys, rel_no_ext.clone(), true, false, false)
+        push_unique_key(mut keys, replace_char(rel_no_ext, '/', '.'), true, true, false)
+    }
+    if is_py_init && rel.contains("/") {
+        let pkg_end: u64 = rel.len() - "/__init__.py".len()
+        if pkg_end > 0u64 {
+            let pkg: str = rel[0u64..pkg_end].clone()
+            push_unique_key(mut keys, pkg.clone(), true, false, false)
+            push_unique_key(mut keys, replace_char(pkg, '/', '.'), true, true, false)
+        }
+    }
+
+    // Split path segments to derive basename, stem, and parent/stem.
+    let slash: u64 = rel.len()
+    while slash > 0u64 && rel.byte(slash - 1u64) != '/' { slash -= 1u64 }
+    let basename: str = rel[slash..rel.len()].clone()
+    let stem: str = strip_ext(basename)
+    let generic: bool = is_generic_stem(stem)
+
+    if slash > 0u64 {
+        let p_end: u64 = slash - 1u64
+        let p_start: u64 = p_end
+        while p_start > 0u64 && rel.byte(p_start - 1u64) != '/' { p_start -= 1u64 }
+        let parent: str = rel[p_start..p_end].clone()
+        if parent.len() > 0u64 {
+            push_unique_key(mut keys, "$parent/$basename", true, false, true)
+            if stem.len() > 0u64 {
+                push_unique_key(mut keys, "$parent/$stem", true, false, true)
+                push_unique_key(mut keys, "$parent.$stem", true, true, false)
+            }
+        }
+    }
+
+    if !generic {
+        push_unique_key(mut keys, basename.clone(), true, false, true)
+        if stem.len() >= 3u64 {
+            push_unique_key(mut keys, stem.clone(), false, true, true)
+        }
+    }
+    DeletedTarget { rel: rel, keys: move keys }
+}
+
+priv fn is_path_boundary(b: u8) -> bool {
+    !(
+        (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+    )
+}
+
+priv fn contains_path_token(line: [u8], key: PathKey) -> bool {
+    let needle: Vec<u8> = std.bytes.of_str(key.text)
+    if needle.len() == 0u64 || needle.len() > line.len { return false }
+    let at: u64 = 0u64
+    while at < line.len {
+        let pos: u64 = std.bytes.find(line, at, line.len, needle.view_of())
+        if pos >= line.len { return false }
+        let end: u64 = pos + needle.len()
+        let left_ok: bool = if pos == 0u64 {
+            true
+        } else {
+            let lb: u8 = line[pos - 1u64]
+            if lb == '/' || lb == '\\' {
+                key.allow_slash_prefix
+            } else {
+                is_path_boundary(lb)
+            }
+        }
+        let right_ok: bool = if end >= line.len {
+            true
+        } else {
+            let rb: u8 = line[end]
+            // Allow trailing `.js`/`.ts`/`.py`? Only exact boundary or punctuation/space/quote.
+            // If key has no dot and rb == '.', allow dotted attribute/module suffix only when not
+            // turning into an unrelated filename extension unless it's `stem.foo` on an import line.
+            if key.import_only && rb == '.' {
+                true
+            } else {
+                is_path_boundary(rb)
+            }
+        }
+        if left_ok && right_ok { return true }
+        at = pos + 1u64
+    }
+    false
+}
+
+priv fn skip_ws(b: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+    i
+}
+
+priv fn word_end(b: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_import_or_path_line(line: [u8]) -> bool {
+    let n: u64 = line.len
+    let i: u64 = skip_ws(line, 0u64, n)
+    if i >= n { return false }
+    if line[i] == '#' {
+        let j: u64 = skip_ws(line, i + 1u64, n)
+        let e: u64 = word_end(line, j, n)
+        if e > j && (std.bytes.eq(line[j..e], "include") || std.bytes.eq(line[j..e], "import")) {
+            return true
+        }
+        return false
+    }
+    let e: u64 = word_end(line, i, n)
+    if e > i {
+        let first: [u8] = line[i..e]
+        if std.bytes.eq(first, "import")
+            || std.bytes.eq(first, "from")
+            || std.bytes.eq(first, "require")
+            || std.bytes.eq(first, "require_relative")
+            || std.bytes.eq(first, "require_once")
+            || std.bytes.eq(first, "include")
+            || std.bytes.eq(first, "include_once")
+            || std.bytes.eq(first, "use")
+            || std.bytes.eq(first, "mod")
+            || std.bytes.eq(first, "using")
+            || std.bytes.eq(first, "source")
+            || std.bytes.eq(first, "load")
+        {
+            return true
+        }
+        if std.bytes.eq(first, "pub") || std.bytes.eq(first, "extern") {
+            let j: u64 = skip_ws(line, e, n)
+            let w: u64 = word_end(line, j, n)
+            if w > j && (std.bytes.eq(line[j..w], "use") || std.bytes.eq(line[j..w], "mod") || std.bytes.eq(line[j..w], "crate")) {
+                return true
+            }
+        }
+        if std.bytes.eq(first, "export") && std.bytes.find(line, e, n, b"from") < n {
+            return true
+        }
+    }
+    if std.bytes.find(line, i, n, b"require(") < n || std.bytes.find(line, i, n, b"import(") < n {
+        return true
+    }
+    false
+}
+
+priv fn line_is_only_comment(tags: [u8], start: u64, end: u64, raw: [u8]) -> bool {
+    let saw_non_ws: bool = false
+    for i in start..end {
+        let c: u8 = raw[i]
+        if c == ' ' || c == '\t' || c == '\r' { continue }
+        saw_non_ws = true
+        if tags[i] != spoor.symbols.LEX_COMMENT { return false }
+    }
+    saw_non_ws
+}
+
+priv fn clip_snippet(raw: [u8], start: u64, end: u64) -> str {
+    let s: str = std.text.from_utf8_slice(raw[start..end]) ?? ""
+    let trimmed: str = spoor.budget.one_line(s.trim())
+    if trimmed.len() <= 180u64 { return trimmed }
+    let cut: u64 = 177u64
+    while cut > 0u64 && (trimmed.byte(cut) & 0xC0u8) == 0x80u8 { cut -= 1u64 }
+    "${trimmed[0u64..cut]}..."
+}
+
+priv fn line_slice_at(raw: [u8], target_line: u64) -> str {
+    let n: u64 = raw.len
+    let start: u64 = 0u64
+    let lineno: u64 = 1u64
+    while start < n {
+        let end: u64 = std.bytes.find_byte(raw, start, n, '\n')
+        let code_end: u64 = if end > start && raw[end - 1u64] == '\r' { end - 1u64 } else { end }
+        if lineno == target_line {
+            return clip_snippet(raw, start, code_end)
+        }
+        start = if end < n { end + 1u64 } else { n }
+        lineno += 1u64
+    }
+    ""
+}
+
+/// Deterministic pure-Blood Dangling Reference detector across `candidate_files`
+/// for deleted file paths and removed/renamed Definition names.
+pub fn find_dangling_refs(
+    repo_root: str,
+    deleted_rels: Vec<str>,
+    removed_defs: Vec<str>,
+    candidate_files: Vec<(str, Vec<u8>)>,
+    budget_tokens: u64,
+) -> ChangesResult {
+    let deleted_set: Set<str> = Set.new()
+    let targets: Vec<DeletedTarget> = []
+    for d in deleted_rels {
+        if d.len() == 0u64 { continue }
+        let norm: str = spoor.files.normalize_sep(d)
+        while norm.starts_with("./") { norm = norm[2u64..norm.len()].clone() }
+        if deleted_set.insert(norm.clone()) {
+            targets.push(build_deleted_target(norm))
+        }
+    }
+    let defs: Vec<str> = []
+    let def_set: Set<str> = Set.new()
+    for name in removed_defs {
+        if name.len() > 0u64 && def_set.insert(name.clone()) {
+            defs.push(name.clone())
+        }
+    }
+    let found: Vec<DanglingRef> = []
+    let seen: Set<str> = Set.new()
+    for (cand_raw, bytes) in candidate_files {
+        let cand: str = spoor.files.normalize_sep(cand_raw)
+        while cand.starts_with("./") { cand = cand[2u64..cand.len()].clone() }
+        if deleted_set.contains(cand) { continue }
+        let data: [u8] = bytes.view_of()
+        if data.len == 0u64 || spoor.files.is_binary(data) { continue }
+        let (lang, _) = spoor.symbols.language_of(cand, data)
+
+        // 1. Deleted file references (imports, includes, requires, path strings).
+        if targets.len() > 0u64 {
+            let need_file: bool = false
+            for dt in targets {
+                for k in dt.keys {
+                    if std.bytes.find(data, 0u64, data.len, std.bytes.of_str(k.text)) < data.len {
+                        need_file = true
+                        break
+                    }
+                }
+                if need_file { break }
+            }
+            if need_file {
+                let tags: Vec<u8> = if lang != .None {
+                    let (_, t) = spoor.symbols.lex_of(data, lang)
+                    move t
+                } else {
+                    []
+                }
+                let tag_view: [u8] = tags.view_of()
+                let has_tags: bool = tag_view.len == data.len
+                let start: u64 = 0u64
+                let lineno: u64 = 1u64
+                while start < data.len {
+                    let end: u64 = std.bytes.find_byte(data, start, data.len, '\n')
+                    let code_end: u64 = if end > start && data[end - 1u64] == '\r' { end - 1u64 } else { end }
+                    if code_end > start && !(has_tags && line_is_only_comment(tag_view, start, code_end, data)) {
+                        let line_bytes: [u8] = data[start..code_end]
+                        let is_imp: bool = is_import_or_path_line(line_bytes)
+                        for dt in targets {
+                            let matched_conf: str = ""
+                            for k in dt.keys {
+                                if k.import_only && !is_imp { continue }
+                                if contains_path_token(line_bytes, k) {
+                                    if is_imp && k.qualified {
+                                        matched_conf = "import_resolved"
+                                        break
+                                    }
+                                    if matched_conf.len() == 0u64 {
+                                        matched_conf = "name_match"
+                                    }
+                                }
+                            }
+                            if matched_conf.len() > 0u64 {
+                                let dedup: str = "$cand\x00$lineno\x00deleted_file\x00${dt.rel}"
+                                if seen.insert(dedup) {
+                                    found.push(DanglingRef {
+                                        file: cand.clone(),
+                                        line: lineno,
+                                        target: dt.rel.clone(),
+                                        target_kind: "deleted_file",
+                                        snippet: clip_snippet(data, start, code_end),
+                                        confidence: matched_conf,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    start = if end < data.len { end + 1u64 } else { data.len }
+                    lineno += 1u64
+                }
+            }
+        }
+
+        // 2. Removed/renamed Definition references (code lines only, skipping comments/strings).
+        if defs.len() > 0u64 && lang != .None {
+            for def_name in defs {
+                if !spoor.symbols.mentions(data, def_name) { continue }
+                let refs: spoor.symbols.FileRefs = spoor.symbols.analyze_file(data, lang, def_name, false)
+                for hit in refs.hits {
+                    if hit.kind is .Comment | .StringLit | .Text { continue }
+                    let dedup: str = "$cand\x00${hit.line}\x00removed_definition\x00$def_name"
+                    if seen.insert(dedup) {
+                        found.push(DanglingRef {
+                            file: cand.clone(),
+                            line: hit.line,
+                            target: def_name.clone(),
+                            target_kind: "removed_definition",
+                            snippet: line_slice_at(data, hit.line),
+                            confidence: "name_match",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    found.sort_by_key({ (dr: DanglingRef) -> str => "${dr.file}\x00${pad_u64(dr.line)}\x00${dr.target}" })
+    let kept: Vec<DanglingRef> = []
+    let omitted: u64 = 0u64
+    let budget_bytes: u64 = if budget_tokens > 0u64 { budget_tokens * 4u64 } else { std.u64.MAX }
+    let used: u64 = 128u64
+    for dr in found {
+        let est: u64 = dr.file.len() + dr.target.len() + dr.snippet.len() + 72u64
+        if budget_tokens > 0u64 && used + est > budget_bytes {
+            omitted += 1u64
+            continue
+        }
+        used += est
+        kept.push(dr.clone())
+    }
+    let note: str = if omitted > 0u64 { "$omitted dangling references omitted by budget" } else { "" }
+    ChangesResult {
+        mode: "dangling",
+        source: if repo_root.len() > 0u64 { "scan" } else { "memory" },
+        began_ms: 0u64,
+        since_ms: 0u64,
+        complete: true,
+        files: [],
+        dangling: move kept,
+        omitted: omitted,
+        note: note,
+    }
+}
+
+priv fn pad_u64(n: u64) -> str {
+    let s: str = "$n"
+    let pad: u64 = if s.len() < 12u64 { 12u64 - s.len() } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    for _i in 0u64..pad { out.push_byte('0') }
+    out.push_str(s)
+    out.to_str() ?? s
+}
+
+/// Render a `ChangesResult` as compact text or `spoor.changes/v1` JSON.
+pub fn render_changes(res: ChangesResult, json: bool) -> str {
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", CHANGES_SCHEMA)
+        w.field_str("mode", res.mode)
+        w.field_str("source", res.source)
+        w.field_u64("began_ms", res.began_ms)
+        w.field_u64("since_ms", res.since_ms)
+        w.field_bool("complete", res.complete)
+        w.key("files")
+        w.begin_array()
+        for fc in res.files {
+            w.begin_object()
+            w.field_str("rel", fc.rel)
+            w.field_str("kind", fc.kind)
+            w.field_u64("at_ms", fc.at_ms)
+            w.end_object()
+        }
+        w.end_array()
+        w.key("dangling")
+        w.begin_array()
+        for dr in res.dangling {
+            w.begin_object()
+            w.field_str("file", dr.file)
+            w.field_u64("line", dr.line)
+            w.field_str("target", dr.target)
+            w.field_str("target_kind", dr.target_kind)
+            w.field_str("snippet", dr.snippet)
+            w.field_str("confidence", dr.confidence)
+            w.end_object()
+        }
+        w.end_array()
+        w.field_u64("omitted", res.omitted)
+        if res.note.len() > 0u64 { w.field_str("note", res.note) }
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("changes (${res.mode}, source=${res.source}, complete=${res.complete})\n")
+    if res.mode == "files" {
+        if res.files.len() == 0u64 && res.omitted == 0u64 {
+            out.push_str("no file changes\n")
+        } else {
+            for fc in res.files {
+                out.push_str("  ${fc.kind} ${spoor.budget.one_line(fc.rel)}\n")
+            }
+        }
+    } else if res.mode == "dangling" {
+        if res.dangling.len() == 0u64 && res.omitted == 0u64 {
+            out.push_str("no dangling references found\n")
+        } else {
+            for dr in res.dangling {
+                out.push_str("  ${spoor.budget.one_line(dr.file)}:${dr.line} [${dr.confidence}] ${dr.target_kind} ${spoor.budget.one_line(dr.target)}: ${spoor.budget.one_line(dr.snippet)}\n")
+            }
+        }
+    }
+    if res.omitted > 0u64 {
+        out.push_str("... (+${res.omitted} omitted by budget)\n")
+    }
+    if res.note.len() > 0u64 {
+        out.push_str("note: ${spoor.budget.one_line(res.note)}\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ---------- tests ----------
+
+test "build_file_changes sorts deterministically, tracks budget omission, and reports incomplete history" {
+    let entries: Vec<FileChange> = [
+        FileChange { rel: "src/z.rs", kind: "deleted", at_ms: 300 },
+        FileChange { rel: "src/a.rs", kind: "added", at_ms: 100 },
+        FileChange { rel: "src/m.rs", kind: "modified", at_ms: 200 },
+    ]
+    let full: ChangesResult = build_file_changes(entries.clone(), 50, 50, true, "daemon", 0)
+    assert full.mode == "files" && full.source == "daemon" && full.complete && full.omitted == 0
+    assert full.files.len() == 3
+    assert full.files[0].rel == "src/a.rs" && full.files[0].kind == "added"
+    assert full.files[1].rel == "src/m.rs" && full.files[1].kind == "modified"
+    assert full.files[2].rel == "src/z.rs" && full.files[2].kind == "deleted"
+
+    let bounded: ChangesResult = build_file_changes(entries, 50, 120, false, "daemon", 50)
+    assert !bounded.complete
+    assert bounded.files.len() < 3 && bounded.omitted > 0
+    assert bounded.note.contains("incomplete") && bounded.note.contains("omitted")
+
+    let j: str = render_changes(full, true)
+    assert j.contains("\"schema\":\"spoor.changes/v1\"")
+    assert j.contains("\"kind\":\"deleted\"")
+    let t: str = render_changes(bounded, false)
+    assert t.contains("changes (files, source=daemon, complete=false)")
+    assert t.contains("omitted by budget")
+}
+
+test "find_dangling_refs detects deleted file imports, ignores comments, and avoids generic stem noise" {
+    let cands: Vec<(str, Vec<u8>)> = [
+        ("src/app.ts", std.bytes.of_str("import { verify } from './token_store';\n// token_store comment only\nexport const x = 1;\n")),
+        ("src/other.ts", std.bytes.of_str("import { x } from './token_store_extra';\n")),
+        ("src/mod_user.py", std.bytes.of_str("from auth.session_mgr import Session\n# auth/index.py comment\n")),
+        ("src/deleted_self.ts", std.bytes.of_str("import { verify } from './token_store';\n")),
+        ("src/generic_user.ts", std.bytes.of_str("import { a } from './other/index';\n")),
+        ("src/generic_real.ts", std.bytes.of_str("import { a } from './auth/index';\n")),
+        ("src/c_user.c", std.bytes.of_str("#include \"util/codec.h\"\n")),
+        ("src/caller.rs", std.bytes.of_str("fn run() {\n    // old_helper() in comment\n    let s = \"old_helper()\";\n    old_helper();\n}\n")),
+    ]
+    let res: ChangesResult = find_dangling_refs(
+        "/repo",
+        ["src/token_store.ts", "auth/session_mgr.py", "auth/index.ts", "util/codec.h", "src/deleted_self.ts"],
+        ["old_helper"],
+        cands,
+        0,
+    )
+    assert res.mode == "dangling" && res.source == "scan" && res.complete && res.omitted == 0
+
+    let saw_app_ts: bool = false
+    let saw_mod_user: bool = false
+    let saw_generic_real: bool = false
+    let saw_c_user: bool = false
+    let saw_caller_rs: bool = false
+    for dr in res.dangling {
+        assert dr.file != "src/other.ts"
+        assert dr.file != "src/deleted_self.ts"
+        assert dr.file != "src/generic_user.ts"
+        if dr.file == "src/app.ts" {
+            assert dr.line == 1 && dr.target == "src/token_store.ts" && dr.target_kind == "deleted_file"
+            assert dr.confidence == "name_match" || dr.confidence == "import_resolved"
+            saw_app_ts = true
+        }
+        if dr.file == "src/mod_user.py" {
+            assert dr.line == 1 && dr.target == "auth/session_mgr.py" && dr.confidence == "import_resolved"
+            saw_mod_user = true
+        }
+        if dr.file == "src/generic_real.ts" {
+            assert dr.line == 1 && dr.target == "auth/index.ts" && dr.confidence == "import_resolved"
+            saw_generic_real = true
+        }
+        if dr.file == "src/c_user.c" {
+            assert dr.line == 1 && dr.target == "util/codec.h" && dr.confidence == "import_resolved"
+            saw_c_user = true
+        }
+        if dr.file == "src/caller.rs" {
+            assert dr.line == 4 && dr.target == "old_helper" && dr.target_kind == "removed_definition" && dr.confidence == "name_match"
+            saw_caller_rs = true
+        }
+    }
+    assert saw_app_ts && saw_mod_user && saw_generic_real && saw_c_user && saw_caller_rs
+
+    let json_out: str = render_changes(res, true)
+    assert json_out.contains("\"schema\":\"spoor.changes/v1\"")
+    assert json_out.contains("\"target_kind\":\"deleted_file\"")
+    assert json_out.contains("\"target_kind\":\"removed_definition\"")
+    let text_out: str = render_changes(res, false)
+    assert text_out.contains("src/caller.rs:4 [name_match] removed_definition old_helper")
+}
+
+test "find_dangling_refs honors budget_tokens and reports omitted count" {
+    let cands: Vec<(str, Vec<u8>)> = [
+        ("src/a.rs", std.bytes.of_str("fn f1() { gone_fn(); }\n")),
+        ("src/b.rs", std.bytes.of_str("fn f2() { gone_fn(); }\n")),
+        ("src/c.rs", std.bytes.of_str("fn f3() { gone_fn(); }\n")),
+        ("src/d.rs", std.bytes.of_str("fn f4() { gone_fn(); }\n")),
+    ]
+    let res: ChangesResult = find_dangling_refs("/repo", [], ["gone_fn"], cands, 60)
+    assert res.dangling.len() < 4 && res.omitted > 0
+    assert res.dangling.len() + res.omitted == 4
+    assert res.note.contains("omitted")
+}

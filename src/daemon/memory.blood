@@ -59,6 +59,8 @@ pub struct RecallReply {
     /// What `version` in `files` is counted by; 0 if nothing can be proven.
     pub watch: u64,
     pub files: Vec<Recalled>,
+    /// Paths previously sent to this session that have since been deleted.
+    pub deleted_paths: Vec<str> = [],
 }
 
 /// Sessions times repos kept at most; the one not used for longest goes.
@@ -198,6 +200,9 @@ pub fn mark(mut found: spoor.search.Found, session: str, repo: str, reply: Recal
     let straddled: bool = reply.watch != found.watched.watch
     let watch: u64 = if straddled { 0 } else { reply.watch }
     found.memory = .Some(spoor.search.Memory { session: session.clone(), repo: repo.clone(), era: reply.era, watch: watch })
+    if reply.deleted_paths.len() > 0 {
+        found.deleted_since_sent = reply.deleted_paths.clone()
+    }
     let by_version: Map<u64, u64> = Map.new()
     for i in 0..reply.files.len() { by_version.insert(reply.files[i].version, i) }
     for f in mut found.files {

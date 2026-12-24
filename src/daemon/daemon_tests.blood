@@ -624,3 +624,152 @@ priv fn run_v03_rpc_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock
     let _ = send_rpc(info, encode_shutdown_req(info.token))
 }
 
+test "OP_CHANGES protocol codec round trips all ChangeKinds and truncation" {
+    let tok: Vec<u8> = Vec.filled(32, 7u8)
+    let raw_req: Vec<u8> = encode_changes_req(tok, "/repo", 12345u64)
+    assert raw_req[32u64] == OP_CHANGES
+    let req: ChangesRequest = decode_changes_req(mut Cursor.new(move raw_req, 33u64))?
+    assert req.repo_root == "/repo" && req.since_ms == 12345u64
+
+    let resp: ChangesResponse = ChangesResponse {
+        began_ms: 100u64,
+        since_ms: 200u64,
+        watched: spoor.search.Watched { began_ms: 100u64, since_ms: 200u64, watch: 9u64 },
+        entries: [
+            ChangeEntry { rel: "a.rs", kind: .Added, at_ms: 210u64, old_file_id: 0u32 },
+            ChangeEntry { rel: "b.rs", kind: .Modified, at_ms: 220u64, old_file_id: 3u32 },
+            ChangeEntry { rel: "c.rs", kind: .Deleted, at_ms: 230u64, old_file_id: 4u32 },
+        ],
+        truncated: true,
+    }
+    let raw_resp: Vec<u8> = encode_changes_resp(resp)
+    assert raw_resp[0u64] == STATUS_OK
+    let dec: ChangesResponse = decode_changes_resp(mut Cursor.new(move raw_resp, 1u64))?
+    assert dec.began_ms == 100u64 && dec.since_ms == 200u64 && dec.truncated
+    assert dec.watched.watch == 9u64 && dec.entries.len() == 3u64
+    assert dec.entries[0u64].rel == "a.rs" && dec.entries[0u64].kind == .Added && dec.entries[0u64].old_file_id == 0u32
+    assert dec.entries[1u64].rel == "b.rs" && dec.entries[1u64].kind == .Modified && dec.entries[1u64].old_file_id == 3u32
+    assert dec.entries[2u64].rel == "c.rs" && dec.entries[2u64].kind == .Deleted && dec.entries[2u64].old_file_id == 4u32
+}
+
+test "in-process daemon OP_CHANGES records added, modified, deleted and OP_RECALL surfaces deleted_since_sent" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, SockTimeoutSys } {
+            provide { std.tasks.PoolTasks } {
+                let base: str = "/tmp/spoor-daemon-wave2-${std.sys.Process.pid()}"
+                let rt: str = "$base/rt"
+                let repo: str = "$base/repo"
+                let _ = try std.sys.Fs.remove_tree(base)
+                defer { let _ = try std.sys.Fs.remove_tree(base) }
+                std.sys.Fs.make_dir_all(repo)?
+                std.sys.write_text("$repo/keep.rs", "fn keep() {}\n")?
+                std.sys.write_text("$repo/mod.rs", "fn mod_v1() {}\n")?
+                std.sys.write_text("$repo/gone.rs", "fn gone() {}\n")?
+                let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
+
+                scope {
+                    let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        run_wave2_client(rt, repo)
+                    }
+                    let _ = try run_server_cfg(rt, 16u64, "test-wave2", 60_000u64, 60_000u64)
+                    std.tasks.Task.join_ok(move cli)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_wave2_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
+    let deadline: u64 = spoor.index.now_ms() + 3000u64
+    let maybe_info: Option<DaemonInfo> = .None
+    while spoor.index.now_ms() < deadline {
+        if read_info(rt) is .Some(i) {
+            if probe_ping(i) is .Some(_) {
+                maybe_info = .Some(i)
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let .Some(info) = maybe_info else { assert false; return }
+    assert client_attach(info, repo, false) is .Ok(_)
+
+    // Search gone.rs and remember it in session "sess-w2".
+    let sreq: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "gone",
+        rules: spoor.query.Rules {}, files_with_matches: false, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    let sraw: Vec<u8> = match send_rpc(info, encode_search_req(info.token, sreq)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let found: spoor.search.Found = match (try decode_found(mut Cursor.new(move sraw, 1u64), repo, spoor.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert found.files.len() == 1u64
+    let gone_ver: u64 = found.files[0u64].version
+    let initial_watch: u64 = found.watched.watch
+    let initial_asked: u64 = found.watched.asked_ms
+    let rraw0: Vec<u8> = match send_rpc(info, encode_recall_req(info.token, RecallRequest { repo_root: repo.clone(), session: "sess-w2", versions: [gone_ver] })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let rec0: RecallReply = match (try decode_recalled(mut Cursor.new(move rraw0, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let served: spoor.search.Served = spoor.search.Served {
+        memory: spoor.search.Memory { session: "sess-w2", repo: repo.clone(), era: rec0.era, watch: initial_watch },
+        asked_ms: initial_asked,
+        files: [(gone_ver, [(1u64, found.files[0u64].shown[0u64].fingerprint())])],
+    }
+    let _ = send_rpc(info, encode_remember_req(info.token, served))
+
+    // Wait briefly for watcher events to coalesce cleanly, then add, modify, delete.
+    std.sys.Clock.sleep(std.time.nanos(25_000_000u64))
+    let _ = try std.sys.write_text("$repo/added.rs", "fn added() {}\n")
+    let _ = try std.sys.write_text("$repo/mod.rs", "fn mod_v2() {}\n")
+    let _ = try std.sys.Fs.remove("$repo/gone.rs")
+    std.sys.Clock.sleep(std.time.nanos(50_000_000u64))
+
+    // OP_CHANGES reports all three change kinds.
+    let ch: ChangesResponse = match try_changes_with(info, repo, 0u64) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert !ch.truncated
+    let saw_add: bool = false
+    let saw_mod: bool = false
+    let saw_del: bool = false
+    for e in ch.entries {
+        if e.rel == "added.rs" && e.kind == .Added { saw_add = true }
+        if e.rel == "mod.rs" && e.kind == .Modified { saw_mod = true }
+        if e.rel == "gone.rs" && e.kind == .Deleted && e.old_file_id + 1u32 == gone_ver.to_u32() { saw_del = true }
+    }
+    assert saw_add && saw_mod && saw_del
+
+    // OP_CHANGES with since_ms in the future returns zero entries.
+    let ch_empty: ChangesResponse = match try_changes_with(info, repo, ch.watched.asked_ms + 60_000u64) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert ch_empty.entries.len() == 0u64
+
+    // OP_RECALL surfaces gone.rs as .Deleted and in deleted_paths even when versions is empty.
+    let rraw1: Vec<u8> = match send_rpc(info, encode_recall_req(info.token, RecallRequest { repo_root: repo.clone(), session: "sess-w2", versions: [] })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let rec1: RecallReply = match (try decode_recalled(mut Cursor.new(move rraw1, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert rec1.deleted_paths == ["gone.rs"]
+    assert rec1.files.len() == 1u64 && rec1.files[0u64].version == gone_ver && rec1.files[0u64].state == .Deleted
+
+    let _ = send_rpc(info, encode_shutdown_req(info.token))
+}
+
+

@@ -276,6 +276,9 @@ priv fn render(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, shape
     if ctx_note.len() > 0 && !shape.files_with_matches {
         out.push_str("$ctx_note\n")
     }
+    if found.deleted_since_sent.len() > 0 && !shape.files_with_matches {
+        out.push_str("deleted since sent: ${one_line(std.text.join(found.deleted_since_sent, ", "))}\n")
+    }
     if scoped {
         out.push_str("scope: ${found.examined} examined, ${found.files.len()} matched")
         if !shape.files_only {
@@ -339,6 +342,7 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
         w.field_str("path", f.path)
         w.field_u64("total_matches", f.total)
         if f.sent == .Changed { w.field_bool("changed_since_sent", true) }
+        if f.sent == .Deleted { w.field_bool("deleted_since_sent", true) }
         w.key("matches")
         w.begin_array()
         let elsewhere: bool = false
@@ -390,6 +394,12 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
     if x.earlier_matches > 0 { w.field_u64("earlier_matches", x.earlier_matches) }
     if x.uncollected_matches > 0 { w.field_u64("uncollected_matches", x.uncollected_matches) }
     if x.drifted { w.field_bool("cursor_drift", true) }
+    if found.deleted_since_sent.len() > 0 {
+        w.key("deleted_since_sent")
+        w.begin_array()
+        for p in found.deleted_since_sent { w.str(p) }
+        w.end_array()
+    }
     if has_groups(x.rollup) {
         w.key("rollup")
         w.begin_object()

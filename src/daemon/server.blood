@@ -28,6 +28,7 @@ priv linear enum RepoCmd {
     PlanSearch { req: SearchRequest, q: spoor.query.Query, expr: Option<spoor.query.QueryExpr>, reply: std.sync.Sink<std.Result<PlanResult, str>> },
     PlanReadFile { req: ReadFileRequest, reply: std.sync.Sink<std.Result<ReadFilePlan, str>> },
     ListFiles { req: FindFilesRequest, reply: std.sync.Sink<std.Result<FindFilesResponse, str>> },
+    Changes { req: ChangesRequest, reply: std.sync.Sink<std.Result<ChangesResponse, str>> },
     Recall { req: RecallRequest, reply: std.sync.Sink<RecallReply> },
     Remember { served: spoor.search.Served, reply: std.sync.Sink<()> },
     Forget { session: str, repo: str, reply: std.sync.Sink<()> },
@@ -45,6 +46,7 @@ priv fn drop_repo_cmd(move cmd: RepoCmd) {
         .PlanSearch { req: _, q: _, expr: _, reply } => std.sync.Sink.release(move reply),
         .PlanReadFile { req: _, reply } => std.sync.Sink.release(move reply),
         .ListFiles { req: _, reply } => std.sync.Sink.release(move reply),
+        .Changes { req: _, reply } => std.sync.Sink.release(move reply),
         .Recall { req: _, reply } => std.sync.Sink.release(move reply),
         .Remember { served: _, reply } => std.sync.Sink.release(move reply),
         .Forget { session: _, repo: _, reply } => std.sync.Sink.release(move reply),
@@ -336,7 +338,7 @@ priv fn handle_connection(
         let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
-    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET && op != OP_READ_FILE && op != OP_FIND_FILES {
+    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET && op != OP_READ_FILE && op != OP_FIND_FILES && op != OP_CHANGES {
         let _ = try write_frame_deadline(fd, encode_err(STATUS_ERR, "unknown op").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
@@ -517,6 +519,23 @@ priv fn dispatch_op(
             .Err(w) => encode_err(STATUS_ERR, w),
         }
     }
+    if op == OP_CHANGES {
+        let req: ChangesRequest = match (try decode_changes_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<ChangesResponse, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Changes { req: req, reply: rch.sink() })
+        let res: std.Result<ChangesResponse, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match move res {
+            .Ok(resp) => encode_changes_resp(resp),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
+    }
     if op == OP_RECALL {
         let req: RecallRequest = match (try decode_recall_req(mut cur)) {
             .Ok(v) => v,
@@ -669,6 +688,13 @@ priv fn repo_actor(
             .ListFiles { req, reply } => {
                 let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
                 let res: std.Result<FindFilesResponse, str> = actor_list_files(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.include_hidden, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .Changes { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<ChangesResponse, str> = actor_changes(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.since_ms, cache)
                 let _ = std.sync.Sink.send(reply, move res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
@@ -862,6 +888,25 @@ priv fn actor_list_files(
         .Ok(resp) => .Ok(move resp),
         .Err(u) => .Err(u.why),
     }
+}
+
+priv fn actor_changes(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    since_ms: u64,
+    cache: GlobalCache,
+) -> std.Result<ChangesResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let resp: ChangesResponse = target.changes(since_ms, cache)
+    std.Vec.push_linear(mut repos, move target)
+    .Ok(move resp)
 }
 
 /// Detach a repo whose index was replaced, but keep what is known of its

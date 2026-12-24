@@ -26,6 +26,8 @@ pub const OP_FORGET: u8 = 13u8
 pub const OP_READ_FILE: u8 = 14u8
 /// List live repository files straight from daemon RAM (`base` + `overlay` minus tombstones).
 pub const OP_FIND_FILES: u8 = 15u8
+/// Return journaled added/modified/deleted changes after a synchronous watcher drain.
+pub const OP_CHANGES: u8 = 17u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -199,6 +201,19 @@ pub struct FindFilesResponse {
     pub watched: spoor.search.Watched = spoor.search.Watched {},
 }
 
+pub struct ChangesRequest {
+    pub repo_root: str,
+    pub since_ms: u64 = 0,
+}
+
+pub struct ChangesResponse {
+    pub began_ms: u64 = 0,
+    pub since_ms: u64 = 0,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub entries: Vec<ChangeEntry> = [],
+    pub truncated: bool = false,
+}
+
 // ---------------- low-level framing ----------------
 
 /// Enable TCP_NODELAY (and SO_NOSIGPIPE on macOS) on a daemon RPC socket.
@@ -356,12 +371,16 @@ priv fn put_str_vec(mut b: std.bytes.Bytes, items: Vec<str>) {
     for it in items { put_str(mut b, it) }
 }
 
-priv fn Cursor.str_vec(mut c: Cursor) -> Vec<str> fails { ProtoError } {
+priv fn Cursor.str_vec_max(mut c: Cursor, max_items: u64) -> Vec<str> fails { ProtoError } {
     let n: u64 = c.u32()?.to_u64()
-    if n > 1024u64 { fail ProtoError { why: "too many filter items" } }
+    if n > max_items { fail ProtoError { why: "too many items" } }
     let out: Vec<str> = Vec.with_capacity(n)
     for _i in 0u64..n { out.push(c.str()?) }
     out
+}
+
+priv fn Cursor.str_vec(mut c: Cursor) -> Vec<str> fails { ProtoError } {
+    c.str_vec_max(1024u64)?
 }
 
 pub fn encode_search_req(token: Vec<u8>, req: SearchRequest) -> Vec<u8> {
@@ -731,14 +750,15 @@ pub fn encode_recalled(r: RecallReply) -> Vec<u8> {
     b.push_u32_le(r.files.len().to_u32())
     for f in r.files {
         b.push_u64_le(f.version)
-        b.push_byte(match f.state { .Never => 0u8, .Same => 1u8, .Changed => 2u8, .Unproven => 3u8 })
+        b.push_byte(match f.state { .Never => 0u8, .Same => 1u8, .Changed => 2u8, .Unproven => 3u8, .Deleted => 4u8 })
         put_lines(mut b, f.lines)
     }
+    put_str_vec(mut b, r.deleted_paths)
     std.bytes.Bytes.into_vec(move b)
 }
 
 pub fn decode_recalled(mut c: Cursor) -> RecallReply fails { ProtoError } {
-    let out: RecallReply = RecallReply { era: c.u64()?, watch: c.u64()?, files: [] }
+    let out: RecallReply = RecallReply { era: c.u64()?, watch: c.u64()?, files: [], deleted_paths: [] }
     let n: u64 = c.u32()?.to_u64()
     for _i in 0..n {
         let version: u64 = c.u64()?
@@ -747,9 +767,13 @@ pub fn decode_recalled(mut c: Cursor) -> RecallReply fails { ProtoError } {
             1u8 => .Same,
             2u8 => .Changed,
             3u8 => .Unproven,
+            4u8 => .Deleted,
             _ => fail ProtoError { why: "bad state" },
         }
         out.files.push(Recalled { version: version, state: state, lines: c.lines()? })
+    }
+    if c.pos < c.data.len() {
+        out.deleted_paths = c.str_vec_max(SENT_FILES_MAX)?
     }
     out
 }
@@ -884,6 +908,66 @@ pub fn decode_find_files_resp(mut c: Cursor) -> FindFilesResponse fails { ProtoE
         files.push(ListedFile { rel: rel, mtime_ns: mtime_ns, size: size, hidden: hidden })
     }
     FindFilesResponse { files: move files, watched: watched }
+}
+
+pub fn encode_changes_req(token: Vec<u8>, repo_root: str, since_ms: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_CHANGES)
+    put_str(mut b, repo_root)
+    b.push_u64_le(since_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_changes_req(mut c: Cursor) -> ChangesRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let since_ms: u64 = c.u64()?
+    ChangesRequest { repo_root: repo_root, since_ms: since_ms }
+}
+
+pub fn encode_changes_resp(resp: ChangesResponse) -> Vec<u8> {
+    let est: u64 = 64u64 + resp.entries.len() * 48u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    b.push_u64_le(resp.began_ms)
+    b.push_u64_le(resp.since_ms)
+    encode_watched(mut b, resp.watched)
+    b.push_byte(if resp.truncated { 1u8 } else { 0u8 })
+    b.push_u32_le(resp.entries.len().to_u32())
+    for e in resp.entries {
+        put_str(mut b, e.rel)
+        b.push_byte(match e.kind { .Added => 0u8, .Modified => 1u8, .Deleted => 2u8 })
+        b.push_u64_le(e.at_ms)
+        b.push_u32_le(e.old_file_id)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_changes_resp(mut c: Cursor) -> ChangesResponse fails { ProtoError } {
+    let began_ms: u64 = c.u64()?
+    let since_ms: u64 = c.u64()?
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let truncated: bool = c.u8()? != 0u8
+    let n: u64 = c.u32()?.to_u64()
+    if n > JOURNAL_MAX { fail ProtoError { why: "too many change entries" } }
+    let entries: Vec<ChangeEntry> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        let rel: str = c.str()?
+        let kind: ChangeKind = match c.u8()? {
+            0u8 => .Added,
+            1u8 => .Modified,
+            2u8 => .Deleted,
+            _ => fail ProtoError { why: "bad change kind" },
+        }
+        let at_ms: u64 = c.u64()?
+        let old_file_id: u32 = c.u32()?
+        entries.push(ChangeEntry { rel: rel, kind: kind, at_ms: at_ms, old_file_id: old_file_id })
+    }
+    ChangesResponse {
+        began_ms: began_ms,
+        since_ms: since_ms,
+        watched: watched,
+        entries: move entries,
+        truncated: truncated,
+    }
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

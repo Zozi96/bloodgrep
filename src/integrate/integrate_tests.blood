@@ -28,19 +28,71 @@ test "toml upsert and remove preserves neighbors" {
 
 test "yaml upsert and remove preserves neighbors" {
     let orig: str = "# hermes config\nmcp_servers:\n  other:\n    command: \"foo\"\nplugins:\n  enabled:\n    - existing\n"
-    let added: str = yaml_upsert_hermes_bloodgrep(orig, "/bin/bloodgrep")
+    let added: str = yaml_upsert_hermes_bloodgrep(orig, "/bin/bloodgrep")?
     assert added.contains("# hermes config")
     assert added.contains("other:")
     assert added.contains("bloodgrep:")
     assert added.contains("- existing")
     assert added.contains("- bloodgrep")
-    let again: str = yaml_upsert_hermes_bloodgrep(added, "/usr/bin/bloodgrep")
+    let again: str = yaml_upsert_hermes_bloodgrep(added, "/usr/bin/bloodgrep")?
     assert again.contains("/usr/bin/bloodgrep")
-    let removed: str = yaml_remove_hermes_bloodgrep(again)
+    let removed: str = yaml_remove_hermes_bloodgrep(again)?
     assert removed.contains("# hermes config")
     assert removed.contains("other:")
     assert removed.contains("- existing")
     assert !removed.contains("bloodgrep")
+}
+
+test "yaml flow-style enabled lists roundtrip cleanly without losing entries" {
+    let orig: str = "# flow\nmcp_servers:\n  other:\n    command: \"other\"\nplugins:\n  enabled: [memory, web]\n"
+    let added: str = yaml_upsert_hermes_bloodgrep(orig, "/bin/bloodgrep")?
+    assert added.contains("enabled: [memory, web, bloodgrep]")
+    assert added.count("enabled:") == 1u64
+    let again: str = yaml_upsert_hermes_bloodgrep(added, "/usr/bin/bloodgrep")?
+    assert again.contains("enabled: [memory, web, bloodgrep]")
+    assert again.count("bloodgrep") == 3u64
+    assert again.contains("/usr/bin/bloodgrep")
+    let removed: str = yaml_remove_hermes_bloodgrep(again)?
+    assert removed.contains("enabled: [memory, web]")
+    assert !removed.contains("bloodgrep")
+
+    let quoted: str = "plugins:\n  enabled: [\"memory\", 'web'] # user plugins\n"
+    let q_added: str = yaml_upsert_hermes_bloodgrep(quoted, "/bin/bloodgrep")?
+    assert q_added.contains("enabled: [\"memory\", 'web', bloodgrep] # user plugins")
+    let q_removed: str = yaml_remove_hermes_bloodgrep(q_added)?
+    assert q_removed.contains("enabled: [\"memory\", 'web'] # user plugins")
+
+    let single_flow: str = "plugins:\n  enabled: [bloodgrep]\n"
+    let sf_removed: str = yaml_remove_hermes_bloodgrep(single_flow)?
+    assert sf_removed.contains("enabled: []")
+
+    let single_block: str = "mcp_servers:\n  bloodgrep:\n    command: \"/bin/bg\"\nplugins:\n  enabled:\n    - bloodgrep\n"
+    let sb_removed: str = yaml_remove_hermes_bloodgrep(single_block)?
+    assert sb_removed.contains("mcp_servers: {}")
+    assert sb_removed.contains("enabled: []")
+
+    let two_space: str = "plugins:\n  enabled:\n  - existing\n"
+    let ts_added: str = yaml_upsert_hermes_bloodgrep(two_space, "/bin/bg")?
+    assert ts_added.contains("  - bloodgrep\n  - existing")
+    let ts_removed: str = yaml_remove_hermes_bloodgrep(ts_added)?
+    assert ts_removed.contains("  - existing")
+    assert !ts_removed.contains("bloodgrep")
+}
+
+test "yaml rejects unsupported config forms" {
+    let bad_cases: Vec<str> = [
+        "plugins:\n  enabled: [\n    memory,\n    web\n  ]\n",
+        "plugins:\n  enabled: memory\n",
+        "plugins:\n  enabled: *defaults\n",
+        "plugins: { enabled: [memory] }\n",
+        "plugins:\n  enabled: [[memory]]\n",
+        "plugins:\n  enabled:\n    foo: bar\n",
+        "plugins:\n  enabled: [memory]\n  enabled: [web]\n",
+        "mcp_servers: [a, b]\n",
+    ]
+    for raw in bad_cases {
+        assert (try yaml_upsert_hermes_bloodgrep(raw, "/bin/bg")) is .Err(_)
+    }
 }
 
 test "opencode v2 and v1 roundtrip" {

@@ -419,11 +419,90 @@ console.log("OPENCODE_OK");
         print("ok   hooks (all 6 agents, threshold, dedup, live OpenCode JS & Hermes Python plugins) work")
 
 
+def test_hermes_flow_style_yaml(bin_path):
+    try:
+        import yaml as pyyaml
+    except ImportError:
+        pyyaml = None
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        home = tmp / "home"
+        state = tmp / "state"
+        rt = tmp / "rt"
+        (home / ".hermes").mkdir(parents=True)
+        state.mkdir()
+        rt.mkdir()
+        cfg = home / ".hermes/config.yaml"
+        orig = (
+            "# hermes flow config\n"
+            "mcp_servers:\n"
+            "  other:\n"
+            "    command: \"other\"\n"
+            "plugins:\n"
+            "  enabled: [memory, web]\n"
+        )
+        cfg.write_text(orig, encoding="utf-8")
+        env = make_env(home, state, rt)
+
+        res = run([bin_path, "setup", "--agent", "hermes"], env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        after = cfg.read_text(encoding="utf-8")
+        assert after.count("enabled:") == 1, after
+        assert "enabled: [memory, web, bloodgrep]" in after, after
+        assert "other:" in after and "bloodgrep:" in after, after
+        if pyyaml is not None:
+            parsed = pyyaml.safe_load(after)
+            assert parsed["plugins"]["enabled"] == ["memory", "web", "bloodgrep"], parsed
+
+        # Idempotent re-run produces identical output.
+        res2 = run([bin_path, "setup", "--agent", "hermes"], env=env)
+        assert res2.returncode == 0, res2.stdout + res2.stderr
+        assert cfg.read_text(encoding="utf-8") == after
+
+        doc = run([bin_path, "doctor", "--agent", "hermes"], env=env)
+        assert doc.returncode == 0 and "hermes: ok" in doc.stdout, doc.stdout + doc.stderr
+
+        rem = run([bin_path, "setup", "--agent", "hermes", "--remove"], env=env)
+        assert rem.returncode == 0, rem.stdout + rem.stderr
+        after_rem = cfg.read_text(encoding="utf-8")
+        assert "enabled: [memory, web]" in after_rem, after_rem
+        assert "bloodgrep" not in after_rem, after_rem
+        assert "other:" in after_rem, after_rem
+        if pyyaml is not None:
+            parsed_rem = pyyaml.safe_load(after_rem)
+            assert parsed_rem["plugins"]["enabled"] == ["memory", "web"], parsed_rem
+
+        # Unsupported multi-line flow list is rejected without modifying config or writing plugin files.
+        home2 = tmp / "home2"
+        state2 = tmp / "state2"
+        (home2 / ".hermes").mkdir(parents=True)
+        state2.mkdir()
+        cfg2 = home2 / ".hermes/config.yaml"
+        unsupported = (
+            "plugins:\n"
+            "  enabled: [\n"
+            "    memory,\n"
+            "    web\n"
+            "  ]\n"
+        )
+        cfg2.write_bytes(unsupported.encode("utf-8"))
+        before_bytes = cfg2.read_bytes()
+        env2 = make_env(home2, state2, rt)
+        bad = run([bin_path, "setup", "--agent", "hermes"], env=env2)
+        assert bad.returncode == 1, bad.stdout + bad.stderr
+        assert "plugins.enabled" in bad.stderr, bad.stderr
+        assert cfg2.read_bytes() == before_bytes
+        assert not (home2 / ".hermes/plugins/bloodgrep").exists()
+        print("ok   Hermes flow-style YAML enabled lists roundtrip and unsupported forms are refused cleanly")
+
+
 def main():
     bin_path = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "./bloodgrep").resolve())
     test_manifests_and_template_sync()
     test_setup_doctor_remove_all_agents(bin_path)
     test_opencode_v1_and_project_scope(bin_path)
+    test_hermes_flow_style_yaml(bin_path)
     test_uninstall_integration_cleanup(bin_path)
     test_hooks_all_agents_and_threshold(bin_path)
     print("ALL INTEGRATION TESTS PASSED")

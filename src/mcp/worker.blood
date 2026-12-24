@@ -140,6 +140,22 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
     } else if want_index {
         opts.use_index = .Always
     }
+    let order: spoor.rank.Order = match member(args, "order").as_str() ?? "ranked" {
+        "ranked" => .Ranked,
+        "walk" => .Walk,
+        other => return tool_error(id, "search_code", spoor.budget.one_line("'order' is ranked or walk, not $other")),
+    }
+    let overview: spoor.budget.Overview = match member(args, "overview").as_str() ?? "auto" {
+        "auto" => .Auto,
+        "on" => .On,
+        "off" => .Off,
+        other => return tool_error(id, "search_code", spoor.budget.one_line("'overview' is auto, on or off, not $other")),
+    }
+    let token: str = member(args, "cursor").as_str() ?? ""
+    let page: spoor.budget.Request = try {
+        spoor.budget.request(pattern, rules, q, search_root, opts, shape, order, overview, if token.len() > 0 { .Some(token) } else { .None })?
+    } catch { spoor.contract.BadCursor { why: w } => return tool_error(id, "search_code", w) }
+    opts = spoor.budget.collecting(opts)
     let root_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(search_root)?) } catch { std.sys.IoError { .. } => .None }
     let root_is_dir: bool = false
     let root_ok: bool = match root_stat {
@@ -176,9 +192,12 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> 
     } else {
         spoor.search.run(search_root, q, opts)
     }
-    let texts: Vec<str> = [spoor.budget.present(found, shape)]
+    let route: spoor.search.Route = found.route.clone()
+    let shown: spoor.budget.Paged = spoor.budget.present_page(move found, page)
+    let texts: Vec<str> = [shown.text]
+    if shown.drifted { texts.push("note: ${spoor.budget.DRIFTED}") }
     // A repo too small for an index is no news; the rest can be acted on.
-    if found.route is .NoIndex(w) { texts.push(spoor.budget.one_line("note: read every file, without the index ($w)")) }
+    if route is .NoIndex(w) { texts.push(spoor.budget.one_line("note: read every file, without the index ($w)")) }
     tool_result(id, texts, false)
 }
 

@@ -1,0 +1,137 @@
+namespace spoor.budget
+
+// ---------- tests, all through present_page ----------
+
+/// `n` files in three folders with `each` matching lines, all collected.
+priv fn many(n: u64, each: u64) -> spoor.search.Found {
+    let found: spoor.search.Found = spoor.search.Found { root: ".", filters: spoor.files.Filters {}, files: [], total: n * each, examined: 500, route: .Scan }
+    for i in 0..n {
+        let f: spoor.search.FileRec = spoor.search.FileRec { path: "src/d${i % 3}/f$i.rs", total: each, shown: [] }
+        for l in 0..each { f.shown.push(spoor.search.MatchRec { line: l * 2 + 1, text: "use $i of $l", clipped: false }) }
+        found.files.push(move f)
+    }
+    found
+}
+
+priv fn json_of(p: Paged) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(p.text)? }
+
+priv fn number(v: std.json.Value, key: str) -> u64 { (v.get(key) catch { std.NotFound { .. } => return 0 }).as_u64() ?? 0 }
+
+priv fn string(v: std.json.Value, key: str) -> str { (v.get(key) catch { std.NotFound { .. } => return "" }).as_str() ?? "" }
+
+/// The ids on all pages, following `next` to the end.
+priv fn all_ids(found: spoor.search.Found, r: Request) -> Vec<str> fails { std.json.Bad, std.NotFound, spoor.contract.BadCursor } {
+    let ids: Vec<str> = []
+    let req: Request = r.clone()
+    for _page in 0..1000 {
+        let v: std.json.Value = json_of(present_page(found.clone(), req))?
+        for f in 0..number(v, "shown_files") {
+            let matches: std.json.Value = v.get("files")?.at(f)?.get("matches")?
+            for i in 0..matches.len() { ids.push(string(matches.at(i)?, "id")) }
+        }
+        // What was shown, is left and came before is always everything.
+        assert number(v, "shown_matches") + number(v, "omitted_matches") + number(v, "earlier_matches") == number(v, "total_matches")
+        let next: str = string(v, "next")
+        if next.len() == 0 { return ids }
+        req.cursor = .Some(spoor.contract.open_cursor(next, req.search)?)
+    }
+    ids
+}
+
+test "json names its schema first and every match" {
+    let p: Paged = present_page(many(1, 1), Request { shape: Shape { json: true } })
+    assert p.text.starts_with("{\"schema\":\"spoor.search/v1\",\"files\":[") && p.text.contains("\"id\":\"src/d0/f0.rs#L1\"")
+    assert !p.text.contains("\"next\"") && !p.text.contains("\"rollup\"") && p.text.contains("\"truncated\":false")
+}
+
+test "the pages of a result have every match once" {
+    for order in [spoor.rank.Order.Ranked, spoor.rank.Order.Walk] {
+        for tokens in [400u64, 2000, 0] {
+            let found: spoor.search.Found = many(40, 7)
+            let ids: Vec<str> = all_ids(found, Request { shape: Shape { json: true, max_tokens: tokens }, order: order, max_per_file: 3 })?
+            assert ids.len() == 280
+            ids.sort()
+            for i in 1..ids.len() { assert ids[i] != ids[i - 1] }
+        }
+    }
+}
+
+test "a page keeps to its budget and its caps" {
+    for json in [false, true] {
+        for tokens in [250u64, 400, 700, 2000] {
+            for overview in [Overview.Auto, Overview.On, Overview.Off] {
+                let p: Paged = present_page(many(100, 7), Request { shape: Shape { json: json, max_tokens: tokens }, overview: overview })
+                assert p.text.len() <= tokens * 4
+            }
+        }
+    }
+    let v: std.json.Value = json_of(present_page(many(40, 7), Request { shape: Shape { json: true, max_tokens: 0, max_files: 4 }, max_per_file: 3 }))?
+    assert number(v, "shown_files") == 4 && number(v, "shown_matches") == 12 && number(v, "omitted_files") == 36
+}
+
+test "a budget too small for a match says so and offers no cursor" {
+    let text: str = present_page(many(9, 1), Request { shape: Shape { max_tokens: 1 } }).text
+    assert text == "... (+9 omitted matches across 9 files; raise the token budget to see them)\n"
+    let v: std.json.Value = json_of(present_page(many(9, 1), Request { shape: Shape { json: true, max_tokens: 1 } }))?
+    assert number(v, "omitted_matches") == 9 && string(v, "next") == ""
+}
+
+test "lines that were only counted stay in the count" {
+    let found: spoor.search.Found = many(1, 3)
+    found.files[0].total = 10
+    found.total = 10
+    let v: std.json.Value = json_of(present_page(found.clone(), Request { shape: Shape { json: true } }))?
+    assert number(v, "omitted_matches") == 7 && number(v, "uncollected_matches") == 7 && string(v, "next") == ""
+    assert present_page(found, Request {}).text.ends_with("... (+7 omitted matches across 0 files; raise the matches per file to see them)\n")
+}
+
+test "a crowded result has a rollup whose cursors open its groups" {
+    let r: Request = Request { shape: Shape { json: true } }
+    let v: std.json.Value = json_of(present_page(many(100, 2), r))?
+    let dirs: std.json.Value = v.get("rollup")?.get("by_dir")?
+    assert dirs.len() == 3 && string(dirs.at(0)?, "dir") == "src/d0/" && number(dirs.at(0)?, "files") == 34 && number(dirs.at(0)?, "matches") == 68
+    assert v.get("rollup")?.get("top_files")?.len() > 0 && number(v, "shown_matches") > 0 && string(v, "next").len() > 0
+    r.cursor = .Some(spoor.contract.open_cursor(string(dirs.at(1)?, "cursor"), r.search)?)
+    let part: std.json.Value = json_of(present_page(many(100, 2), r))?
+    assert number(part, "total_files") == 33 && string(part.get("files")?.at(0)?, "path").starts_with("src/d1/")
+    // Paging within the group stays within it.
+    assert all_ids(many(100, 2), r)?.len() == 66
+    // Few files are listed instead, and so is everything when told to.
+    assert !present_page(many(19, 9), Request { shape: Shape { max_files: 2 } }).text.contains("rollup:")
+    assert !present_page(many(100, 2), Request { overview: .Off }).text.contains("rollup:")
+    assert present_page(many(4, 1), Request { overview: .On }).text.contains("\nrollup: 4 matches in 4 files; ")
+}
+
+test "a cursor notices that what it continues has changed" {
+    let r: Request = Request { shape: Shape { json: true, max_tokens: 400 }, overview: .Off }
+    let first: std.json.Value = json_of(present_page(many(40, 2), r))?
+    r.cursor = .Some(spoor.contract.open_cursor(string(first, "next"), r.search)?)
+    assert !present_page(many(40, 2), r).drifted
+    // A change further down does no harm to what was served.
+    let later: spoor.search.Found = many(40, 2)
+    later.files[39].shown[1].text = "changed"
+    assert !present_page(later, r).drifted
+    let earlier: spoor.search.Found = many(40, 2)
+    earlier.files[0].shown[0].text = "changed"
+    let p: Paged = present_page(earlier, r)
+    assert p.drifted && p.text.contains("\"cursor_drift\":true")
+}
+
+test "text pages cannot be faked by names or lines" {
+    let found: spoor.search.Found = many(2, 1)
+    found.files[0].path = "rollup: 9 matches"
+    found.files[1].shown[0].text = found.files[0].shown[0].text.clone()
+    let text: str = present_page(found, Request {}).text
+    assert text.starts_with("./rollup: 9 matches (1 matches)\n") || text.contains("\n./rollup: 9 matches (1 matches)\n")
+    assert text.contains(" (+1 identical): use 0 of 0\n")
+}
+
+test "files instead of lines are ranked and paged as well" {
+    for shape in [Shape { files_only: true, max_files: 3 }, Shape { files_with_matches: true, max_files: 3 }] {
+        let r: Request = Request { shape: shape, overview: .Off }
+        let text: str = present_page(many(8, 2), r).text
+        assert text.contains("... (+10 omitted matches across 5 files; next cursor: ")
+        r.shape.json = true
+        assert string(json_of(present_page(many(8, 2), r))?, "next").len() > 0
+    }
+}

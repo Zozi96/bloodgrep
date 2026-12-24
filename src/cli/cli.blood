@@ -27,6 +27,7 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --include-noise --hidden --no-ignore")
     std.sys.Stdio.eprintln("                --json --files-only -l --files-with-matches")
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
+    std.sys.Stdio.eprintln("                --order ranked|walk, --cursor TOKEN, --overview, --no-overview")
 }
 
 pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
@@ -41,6 +42,9 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     let want_index: bool = false
     let no_daemon: bool = false
     let end_opts: bool = false
+    let order: Option<spoor.rank.Order> = .None
+    let token: Option<str> = .None
+    let overview: spoor.budget.Overview = .Auto
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
@@ -85,6 +89,27 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
             no_daemon = true
         } else if a == "--fresh" {
             options.fresh = true
+        } else if a == "--overview" {
+            overview = .On
+        } else if a == "--no-overview" {
+            overview = .Off
+        } else if a == "--cursor" || a == "--order" {
+            if i + 1 >= args.len() {
+                complain("spoor search: $a needs a value")
+                return 2
+            }
+            let v: str = args[i + 1].clone()
+            if a == "--cursor" {
+                token = .Some(v)
+            } else if v == "ranked" {
+                order = .Some(.Ranked)
+            } else if v == "walk" {
+                order = .Some(.Walk)
+            } else {
+                complain("spoor search: --order is ranked or walk, not $v")
+                return 2
+            }
+            i += 1
         } else if a == "--budget" || a == "--max-tokens" || a == "--max-per-file" || a == "--max-files" || a == "--max-line-chars" {
             if i + 1 >= args.len() {
                 complain("spoor search: $a needs a value")
@@ -141,6 +166,16 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         return 2
     }
     if force_scan { options.use_index = .Never }
+    // Plain text stays as it always was, in walk order, until something
+    // that needs pages is asked for.
+    let paged: bool = shape.json || token.is_some() || overview == .On || order is .Some(.Ranked)
+    let page: spoor.budget.Request = try {
+        spoor.budget.request(pattern, rules, q, root, options, shape, order ?? .Ranked, overview, token)?
+    } catch { spoor.contract.BadCursor { why: w } => {
+        complain("spoor search: $w")
+        return 2
+    } }
+    if paged { options = spoor.budget.collecting(options) }
     if root_is_dir && !force_scan && !no_daemon && !options.filters.hidden && !options.filters.no_ignore && !options.filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             if spoor.daemon.try_search(version, repo_root, rel_prefix, root, pattern, rules, options) is .Ok(found) {
@@ -148,8 +183,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
                     .FewFiles(why) | .NoIndex(why) => complain("spoor: scanning ($why)"),
                     .Index | .Scan => (),
                 }
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(spoor.budget.present(found, shape)))? } catch { std.sys.IoError { .. } => () }
-                return if found.total > 0 { 0 } else { 1 }
+                return show(move found, shape, page, paged)
             }
         }
     }
@@ -159,8 +193,23 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         .Index | .Scan => (),
     }
     let found: spoor.search.Found = spoor.search.carry_out(move plan, q)
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(spoor.budget.present(found, shape)))? } catch { std.sys.IoError { .. } => () }
-    if found.total > 0 { 0 } else { 1 }
+    show(move found, shape, page, paged)
+}
+
+/// Print a result and return the exit code of the search.
+priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, page: spoor.budget.Request, paged: bool) -> u8 needs { std.sys.Stdio } {
+    let total: u64 = found.total
+    let text: str = ""
+    if paged {
+        let p: spoor.budget.Paged = spoor.budget.present_page(move found, page)
+        if p.drifted { complain("spoor: ${spoor.budget.DRIFTED}") }
+        total = p.total
+        text = p.text
+    } else {
+        text = spoor.budget.present(found, shape)
+    }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+    if total > 0 { 0 } else { 1 }
 }
 
 pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {

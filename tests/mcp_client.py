@@ -184,6 +184,25 @@ def main():
     assert r["result"]["isError"] is True and "no folder" in r["result"]["content"][0]["text"], r
     print("ok   expanded search_code flags and error handling work")
 
+    def search(rid, **arguments):
+        send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+              "params": {"name": "search_code", "arguments": {"pattern": "SPOOR_NEEDLE", "path": fixture, **arguments}}})
+        r = recv()["result"]
+        return r["isError"], r["content"][0]["text"]
+
+    failed, text = search(35, max_files=1)
+    assert not failed and "next cursor: " in text, text
+    cursor = text.rstrip().rsplit("next cursor: ", 1)[1].rstrip(")")
+    failed, more = search(36, max_files=1, cursor=cursor)
+    assert not failed and more.split("\n")[0] != text.split("\n")[0], more
+    failed, doc = search(37, cursor=cursor, json=True)
+    assert not failed and json.loads(doc)["schema"] == "spoor.search/v1" and json.loads(doc)["earlier_matches"] > 0, doc
+    assert "rollup: " in search(38, overview="on")[1]
+    for bad in ({"cursor": cursor, "word": True}, {"cursor": "junk"}, {"order": "best"}, {"overview": "yes"}):
+        failed, text = search(39, **bad)
+        assert failed and text.startswith("search_code: "), text
+    print("ok   ranked pages continue with a cursor, rollups on request")
+
     # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",
           "params": {"name": "index_status", "arguments": {"path": fixture}}})

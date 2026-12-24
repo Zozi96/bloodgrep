@@ -121,7 +121,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 1. search_code
     w.begin_object()
     w.field_str("name", "search_code")
-    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. When the index cannot be used, every file is read instead and a second text says why.")
+    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, best matches first within a token budget, with a cursor to the rest. When the index cannot be used, every file is read instead and a second text says why.")
     write_annotations(mut w, true, false, true)
     let search_props: Vec<(str, str, str)> = [
         ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
@@ -142,7 +142,10 @@ priv fn tools(id: std.json.Value) -> str {
         ("index", "boolean", "Use the index even below the 2,000-file threshold"),
         ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
         ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
-        ("json", "boolean", "Emit the JSON result shape instead of text"),
+        ("json", "boolean", "Emit the versioned JSON result (spoor.search/v1, with an id for every match) instead of text"),
+        ("cursor", "string", "Continue a result, or open one group of its rollup: pass the cursor from the output and repeat every other argument except budget, max_files and json"),
+        ("order", "string", "ranked (default): definitions, then code, tests, vendored files; walk: by path"),
+        ("overview", "string", "Count matches by folder, extension and top files: auto (default, when most files are left out), on, off"),
     ]
     write_props(mut w, search_props, ["pattern"])
     w.end_object()

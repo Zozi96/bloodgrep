@@ -569,4 +569,65 @@ finally:
     th.join(timeout=2)
 PYEOF
 
+# ---- ranked pages, cursors and rollups (ADR-0005) ----
+mkdir -p "$WORK/rank/a" "$WORK/rank/tests" "$WORK/rank/z"
+for I in 1 2 3 4 5 6 7 8 9; do
+    printf 'call_%s(rank_me)\nagain_%s(rank_me)\n' "$I" "$I" > "$WORK/rank/a/use$I.rs"
+    printf 'check_%s(rank_me)\n' "$I" > "$WORK/rank/tests/t$I.rs"
+    printf 'other_%s(rank_me)\n' "$I" > "$WORK/rank/z/more$I.rs"
+done
+printf 'pub fn rank_me() {}\n' > "$WORK/rank/z/def.rs"
+"$TRI" index "$WORK/rank" >/dev/null 2>&1
+python3 - "$TRI" "$WORK/rank" <<'PYEOF' && say "ok   ranked pages, cursors and rollups" || { say "FAIL ranked pages, cursors and rollups"; FAIL=1; }
+import json,subprocess,sys
+tri,repo=sys.argv[1],sys.argv[2]
+def run(*extra, pat="rank_me"):
+    return subprocess.run([tri,"search",pat,repo,*extra],capture_output=True,text=True)
+def doc(*extra):
+    p=run("--json",*extra); assert p.returncode==0,(p.returncode,p.stderr); return json.loads(p.stdout)
+rel=lambda d:[f["path"][len(repo)+1:] for f in d["files"]]
+
+# the contract: schema first, every match has an id, the definition leads
+p=run("--json"); assert p.stdout.startswith('{"schema":"spoor.search/v1",'),p.stdout[:80]
+d=json.loads(p.stdout)
+assert rel(d)[0]=="z/def.rs" and d["files"][0]["matches"][0]["id"]==repo+"/z/def.rs#L1",d
+order=[r.split("/")[0] for r in rel(doc("--budget","0"))[1:]]
+assert order==["a"]*9+["z"]*9+["tests"]*9,order
+# every way to search ranks the same, to the byte
+routes=([],["--no-daemon"],["--no-daemon","--fresh"],["--scan"])
+assert len({run("--json","--budget","400",*r).stdout for r in routes})==1
+# pages, each from another route, have every match once and keep to the budget
+ids,cursor,pages=[],[],0
+while True:
+    p=run("--json","--budget","400",*cursor,*routes[pages%4]); d=json.loads(p.stdout); pages+=1
+    assert len(p.stdout)<=1600 and "cursor_drift" not in d,d
+    assert d["shown_matches"]+d["omitted_matches"]+d.get("earlier_matches",0)==37,d
+    ids+=[m["id"] for f in d["files"] for m in f["matches"]]
+    assert d["truncated"]==("next" in d),d
+    if "next" not in d: break
+    cursor=["--cursor",d["next"]]
+assert pages>2 and len(ids)==len(set(ids))==37,(pages,len(ids))
+# a rollup counts everything, and its cursors open just one group
+d=doc("--max-files","3"); r=d["rollup"]
+assert sum(g["files"] for g in r["by_dir"])==28 and sum(g["matches"] for g in r["by_dir"])==37,r
+g=next(g for g in r["by_dir"] if g["dir"].endswith("/tests/")); part=doc("--cursor",g["cursor"])
+assert part["total_files"]==9 and all(x.startswith("tests/") for x in rel(part)),part
+# text: as it was unless pages are asked for
+t=run("--budget","100").stdout
+assert "a/use1.rs" in t.split("\n")[0] and "cursor" not in t and t.rstrip().endswith("narrow with --max-tokens)"),t
+t=run("--budget","100","--order","ranked").stdout
+assert "z/def.rs" in t.split("\n")[0] and len(t)<=400,t
+cur=t.rstrip().split("next cursor: ")[1].rstrip(")")
+assert "z/def.rs" not in run("--cursor",cur).stdout
+assert "rollup: 37 matches in 28 files" in run("--overview").stdout
+assert "a/use1.rs" in run("--json","--order","walk","--no-overview").stdout[:200]
+# a cursor from elsewhere is a usage error, with nothing on stdout
+for bad in (run("--cursor",cur,pat="other"),run("--cursor",cur,"-i"),run("--cursor","junk"),run("--cursor"),run("--order","best")):
+    assert bad.returncode==2 and bad.stdout=="" and bad.stderr,bad
+# changed files are found out
+with open(repo+"/z/def.rs","w") as f: f.write("\n\npub fn rank_me() {}\n")
+p=run("--json","--cursor",cur,"--scan"); assert json.loads(p.stdout)["cursor_drift"] is True and "files changed" in p.stderr,p
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

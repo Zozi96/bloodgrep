@@ -170,7 +170,8 @@ def test_delta_and_changes():
     settle()
     d = s.doc(seen="delta")
     assert sent(d) == ["f1.rs:1", "f1.rs:2", "f1.rs:3", "new.rs:1"] and changed(d) == ["f1.rs"], d
-    assert d["session"] == {"seen": "delta", "verified": True, "in_context_matches": 8, "in_context_files": 4, "changed_files": 1}, d
+    assert d["session"] == {"seen": "delta", "verified": True, "in_context_matches": 8, "in_context_files": 4, "changed_files": 1, "deleted_files": 1}, d
+    assert d["deleted_since_sent"] == ["f5.rs"], d
     assert d["total_matches"] == 12 and sent(s.doc(seen="delta")) == [], d
     # A change is told once, with the lines as they are now, in every mode.
     for how, args in (("f2.rs", {}), ("f3.rs", {"seen": "full"}), ("f4.rs", {"seen": "delta"})):

@@ -303,13 +303,10 @@ priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, asked_pa
     spoor.search.keep_changed(mut found, window)
     let before: u64 = now_ms()
     // A page past the first belongs to a result that was explained before.
-    let explained: bool = page.cursor is .None && found.total <= spoor.explain.FEW
+    // Plain CLI `-l` emits filenames only without running zero-result explanation.
+    let explained: bool = page.cursor is .None && found.total <= spoor.explain.FEW && (paged || !shape.files_with_matches)
     if explained { page.explained = spoor.explain.explain(found, asked, spoor.explain.BUDGET_MS) }
-    let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
-        fresh: spoor.explain.freshness(found, asked.root, page.explained), search_ms: asked.took_ms,
-        explain_ms: if explained { .Some(now_ms() - before) } else { .None },
-        examined: found.examined, ruled_out: found.ruled_out,
-    }
+    let explain_ms: Option<u64> = if explained { .Some(now_ms() - before) } else { .None }
     for line in spoor.search.window_notes(found, window) { complain("spoor: $line") }
     if !shape.json { for line in spoor.explain.notes(page.explained, true) { complain("spoor: $line") } }
     let total: u64 = found.total
@@ -317,7 +314,10 @@ priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, asked_pa
     let stats: str = ""
     let served: Vec<spoor.search.Served> = []
     if paged {
-        page.telemetry = .Some(t)
+        page.telemetry = .Some(spoor.budget.Telemetry {
+            fresh: spoor.explain.freshness(found, asked.root, page.explained), search_ms: asked.took_ms,
+            explain_ms: explain_ms, examined: found.examined, ruled_out: found.ruled_out,
+        })
         let p: spoor.budget.Paged = spoor.budget.present_page(move found, page)
         if p.drifted { complain("spoor: ${spoor.budget.DRIFTED}") }
         total = p.total
@@ -328,7 +328,13 @@ priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, asked_pa
     } else {
         text = spoor.budget.present(found, shape)
         // Plain text is what it always was, on stderr too.
-        if want_stats { stats = spoor.budget.stats_of(t, text) }
+        if want_stats {
+            let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
+                fresh: spoor.explain.freshness(found, asked.root, page.explained), search_ms: asked.took_ms,
+                explain_ms: explain_ms, examined: found.examined, ruled_out: found.ruled_out,
+            }
+            stats = spoor.budget.stats_of(t, text)
+        }
     }
     if stats.len() > 0 { complain("spoor: $stats") }
     put_out(text, served)

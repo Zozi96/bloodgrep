@@ -426,7 +426,8 @@ priv fn decode_watched(mut c: Cursor) -> spoor.search.Watched fails { ProtoError
 }
 
 pub fn encode_found(found: spoor.search.Found) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let est: u64 = 256u64 + found.files.len() * 80u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
     b.push_byte(STATUS_OK)
     encode_route(mut b, found.route)
     b.push_u64_le(found.total)

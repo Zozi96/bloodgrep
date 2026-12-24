@@ -11,7 +11,7 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
 ## Pick the interface
 
 - **MCP tools**, when available (pass `path` as an absolute path: the default is the server's working directory, which may not be your project):
-  - `search_code` — full parity with `spoor search` (including `files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `budget`, and `json`), plus `cursor`, `order` and `overview`.
+  - `search_code` — full parity with `spoor search` (including `files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `budget`, and `json`), plus `cursor`, `order`, `overview`, `also`, `modified_since`, `changed_this_session`, `seen` and `session`.
   - `index_repo` — build or refresh `<repo>/.spoor/` and notify the daemon.
   - `index_status` — inspect index health, pending changes, and daemon status.
   - `drop_index` — detach from the daemon and delete `<repo>/.spoor/`.
@@ -53,6 +53,9 @@ Patterns are close to ripgrep's, with these differences from what you may expect
 | `did you mean: ...`, or `"suggestions"` | These spellings do match, as often as it says, in the files searched | Search again with the one you meant |
 | `the index is behind the files ...`, or `"index":"stale"` | The search can have missed new or changed files | Repeat it with `--fresh` |
 | `scanning (...)`, or `note: read every file, ...` | Slower, but just as complete | Nothing, or see "Index" if you will search a lot |
+| `[in context: path:40-41, unchanged]`, or `"in_context"` | You were sent these lines earlier in this session, and they are proven unchanged | Use what you have. If you no longer have it, repeat with `seen: "full"` |
+| `changed since it was sent`, or `"changed_since_sent"` | The file is not what you saw before | Go by the new lines; read the file again before you edit it |
+| `(shown for query N)`, or `"shown_elsewhere"` | Another query of the same call shows this line | Look there |
 | Exit code 2, or `pattern refused` | The search did not run. This is not "no matches", which is exit code 1 | Fix the pattern or option |
 
 ### When matches are left out
@@ -74,6 +77,15 @@ spoor search old_name <path> --files-only --budget 0 --max-files 0
 ```
 
 `0` lifts a cap. Counts such as `(12 matches)` are matching lines and are exact even when lines are left out. A result is complete when there is no omitted notice. The MCP `search_code` tool supports the same caps (`budget`, `max_files`, `max_per_file`, `max_line_chars`, `files_only`, `files_with_matches`).
+
+### Ask for several things, or only for what is new
+
+- **Several searches in one call** share one budget and do not repeat each other's lines: `also: [{"pattern": "..."}]` in MCP, `--also PATTERN` on the CLI, up to 10 in all.
+- **Recent work:** `modified_since: "2h"` (`--modified-since 2h`) or `changed_this_session: true` (`--changed-this-session`) search only files that changed. `order: "recent"` (`--order recent`) puts them first.
+- **A search you repeat:** in `search_code`, lines you were already sent come back as references, which leaves more room for new ones. `seen: "delta"` only counts them, `seen: "full"` sends everything again.
+- **In a subagent,** pass a `session` name of its own with every call, or `seen: "full"`. Otherwise you can get references to lines that only another agent was sent.
+
+On the CLI, nothing is held back unless you pass `--json --session NAME`.
 
 ### Before you say it does not exist
 

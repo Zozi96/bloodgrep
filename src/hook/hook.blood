@@ -378,12 +378,12 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
 pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => .Null }
     let agent: Agent = if payload.is_object() { resolve_agent(requested, payload) } else { requested }
-    if is_claude_deduped(agent) { return "" }
     // The agent starts over with an empty context. The payload names its
     // session, but not the one that its MCP server uses, so everyone's
     // memory goes: that costs others some tokens and never a wrong claim.
     let source: str = first_str(payload, ["source"])
     if source == "compact" || source == "clear" { spoor.daemon.forget_sent() }
+    if is_claude_deduped(agent) { return "" }
     let cwd: str = if payload.is_object() { extract_cwd(payload) } else { "." }
     let dir: str = spoor.index.resolved(cwd) ?? cwd
     if spoor.index.find_index_root(dir) is .Some((repo_root, _)) {

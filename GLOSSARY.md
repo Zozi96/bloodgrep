@@ -40,6 +40,14 @@ _Avoid_: Token, page number
 Counts of a result by folder, by extension and for the files with the most matches, shown when a page leaves most files out.
 _Avoid_: Facets, summary
 
+**Session**:
+One context that reads results: an MCP connection, or whoever a caller names. What one **Session** was sent says nothing about another.
+_Avoid_: Conversation, user, client
+
+**In Context**:
+Said of a line that a **Session** was sent and that is proven unchanged since. It is named or counted instead of sent again; a line without that proof is always sent.
+_Avoid_: Cached, seen, duplicate
+
 **Diagnostics**:
 Why a search found nothing: what it searched, how many files it skipped for which reason, and whether the **Index** was behind. Only counts from that search.
 _Avoid_: Stats, debug info

@@ -254,7 +254,13 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 - `--hidden` — also walk hidden files and folders.
 - `--no-ignore` — do not apply `.gitignore` rules.
 - `--json` — emit versioned JSON instead of text (`"schema": "spoor.search/v1"`, see below), best matches first.
-- `--order ranked|walk` — best matches first, or by path. Default: `ranked` for `--json` and MCP, `walk` for plain text.
+- `--order ranked|walk|recent` — best matches first, by path, or newest files first. Default: `ranked` for `--json` and MCP, `walk` for plain text.
+- `--also PATTERN` — one more search in the same call and budget, up to 10 in all. `--timeout S` limits such a call.
+- `--modified-since AGE|TIME` — only files changed since then, such as `2h`.
+- `--changed-this-session` — only files changed since the daemon began to watch the repo (in MCP: since the server started).
+- `--session NAME` — with `--json`: do not repeat lines that `NAME` was already sent, see [Session memory](#session-memory).
+- `--seen refs|delta|full` — how to treat those lines: name them, only count them, or send them again.
+- `--stats` — what the response cost, on stderr.
 - `--cursor TOKEN` — continue a ranked result, or open one group of its rollup. Repeat the pattern, path and options it came from.
 - `--overview`, `--no-overview` — always or never count matches by folder, extension and top files. Default: when a ranked page leaves out most of 20 files or more.
 - `--files-only` — print only paths and match counts of matching files.
@@ -271,6 +277,24 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 `--json`, MCP `search_code`, and text with `--order ranked` spend the **Budget** on the most useful matches: definitions, then other code, then docs, tests, and vendored or generated files; within each, rare terms, short paths and recently changed files first. Repeated identical lines come after everything new. The order is the same with the daemon, `--no-daemon` and `--scan`. What does not fit is counted, and `next` (in text, `next cursor: …`) continues right after it. Cursors hold no state on either side; if files changed in between, the page says so (`cursor_drift`).
 
 In JSON, each match has an `id` (`<path>#L<line>`). Optional keys appear only when they say something: `next`, `rollup` (`by_dir`, `by_ext`, `top_files`, each group with its own `cursor`), `repeats`, `earlier_matches`, `uncollected_matches` (counted, but past the lines kept per file; raise `--max-per-file`), and `cursor_drift`. Within `v1`, keys are only ever added. Details: [ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md).
+
+#### Session memory
+
+In MCP, the daemon remembers which lines each session was sent. Lines that are proven unchanged come back as references, and their part of the **Budget** goes to new ones:
+
+```
+[in context: src/auth.rs:40-41,68, unchanged]
+src/login.rs (1 matches)
+  L12: let token = parse_token(raw);
+```
+
+- **`seen`** is `refs` (default), `delta` (known lines are only counted, in `session`) or `full` (everything again). `SPOOR_SEEN` sets the default for an MCP server; `full` turns this off.
+- **Changed files are flagged:** `changed_since_sent` in JSON, `changed since it was sent` in text.
+- **Unchanged is proven or not said.** The daemon must have watched the file without a gap, and its status on disk must be the same. After a restart, an overflow or a rebuild, or without the daemon, everything is sent again.
+- **A session** is one MCP server process, or the name in `SPOOR_SESSION` or in the argument `session`. Subagents that share a server need a `session` name of their own.
+- **On the CLI** nothing is held back unless you pass `--json --session NAME`. Text output always shows everything.
+
+Details and limits: [ADR-0005 §11](docs/adr/0005-agent-output-contract-and-ranking.md#11-session-memory-v02-c2).
 
 #### Empty results
 

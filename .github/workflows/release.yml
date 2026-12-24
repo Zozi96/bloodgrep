@@ -147,6 +147,8 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           python3 tests/gen_fixture.py "$tmp/small" >/dev/null
           python3 tests/mcp_client.py ./spoor "$tmp/small"
+          # Not tried on macOS yet, where file events arrive in another way.
+          if [ "$(uname)" = Linux ]; then python3 tests/test_session.py ./spoor; fi
           sh tests/test_install.sh ./spoor
           python3 tests/test_integrations.py ./spoor
 

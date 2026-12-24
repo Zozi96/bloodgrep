@@ -32,6 +32,7 @@ blood test                                  # unit suite
 sh tests/test_cli.sh ./spoor            # CLI + daemon + index E2E
 python3 tests/gen_fixture.py /tmp/small
 python3 tests/mcp_client.py ./spoor /tmp/small
+python3 tests/test_session.py ./spoor   # session memory and its freshness gate
 sh tests/test_install.sh ./spoor        # installer
 python3 tests/test_integrations.py ./spoor
 sh tests/test_e2e_v020.sh ./spoor       # v0.2.0 feature E2E

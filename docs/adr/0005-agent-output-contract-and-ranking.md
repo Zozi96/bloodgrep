@@ -1,6 +1,6 @@
 # 0005: Agent output contract, ranked pages, and rollups
 
-- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2) and §8–§10 (Wave 3), implemented. §6 is a constraint on later work. §7 is direction, not decided.
+- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2), §8–§10 (Wave 3) and §11 (session memory), implemented. §6 is a constraint on later work. §7 is direction, not decided.
 - **Date:** 2026-12-24
 - **Extends:** [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md)
 - **Replaces:** the first draft of this ADR (commit `6791993`). See "What changed from the draft".
@@ -17,7 +17,7 @@ One rule comes before the others: ranking decides **what is shown first**. It ne
 
 - `"schema": "spoor.search/v1"` is the first key of every document. The keys that existed before keep their names, types and meaning. Within v1, keys are only added; anything else is `v2`.
 - Every match has an `id`, `<path>#L<line>`, with the path as emitted. It names a place, not content. To take it apart, split at the last `#L`.
-- Optional keys appear only when they say something: `next`, `rollup`, `repeats`, `earlier_matches`, `uncollected_matches`, `cursor_drift`, and since Wave 2 `diagnostics` and `suggestions` (§5).
+- Optional keys appear only when they say something: `next`, `rollup`, `repeats`, `earlier_matches`, `uncollected_matches`, `cursor_drift`, since Wave 2 `diagnostics` and `suggestions` (§5), and with session memory `session`, `in_context` and `changed_since_sent` (§11).
 - `shown_matches + omitted_matches + earlier_matches = total_matches` on every page. `truncated` means that something is still left.
 - With `files_only`, `matches` is now empty. It used to hold lines that the option promises to leave out.
 
@@ -110,7 +110,7 @@ v0.3 plans symbol queries (`find_symbol`, approximate callers, `explore`) that w
 
 - **Batch queries**, the **working set** and the **cost per response** are done: §8, §9 and §10.
 - **Expanding an id** to the lines around it.
-- **Session memory:** cursors and ids do not depend on a session, so it can be added without `v2`.
+- **Session memory** is done: §11. It needed no `v2`, as cursors and ids do not depend on a session.
 
 ## 8. Batches (v0.2 Wave 3)
 
@@ -145,3 +145,60 @@ The search reply of the daemon carries the time each file changed and the state 
 - **Every number was measured for that response.** There are no estimates of what was saved.
 - **The room for the stamp is fixed** (200 bytes), so that the same search is always cut at the same place, whatever the numbers are.
 - **Text:** in MCP the stamp is a line `stats: ...`, or a note after a list of paths or when the budget is under 1,000 bytes. On the CLI it goes to stderr: with `--stats` for plain text, always for pages. Plain text on stdout has not changed.
+
+## 11. Session memory (v0.2, C2)
+
+An agent asks similar things again and again, and pays each time for lines that it already has. The daemon now remembers which lines it was sent. Lines that are proven unchanged are not sent again, and their part of the budget goes to new ones.
+
+**The rule:** calling a changed line unchanged is a wrong answer; sending a line twice only costs tokens. So whatever is not proven is sent.
+
+### Whose context
+
+A **Session** is one context that reads results. What matters is whether the text is still in front of the reader, so an identity that is merely likely is no use.
+
+| Caller | Session | Holds |
+|---|---|---|
+| MCP | Each `spoor mcp` process gives itself a random name. `SPOOR_SESSION` from the host replaces it, and the argument `session` replaces it for one call | One server process per conversation, which is how hosts use stdio. **Subagents that share the server are not told apart**, unless each passes its own `session` |
+| CLI | None of its own. `--session NAME`, or `--seen` with `SPOOR_SESSION`, and only with `--json` | As far as the caller's word does. A process cannot tell who reads its output, or if it goes to `jq` |
+| Hooks | None. They send no code, so there is nothing to remember | `SessionStart` with the source `compact` or `clear` makes the daemon forget **every** session: the hook gets the agent's session id, which the MCP server does not know, and forgetting is always safe |
+
+`SPOOR_SESSION` alone changes nothing on the CLI. With text output, `--session` and `--seen` are refused (exit 2): text is for people, and always shows everything.
+
+### What comes back
+
+`seen` (`--seen`; for MCP also `SPOOR_SEEN`, which sets the default):
+
+- `refs` (default in a session) names known lines without their text. JSON: `in_context`, an array of lines and spans such as `["40-41","68"]`, for each file. MCP text: `[in context: src/a.rs:40-41,68, unchanged]`.
+- `delta` leaves them out and only counts them. It means "not sent to this session yet", for whatever query. Lines that used to match and no longer do are not reported.
+- `full` sends everything, and still remembers it.
+
+A file that changed since the session was sent lines of it has `changed_since_sent` (text: `changed since it was sent`), and its lines are sent again.
+
+`session` in JSON has `seen`, `verified` (false if nothing can be proven), `in_context_matches`, `in_context_files`, `changed_files`, and `unverified_files`, which are sent again for want of proof. It is there when it has something to say or the caller named `seen` or `session`. In text these are notes. Known lines count as shown, so the sum in §1 holds. They do not count towards `max_files` and `max_per_file`. Cursors do not depend on the session, and lists of files are neither shortened nor remembered.
+
+### When a line is unchanged
+
+All of this has to hold, and the daemon decides it after the search has read the files:
+
+1. **The watch had no gap.** The daemon numbers each unbroken stretch of watching. A new number starts when the watcher overflows or fails, the journal forgets entries, the index is rebuilt, compacted or attached again, or `--fresh` finds a change that the watcher missed. If there are folders that cannot be watched, nothing is proven.
+2. **The watcher saw no change of the file:** it has the same version in the index.
+3. **The disk agrees.** The file has the same change time (ctime), modification time, size, inode and device. Programs cannot set the change time back, so this holds against `touch -r` and against a file moved into place. If the file changed while it was searched, or within 20 ms before, its status is not recorded.
+4. **The line reads the same,** by a 64-bit fingerprint of the text as it was shown, so a line clipped elsewhere is sent again.
+
+If the version, the modification time or the size is another one, the file *changed*. If only the proof is missing, it is *unverified*. A search without the daemon proves nothing.
+
+This rests on a system that keeps change times. On a filesystem that does not, such as some network mounts, only the watch is left.
+
+### What counts as sent
+
+A reply counts only once it has arrived. The MCP server notes it when the next request comes in, and not if the request was cancelled or the worker was killed at the time limit. The CLI notes it after writing to stdout. A page whose text was cut counts as not sent.
+
+The memory is in the daemon only and is never written to disk. It holds at most 64 pairs of session and repo, 2,000 files for each and 2,000 lines for each file, and goes after `SPOOR_REPO_IDLE_S` without use, with `spoor drop`, or when the daemon ends. Forgetting is always safe.
+
+### Known limits
+
+- Of a compaction, spoor only knows what a `SessionStart` hook tells it with the source `compact` or `clear`. An agent without such a hook, or one that drops old tool results in silence, can get references to text it no longer has. The MCP instructions tell it to pass `seen=full` then, and `SPOOR_SEEN=full` turns this off for a host.
+- Lines that the agent read with other tools are not known.
+- `tests/test_session.py` has only been run on Linux.
+
+New: `src/daemon/memory.blood` and `src/budget/context.blood`, both in existing modules, so the module graph is the same. The search reply has a new opcode (10). 11 to 13 recall, remember and forget.

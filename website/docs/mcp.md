@@ -31,7 +31,8 @@ Point any MCP host at the binary:
 `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`,
 `max_line_chars`, `files_only`, `files_with_matches`, `hidden`,
 `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`,
-`json`, `cursor`, `order`, `overview`.
+`json`, `cursor`, `order`, `overview`, `also`, `modified_since`,
+`changed_this_session`, `seen`, `session`.
 
 Results are ranked: definitions first, then other code, docs, tests, and
 vendored files. When a page ends before the result does, its last line has
@@ -43,6 +44,24 @@ A search that finds nothing says how many files it skipped and why
 (ignore rules, hidden, noise, binary, outside the path), whether the index
 is behind the files, and which similar names do match and how often. With
 `json`, these are `diagnostics` and `suggestions`.
+
+## Session memory
+
+The daemon remembers which lines each session was sent. Lines that are
+proven unchanged come back as references, such as
+`[in context: src/auth.rs:40-41, unchanged]`, and leave room for new ones.
+Files that changed since then are flagged and their lines sent again.
+Without proof, for instance after a daemon restart, everything is sent.
+
+- `seen`: `refs` (default), `delta` (known lines are only counted) or
+  `full` (send everything again). `SPOOR_SEEN` in the server's environment
+  sets the default; `full` turns this off.
+- `session`: by default, each server process is one session. Subagents that
+  share a server should each pass a name of their own, or `seen: "full"`.
+
+When Claude Code compacts or clears a conversation, spoor's `SessionStart`
+hook makes the daemon forget what was sent. An agent that loses its context
+without telling should pass `seen: "full"`.
 
 ## Timeout protection
 

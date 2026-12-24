@@ -17,6 +17,111 @@ Measured 2026-12-24 on Linux x86-64 (remote VM), median of 7 runs with
 > (default `256 MiB` 16-shard LRU RAM cache). Prior SQLite / Blood 0.0.19
 > numbers are kept below for historical comparison.
 
+## v0.2.0 agent benchmarks (§6)
+
+Measured **2026-12-24** on Linux x86-64 with `spoor 0.2.0` (`6a7bedd`,
+Blood **0.0.22** `--release`) against `spoor v0.1.0` (`29fad17`, built
+with the same Blood 0.0.22 toolchain on this VM) and `ripgrep 14.1.0`
+(`rg`), via `bench/bench_v020.py`. Corpora: real Django (`bb4be85`,
+7,109 files) and `synth51k` (`bench/gen_corpus.py`, 51,006 `.rs` files).
+
+### Recall@budget — ranked vs walk (definitions)
+
+**Django (Python)** — `bench/recall.py` across 3 seeds × 60 names
+(each defined once and used in ≥ 10 files; ground truth from Python `ast`):
+
+| Sample | Budget 500 tok | Budget 1,000 tok | Budget 2,000 tok |
+|---|---|---|---|
+| seed 1 | **60/60 (100%)** vs walk 18/60 (30%) | **60/60 (100%)** vs walk 22/60 (36%) | **60/60 (100%)** vs walk 33/60 (55%) |
+| seed 2 | **59/60 (98%)** vs walk 17/60 (28%) | **59/60 (98%)** vs walk 21/60 (35%) | **59/60 (98%)** vs walk 35/60 (58%) |
+| seed 3 | **60/60 (100%)** vs walk 13/60 (21%) | **60/60 (100%)** vs walk 20/60 (33%) | **60/60 (100%)** vs walk 36/60 (60%) |
+
+**`synth51k` (Rust overlay)** — temporary copy with 30 functions defined
+once in `src/pkg199/bench_defs.rs` and called across 40 early packages
+(`src/pkg000`–`src/pkg039`) plus `tests/bench_calls.rs`:
+
+| Budget | `--order ranked` | `--order walk` |
+|---|---|---|
+| 500 tok | **30/30 (100.0%)** | 0/30 (0.0%) |
+| 1,000 tok | **30/30 (100.0%)** | 0/30 (0.0%) |
+| 2,000 tok | **30/30 (100.0%)** | 0/30 (0.0%) |
+
+### Tokens per agent task (10 tasks)
+
+Tokens counted as `ceil(bytes / 4)`. All tasks run on warm daemon; `rg`
+and `walk-unlim` (`spoor search --order walk --budget 0 --max-files 0 --max-per-file 0`)
+represent raw scanner output:
+
+| # | Task | `rg -n` | `walk-unlim` | `spoor 0.2.0` agent tool(s) |
+|---|---|---|---|---|
+| 1 | Django `def QuerySet` | 67,748 t (P, 116.6 ms) | 43,372 t (P, 14.7 ms) | `spoor search --json`: 1,968 t (P, 14.9 ms) · `spoor def`: **69 t** (P, 21.1 ms) |
+| 2 | Django `def get_wsgi_application` | 593 t (P, 101.6 ms) | 492 t (P, 5.7 ms) | `spoor def`: **72 t** (P, 6.6 ms) |
+| 3 | Django `def parse_datetime` | 570 t (P, 88.6 ms) | 498 t (P, 10.7 ms) | `spoor search --json`: 1,074 t (P, 6.3 ms) · `spoor def`: **72 t** (P, 11.8 ms) |
+| 4 | Django `explore QuerySet` | 67,748 t (P, 104.9 ms) | 43,372 t (P, 19.0 ms) | `spoor explore`: **503 t** (P, 38.9 ms) |
+| 5 | Django `callers get_response` | 8,944 t (P, 78.8 ms) | 5,645 t (P, 9.0 ms) | `spoor callers`: **1,040 t** (P, 15.6 ms) |
+| 6 | Django near-miss `getResponce` | 0 t (**F**, 74.2 ms) | 30 t (**F**, 377.7 ms) | `spoor search --json`: **209 t** (**P**, 383.1 ms) |
+| 7 | Django text `SILENCED_SYSTEM_CHECKS` | 366 t (P, 91.4 ms) | 400 t (P, 5.3 ms) | `spoor search --json`: 809 t (P, 5.0 ms) |
+| 8 | Django 3-query batch (`QuerySet`, `get_wsgi_application`, `parse_datetime`) | 68,910 t / 3 calls (P, 228.8 ms) | — | `spoor search --also`: **1,941 t / 1 call** (P, 17.2 ms) |
+| 9 | Django session repeat (`QuerySet`) | 67,748 t (P, 79.3 ms) | — | MCP turn 1: 1,968 t (P, 21.9 ms) · turn 2 (`seen=refs`): 1,976 t (P, 11.3 ms; `in_context_matches > 0`, refilled budget with new files) |
+| 10 | `synth51k` survey `fn [a-z_]+_handler` | 23,228 t (P, 228.7 ms) | 27,343 t (P, 15.4 ms) | `spoor search --json`: **1,980 t** (P, 12.7 ms, ranked + rollup) |
+
+Note on tasks 3 & 7: for small needles whose raw `rg` output is under ~600
+tokens, JSON contract metadata (`schema`, match `id`s, `freshness`,
+`usage`) adds fixed overhead (`spoor def` drops task 3 down to **72 t**).
+On task 9, `seen=refs` replaces unchanged lines with references and spends
+the freed budget showing additional unseen files from the 330 matched files.
+
+### Final N1→N4 MCP 6-task eval (Django `bb4be85`)
+
+`bench/agent_eval.py --spoor-only` on `spoor 0.2.0` (`6a7bedd`, index
+`7,184,942 B` in `613 ms`):
+
+| Task | Tool | Result | Bytes | Time (ms) |
+|---|---|---|---:|---:|
+| def-class (`QuerySet`) | `find_symbol` | PASS, 1 call | 404 B | 292 ms¹ |
+| def-function (`get_wsgi_application`) | `find_symbol` | PASS, 1 call | 410 B | 3 ms |
+| callers (`get_response`) | `find_references(mode=callers)` | PASS, 1 call | 4,464 B | 10 ms |
+| explore (`QuerySet`) | `explore` | PASS, 1 call | **2,269 B** | 34 ms |
+| text-setting (`SILENCED_SYSTEM_CHECKS`) | `search_code` | PASS, 1 call | 1,849 B | 5 ms |
+| refs-recall (`QuerySet`) | `search_code(files_with_matches=true)` | PASS, 1 call, r=1.0 | 2,223 B | 15 ms |
+| **Total** | **7 MCP tools** | **6/6** | **11,619 B, 6 calls** | **359 ms** |
+
+1. Includes first-call daemon startup and attach on the freshly copied workdir.
+
+### Guardrails: `spoor 0.2.0` (`6a7bedd`) vs `v0.1.0` (`29fad17`, same VM & Blood 0.0.22)
+
+| Guardrail | `v0.1.0` | `v0.2.0` | Delta | Limit | Status |
+|---|---|---|---|---|---|
+| Index size — Django | 7,184,930 B | 7,184,930 B | **+0.0%** | ≤ +20% | PASS |
+| Index size — `synth51k` | 6,081,959 B | 6,081,959 B | **+0.0%** | ≤ +20% | PASS |
+| Cold build — Django | 414.8 ms | **368.1 ms** | −11.3% | ≤ +15% | PASS |
+| Cold build — `synth51k` | 957.7 ms | **943.4 ms** | −1.5% | ≤ +15% | PASS |
+| No-change re-index — Django | 98.3 ms | **91.3 ms** | −7.1% | ≤ 250 ms | PASS |
+| No-change re-index — `synth51k` | 217.0 ms | **208.7 ms** | −3.8% | ≤ 250 ms | PASS |
+| Daemon idle `VmRSS` (`RssAnon`) | 4,244 kB (1,192 kB) | 5,088 kB (1,284 kB) | **+844 kB** (+92 kB) | ≤ +1 MB | PASS |
+| 3-way parity (`daemon == disk == scan`) | — | **10/10 identical** | 0 divergences | 0 | PASS |
+| Live edit freshness (Django add / delete) | — | **found 5.1 ms / gone 7.3 ms** | — | live | PASS |
+| C6 `SessionStart` hot map (Django) | — | **389 B (98 tok), 7.4 ms** | — | < 250 tok | PASS |
+| C6 `PreToolUse` fan-out (`QuerySet` edit) | — | **149 B (`allow`), 7.3 ms** | — | never blocks | PASS |
+| C6 `PreToolUse` body edit (unchanged sig) | — | **0 B (silent), 3.3 ms** | — | silent | PASS |
+
+**Interleaved A/B `search -l` latency (9 alternating runs each, warm cache, `--budget 0 --max-files 0 --max-per-file 0`):**
+
+| Corpus / Query | `v0.1.0` (ms) | `v0.2.0` (ms) | Delta | Files | Status |
+|---|---:|---:|---:|---:|---|
+| Django Q1 `class QuerySet` | 5.18 | **5.09** | −1.7% | 4 | PASS |
+| Django Q2 `def [a-z_]+_handler` | 6.82 | **6.24** | −8.5% | 37 | PASS |
+| Django Q3 `from django` | 12.61 | **12.51** | −0.8% | 2,300 | PASS |
+| Django Q4 `[0-9]{4}` | 17.47 | 18.16 | +3.9% | 2,766 | PASS |
+| Django Q5 `-F def get` | 6.38 | **6.32** | −0.9% | 468 | PASS |
+| `synth51k` Q1 `ZQX_NEEDLE_SYMBOL` | 4.38 | **4.35** | −0.7% | 6 | PASS |
+| `synth51k` Q2 `fn [a-z_]+_handler` | 7.22 | **7.10** | −1.7% | 1,021 | PASS |
+| `synth51k` Q3 `compute_total` | 115.44 | **111.41** | −3.5% | 51,006 | PASS |
+| `synth51k` Q4 `[0-9]{4}` | 133.60 | **117.39** | −12.1% | 51,006 | PASS |
+| `synth51k` Q5 `-F // def fake(` | 4.50 | 4.66 | +3.6% | 0 | PASS |
+
+*(All 10 queries meet the ±5% guardrail after `6a7bedd` fast-pathed plain `-l` output, preallocated `encode_found()`, and skipped zero-result `explain()` on plain `-l`.)*
+
 ## Methodology
 
 - Median of **7 runs** with 1 warmup run first, warm OS page cache,

@@ -143,9 +143,10 @@ npx skills add Zozi96/spoor
   <img src="docs/assets/benchmarks-chart.svg" alt="spoor benchmark highlights" width="100%">
 </p>
 
-Measured **2026-12-24** on Linux x86-64, median of 7 runs (1 warmup), warm cache, `-l` mode, default `256 MiB` daemon LRU cache, against **ripgrep 14.1.0**, **GNU grep 3.11**, **git 2.56.1**, and **tgrep 1.3.3** (`microsoft/tgrep`). Full methodology and reproduction scripts: **[BENCHMARKS.md](BENCHMARKS.md)**.
+Measured **2026-12-24** on Linux x86-64. Full methodology, **v0.2.0 §6 agent benchmarks**, and reproduction scripts: **[BENCHMARKS.md](BENCHMARKS.md)**.
 
-- `spoor-daemon` beats `tgrep-serve` across every query on both corpora (**1.5×–15.3× faster**), and `spoor-disk` (`--no-daemon`) beats `tgrep-disk` across every query (**2.3×–15.0× faster**).
+- **v0.2.0 agent benchmarks (§6, Blood 0.0.22):** definition recall in the first page is **98–100%** (ranked) vs **21–60%** (walk) on Django Python (500–2,000 tok) and **100% vs 0%** on the `synth51k` Rust overlay; `spoor explore QuerySet` runs in **503 tokens** (2,269 B MCP) vs `rg`'s 67,748 tokens; MCP 6-task eval passes **6/6** in 11,619 B (vs CodeGraph 1.6.7's 5/6 in 30,305 B); index size delta **+0.0%**, 10/10 3-way parity, idle daemon `VmRSS` **+844 kB**, and all 10 `search -l` queries within ±5% (or faster) vs `v0.1.0`.
+- **Raw search speed (historical `bloodgrep` 0.1.2 / Blood 0.0.21, median of 7, `-l` mode):** `spoor-daemon` beats `tgrep-serve` across every query on both corpora (**1.5×–15.3× faster**), and `spoor-disk` (`--no-daemon`) beats `tgrep-disk` across every query (**2.3×–15.0× faster**).
 - Cold **Index** build is **935 ms** vs tgrep's **5,964 ms** on 51k files (**6.1 MB** vs **133.9 MB**, **22.0× smaller**) and **401 ms** vs **2,131 ms** on Django (**7.2 MB** vs **43.0 MB**, **6.0× smaller**).
 - Three-way parity across daemon, `--no-daemon`, and `--scan` has zero divergences (**11/11 queries**). On Django Q4, the only difference vs `rg`/`tgrep` is spoor's default `*.min.*` noise filter (see [BENCHMARKS.md](BENCHMARKS.md)).
 

@@ -523,6 +523,7 @@ pub fn execute_plan(
         use_index: .Always,
         files_with_matches: req.files_with_matches,
         fresh: req.fresh,
+        for_ranking: req.for_ranking,
     }
     let n: u64 = plan.targets.len()
     let repo_id: u64 = plan.repo_id
@@ -697,8 +698,8 @@ priv fn search_one_cached(
     mut sc: regex.Scratch,
     mut buf: std.bytes.Bytes,
 ) -> (bool, Option<spoor.search.FileRec>) needs { std.sys.Fs } {
-    if cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
-        return move hit
+    if move cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
+        return if options.for_ranking { spoor.search.with_mtime(move hit, abspath) } else { move hit }
     }
     buf.clear()
     let ok: bool = try {
@@ -710,5 +711,5 @@ priv fn search_one_cached(
     let flags: u8 = spoor.search.compute_buf_flags(data)
     let res: (bool, Option<spoor.search.FileRec>) = spoor.search.search_bytes(data, display, options, q, mut sc, flags)
     cache.put(repo_id, file_id, data.to_vec(), flags)
-    move res
+    if options.for_ranking { spoor.search.with_mtime(move res, abspath) } else { move res }
 }

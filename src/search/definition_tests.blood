@@ -1,0 +1,55 @@
+namespace spoor.search
+
+/// What `line` has to do with defining `name`, where it first stands.
+priv fn defines(line: str, name: str, path: str) -> u8 {
+    let from: u64 = try { line.find(name)? } catch { std.NotFound { .. } => return DEFINES_NOTHING }
+    definition(std.bytes.of_str(line), from, from + name.len(), path)
+}
+
+test "a definition is told from a use, in many languages" {
+    for line in [
+        "fn NAME(x: u64) {", "    pub fn NAME<T>(x: T) {", "pub(crate) async fn NAME() {", "def NAME(self):", "    async def NAME(self):",
+        "class NAME(Base):", "export default class NAME extends B {", "export const NAME = () => 1", "func NAME(w io.Writer) {",
+        "func (s *Server) NAME(w io.Writer) {", "type NAME struct {", "#define NAME(x) x", "pub fn Cursor.NAME(c: u8)",
+        "NAME = 3", "NAME: true", "const NAME: u64 = 1", "macro_rules! NAME {", "pub linear struct NAME {",
+    ] { assert defines(line, "NAME", "a.x") == DEFINES_NAME }
+    for line in ["fn NAME_all() {", "class BadNAME:", "pub fn NAME.new() {", "impl<T> NAME<T> {", "NAMES = 1", "x.NAMEs: 1"] { assert defines(line, "NAME", "a.x") == DEFINES_LONGER }
+    for line in [
+        "    let x = NAME()", "return NAME", "    let NAME = 1", "fn other(x: NAME) {", "class Other(NAME):", "// fn NAME", "if NAME == 3 {",
+        "NAME == 3", "NAME => 3", "NAME::new()", "    NAME = 3", "x = NAME", "NAME", "NAME(1)", "impl", "pub(NAME",
+    ] { assert defines(line, "NAME", "a.x") == DEFINES_NOTHING }
+    // Prose uses the same words.
+    assert defines("class NAME is special", "NAME", "docs/a.md") == DEFINES_NOTHING
+}
+
+test "a definition is kept however late it comes" {
+    let text: str = ""
+    for _i in 0..50 { text.push("call(needle)\n") }
+    text.push("fn needle() {}\ncall(needle)\n")
+    let q: spoor.query.Query = spoor.query.compile("needle", spoor.query.Rules {})?
+    let sc: regex.Scratch = regex.Scratch.new()
+    for ranking in [false, true] {
+        let (_, got) = search_bytes(std.bytes.of_str(text), "a.rs", Options { max_per_file: 4, for_ranking: ranking }, q, mut sc, 0u8)
+        let .Some(f) = got else { assert false; return }
+        assert f.total == 52 && f.shown.len() == 4 && f.shown[0].line == 1
+        assert f.shown[3].line == if ranking { 51u64 } else { 4u64 }
+        assert f.shown[3].defines == if ranking { DEFINES_NAME } else { DEFINES_NOTHING }
+    }
+}
+
+test "paths relative to the root, extensions, and narrowing" {
+    assert relative_path("/r/", "/r/a/b.rs") == "a/b.rs" && relative_path(".", "a/b.rs") == "a/b.rs" && relative_path("/", "/a") == "a"
+    assert relative_path("/r", "/rest/a") == "/rest/a" && relative_path("a.rs", "a.rs") == "a.rs"
+    assert extension("a/b.tar.gz") == ".gz" && extension("a.d/b") == "" && extension(".env") == "" && extension("a/.env") == ""
+    let found: Found = Found { root: ".", filters: spoor.files.Filters {}, files: [], total: 6, examined: 9, route: .Scan }
+    for (path, total) in [("src/a.rs", 1u64), ("src/a.py", 2u64), ("srcs/a.rs", 3u64)] { found.files.push(FileRec { path: path.clone(), total: total, shown: [] }) }
+    let part: Found = found.clone()
+    narrow(mut part, "src", "")
+    assert part.total == 3 && part.files.len() == 2 && part.examined == 9
+    part = found.clone()
+    narrow(mut part, "", ".rs")
+    assert part.total == 4
+    part = found.clone()
+    narrow(mut part, "src/a.py", "")
+    assert part.total == 2
+}

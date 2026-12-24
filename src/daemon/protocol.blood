@@ -10,7 +10,9 @@ pub const OP_SHUTDOWN: u8 = 2u8
 pub const OP_ATTACH: u8 = 3u8
 pub const OP_RELOAD: u8 = 4u8
 pub const OP_DETACH: u8 = 5u8
-pub const OP_SEARCH: u8 = 6u8
+/// 6 was a search whose reply lacked the ranking signals. A client and a
+/// daemon that disagree get "unknown op", and the client searches itself.
+pub const OP_SEARCH: u8 = 7u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -22,6 +24,12 @@ pub const RULE_WORD: u8 = 4u8
 
 pub const OPT_FILES_WITH_MATCHES: u8 = 1u8
 pub const OPT_FRESH: u8 = 2u8
+pub const OPT_FOR_RANKING: u8 = 4u8
+
+pub const LINE_CLIPPED: u8 = 1u8
+pub const LINE_MACHINE: u8 = 2u8
+/// From this bit up: `MatchRec.defines`.
+pub const LINE_DEFINES_AT: u8 = 2u8
 
 pub const ROUTE_INDEX: u8 = 0u8
 pub const ROUTE_SCAN: u8 = 1u8
@@ -91,6 +99,7 @@ pub struct SearchRequest {
     pub rules: spoor.query.Rules,
     pub files_with_matches: bool,
     pub fresh: bool,
+    pub for_ranking: bool = false,
     pub max_per_file: u64,
     pub max_line_chars: u64,
     pub nominate_only: bool,
@@ -282,6 +291,7 @@ pub fn encode_search_req(token: Vec<u8>, req: SearchRequest) -> Vec<u8> {
         | (if req.rules.word { RULE_WORD } else { 0u8 })
     let obits: u8 = (if req.files_with_matches { OPT_FILES_WITH_MATCHES } else { 0u8 })
         | (if req.fresh { OPT_FRESH } else { 0u8 })
+        | (if req.for_ranking { OPT_FOR_RANKING } else { 0u8 })
     b.push_byte(rbits)
     b.push_byte(obits)
     b.push_u64_le(req.max_per_file)
@@ -312,6 +322,7 @@ pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
         },
         files_with_matches: (obits & OPT_FILES_WITH_MATCHES) != 0u8,
         fresh: (obits & OPT_FRESH) != 0u8,
+        for_ranking: (obits & OPT_FOR_RANKING) != 0u8,
         max_per_file: max_per_file,
         max_line_chars: max_line_chars,
         nominate_only: nom_only != 0u8,
@@ -392,11 +403,14 @@ pub fn encode_found(found: spoor.search.Found) -> Vec<u8> {
     for f in found.files {
         put_str(mut b, f.path)
         b.push_u64_le(f.total)
+        b.push_u64_le(f.mtime_ns.to_u64())
         b.push_u32_le(f.shown.len().to_u32())
         for m in f.shown {
             b.push_u64_le(m.line)
             put_str(mut b, m.text)
-            b.push_byte(if m.clipped { 1u8 } else { 0u8 })
+            b.push_byte((if m.clipped { LINE_CLIPPED } else { 0u8 })
+                | (if m.machine { LINE_MACHINE } else { 0u8 })
+                | (m.defines << LINE_DEFINES_AT))
         }
     }
     std.bytes.Bytes.into_vec(move b)
@@ -411,15 +425,22 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
     for _i in 0u64..fcount {
         let path: str = c.str()?
         let ftotal: u64 = c.u64()?
+        let mtime_ns: i64 = c.u64()?.to_i64()
         let mcount: u64 = c.u32()?.to_u64()
         let shown: Vec<spoor.search.MatchRec> = Vec.with_capacity(mcount)
         for _j in 0u64..mcount {
             let line: u64 = c.u64()?
             let text: str = c.str()?
-            let clipped: bool = c.u8()? != 0u8
-            shown.push(spoor.search.MatchRec { line: line, text: text, clipped: clipped })
+            let bits: u8 = c.u8()?
+            shown.push(spoor.search.MatchRec {
+                line: line,
+                text: text,
+                clipped: (bits & LINE_CLIPPED) != 0u8,
+                defines: bits >> LINE_DEFINES_AT,
+                machine: (bits & LINE_MACHINE) != 0u8,
+            })
         }
-        files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown })
+        files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown, mtime_ns: mtime_ns })
     }
     spoor.search.Found { root: root.clone(), filters: filters, files: move files, total: total, examined: examined, route: move route }
 }

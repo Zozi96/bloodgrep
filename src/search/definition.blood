@@ -1,0 +1,109 @@
+namespace spoor.search
+
+// Which matching lines look like definitions. This is a guess from the
+// words on one line, for any language and without a parser. Ranking reads
+// it; it never decides whether a line matches.
+
+/// Words that introduce a name wherever they stand.
+priv const DECLARES: [str; 21] = [
+    "fn", "def", "class", "struct", "enum", "trait", "interface", "type", "impl", "func", "function",
+    "module", "namespace", "union", "record", "protocol", "service", "object", "macro", "macro_rules!", "#define",
+]
+
+/// Words that introduce a name, but mostly a local one when indented.
+priv const BINDS: [str; 4] = ["const", "let", "var", "val"]
+
+/// Words that may stand before either.
+priv const MODIFIERS: [str; 24] = [
+    "pub", "priv", "export", "async", "static", "public", "private", "protected", "internal", "default", "abstract", "final",
+    "extern", "unsafe", "override", "inline", "declare", "readonly", "open", "sealed", "virtual", "linear", "partial", "data",
+]
+
+/// Files of prose: `class of 2024` declares nothing there.
+priv const PROSE: [str; 5] = [".md", ".mdx", ".txt", ".rst", ".adoc"]
+
+pub fn is_prose(path: str) -> bool {
+    let ext: str = std.text.ascii_lower_str(extension(path))
+    for p in PROSE { if ext == p { return true } }
+    false
+}
+
+/// How much of a definition a matching line is.
+pub const DEFINES_NOTHING: u8 = 0
+/// The match is in the name that is defined, but is not all of it.
+pub const DEFINES_LONGER: u8 = 1
+/// The match has all of the name.
+pub const DEFINES_NAME: u8 = 2
+
+/// What the line has to do with defining the match at `from..to`: whether
+/// that is the name after a declaring word, or `name:` / `name =` at the
+/// start of an unindented line.
+pub fn definition(line: [u8], from: u64, to: u64, path: str) -> u8 {
+    let found: u8 = declared(line, from, to)
+    if found != DEFINES_NOTHING && is_prose(path) { DEFINES_NOTHING } else { found }
+}
+
+priv fn declared(line: [u8], from: u64, to: u64) -> u8 {
+    let i: u64 = skip_blanks(line, 0)
+    let indented: bool = i > 0
+    for _word in 0..8 {
+        let start: u64 = i
+        while i < line.len && !is_blank(line[i]) && line[i] != '(' && line[i] != '<' { i += 1 }
+        let word: [u8] = line[start..i]
+        let always: bool = one_of(word, DECLARES)
+        if always || one_of(word, BINDS) {
+            if !always && indented { return DEFINES_NOTHING }
+            let got: u8 = in_name(line, i, from, to)
+            // An `impl` adds to a type that is defined elsewhere.
+            return if std.bytes.eq(word, "impl") { std.num.min(got, DEFINES_LONGER) } else { got }
+        }
+        // `pub(crate)`
+        if i < line.len && line[i] == '(' && std.bytes.eq(word, "pub") { i = skip_group(line, i) } else if !one_of(word, MODIFIERS) { break }
+        i = skip_blanks(line, i)
+    }
+    if indented { return DEFINES_NOTHING }
+    let end: u64 = 0
+    while end < line.len && (is_name(line[end]) || line[end] == '-' || line[end] == '.') { end += 1 }
+    if end == 0 || from >= end || to == from { return DEFINES_NOTHING }
+    let at: u64 = skip_blanks(line, end)
+    if at >= line.len { return DEFINES_NOTHING }
+    let next: u8 = if at + 1 < line.len { line[at + 1] } else { 0u8 }
+    if !((line[at] == ':' && next != ':') || (line[at] == '=' && next != '=' && next != '>' && next != '~')) { return DEFINES_NOTHING }
+    if from == 0 && to >= end { DEFINES_NAME } else { DEFINES_LONGER }
+}
+
+/// Is `from..to` in the name that starts after the declaring word ending
+/// at `i`? Steps over `<T>` and over a Go method's `(r *T)`.
+priv fn in_name(line: [u8], i: u64, from: u64, to: u64) -> u8 {
+    let start: u64 = skip_blanks(line, i)
+    if start < line.len && (line[start] == '(' || line[start] == '<') { start = skip_blanks(line, skip_group(line, start)) }
+    let end: u64 = start
+    while end < line.len && (is_name(line[end]) || line[end] == '.' || (line[end] == ':' && end + 2 < line.len && line[end + 1] == ':')) {
+        end += if line[end] == ':' { 2 } else { 1 }
+    }
+    if end == start || from >= end || to <= start { return DEFINES_NOTHING }
+    // `Cursor.new` defines `new`, not `Cursor`.
+    if to >= end && (from <= start || line[from - 1] == '.' || line[from - 1] == ':') { DEFINES_NAME } else { DEFINES_LONGER }
+}
+
+/// The position after the bracket that closes the one at `i`.
+priv fn skip_group(line: [u8], i: u64) -> u64 {
+    let close: u8 = if line[i] == '(' { ')' } else { '>' }
+    let at: u64 = std.bytes.find_byte(line, i, line.len, close)
+    if at < line.len { at + 1 } else { line.len }
+}
+
+priv fn one_of(word: [u8], words: [str]) -> bool {
+    for w in words { if std.bytes.eq(word, w) { return true } }
+    false
+}
+
+priv fn skip_blanks(line: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < line.len && is_blank(line[i]) { i += 1 }
+    i
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn is_name(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128 }

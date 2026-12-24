@@ -17,6 +17,9 @@ pub struct Options {
     pub files_with_matches: bool = false,
     /// Force a walk+stat freshness check against disk when using the index (`--fresh`).
     pub fresh: bool = false,
+    /// The result will be ranked: also note each matched file's
+    /// modification time and which lines look like definitions.
+    pub for_ranking: bool = false,
 }
 
 @derive(Copy)
@@ -42,13 +45,22 @@ pub struct MatchRec {
     pub line: u64,
     pub text: str,
     pub clipped: bool,
+    /// Whether the line defines what matched: one of `DEFINES_*`.
+    pub defines: u8 = 0,
+    /// The line is so long that it is likely minified or generated.
+    pub machine: bool = false,
+    /// Set when shown: how many other lines of the result read the same.
+    pub repeats: u64 = 0,
 }
 
 pub struct FileRec {
     pub path: str,
-    /// Matching lines, of which `shown` holds the first ones.
+    /// Matching lines, of which `shown` holds the first ones and, for
+    /// ranking, later definitions.
     pub total: u64,
     pub shown: Vec<MatchRec>,
+    /// Modification time when `Options.for_ranking` asked for it, else 0.
+    pub mtime_ns: i64 = 0,
 }
 
 pub struct Found {
@@ -349,8 +361,51 @@ pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query
         true
     } catch { std.sys.IoError { .. } => false }
     if !ok { return (false, .None) }
-    search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
+    let res: (bool, Option<FileRec>) = search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
+    if options.for_ranking { with_mtime(move res, path) } else { move res }
 }
+
+/// `res` with the time its file last changed, if it matched. Always asked
+/// of the disk, so that every route ranks the same files the same way.
+pub fn with_mtime(move res: (bool, Option<FileRec>), path: str) -> (bool, Option<FileRec>) needs { std.sys.Fs } {
+    let (examined, maybe_rec) = move res
+    let .Some(rec) = move maybe_rec else { return (examined, .None) }
+    rec.mtime_ns = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+    (examined, .Some(move rec))
+}
+
+/// One matching line, clipped around its match at `from..to`.
+priv fn match_rec(lineno: u64, line: str, from: u64, to: u64, display: str, options: Options) -> MatchRec {
+    let clipped: (str, bool) = clip_centered(line, from, to, options.max_line_chars)
+    MatchRec {
+        line: lineno,
+        text: clipped.0,
+        clipped: clipped.1,
+        defines: if options.for_ranking { definition(std.bytes.of_str(line), from, to, display) } else { DEFINES_NOTHING },
+        machine: options.for_ranking && line.len() > MACHINE_LINE_BYTES,
+    }
+}
+
+/// Whether to keep this line too. The first ones are kept; for ranking, a
+/// definition that comes later takes the place of the last lesser line.
+priv fn has_room(mut rec: FileRec, line: [u8], from: u64, to: u64, options: Options) -> bool {
+    if options.max_per_file == 0 || rec.shown.len() < options.max_per_file { return true }
+    let defines: u8 = if options.for_ranking { definition(line, from, to, rec.path) } else { DEFINES_NOTHING }
+    if defines == DEFINES_NOTHING { return false }
+    let i: u64 = rec.shown.len()
+    while i > 0 {
+        i -= 1
+        if rec.shown[i].defines >= defines { continue }
+        let kept: Vec<MatchRec> = rec.shown.slice(0, i)
+        for k in i + 1..rec.shown.len() { kept.push(rec.shown[k].clone()) }
+        rec.shown = move kept
+        return true
+    }
+    false
+}
+
+/// No one writes lines longer than this by hand.
+priv const MACHINE_LINE_BYTES: u64 = 1000
 
 /// Search one file's bytes in memory. Returns `(examined, optional FileRec)`.
 /// Binary files (NUL in the first 8 KiB) return `(false, .None)`.
@@ -384,7 +439,6 @@ priv struct CrBoundary {}
 /// Returns `Err(CrBoundary)` if a rare regex matched `\r` right before `\n`, signaling line fallback.
 priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: spoor.query.Query, is_ascii: bool, mut sc: regex.Scratch) -> Option<FileRec> fails { CrBoundary } {
     let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
-    let need_lines: bool = options.max_per_file == 0u64
     let pos: u64 = 0u64
     let counted_off: u64 = 0u64
     let cur_lineno: u64 = 1u64
@@ -398,13 +452,12 @@ priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: spoor
         let line_start: u64 = find_line_begin(d, m_start)
         let real_lend: u64 = if nl > line_start && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
         rec.total += 1u64
-        if need_lines || rec.shown.len() < options.max_per_file {
+        if has_room(mut rec, d[line_start..real_lend], m_start - line_start, m_end - line_start, options) {
             cur_lineno += std.bytes.count_byte(d[counted_off..line_start], '\n')
             counted_off = line_start
             let line_slice: [u8] = d[line_start..real_lend]
             let line: str = try { std.text.from_utf8_slice(line_slice)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(line_slice) }
-            let clipped: (str, bool) = clip_centered(line, m_start - line_start, m_end - line_start, options.max_line_chars)
-            rec.shown.push(MatchRec { line: cur_lineno, text: clipped.0, clipped: clipped.1 })
+            rec.shown.push(match_rec(cur_lineno, line, m_start - line_start, m_end - line_start, display, options))
         }
         if nl >= d.len { break }
         pos = nl + 1u64
@@ -428,10 +481,9 @@ priv fn search_bytes_lines(d: [u8], display: str, options: Options, q: spoor.que
                     return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
                 }
                 rec.total += 1u64
-                if options.max_per_file == 0u64 || rec.shown.len() < options.max_per_file {
+                if has_room(mut rec, line_bytes, at.0, at.1, options) {
                     let line: str = try { std.text.from_utf8_slice(line_bytes)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(line_bytes) }
-                    let clipped: (str, bool) = clip_centered(line, at.0, at.1, options.max_line_chars)
-                    rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
+                    rec.shown.push(match_rec(lineno, line, at.0, at.1, display, options))
                 }
             }
         }
@@ -459,9 +511,8 @@ priv fn search_bytes_lossy(d: [u8], display: str, options: Options, q: spoor.que
                         return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
                     }
                     rec.total += 1u64
-                    if options.max_per_file == 0u64 || rec.shown.len() < options.max_per_file {
-                        let clipped: (str, bool) = clip_centered(line, at.0, at.1, options.max_line_chars)
-                        rec.shown.push(MatchRec { line: lineno, text: clipped.0, clipped: clipped.1 })
+                    if has_room(mut rec, std.bytes.of_str(line), at.0, at.1, options) {
+                        rec.shown.push(match_rec(lineno, line, at.0, at.1, display, options))
                     }
                 }
             }

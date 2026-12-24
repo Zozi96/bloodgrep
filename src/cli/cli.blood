@@ -40,10 +40,24 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     let force_scan: bool = false
     let want_index: bool = false
     let no_daemon: bool = false
+    let end_opts: bool = false
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "-i" || a == "--ignore-case" {
+        if end_opts {
+            if !have_pattern {
+                pattern = a
+                have_pattern = true
+            } else if !have_root {
+                root = a.clone()
+                have_root = true
+            } else {
+                complain("bloodgrep search: unexpected argument $a")
+                return 2
+            }
+        } else if a == "--" {
+            end_opts = true
+        } else if a == "-i" || a == "--ignore-case" {
             rules.icase = true
         } else if a == "-F" || a == "--fixed-strings" {
             rules.fixed = true

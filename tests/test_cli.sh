@@ -417,4 +417,25 @@ check "daemon status exit 1 after stop" 1 "$RC"
 contains "--no-daemon sees modified edit flushed on daemon stop" "$("$TRI" search LIVE_EDIT_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "a.txt"
 contains "--no-daemon sees created file flushed on daemon stop" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "b.txt"
 
+# ---- v0.2.0 harness additions: `--` separator, legacy index, parity ----
+printf 'code -dash-leading-token here\n' > "$WORK/small/dashlead.txt"
+OUT="$("$TRI" search --scan -- "-dash-leading-token" "$WORK/small" 2>/dev/null)"; RC=$?
+check "-- separator leading-dash exit 0" 0 "$RC"
+contains "-- separator leading-dash finds file" "$OUT" "dashlead.txt"
+OUT="$("$TRI" search "[-]dash-leading-token" "$WORK/small" --scan 2>/dev/null)"
+contains "bracket leading-dash finds file" "$OUT" "dashlead.txt"
+mkdir -p "$WORK/legacy/.bloodgrep"; printf 'not a sqlite db' > "$WORK/legacy/.bloodgrep/index.db"; printf 'LEGACY_TOK\n' > "$WORK/legacy/a.txt"
+OUT="$("$TRI" search LEGACY_TOK "$WORK/legacy" --no-daemon 2>/dev/null)"; RC=$?
+check "legacy v0.1.x index.db does not crash" 0 "$RC"
+contains "legacy index falls back and finds" "$OUT" "a.txt"
+# parity: daemon (default) == --no-daemon == --scan on the live repo (JSON, sorted)
+python3 - "$TRI" "$WORK/live" <<'PYEOF' && say "ok   parity daemon==no-daemon==scan (live repo)" || { say "FAIL parity daemon==no-daemon==scan"; FAIL=1; }
+import subprocess,sys,json
+tri,repo=sys.argv[1],sys.argv[2]
+def run(extra):
+    p=subprocess.run([tri,"search","LIVE_KEEP_TOK",repo,"--json","--budget","0"]+extra,capture_output=True,text=True)
+    d=json.loads(p.stdout); return sorted((f["path"],f["total_matches"]) for f in d["files"])
+assert run([])==run(["--no-daemon"])==run(["--scan"])
+PYEOF
+
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

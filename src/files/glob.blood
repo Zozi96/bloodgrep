@@ -1,0 +1,780 @@
+namespace spoor.files
+
+// Pure-Blood glob matching and language-type filtering for `-g`/`--glob` and
+// `-t`/`-T` (`--type`/`--type-not`).
+//
+// Glob syntax:
+//   - `*` matches zero or more characters except `/`.
+//   - `**` as a full path segment (`**`, `**/`, `/**`, `/**/`) matches zero or
+//     more path segments; consecutive `*` adjacent to non-`/` behaves as `*`.
+//   - `?` matches any single Unicode scalar except `/`.
+//   - `[a-z]`, `[!a-z]`, `[^a-z]` match character classes (never `/`).
+//   - `{a,b}` expands brace alternation (including nesting and empty arms).
+//   - `\` escapes the next character outside character classes.
+//   - Leading unescaped `!` negates the pattern.
+//   - Patterns with no `/` (and not anchored with `./` or `/`) match the
+//     basename, gitignore-style; patterns with a trailing `/` match files
+//     beneath matching directories.
+
+priv const MAX_BRACE_EXPANSIONS: u64 = 256u64
+
+priv enum ClassItem {
+    Single { ch: std.text.Char }
+    Range { lo: std.text.Char, hi: std.text.Char }
+}
+
+priv enum GlobTok {
+    Lit { ch: std.text.Char }
+    AnyChar
+    Star
+    GlobStar
+    GlobStarSlash
+    Class { negated: bool, items: Vec<ClassItem> }
+}
+
+/// Canonical `-t`/`--type` names in sorted order.
+/// Aliases accepted by `matches_type`: `rs`, `py`, `js`, `ts`, `c++`, `cs`,
+/// `rb`, `kt`, `sh`, `ps1`, `md`, `yml`, `protobuf`.
+pub fn known_type_names() -> Vec<str> {
+    [
+        "blood", "c", "cpp", "csharp", "css", "dart", "elixir", "go", "html",
+        "java", "javascript", "json", "kotlin", "lua", "markdown", "php",
+        "powershell", "proto", "python", "ruby", "rust", "scala", "shell",
+        "sql", "swift", "toml", "typescript", "xml", "yaml", "zig",
+    ]
+}
+
+/// True when `rel` matches `pattern`. A leading unescaped `!` negates the
+/// match result so `!*.rs` returns `false` for `foo.rs` and `true` for
+/// `foo.py`.
+pub fn matches_glob(pattern: str, rel: str) -> bool {
+    let norm_rel: str = normalize_rel(rel)
+    if pattern.starts_with("!") {
+        let rest: str = pattern[1..pattern.len()].clone()
+        return !matches_glob_positive(rest, norm_rel)
+    }
+    matches_glob_positive(pattern, norm_rel)
+}
+
+/// True when `rel` belongs to language/file type `type_name` (ASCII
+/// case-insensitive for both `type_name` and the file's extension/name).
+pub fn matches_type(type_name: str, rel: str) -> bool {
+    let t: str = std.text.ascii_lower_str(type_name)
+    let norm_rel: str = normalize_rel(rel)
+    let base: str = std.text.ascii_lower_str(basename_of(norm_rel))
+    if base.len() == 0u64 { return false }
+    if t == "rust" || t == "rs" {
+        return has_any_ext(base, [".rs"])
+    }
+    if t == "py" || t == "python" {
+        return has_any_ext(base, [".py", ".pyi", ".pyw"])
+    }
+    if t == "js" || t == "javascript" {
+        return has_any_ext(base, [".js", ".jsx", ".mjs", ".cjs"])
+    }
+    if t == "ts" || t == "typescript" {
+        return has_any_ext(base, [".ts", ".tsx", ".mts", ".cts"])
+    }
+    if t == "go" {
+        return has_any_ext(base, [".go"])
+    }
+    if t == "java" {
+        return has_any_ext(base, [".java"])
+    }
+    if t == "c" {
+        return has_any_ext(base, [".c", ".h"])
+    }
+    if t == "cpp" || t == "c++" {
+        return has_any_ext(base, [".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".h", ".inl", ".ipp", ".tpp", ".c++", ".h++"])
+    }
+    if t == "cs" || t == "csharp" {
+        return has_any_ext(base, [".cs", ".csx"])
+    }
+    if t == "rb" || t == "ruby" {
+        if base == "rakefile" || base == "gemfile" { return true }
+        return has_any_ext(base, [".rb", ".rake", ".gemspec", ".rbw"])
+    }
+    if t == "php" {
+        return has_any_ext(base, [".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".php8", ".phps"])
+    }
+    if t == "kt" || t == "kotlin" {
+        return has_any_ext(base, [".kt", ".kts"])
+    }
+    if t == "swift" {
+        return has_any_ext(base, [".swift"])
+    }
+    if t == "blood" {
+        return has_any_ext(base, [".blood"])
+    }
+    if t == "sh" || t == "shell" {
+        return has_any_ext(base, [".sh", ".bash", ".zsh", ".ksh", ".ash", ".dash"])
+    }
+    if t == "ps1" || t == "powershell" {
+        return has_any_ext(base, [".ps1", ".psm1", ".psd1"])
+    }
+    if t == "md" || t == "markdown" {
+        return has_any_ext(base, [".md", ".markdown", ".mdown", ".mkd", ".mdx"])
+    }
+    if t == "json" {
+        return has_any_ext(base, [".json", ".jsonc", ".json5", ".jsonl", ".ndjson"])
+    }
+    if t == "yaml" || t == "yml" {
+        return has_any_ext(base, [".yaml", ".yml"])
+    }
+    if t == "toml" {
+        return has_any_ext(base, [".toml"])
+    }
+    if t == "html" {
+        return has_any_ext(base, [".html", ".htm", ".xhtml"])
+    }
+    if t == "css" {
+        return has_any_ext(base, [".css", ".scss", ".sass", ".less"])
+    }
+    if t == "sql" {
+        return has_any_ext(base, [".sql", ".ddl", ".dml"])
+    }
+    if t == "xml" {
+        return has_any_ext(base, [".xml", ".xsd", ".xsl", ".xslt", ".svg", ".plist", ".csproj", ".vbproj", ".props", ".targets"])
+    }
+    if t == "proto" || t == "protobuf" {
+        return has_any_ext(base, [".proto"])
+    }
+    if t == "zig" {
+        return has_any_ext(base, [".zig", ".zon"])
+    }
+    if t == "lua" {
+        return has_any_ext(base, [".lua", ".luau"])
+    }
+    if t == "elixir" {
+        return has_any_ext(base, [".ex", ".exs"])
+    }
+    if t == "scala" {
+        return has_any_ext(base, [".scala", ".sc", ".sbt"])
+    }
+    if t == "dart" {
+        return has_any_ext(base, [".dart"])
+    }
+    false
+}
+
+/// Evaluates combined `-g`/`--glob`, `-t`/`--type`, and `-T`/`--type-not`
+/// filters against relative path `rel`.
+///   - Positive globs OR together; if any positive glob exists, `rel` must
+///     match at least one.
+///   - Negative `!` globs exclude `rel` even when a positive glob matches.
+///   - If only negative globs exist, non-matching paths pass.
+///   - `types` OR together; if non-empty, `rel` must match at least one.
+///   - `types_not` exclude `rel` if any matches.
+pub fn matches_path_filters(rel: str, globs: Vec<str>, types: Vec<str>, types_not: Vec<str>) -> bool {
+    let norm_rel: str = normalize_rel(rel)
+    let has_pos: bool = false
+    let pos_hit: bool = false
+    let neg_hit: bool = false
+    for g in globs {
+        if g.len() == 0u64 { continue }
+        if g.starts_with("!") {
+            let pat: str = g[1..g.len()].clone()
+            if pat.len() > 0u64 && matches_glob_positive(pat, norm_rel) {
+                neg_hit = true
+            }
+        } else {
+            has_pos = true
+            if matches_glob_positive(g, norm_rel) {
+                pos_hit = true
+            }
+        }
+    }
+    if neg_hit { return false }
+    if has_pos && !pos_hit { return false }
+    if types.len() > 0u64 {
+        let type_hit: bool = false
+        for t in types {
+            if matches_type(t, norm_rel) {
+                type_hit = true
+                break
+            }
+        }
+        if !type_hit { return false }
+    }
+    for tn in types_not {
+        if matches_type(tn, norm_rel) { return false }
+    }
+    true
+}
+
+// ---------------- path & extension helpers ----------------
+
+priv fn normalize_rel(rel: str) -> str {
+    let s: str = normalize_sep(rel)
+    let start: u64 = 0u64
+    let n: u64 = s.len()
+    while start < n {
+        if s.byte(start) == '/' {
+            start += 1u64
+        } else if start + 1u64 < n && s.byte(start) == '.' && s.byte(start + 1u64) == '/' {
+            start += 2u64
+        } else {
+            break
+        }
+    }
+    if start == 0u64 { s } else { s[start..n].clone() }
+}
+
+priv fn basename_of(norm_rel: str) -> str {
+    let n: u64 = norm_rel.len()
+    let i: u64 = n
+    while i > 0u64 && norm_rel.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    norm_rel[i..n].clone()
+}
+
+priv fn has_any_ext(lower_base: str, exts: [str]) -> bool {
+    for ext in exts {
+        if lower_base.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn str_chars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+priv fn chars_to_str(cs: Vec<std.text.Char>, from: u64, to: u64) -> str {
+    let out: str = ""
+    let i: u64 = from
+    while i < to {
+        out.push_char(cs[i])
+        i += 1u64
+    }
+    out
+}
+
+// ---------------- brace expansion ----------------
+
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    expand_braces_into(pattern, mut out)
+    if out.len() == 0u64 { out.push(pattern.clone()) }
+    out
+}
+
+priv fn expand_braces_into(pattern: str, mut out: Vec<str>) {
+    if out.len() >= MAX_BRACE_EXPANSIONS { return }
+    let cs: Vec<std.text.Char> = str_chars(pattern)
+    let n: u64 = cs.len()
+    let open: u64 = n
+    let close: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let c: std.text.Char = cs[i]
+        if c == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if c == '[' {
+            let next_i: u64 = skip_bracket_class(cs, i)
+            if next_i > i {
+                i = next_i
+                continue
+            }
+        }
+        if c == '{' {
+            let end_opt: Option<u64> = find_matching_brace(cs, i)
+            if end_opt is .Some(end_idx) {
+                open = i
+                close = end_idx
+                break
+            }
+        }
+        i += 1u64
+    }
+    if open >= n {
+        out.push(pattern.clone())
+        return
+    }
+    let prefix: str = chars_to_str(cs, 0u64, open)
+    let suffix: str = chars_to_str(cs, close + 1u64, n)
+    let alts: Vec<str> = split_brace_alts(cs, open + 1u64, close)
+    for alt in alts {
+        if out.len() >= MAX_BRACE_EXPANSIONS { return }
+        let combined: str = prefix.clone()
+        combined.push(alt)
+        combined.push(suffix)
+        expand_braces_into(combined, mut out)
+    }
+}
+
+/// If `cs[start]` starts a closed `[...]` class, returns the index just past
+/// its closing `]`; otherwise returns `start`.
+priv fn skip_bracket_class(cs: Vec<std.text.Char>, start: u64) -> u64 {
+    let n: u64 = cs.len()
+    let j: u64 = start + 1u64
+    if j < n && (cs[j] == '!' || cs[j] == '^') { j += 1u64 }
+    if j < n && cs[j] == ']' { j += 1u64 }
+    while j < n {
+        if cs[j] == '\\' && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if cs[j] == ']' { return j + 1u64 }
+        j += 1u64
+    }
+    start
+}
+
+priv fn find_matching_brace(cs: Vec<std.text.Char>, open: u64) -> Option<u64> {
+    let n: u64 = cs.len()
+    let depth: u64 = 0u64
+    let i: u64 = open
+    while i < n {
+        let c: std.text.Char = cs[i]
+        if c == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if c == '[' {
+            let next_i: u64 = skip_bracket_class(cs, i)
+            if next_i > i {
+                i = next_i
+                continue
+            }
+        }
+        if c == '{' {
+            depth += 1u64
+        } else if c == '}' {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn split_brace_alts(cs: Vec<std.text.Char>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0u64
+    let seg_start: u64 = from
+    let i: u64 = from
+    while i < to {
+        let c: std.text.Char = cs[i]
+        if c == '\\' && i + 1u64 < to {
+            i += 2u64
+            continue
+        }
+        if c == '[' {
+            let next_i: u64 = skip_bracket_class(cs, i)
+            if next_i > i && next_i <= to {
+                i = next_i
+                continue
+            }
+        }
+        if c == '{' {
+            depth += 1u64
+        } else if c == '}' && depth > 0u64 {
+            depth -= 1u64
+        } else if c == ',' && depth == 0u64 {
+            out.push(chars_to_str(cs, seg_start, i))
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(chars_to_str(cs, seg_start, to))
+    out
+}
+
+// ---------------- glob compilation & DP matching ----------------
+
+priv fn matches_glob_positive(pattern: str, norm_rel: str) -> bool {
+    if pattern.len() == 0u64 { return false }
+    let alts: Vec<str> = expand_braces(pattern)
+    let rel_chars: Vec<std.text.Char> = str_chars(norm_rel)
+    let base_chars: Vec<std.text.Char> = str_chars(basename_of(norm_rel))
+    for alt in alts {
+        if matches_single_alt(alt, rel_chars, base_chars) { return true }
+    }
+    false
+}
+
+priv fn matches_single_alt(raw_alt: str, rel_chars: Vec<std.text.Char>, base_chars: Vec<std.text.Char>) -> bool {
+    if raw_alt.len() == 0u64 { return rel_chars.len() == 0u64 }
+    let cs: Vec<std.text.Char> = str_chars(raw_alt)
+    let start: u64 = 0u64
+    let end: u64 = cs.len()
+    let anchored: bool = false
+    while start < end {
+        if cs[start] == '/' {
+            anchored = true
+            start += 1u64
+        } else if start + 1u64 < end && cs[start] == '.' && cs[start + 1u64] == '/' {
+            anchored = true
+            start += 2u64
+        } else {
+            break
+        }
+    }
+    let dir_prefix: bool = false
+    while end > start && cs[end - 1u64] == '/' {
+        dir_prefix = true
+        end -= 1u64
+    }
+    if start >= end {
+        return anchored && dir_prefix
+    }
+    let has_slash: bool = has_unescaped_slash(cs, start, end)
+    let body: str = chars_to_str(cs, start, end)
+    let use_full: bool = anchored || has_slash || dir_prefix
+    let effective: str = if dir_prefix {
+        let wrapped: str = if anchored || has_slash { move body } else { "**/$body" }
+        wrapped.push("/**")
+        wrapped
+    } else {
+        move body
+    }
+    let toks: Vec<GlobTok> = tokenize_glob(str_chars(effective))
+    if use_full {
+        dp_match(toks, rel_chars)
+    } else {
+        dp_match(toks, base_chars)
+    }
+}
+
+priv fn has_unescaped_slash(cs: Vec<std.text.Char>, from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i < to {
+        if cs[i] == '\\' && i + 1u64 < to {
+            i += 2u64
+            continue
+        }
+        if cs[i] == '[' {
+            let next_i: u64 = skip_bracket_class(cs, i)
+            if next_i > i && next_i <= to {
+                i = next_i
+                continue
+            }
+        }
+        if cs[i] == '/' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tokenize_glob(cs: Vec<std.text.Char>) -> Vec<GlobTok> {
+    let toks: Vec<GlobTok> = []
+    let n: u64 = cs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: std.text.Char = cs[i]
+        if c == '\\' && i + 1u64 < n {
+            toks.push(.Lit { ch: cs[i + 1u64] })
+            i += 2u64
+            continue
+        }
+        if c == '?' {
+            toks.push(.AnyChar)
+            i += 1u64
+            continue
+        }
+        if c == '*' {
+            let prev_is_sep: bool = i == 0u64 || cs[i - 1u64] == '/'
+            let j: u64 = i
+            while j < n && cs[j] == '*' { j += 1u64 }
+            let run: u64 = j - i
+            let next_is_sep: bool = j == n || cs[j] == '/'
+            if run >= 2u64 && prev_is_sep && next_is_sep {
+                if j < n {
+                    // `**/` — zero or more complete directory segments.
+                    if toks.len() == 0u64 || !(toks[toks.len() - 1u64] is .GlobStarSlash) {
+                        toks.push(.GlobStarSlash)
+                    }
+                    i = j + 1u64
+                } else {
+                    // Trailing `**` (or standalone `**`).
+                    if toks.len() > 0u64 && toks[toks.len() - 1u64] is .GlobStarSlash {
+                        toks[toks.len() - 1u64] = .GlobStar
+                    } else if toks.len() == 0u64 || !(toks[toks.len() - 1u64] is .GlobStar) {
+                        toks.push(.GlobStar)
+                    }
+                    i = j
+                }
+            } else {
+                if toks.len() == 0u64 || !(toks[toks.len() - 1u64] is .Star) {
+                    toks.push(.Star)
+                }
+                i = j
+            }
+            continue
+        }
+        if c == '[' {
+            let parsed: Option<(GlobTok, u64)> = parse_bracket_class(cs, i)
+            if parsed is .Some((tok, next_i)) {
+                toks.push(move tok)
+                i = next_i
+                continue
+            }
+        }
+        toks.push(.Lit { ch: c })
+        i += 1u64
+    }
+    toks
+}
+
+priv fn parse_bracket_class(cs: Vec<std.text.Char>, start: u64) -> Option<(GlobTok, u64)> {
+    let n: u64 = cs.len()
+    let i: u64 = start + 1u64
+    if i >= n { return .None }
+    let negated: bool = false
+    if cs[i] == '!' || cs[i] == '^' {
+        negated = true
+        i += 1u64
+    }
+    let items: Vec<ClassItem> = []
+    let first: bool = true
+    while i < n {
+        let c: std.text.Char = cs[i]
+        if c == ']' && !first {
+            return .Some((.Class { negated: negated, items: move items }, i + 1u64))
+        }
+        first = false
+        if c == '\\' && i + 1u64 < n {
+            c = cs[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if i + 1u64 < n && cs[i] == '-' && cs[i + 1u64] != ']' {
+            let hi_idx: u64 = i + 1u64
+            let hi: std.text.Char = cs[hi_idx]
+            let next_i: u64 = hi_idx + 1u64
+            if hi == '\\' && hi_idx + 1u64 < n {
+                hi = cs[hi_idx + 1u64]
+                next_i = hi_idx + 2u64
+            }
+            items.push(.Range { lo: c, hi: hi })
+            i = next_i
+        } else {
+            items.push(.Single { ch: c })
+        }
+    }
+    .None
+}
+
+priv fn class_matches(items: Vec<ClassItem>, negated: bool, ch: std.text.Char) -> bool {
+    let hit: bool = false
+    for it in items {
+        match it {
+            .Single { ch: s } => { if ch == s { hit = true; break } },
+            .Range { lo: lo, hi: hi } => { if ch >= lo && ch <= hi { hit = true; break } },
+        }
+    }
+    if negated { !hit } else { hit }
+}
+
+priv fn dp_match(toks: Vec<GlobTok>, text: Vec<std.text.Char>) -> bool {
+    let n: u64 = text.len()
+    let dp: Vec<bool> = Vec.with_capacity(n + 1u64)
+    for _ in 0..(n + 1u64) { dp.push(false) }
+    dp[0u64] = true
+    for tok in toks {
+        let next: Vec<bool> = Vec.with_capacity(n + 1u64)
+        for _ in 0..(n + 1u64) { next.push(false) }
+        match tok {
+            .Lit { ch: ch } => {
+                for j in 0..n {
+                    if dp[j] && text[j] == ch { next[j + 1u64] = true }
+                }
+            },
+            .AnyChar => {
+                for j in 0..n {
+                    if dp[j] && text[j] != '/' { next[j + 1u64] = true }
+                }
+            },
+            .Star => {
+                next[0u64] = dp[0u64]
+                for j in 0..n {
+                    next[j + 1u64] = dp[j + 1u64] || (next[j] && text[j] != '/')
+                }
+            },
+            .GlobStar => {
+                let seen: bool = false
+                for j in 0..(n + 1u64) {
+                    if dp[j] { seen = true }
+                    next[j] = seen
+                }
+            },
+            .GlobStarSlash => {
+                let seen: bool = false
+                for j in 0..(n + 1u64) {
+                    if dp[j] {
+                        seen = true
+                        next[j] = true
+                    }
+                    if j > 0u64 && seen && text[j - 1u64] == '/' {
+                        next[j] = true
+                    }
+                }
+            },
+            .Class { negated: neg, items: items } => {
+                for j in 0..n {
+                    if dp[j] && text[j] != '/' && class_matches(items, neg, text[j]) {
+                        next[j + 1u64] = true
+                    }
+                }
+            },
+        }
+        dp = move next
+    }
+    dp[n]
+}
+
+// ---------------- unit tests ----------------
+
+test "glob matches wildcards and gitignore basename rules" {
+    assert matches_glob("*.rs", "main.rs")
+    assert matches_glob("*.rs", "src/deep/main.rs")
+    assert matches_glob("*.rs", ".hidden.rs")
+    assert !matches_glob("*.rs", "src/main.py")
+    assert matches_glob("/*.rs", "main.rs")
+    assert !matches_glob("/*.rs", "src/main.rs")
+    assert matches_glob("./main.rs", "main.rs")
+    assert !matches_glob("./main.rs", "src/main.rs")
+    assert matches_glob("src/*.rs", "src/main.rs")
+    assert !matches_glob("src/*.rs", "src/sub/main.rs")
+    assert !matches_glob("src/*.rs", "x/src/main.rs")
+    assert matches_glob("src\\*.rs", "src/main.rs") == false
+    assert matches_glob("src/*.rs", "src\\main.rs")
+}
+
+test "glob handles double-star segments accurately" {
+    assert matches_glob("**", "a.rs")
+    assert matches_glob("**", "a/b/c.rs")
+    assert matches_glob("**/foo.rs", "foo.rs")
+    assert matches_glob("**/foo.rs", "a/foo.rs")
+    assert matches_glob("**/foo.rs", "a/b/foo.rs")
+    assert !matches_glob("**/foo.rs", "afoo.rs")
+    assert matches_glob("src/**/*.rs", "src/lib.rs")
+    assert matches_glob("src/**/*.rs", "src/a/lib.rs")
+    assert matches_glob("src/**/*.rs", "src/a/b/lib.rs")
+    assert !matches_glob("src/**/*.rs", "other/lib.rs")
+    assert matches_glob("foo/**", "foo/a.rs")
+    assert matches_glob("foo/**", "foo/a/b.rs")
+    assert !matches_glob("foo/**", "foo")
+    assert !matches_glob("foo/**", "foobar/a.rs")
+    assert matches_glob("a/**/b/**/c.rs", "a/b/c.rs")
+    assert matches_glob("a/**/b/**/c.rs", "a/x/b/y/z/c.rs")
+    assert !matches_glob("a/**/b/**/c.rs", "a/xb/c.rs")
+    assert matches_glob("a**b", "axxb")
+    assert !matches_glob("a**b", "a/b")
+    assert matches_glob("vendor/", "vendor/a.rs")
+    assert matches_glob("vendor/", "pkg/vendor/a/b.rs")
+    assert !matches_glob("vendor/", "vendor2/a.rs")
+    assert matches_glob("/vendor/", "vendor/a.rs")
+    assert !matches_glob("/vendor/", "pkg/vendor/a.rs")
+}
+
+test "glob handles question mark, Unicode, classes, escapes, and braces" {
+    assert matches_glob("f?o.rs", "foo.rs")
+    assert matches_glob("f?o.rs", "féo.rs")
+    assert !matches_glob("f?o.rs", "f/o.rs")
+    assert !matches_glob("f?o.rs", "fo.rs")
+    assert matches_glob("file[0-9].txt", "file4.txt")
+    assert !matches_glob("file[0-9].txt", "filea.txt")
+    assert matches_glob("file[!0-9].txt", "filea.txt")
+    assert !matches_glob("file[!0-9].txt", "file4.txt")
+    assert !matches_glob("file[!0-9].txt", "file/.txt")
+    assert matches_glob("file[^0-9].txt", "filez.txt")
+    assert matches_glob("[]a]b", "]b")
+    assert matches_glob("[]a]b", "ab")
+    assert matches_glob("[a-c-]x", "-x")
+    assert matches_glob("[abc", "[abc")
+    assert matches_glob("*.{ts,tsx,js}", "app.tsx")
+    assert matches_glob("*.{ts,tsx,js}", "src/app.js")
+    assert !matches_glob("*.{ts,tsx,js}", "src/app.py")
+    assert matches_glob("{src,tests}/**/*.{rs,py}", "tests/unit/a.py")
+    assert !matches_glob("{src,tests}/**/*.{rs,py}", "docs/unit/a.py")
+    assert matches_glob("a/{b,c/{d,e}}.rs", "a/c/e.rs")
+    assert matches_glob("foo{,.bak}", "foo")
+    assert matches_glob("foo{,.bak}", "foo.bak")
+    assert matches_glob("a\\*b", "a*b")
+    assert !matches_glob("a\\*b", "axb")
+    assert matches_glob("\\!important.txt", "!important.txt")
+    assert !matches_glob("\\!important.txt", "other.txt")
+    assert matches_glob("foo\\{a,b\\}", "foo{a,b}")
+    assert matches_glob("!*.min.js", "src/app.js")
+    assert !matches_glob("!*.min.js", "src/app.min.js")
+    assert matches_glob("[a,b{c}]", "b")
+    assert matches_glob("{main.rs,src/*.rs}", "pkg/main.rs")
+    assert matches_glob("{main.rs,src/*.rs}", "src/lib.rs")
+    assert !matches_glob("{main.rs,src/*.rs}", "pkg/src/lib.rs")
+}
+
+test "glob does not backtrack exponentially on repeated wildcards" {
+    let pat: str = "a*a*a*a*a*a*a*a*b"
+    let hay: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !matches_glob(pat, hay)
+    assert matches_glob("**/a/**/a/**/a/**/b", "x/a/y/a/z/a/w/b")
+}
+
+test "type map covers all required languages and aliases" {
+    let names: Vec<str> = known_type_names()
+    assert names.len() == 30u64
+    let cases: Vec<(str, str)> = [
+        ("rust", "src/lib.rs"), ("rs", "src/lib.rs"),
+        ("py", "app.pyi"), ("python", "app.PY"),
+        ("js", "index.mjs"), ("javascript", "ui.jsx"),
+        ("ts", "index.tsx"), ("typescript", "mod.cts"),
+        ("go", "main.go"), ("java", "Main.java"),
+        ("c", "util.c"), ("c", "util.h"),
+        ("cpp", "util.hpp"), ("c++", "util.cc"), ("cpp", "util.h"),
+        ("cs", "Program.cs"), ("csharp", "script.csx"),
+        ("rb", "app.rb"), ("ruby", "Rakefile"), ("ruby", "Gemfile"),
+        ("php", "index.phtml"),
+        ("kt", "Main.kt"), ("kotlin", "build.gradle.kts"),
+        ("swift", "App.swift"), ("blood", "src/main.blood"),
+        ("sh", "run.sh"), ("shell", "init.zsh"),
+        ("ps1", "deploy.ps1"), ("powershell", "mod.psm1"),
+        ("md", "README.md"), ("markdown", "doc.mdx"),
+        ("json", "cfg.jsonc"), ("yaml", "ci.yaml"), ("yml", "ci.yml"),
+        ("toml", "Cargo.toml"), ("html", "index.htm"),
+        ("css", "style.scss"), ("sql", "schema.sql"),
+        ("xml", "icon.svg"), ("proto", "api.proto"), ("protobuf", "api.proto"),
+        ("zig", "build.zig"), ("lua", "init.lua"),
+        ("elixir", "mix.exs"), ("scala", "Main.scala"), ("dart", "main.dart"),
+    ]
+    for (t, path) in cases {
+        assert matches_type(t, path)
+    }
+    assert !matches_type("python", "py")
+    assert !matches_type("rust", "main.py")
+    assert !matches_type("unknown-lang", "main.rs")
+    assert matches_type("Rust", "SRC/LIB.RS")
+}
+
+test "matches_path_filters applies positive OR, negative override, types, and types_not" {
+    // Positive globs OR together.
+    assert matches_path_filters("src/a.rs", ["*.rs", "*.toml"], [], [])
+    assert matches_path_filters("Cargo.toml", ["*.rs", "*.toml"], [], [])
+    assert !matches_path_filters("src/a.py", ["*.rs", "*.toml"], [], [])
+
+    // Negative glob overrides positive match.
+    assert !matches_path_filters("src/gen/a.rs", ["*.rs", "!src/gen/**"], [], [])
+    assert matches_path_filters("src/a.rs", ["*.rs", "!src/gen/**"], [], [])
+
+    // Only negative globs: non-matching paths pass.
+    assert matches_path_filters("src/a.js", ["!*.min.js"], [], [])
+    assert !matches_path_filters("src/a.min.js", ["!*.min.js"], [], [])
+
+    // Types OR together; types_not excludes even if types matched.
+    assert matches_path_filters("src/a.rs", [], ["rust", "go"], [])
+    assert matches_path_filters("src/a.go", [], ["rust", "go"], [])
+    assert !matches_path_filters("src/a.py", [], ["rust", "go"], [])
+    assert !matches_path_filters("src/a.h", [], ["c", "cpp"], ["c"])
+    assert matches_path_filters("src/a.cpp", [], ["c", "cpp"], ["c"])
+
+    // Combined glob + type + type_not.
+    assert matches_path_filters("src/a.ts", ["src/**"], ["ts", "js"], ["js"])
+    assert !matches_path_filters("tests/a.ts", ["src/**"], ["ts", "js"], ["js"])
+    assert !matches_path_filters("src/a.js", ["src/**"], ["ts", "js"], ["js"])
+}

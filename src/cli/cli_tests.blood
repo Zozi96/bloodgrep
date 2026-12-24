@@ -42,8 +42,8 @@ test "parse_uninstall_args accepts valid combinations and rejects bad input" {
             assert parse_uninstall_args(["--bogus"]) is .None
             assert parse_uninstall_args(["extra"]) is .None
             assert parse_uninstall_args(["-z"]) is .None
-            assert uninstall(["--bogus"]) == 2
-            assert uninstall(["extra"]) == 2
+            assert provide { std.os.Libc } { uninstall(["--bogus"]) } == 2
+            assert provide { std.os.Libc } { uninstall(["extra"]) } == 2
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("unknown option --bogus")
             assert err.contains("unexpected argument extra")
@@ -58,7 +58,7 @@ test "uninstall --dry-run previews and leaves files intact even with --yes" {
             let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodgrep-cli-un")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let f: FakeInstall = make_fake_install(tmp.path())?
-            let rc: u8 = uninstall_run(true, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let rc: u8 = provide { std.os.Libc } { uninstall_run(true, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let out: str = std.sys.Stdio.Capture.stdout_text()?
             assert rc == 0
             assert out.contains("would remove symlink:")
@@ -75,7 +75,7 @@ test "uninstall refuses non-TTY removal without --yes" {
             defer std.r#test.TempDir.close_quiet(move tmp)
             let f: FakeInstall = make_fake_install(tmp.path())?
             std.sys.Stdio.Capture.set_tty(false)
-            let rc: u8 = uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let rc: u8 = provide { std.os.Libc } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert rc == 1
             assert err.contains("--yes")
@@ -96,7 +96,7 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(true)
                 std.sys.Stdio.Capture.feed_text(good)
-                let rc: u8 = uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+                let rc: u8 = provide { std.os.Libc } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
                 let err: str = std.sys.Stdio.Capture.stderr_text()?
                 assert rc == 0
                 assert err.contains("will remove:")
@@ -114,7 +114,7 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
             provide { std.sys.Stdio.Capture } {
                 std.sys.Stdio.Capture.set_tty(true)
                 std.sys.Stdio.Capture.feed_text(bad_replies[idx])
-                let rc: u8 = uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+                let rc: u8 = provide { std.os.Libc } { uninstall_run(false, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
                 let err: str = std.sys.Stdio.Capture.stderr_text()?
                 assert rc == 1
                 assert err.contains("will remove:")
@@ -128,7 +128,7 @@ test "uninstall on TTY prompts on stderr, accepts y/YES, and rejects bad replies
             std.sys.Stdio.Capture.set_tty(true)
             let raw: Vec<u8> = [0xFFu8, 0xFEu8, '\n']
             std.sys.Stdio.Capture.feed(raw)
-            let rc: u8 = uninstall_run(false, false, true, bad_utf8.real_bin, .Some(bad_utf8.bin_dir), .None, .None, .None)
+            let rc: u8 = provide { std.os.Libc } { uninstall_run(false, false, true, bad_utf8.real_bin, .Some(bad_utf8.bin_dir), .None, .None, .None) }
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert rc == 1
             assert err.contains("cancelled")
@@ -144,7 +144,7 @@ test "uninstall with --yes removes symlink and binary on non-TTY" {
             defer std.r#test.TempDir.close_quiet(move tmp)
             let f: FakeInstall = make_fake_install(tmp.path())?
             std.sys.Stdio.Capture.set_tty(false)
-            let rc: u8 = uninstall_run(false, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let rc: u8 = provide { std.os.Libc } { uninstall_run(false, true, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let out: str = std.sys.Stdio.Capture.stdout_text()?
             assert rc == 0
             assert out.contains("removed symlink:")
@@ -161,7 +161,7 @@ test "uninstall keeps control characters and newlines on one line" {
             defer std.r#test.TempDir.close_quiet(move tmp)
             let odd: str = "${tmp.path()}/odd\nforged line"
             let f: FakeInstall = make_fake_install(odd)?
-            let rc: u8 = uninstall_run(true, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None)
+            let rc: u8 = provide { std.os.Libc } { uninstall_run(true, false, true, f.real_bin, .Some(f.bin_dir), .None, .None, .None) }
             let out: str = std.sys.Stdio.Capture.stdout_text()?
             assert rc == 0
             assert !out.contains("\nforged line")

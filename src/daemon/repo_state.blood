@@ -33,9 +33,13 @@ pub linear struct RepoState {
 }
 
 priv fn watch_ignore_list() -> Vec<str> {
+    // Must stay a subset of the indexer's noise set (files.is_noise_seg_bytes):
+    // any directory the indexer includes must stay watched, or the daemon
+    // serves stale content for it (Opus review H3: build/vendor/venv were
+    // watched-out but indexed, so edits there never reached the daemon).
     [
-        ".git", ".bloodgrep", ".tgrep", "node_modules", "target", "dist", "build",
-        ".next", ".nuxt", ".venv", "venv", "__pycache__", ".cache", "vendor",
+        ".git", ".bloodgrep", "node_modules", "target", "dist",
+        ".next", ".nuxt", ".venv", "__pycache__",
     ]
 }
 
@@ -161,6 +165,26 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                     need_reconcile = true
                     break
                 }
+                // Directory-level changes (rename, move in/out, mkdir):
+                // per-file events do not cover them, so reconcile the repo
+                // (Opus review H2). A Delete whose path has indexed files
+                // below it, or any event naming a directory on disk, counts.
+                if ev.kind is .Delete {
+                    let prefix: str = "$rel/"
+                    for k in r.path_to_id.keys() {
+                        if k.starts_with(prefix) && r.path_to_id.lookup(rel) is .None {
+                            need_reconcile = true
+                            break
+                        }
+                    }
+                } else {
+                    let ap: str = join_repo_path(r.root, rel)
+                    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(ap)?) } catch { std.sys.IoError { .. } => .None }
+                    if st is .Some(s) && s.kind == std.sys.FileKind.Dir {
+                        need_reconcile = true
+                    }
+                }
+                if need_reconcile { break }
             }
         }
     }

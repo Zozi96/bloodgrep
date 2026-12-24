@@ -428,6 +428,30 @@ mkdir -p "$WORK/legacy/.bloodgrep"; printf 'not a sqlite db' > "$WORK/legacy/.bl
 OUT="$("$TRI" search LEGACY_TOK "$WORK/legacy" --no-daemon 2>/dev/null)"; RC=$?
 check "legacy v0.1.x index.db does not crash" 0 "$RC"
 contains "legacy index falls back and finds" "$OUT" "a.txt"
+# daemon directory rename: old path must disappear, new path must serve (Opus H2)
+mkdir -p "$WORK/live/d1"; printf 'RENAME_TOK\n' > "$WORK/live/d1/f.txt"
+"$TRI" index "$WORK/live" >/dev/null 2>&1
+contains "daemon finds file before rename" "$("$TRI" search RENAME_TOK "$WORK/live" -l 2>/dev/null)" "d1/f.txt"
+mv "$WORK/live/d1" "$WORK/live/d2"; sleep 0.2
+OUT="$("$TRI" search RENAME_TOK "$WORK/live" -l 2>/dev/null)"
+contains "daemon finds file under renamed dir" "$OUT" "d2/f.txt"
+lacks "daemon drops old renamed path" "$OUT" "d1/f.txt"
+# watcher must not ignore build/ (indexer includes it) (Opus H3)
+mkdir -p "$WORK/live/build"; printf 'BUILDTOK_V1\n' > "$WORK/live/build/c.txt"
+"$TRI" index "$WORK/live" >/dev/null 2>&1
+printf 'BUILDTOK_V2\n' > "$WORK/live/build/c.txt"; sleep 0.2
+contains "daemon sees edit under build/" "$("$TRI" search BUILDTOK_V2 "$WORK/live" -l 2>/dev/null)" "build/c.txt"
+"$TRI" search BUILDTOK_V1 "$WORK/live" -l >/dev/null 2>&1; RC=$?
+check "daemon drops stale build/ content" 1 "$RC"
+"$TRI" daemon stop >/dev/null 2>&1 || true
+# setup must never overwrite a config it cannot decode (Opus H1)
+IH="$WORK/ihome2"; mkdir -p "$IH/.codex"
+printf 'model = "x"\n# caf\351 marker\n' > "$IH/.codex/config.toml"
+BEFORE="$(sha256sum < "$IH/.codex/config.toml" 2>/dev/null || shasum -a 256 < "$IH/.codex/config.toml")"
+HOME="$IH" BLOODGREP_STATE_DIR="$WORK/istate2" "$TRI" setup --agent codex >/dev/null 2>&1 || true
+AFTER="$(sha256sum < "$IH/.codex/config.toml" 2>/dev/null || shasum -a 256 < "$IH/.codex/config.toml")"
+check "setup leaves undecodable config untouched" "$BEFORE" "$AFTER"
+
 # parity: daemon (default) == --no-daemon == --scan on the live repo (JSON, sorted)
 python3 - "$TRI" "$WORK/live" <<'PYEOF' && say "ok   parity daemon==no-daemon==scan (live repo)" || { say "FAIL parity daemon==no-daemon==scan"; FAIL=1; }
 import subprocess,sys,json

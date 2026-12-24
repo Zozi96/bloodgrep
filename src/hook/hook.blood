@@ -178,14 +178,11 @@ priv fn sh_quote(s: str) -> str {
 
 priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) -> str {
     let why: str = if indexed { "this repo has a bloodgrep index" } else { "this repo has 2,000+ searchable files" }
-    // Build CLI equivalent (handling leading '-' patterns safely in regex mode).
-    let cli_pat: str = if s.pattern.starts_with("-") && !s.fixed {
-        let bs: [u8] = std.bytes.of_str(s.pattern)
-        let rest: str = std.text.from_utf8_slice(bs[1u64..bs.len]) ?? ""
-        "[-]$rest"
-    } else {
-        s.pattern.clone()
-    }
+    // Build CLI equivalent. Leading '-' patterns go after a `--`
+    // end-of-options separator (supported since the v0.2.0 CLI fix), in
+    // both regex and -F modes; the old suggestion rejected such patterns.
+    let dash_pat: bool = s.pattern.starts_with("-")
+    let cli_pat: str = s.pattern.clone()
     let cli: str = "bloodgrep search"
     if s.fixed { cli.push(" -F") }
     if s.icase { cli.push(" -i") }
@@ -194,6 +191,7 @@ priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) 
     else if s.files_only { cli.push(" --files-only") }
     if s.hidden { cli.push(" --hidden") }
     if s.no_ignore { cli.push(" --no-ignore") }
+    if dash_pat { cli.push(" --") }
     cli.push(" ")
     cli.push(sh_quote(cli_pat))
     cli.push(" ")

@@ -235,7 +235,7 @@ pub fn stop_running() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.
     let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
     while bloodgrep.index.now_ms() < deadline {
         if probe_ping(info) is .None {
-            remove_info(dir)
+            remove_info_if_pid(dir, info.pid)
             return true
         }
         std.sys.Clock.sleep(std.time.nanos(20_000_000u64))

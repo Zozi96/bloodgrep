@@ -487,8 +487,17 @@ priv fn has_index_marker(dir: str) -> bool needs { std.sys.Fs } {
 // ---------------- segment writing helper ----------------
 
 /// Write `bytes` to `tmp_path`, sync it, and atomically rename over `dest_path`.
+/// The tmp file is created with CreateNew (never followed/truncated through
+/// a pre-planted symlink); a stale tmp from a crashed run is removed once
+/// and the create retried (Opus review L14).
 pub fn write_synced_atomic(tmp_path: str, dest_path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open(tmp_path, .ReadWriteCreateTrunc)?
+    let fd: std.os.Fd = match (try std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            let _ = remove(tmp_path)
+            std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)?
+        },
+    }
     let write_res: std.Result<(), std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
         std.sys.Fs.sync(fd, .Ordered)?

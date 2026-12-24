@@ -217,7 +217,7 @@ pub fn run_server_cfg(
     std.sync.Shared.release(move shared_tok)
     std.sync.Shared.release_atomic(move shut)
     GlobalCache.release(move cache)
-    remove_info(dir)
+    remove_info_if_pid(dir, pid)
 }
 
 priv fn spawn_conn_workers(

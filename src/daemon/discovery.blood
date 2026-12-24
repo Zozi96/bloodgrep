@@ -134,6 +134,15 @@ pub fn remove_info(dir: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(info_path(dir))
 }
 
+/// Remove `daemon.info` only when it still names `pid` (F-11): a daemon
+/// shutting down must not delete the info file of a successor daemon
+/// that has already taken over the runtime directory.
+pub fn remove_info_if_pid(dir: str, pid: u32) needs { std.sys.Fs } {
+    if read_info(dir) is .Some(info) && info.pid == pid {
+        remove_info(dir)
+    }
+}
+
 pub fn env_u64(name: str, default_val: u64) -> u64 needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => std.num.parse_u64(v.trim()) ?? default_val,

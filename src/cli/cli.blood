@@ -263,7 +263,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     if paged { options = spoor.budget.collecting(options) }
     let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: pattern.clone(), rules: rules, root: root.clone(), options: options.clone(), took_ms: 0 }
     let started_ms: u64 = now_ms()
-    if root_is_dir && !force_scan && !no_daemon && !options.filters.hidden && !options.filters.no_ignore && !options.filters.include_noise {
+    if root_is_dir && !force_scan && !no_daemon && !options.filters.no_ignore && !options.filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             if spoor.daemon.try_search(version, repo_root, rel_prefix, root, pattern, rules, options) is .Ok(found) {
                 match found.route {
@@ -382,11 +382,14 @@ pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Li
     let have_root: bool = false
     let rebuild: bool = false
     let no_daemon: bool = false
+    let local: bool = false
     for a in args {
         if a == "--rebuild" {
             rebuild = true
         } else if a == "--no-daemon" {
             no_daemon = true
+        } else if a == "--local" {
+            local = true
         } else if a.starts_with("-") && a.len() > 1 {
             complain("spoor index: unknown option $a")
             return 2
@@ -399,7 +402,7 @@ pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Li
         }
     }
     let t0: u64 = now_ms()
-    let r: spoor.index.Refreshed = try { spoor.index.refresh(root, spoor.files.walked_parallel(root, spoor.files.Filters {}), rebuild)? } catch { spoor.index.Unusable { why: w } => {
+    let r: spoor.index.Refreshed = try { spoor.index.refresh_mode(root, spoor.files.walked_parallel(root, spoor.files.Filters { hidden: true }), rebuild, local)? } catch { spoor.index.Unusable { why: w } => {
         complain("spoor index: $w")
         return 1
     } }
@@ -444,7 +447,7 @@ pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, spoor.dae
             have_root = true
         }
     }
-    let d: spoor.index.Described = try { spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters {}))? } catch { spoor.index.Unusable { why: w } => {
+    let d: spoor.index.Described = try { spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters { hidden: true }))? } catch { spoor.index.Unusable { why: w } => {
         say(w)
         return 1
     } }

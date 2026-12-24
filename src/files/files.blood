@@ -273,6 +273,29 @@ pub fn normalize_sep(path: str) -> str {
     path.replace("\\", "/")
 }
 
+/// True if any path segment begins with `.` (excluding `.` and `..`).
+pub fn is_hidden_rel(rel: str) -> bool {
+    is_hidden_rel_bytes(std.bytes.of_str(rel))
+}
+
+pub fn is_hidden_rel_bytes(rel: [u8]) -> bool {
+    let n: u64 = rel.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (rel[i] == '/' || rel[i] == '\\') { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && rel[i] != '/' && rel[i] != '\\' { i += 1u64 }
+        let len: u64 = i - start
+        if len >= 2u64 && rel[start] == '.' {
+            if !(len == 2u64 && rel[start + 1u64] == '.') {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // ---------- noise: zero-alloc 1:1 port of kit_util::is_noise_path ----------
 
 pub fn is_noise_path(rel: str) -> bool {

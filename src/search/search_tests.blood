@@ -55,7 +55,7 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Does a search with the index find in `root` exactly what a scan finds?
-priv fn agrees(root: str, q: spoor.query.Query) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn agrees(root: str, q: spoor.query.Query) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let indexed: Found = run(root, q, Options { use_index: .Always, fresh: true })
     let scanned: Found = run(root, q, Options { use_index: .Never })
     indexed.route is .Index && counts(indexed) == counts(scanned) && indexed.examined == scanned.examined

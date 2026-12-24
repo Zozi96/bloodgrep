@@ -244,7 +244,7 @@ priv fn modified_def_names(chunk: EditChunk, lang: spoor.symbols.Language) -> Ve
 }
 
 /// Evaluate an edit tool call and return an optional concise advisory warning.
-pub fn check_pre_edit(lower_tool: str, tool_input: std.json.Value, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn check_pre_edit(lower_tool: str, tool_input: std.json.Value, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let start_ms: u64 = spoor.index.now_ms()
     let deadline_ms: u64 = start_ms + PRE_EDIT_BUDGET_MS
     let chunks: Vec<EditChunk> = extract_chunks(lower_tool, tool_input, cwd)

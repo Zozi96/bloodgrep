@@ -146,7 +146,7 @@ test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and de
             for i in 0u64..20u64 {
                 std.sys.write_text("$repo/f$i.txt", "dummy filler line\n")?
             }
-            let _ = try spoor.index.refresh(repo, spoor.files.walked_parallel(repo, spoor.files.Filters {}), true)
+            let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
 
         scope {
             let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -273,7 +273,7 @@ test "daemon resists idle connection flood and rejects oversized or unauthentica
                 defer { let _ = try std.sys.Fs.remove_tree(base) }
                 std.sys.Fs.make_dir_all(repo)?
                 std.sys.write_text("$repo/a.txt", "alpha DOS_NEEDLE_OK\n")?
-                let _ = try spoor.index.refresh(repo, spoor.files.walked_parallel(repo, spoor.files.Filters {}), true)
+                let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
 
                 scope {
                     let cli: std.tasks.Task<(), std.tasks.NoError> = fork {

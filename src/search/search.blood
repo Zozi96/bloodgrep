@@ -225,7 +225,7 @@ pub struct Plan {
 
 /// Pick the files. Reading them can take long, so whoever wants to tell
 /// the route first calls this and then `carry_out`; others call `run`.
-pub fn plan(root: str, q: spoor.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn plan(root: str, q: spoor.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let (n, route, listing) = files_to_read(root, q, options.filters, options.use_index, options.fresh)
     Plan { route: move route, listing: listing, root: root.clone(), options: options.clone(), files: move n }
 }
@@ -414,12 +414,12 @@ priv fn search_worker(
     std.sync.Shared.release_mutex(move res)
 }
 
-pub fn run(root: str, q: spoor.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn run(root: str, q: spoor.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     carry_out(plan(root, q, options), q)
 }
 
 /// What the index nominates, or every file when it cannot help.
-priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route, Listing) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route, Listing) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
         let rows: Vec<spoor.files.WalkRow> = []
@@ -436,13 +436,13 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
         }
         return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan, .Disk)
     }
-    if !filters.hidden && !filters.no_ignore && !filters.include_noise {
+    if !filters.no_ignore && !filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             let route: Route = .Index
             let required: Vec<str> = spoor.query.required_text(q)
             if !fresh && !spoor.index.can_nominate(required.clone()) {
                 try {
-                    let nom: spoor.index.Nomination = spoor.index.all_live_mmap(repo_root, rel_prefix, root)?
+                    let nom: spoor.index.Nomination = spoor.index.all_live_mmap_opts(repo_root, rel_prefix, root, filters.hidden)?
                     return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"), .Index)
                 } catch {
                     spoor.index.Unusable { why: w } => {
@@ -453,9 +453,9 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
                 try {
                     let nom: spoor.index.Nomination = if fresh {
                         let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, filters)
-                        spoor.index.nominate_fresh_scoped(repo_root, rel_prefix, walked, required)?
+                        spoor.index.nominate_fresh_scoped_opts(repo_root, rel_prefix, walked, required, filters.hidden)?
                     } else {
-                        spoor.index.nominate_mmap(repo_root, rel_prefix, root, required)?
+                        spoor.index.nominate_mmap_opts(repo_root, rel_prefix, root, required, filters.hidden)?
                     }
                     // `fresh` compared every file on disk with the index.
                     return (move nom, .Index, if fresh { .Disk } else { .Index })
@@ -478,12 +478,14 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
     for sr in scan_rows {
         all.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
     }
-    let route: Route = if filters.hidden || filters.no_ignore || filters.include_noise {
-        .NoIndex("filters (--hidden/--no-ignore/--include-noise) exceed index scope")
+    let route: Route = if filters.no_ignore || filters.include_noise {
+        .NoIndex("filters (--no-ignore/--include-noise) exceed index scope")
     } else if use_index is .WhenWorthIt && all.len() < INDEX_THRESHOLD {
         .FewFiles("${all.len()} examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
+    } else if filters.hidden {
+        .NoIndex("no index covering hidden files; run `spoor index` to build it")
     } else {
-        .NoIndex("no index at $root/.spoor/base.bgi; run `spoor index` to build it")
+        .NoIndex("no index at $root; run `spoor index` to build it")
     }
     (spoor.index.Nomination { read: move all, ruled_out: 0u64 }, move route, .Disk)
 }

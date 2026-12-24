@@ -109,6 +109,7 @@ def main():
     work = tempfile.mkdtemp(prefix="spoor-exp-")
     env = os.environ.copy()
     env["SPOOR_RUNTIME_DIR"] = os.path.join(work, "rt")
+    env["SPOOR_CACHE_DIR"] = os.path.join(work, "cache")
     repo = os.path.join(work, "repo")
     populate_repo(repo)
     try:
@@ -159,7 +160,7 @@ def main():
         print("ok   empty symbol exits 1 and usage errors exit 2")
 
         # 6. Index + daemon parity + 0-byte index guardrail + live edit
-        assert run_cli(["index", repo], env).returncode == 0
+        assert run_cli(["index", "--local", repo], env).returncode == 0
         spoor_dir = os.path.join(repo, ".spoor")
         before_bytes, before_entries = dir_size(spoor_dir), dir_entries(spoor_dir)
         assert "sym.bgi" not in before_entries

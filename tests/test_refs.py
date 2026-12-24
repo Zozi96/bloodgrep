@@ -118,6 +118,7 @@ def main():
     work = tempfile.mkdtemp(prefix="spoor-refs-")
     env = os.environ.copy()
     env["SPOOR_RUNTIME_DIR"] = os.path.join(work, "rt")
+    env["SPOOR_CACHE_DIR"] = os.path.join(work, "cache")
     repo = os.path.join(work, "repo")
     populate_repo(repo)
     try:
@@ -202,7 +203,7 @@ def main():
         print("ok   usage errors exit 2")
 
         # 6. Index + daemon parity + 0-byte index guardrail + live edits
-        ri = run_cli(["index", repo], env)
+        ri = run_cli(["index", "--local", repo], env)
         assert ri.returncode == 0, (ri.returncode, ri.stdout, ri.stderr)
         spoor_dir = os.path.join(repo, ".spoor")
         before_bytes = dir_size(spoor_dir)

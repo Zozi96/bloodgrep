@@ -6,34 +6,124 @@ priv const READ_TRIES: u64 = 5u64
 priv const WRITE_TRIES: u64 = 200u64
 priv const RETRY_MS: i64 = 10i64
 
-pub fn dir_of(root: str) -> str { "$root/.spoor" }
+pub fn local_dir_of(root: str) -> str {
+    if root == "/" { "/.spoor" } else { "$root/.spoor" }
+}
 
-/// Pre-rename index directory (the tool was called "bloodgrep" before the rename to spoor).
-priv fn legacy_dir_of(root: str) -> str { "$root/.bloodgrep" }
-
-/// One-time migration: if a repo still has a legacy `.bloodgrep/` index and
-/// no `.spoor/` yet, rename the directory in place. The index format did not
-/// change with the rename, so the migrated index is used as-is. Best effort:
-/// any failure (permissions, races, cross-device) leaves both directories
-/// untouched and the caller falls back to a rebuild.
-pub fn migrate_legacy_dir(root: str) needs { std.sys.Fs } {
-    let there: Option<std.sys.FileKind> = try { kind_of(dir_of(root))? } catch { std.sys.IoError { .. } => .Some(.File) }
-    if there is .Some(_) { return }
-    let legacy: Option<std.sys.FileKind> = try { kind_of(legacy_dir_of(root))? } catch { std.sys.IoError { .. } => .None }
-    if legacy is .Some(.Dir) {
-        try { std.sys.Fs.rename(legacy_dir_of(root), dir_of(root))? } catch { std.sys.IoError { .. } => {} }
+/// Base directory for user-cached indexes (`SPOOR_CACHE_DIR` or platform cache dir).
+pub fn cache_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SPOOR_CACHE_DIR") is .Some(d) && d.len() > 0u64 {
+        return d
+    }
+    match std.os.target() {
+        .Windows => {
+            if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && la.len() > 0u64 {
+                return "$la\\spoor\\indexes"
+            }
+            if std.sys.Env.var("USERPROFILE") is .Some(up) && up.len() > 0u64 {
+                return "$up\\.spoor-indexes"
+            }
+            ".spoor-indexes"
+        },
+        .MacOs => {
+            if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
+                return "$h/Library/Caches/spoor/indexes"
+            }
+            "/tmp/spoor-indexes"
+        },
+        _ => {
+            if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) && xdg.len() > 0u64 {
+                return "$xdg/spoor/indexes"
+            }
+            if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
+                return "$h/.cache/spoor/indexes"
+            }
+            "/tmp/spoor-indexes"
+        },
     }
 }
 
-pub fn base_path_of(root: str) -> str { "$root/.spoor/base.bgi" }
+/// Deterministic 128-bit lowercase hex hash identifying a canonical repo root.
+@overflow(wrap)
+pub fn repo_cache_key(canon_root: str) -> str {
+    let raw: [u8] = std.bytes.of_str(canon_root)
+    let h1: u64 = std.hash.fnv1a(raw)
+    let h2: u64 = std.hash.fnv1a_from(0x84222325cbf29ce4u64, raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_hex(h1, 16u64, .Lower)
+    out.push_hex(h2, 16u64, .Lower)
+    out.to_str() ?? "00000000000000000000000000000000"
+}
 
-pub fn delta_path_of(root: str) -> str { "$root/.spoor/delta.bgi" }
+pub fn cached_dir_for_canon_in(canon_root: str, cache_root_dir: str) -> str {
+    let key: str = repo_cache_key(canon_root)
+    if std.os.target() is .Windows { "$cache_root_dir\\$key" } else { "$cache_root_dir/$key" }
+}
 
-priv fn path_of(root: str) -> str { base_path_of(root) }
+pub fn cached_dir_for_canon(canon_root: str) -> str needs { std.sys.Env } {
+    cached_dir_for_canon_in(canon_root, cache_root())
+}
 
-priv fn lock_of(root: str) -> str { "$root/.spoor/lock" }
+pub fn cached_dir_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let canon: str = resolved(root) ?? root
+    cached_dir_for_canon(canon)
+}
 
-priv fn legacy_db_of(root: str) -> str { "$root/.spoor/index.db" }
+/// Resolve active index directory using a pre-resolved `cache_root_dir` (no `std.sys.Env` access).
+pub fn dir_of_with_cache(root: str, cache_root_dir: str) -> str needs { std.sys.Fs } {
+    migrate_legacy_dir(root)
+    let local: str = local_dir_of(root)
+    match (try kind_of(local)) {
+        .Ok(.Some(_)) | .Err(_) => local,
+        .Ok(.None) => {
+            let canon: str = resolved(root) ?? root
+            cached_dir_for_canon_in(canon, cache_root_dir)
+        },
+    }
+}
+
+/// Resolve active index directory for `root`: prefers an existing `<root>/.spoor`
+/// (including non-dir entries so symlink/permission checks still trigger), else
+/// defaults to `<cache_root()>/<repo_cache_key(canon)>`.
+pub fn dir_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    migrate_legacy_dir(root)
+    let local: str = local_dir_of(root)
+    match (try kind_of(local)) {
+        .Ok(.Some(_)) | .Err(_) => local,
+        .Ok(.None) => cached_dir_of(root),
+    }
+}
+
+pub fn dir_of_mode(root: str, local: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    if local { local_dir_of(root) } else { dir_of(root) }
+}
+
+/// Pre-rename index directory (the tool was called "bloodgrep" before the rename to spoor).
+priv fn legacy_dir_of(root: str) -> str {
+    if root == "/" { "/.bloodgrep" } else { "$root/.bloodgrep" }
+}
+
+/// One-time migration: if a repo still has a legacy `.bloodgrep/` index and
+/// no `.spoor/` yet, rename the directory in place. Best effort.
+pub fn migrate_legacy_dir(root: str) needs { std.sys.Fs } {
+    let there: Option<std.sys.FileKind> = try { kind_of(local_dir_of(root))? } catch { std.sys.IoError { .. } => .Some(.File) }
+    if there is .Some(_) { return }
+    let legacy: Option<std.sys.FileKind> = try { kind_of(legacy_dir_of(root))? } catch { std.sys.IoError { .. } => .None }
+    if legacy is .Some(.Dir) {
+        try { std.sys.Fs.rename(legacy_dir_of(root), local_dir_of(root))? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+pub fn base_path_in(dir: str) -> str { "$dir/base.bgi" }
+pub fn delta_path_in(dir: str) -> str { "$dir/delta.bgi" }
+pub fn lock_in(dir: str) -> str { "$dir/lock" }
+pub fn legacy_db_in(dir: str) -> str { "$dir/index.db" }
+
+pub fn base_path_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } { base_path_in(dir_of(root)) }
+pub fn delta_path_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } { delta_path_in(dir_of(root)) }
+priv fn path_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } { base_path_of(root) }
+priv fn lock_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } { lock_in(dir_of(root)) }
+priv fn legacy_db_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } { legacy_db_in(dir_of(root)) }
 
 pub struct IndexStamp {
     pub file_id: Option<std.sys.FileId>,
@@ -47,9 +137,13 @@ pub fn stamps_equal(a: IndexStamp, b: IndexStamp) -> bool {
 
 /// Fast obstacle + lstat check on `base.bgi` so the daemon detects external deletes,
 /// symlink swaps, permission locks, or rebuilds immediately.
-pub fn index_file_stamp(root: str) -> Option<IndexStamp> needs { std.sys.Fs } {
-    if obstacle(root) is .Some(_) { return .None }
-    let st: std.sys.Stat = try { std.sys.Fs.lstat(base_path_of(root))? } catch { std.sys.IoError { .. } => return .None }
+pub fn index_file_stamp(root: str) -> Option<IndexStamp> needs { std.sys.Fs, std.sys.Env } {
+    index_file_stamp_in(dir_of(root))
+}
+
+pub fn index_file_stamp_in(idx_dir: str) -> Option<IndexStamp> needs { std.sys.Fs } {
+    if obstacle_in(idx_dir) is .Some(_) { return .None }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(base_path_in(idx_dir))? } catch { std.sys.IoError { .. } => return .None }
     if !(st.kind is .File) { return .None }
     .Some(IndexStamp { file_id: st.file_id(), mtime_ns: st.modified.ns, len: st.len })
 }
@@ -58,20 +152,22 @@ pub fn resolved(root: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.resolve(root)?) } catch { std.sys.IoError { .. } => .None }
 }
 
-/// Check `.spoor/` directory and index file kinds before mapping.
+/// Check index directory and segment file kinds before mapping.
 /// Rejects symlinks, non-directories, and legacy SQLite `index.db` cleanly.
-pub fn obstacle(root: str) -> Option<Fault> needs { std.sys.Fs } {
-    migrate_legacy_dir(root)
+pub fn obstacle(root: str) -> Option<Fault> needs { std.sys.Fs, std.sys.Env } {
+    obstacle_in(dir_of(root))
+}
+
+pub fn obstacle_in(idx_dir: str) -> Option<Fault> needs { std.sys.Fs } {
     try {
-        match kind_of(dir_of(root))? {
+        match kind_of(idx_dir)? {
             .None => return .Some(.Missing),
             .Some(.Dir) => {},
             _ => return .Some(.NotAFolder),
         }
-        match kind_of(base_path_of(root))? {
+        match kind_of(base_path_in(idx_dir))? {
             .None => {
-                // Surface legacy SQLite index so the caller rebuilds cleanly.
-                if kind_of(legacy_db_of(root))? is .Some(_) {
+                if kind_of(legacy_db_in(idx_dir))? is .Some(_) {
                     return .Some(.OtherVersion)
                 }
                 return .Some(.Missing)
@@ -79,7 +175,7 @@ pub fn obstacle(root: str) -> Option<Fault> needs { std.sys.Fs } {
             .Some(.File) => {},
             _ => return .Some(.Foreign),
         }
-        if kind_of(delta_path_of(root))? is .Some(kind) {
+        if kind_of(delta_path_in(idx_dir))? is .Some(kind) {
             if !(kind is .File) { return .Some(.Foreign) }
         }
         .None
@@ -114,12 +210,15 @@ pub fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails
 }
 
 /// Wait until no other run works on this index.
-pub fn take_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
-    let dir: str = dir_of(root)
-    let path: str = lock_of(root)
+pub fn take_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Unusable } {
+    take_lock_in(root, dir_of(root))?
+}
+
+pub fn take_lock_in(root: str, dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
+    let path: str = lock_in(dir)
     let said: bool = false
     for _i in 0u64..WRITE_TRIES {
-        if obstacle(root) is .Some(.NotAFolder) { fail Unusable { why: reason(.NotAFolder, root) } }
+        if obstacle_in(dir) is .Some(.NotAFolder) { fail Unusable { why: reason_in(.NotAFolder, dir) } }
         let kind: std.sys.IoKind = try {
             std.sys.Fs.make_dir_all(dir)?
             return try_lock(path, mut said)?
@@ -170,8 +269,12 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn stored_bytes(root: str) -> u64 needs { std.sys.Fs } {
-    file_len(base_path_of(root)) + file_len(delta_path_of(root))
+pub fn stored_bytes(root: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    stored_bytes_in(dir_of(root))
+}
+
+pub fn stored_bytes_in(dir: str) -> u64 needs { std.sys.Fs } {
+    file_len(base_path_in(dir)) + file_len(delta_path_in(dir))
 }
 
 priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
@@ -182,15 +285,15 @@ priv fn remove(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn files_of(root: str) -> Vec<str> {
-    let base: str = base_path_of(root)
-    let delta: str = delta_path_of(root)
-    let db: str = legacy_db_of(root)
+priv fn files_in(dir: str) -> Vec<str> {
+    let base: str = base_path_in(dir)
+    let delta: str = delta_path_in(dir)
+    let db: str = legacy_db_in(dir)
     [base, delta, db, "$db-journal", "$db-wal", "$db-shm"]
 }
 
-priv fn remove_legacy_sqlite(root: str) needs { std.sys.Fs } {
-    let db: str = legacy_db_of(root)
+priv fn remove_legacy_sqlite_in(dir: str) needs { std.sys.Fs } {
+    let db: str = legacy_db_in(dir)
     for path in [db, "$db-journal", "$db-wal", "$db-shm"] {
         let _ = remove(path)
     }
@@ -198,12 +301,12 @@ priv fn remove_legacy_sqlite(root: str) needs { std.sys.Fs } {
 
 /// False when there was nothing. A folder with files in it stays: the
 /// module did not make it, so it does not empty it.
-priv fn remove_files(root: str) -> bool needs { std.sys.Fs } fails { Unusable } {
+priv fn remove_files_in(dir: str) -> bool needs { std.sys.Fs } fails { Unusable } {
     let had: bool = false
-    for path in files_of(root) {
+    for path in files_in(dir) {
         if remove(path) { had = true }
         let left: Option<std.sys.FileKind> = try { kind_of(path)? } catch { std.sys.IoError { .. } => .None }
-        if left is .Some(_) { fail Unusable { why: "cannot delete $path; delete ${dir_of(root)} by hand" } }
+        if left is .Some(_) { fail Unusable { why: "cannot delete $path; delete $dir by hand" } }
     }
     had
 }

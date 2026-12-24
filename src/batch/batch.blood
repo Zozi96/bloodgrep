@@ -131,7 +131,7 @@ priv fn prepare(b: Query, s: Shared) -> std.Result<spoor.query.Query, str> needs
 
 /// The answers to `queries` on one page. `inline` and `beside` are as in
 /// `spoor.budget.Telemetry`.
-pub fn present(queries: Vec<Query>, move answers: Vec<Answer>, shape: spoor.budget.Shape, order: spoor.rank.Order, since: str, overview: spoor.budget.Overview, inline: bool, beside: u64) -> spoor.budget.Paged needs { std.sys.Fs, std.sys.Clock } {
+pub fn present(queries: Vec<Query>, move answers: Vec<Answer>, shape: spoor.budget.Shape, order: spoor.rank.Order, since: str, overview: spoor.budget.Overview, inline: bool, beside: u64) -> spoor.budget.Paged needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let whole: spoor.budget.Telemetry = spoor.budget.Telemetry { fresh: spoor.explain.Freshness { index: .Missing }, search_ms: 0, examined: 0, ruled_out: 0, inline: inline, beside: beside }
     let parts: Vec<spoor.budget.Part> = []
     let any: bool = false

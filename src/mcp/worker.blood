@@ -439,9 +439,10 @@ priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> s
     let root: str = if path.len() > 0 { path } else { "." }
     let rebuild: bool = member(args, "rebuild").as_bool() ?? false
     let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    let local: bool = member(args, "local").as_bool() ?? false
     let t0: u64 = std.sys.Clock.now() / 1000000
     let r: spoor.index.Refreshed = try {
-        spoor.index.refresh(root, spoor.files.walked_parallel(root, spoor.files.Filters {}), rebuild)?
+        spoor.index.refresh_mode(root, spoor.files.walked_parallel(root, spoor.files.Filters { hidden: true }), rebuild, local)?
     } catch { spoor.index.Unusable { why: w } => {
         return tool_error(id, "index_repo", spoor.budget.one_line(w))
     } }
@@ -468,7 +469,7 @@ priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { st
     let path: str = member(args, "path").as_str() ?? ""
     let root: str = if path.len() > 0 { path } else { "." }
     let d: spoor.index.Described = try {
-        spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters {}))?
+        spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters { hidden: true }))?
     } catch { spoor.index.Unusable { why: w } => {
         return tool_result(id, [spoor.budget.one_line(w)], false)
     } }

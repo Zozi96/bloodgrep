@@ -256,12 +256,13 @@ priv fn tools(id: std.json.Value) -> str {
     // 5. index_repo
     w.begin_object()
     w.field_str("name", "index_repo")
-    w.field_str("description", "Build or incrementally update the spoor trigram index (<repo>/.spoor/) for a repository root and notify the global daemon.")
+    w.field_str("description", "Build or incrementally update the spoor trigram index (stored in user cache by default, or <repo>/.spoor/ with local=true) and notify the global daemon.")
     write_annotations(mut w, false, false, true)
     let index_props: Vec<(str, str, str)> = [
         ("path", "string", "Repository root to index (absolute path recommended; default: current directory)"),
         ("rebuild", "boolean", "Rebuild the index from scratch instead of updating incrementally"),
         ("no_daemon", "boolean", "Do not auto-start or attach the global daemon after indexing"),
+        ("local", "boolean", "Store the index inside <repo>/.spoor/ instead of the user cache directory"),
     ]
     write_props(mut w, index_props, [])
     w.end_object()
@@ -280,7 +281,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 5. drop_index
     w.begin_object()
     w.field_str("name", "drop_index")
-    w.field_str("description", "Detach a repository from the global daemon and delete its <repo>/.spoor/ index directory (idempotent).")
+    w.field_str("description", "Detach a repository from the global daemon and delete its active spoor index directory (idempotent).")
     write_annotations(mut w, false, true, true)
     let drop_props: Vec<(str, str, str)> = [
         ("path", "string", "Repository root whose index should be deleted (absolute path recommended; default: current directory)"),

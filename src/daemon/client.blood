@@ -214,6 +214,7 @@ pub fn try_search(
         nominate_only: false,
         mtime: spoor.search.wants_mtime(options),
         limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
+        hidden: options.filters.hidden,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_SEARCH_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
@@ -246,6 +247,7 @@ pub fn try_nominate(
         nominate_only: true,
         mtime: spoor.search.wants_mtime(options),
         limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
+        hidden: options.filters.hidden,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_NOMINATE_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?

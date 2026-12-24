@@ -102,7 +102,7 @@ pub fn explain(found: spoor.search.Found, a: Asked, budget_ms: u64) -> Explained
 
 // ---------------- why nothing was found ----------------
 
-priv fn diagnose(found: spoor.search.Found, a: Asked, scope: spoor.files.Scope, deadline: u64) -> Diagnostics needs { std.sys.Fs, std.sys.Clock } {
+priv fn diagnose(found: spoor.search.Found, a: Asked, scope: spoor.files.Scope, deadline: u64) -> Diagnostics needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let home: Option<(str, str)> = spoor.index.find_index_root(a.root)
     let d: Diagnostics = Diagnostics {
         by_index: found.route is .Index,
@@ -119,7 +119,7 @@ priv fn diagnose(found: spoor.search.Found, a: Asked, scope: spoor.files.Scope, 
     if !scope.complete { return d }
     if found.listing == .Index && home is .Some((repo, prefix)) {
         if stats_until(scope.files, deadline) is .Some(rows) {
-            if (try spoor.index.behind(repo, prefix, rows)) is .Ok(b) {
+            if (try spoor.index.behind_opts(repo, prefix, rows, a.options.filters.hidden)) is .Ok(b) {
                 d.behind = b
                 d.index = if b.added + b.changed + b.gone > 0 { .Stale } else { .Current }
             }
@@ -160,7 +160,7 @@ priv fn stats_until(files: Vec<spoor.files.ScanRow>, deadline: u64) -> Option<Ve
 
 /// The repo that `root` is in, and where in it: the nearest folder above
 /// with an index or a `.git`.
-priv fn repo_of(root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+priv fn repo_of(root: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
     if spoor.index.find_index_root(root) is .Some(home) { return .Some(home) }
     let .Some(full) = spoor.index.resolved(root) else { return .None }
     let end: u64 = full.len()
@@ -315,7 +315,7 @@ priv fn near_misses(found: spoor.search.Found, a: Asked, files: Vec<spoor.files.
 /// Paths of `files`, those most likely to hold a similar name first. When
 /// the index was used, files without a single trigram of any term are left
 /// out; ones it does not know come first.
-priv fn likely_files(found: spoor.search.Found, a: Asked, h: Harvest, files: Vec<spoor.files.ScanRow>) -> Vec<str> needs { std.sys.Fs } {
+priv fn likely_files(found: spoor.search.Found, a: Asked, h: Harvest, files: Vec<spoor.files.ScanRow>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let all: Vec<str> = Vec.with_capacity(files.len())
     if found.listing != .Disk && spoor.index.find_index_root(a.root) is .Some((repo, prefix)) {
         let forms: Vec<str> = []

@@ -38,7 +38,7 @@ priv fn late(o: spoor.search.Options) -> bool needs { std.sys.Clock } { o.deadli
 /// Can the daemon answer this? It knows only what the index covers.
 pub fn daemon_can(w: Wanted) -> bool {
     let f: spoor.files.Filters = w.options.filters
-    w.root_is_dir && !w.no_daemon && !(w.options.use_index is .Never) && !f.hidden && !f.no_ignore && !f.include_noise
+    w.root_is_dir && !w.no_daemon && !(w.options.use_index is .Never) && !f.no_ignore && !f.include_noise
 }
 
 priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {

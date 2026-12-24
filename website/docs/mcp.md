@@ -1,6 +1,6 @@
 ---
 description: "The bloodgrep MCP server: search_code, index_repo, index_status, drop_index, host config, and timeout behavior."
-sidebar_position: 5
+sidebar_position: 6
 ---
 
 # MCP server

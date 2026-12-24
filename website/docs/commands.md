@@ -1,6 +1,6 @@
 ---
 description: "Every bloodgrep command and flag: index, search, status, drop, daemon, setup, doctor, hook, mcp, uninstall, with defaults and exit codes."
-sidebar_position: 3
+sidebar_position: 4
 ---
 
 # Commands

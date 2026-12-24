@@ -1,5 +1,5 @@
 ---
-sidebar_position: 8
+sidebar_position: 9
 description: "bloodgrep's domain vocabulary: Query, Required Text, Index, Nomination, Scan, Budget."
 ---
 

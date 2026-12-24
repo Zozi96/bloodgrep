@@ -18,6 +18,43 @@ const config: Config = {
   projectName: 'bloodgrep',
 
   onBrokenLinks: 'throw',
+  onBrokenAnchors: 'throw',
+
+  headTags: [
+    {
+      tagName: 'meta',
+      attributes: {
+        name: 'color-scheme',
+        content: 'dark',
+      },
+    },
+    {
+      tagName: 'meta',
+      attributes: {
+        name: 'theme-color',
+        content: '#0a090a',
+      },
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'preconnect',
+        href: 'https://fonts.googleapis.com',
+      },
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'preconnect',
+        href: 'https://fonts.gstatic.com',
+        crossorigin: 'anonymous',
+      },
+    },
+  ],
+
+  stylesheets: [
+    'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&display=swap',
+  ],
 
   i18n: {
     defaultLocale: 'en',
@@ -66,6 +103,7 @@ const config: Config = {
           href: 'https://github.com/Zozi96/bloodgrep/releases/tag/v0.2.0',
           label: 'v0.2.0',
           position: 'right',
+          className: 'navbarVersionBadge',
         },
       ],
     },

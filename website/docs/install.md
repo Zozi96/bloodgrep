@@ -1,6 +1,6 @@
 ---
 description: "Install bloodgrep: one-line installer with checksum verification, from-source build with pinned Blood 0.0.21, doctor, uninstall."
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # Install

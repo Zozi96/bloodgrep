@@ -1,21 +1,47 @@
 ---
 description: "How bloodgrep works: binary mmap trigram index (base.bgi + delta.bgi), nomination and exact verification, the global daemon, freshness, and the token budget."
-sidebar_position: 4
+sidebar_position: 5
 ---
 
 # How it works
 
-<div className="archFlow">
-  <div className="archNode"><h4>Agent / you</h4><p>Claude Code, OpenCode, Codex, Antigravity, Grok Build, Hermes, or a shell.</p></div>
-  <div className="archArrow">→</div>
-  <div className="archNode"><h4>CLI or MCP server</h4><p>`bloodgrep search`, hooks, or the `search_code` MCP tool. Same engine underneath.</p></div>
-  <div className="archArrow">→</div>
-  <div className="archNode"><h4>Global daemon</h4><p>Token-authenticated loopback server. LRU content cache, file watcher, idle shutdown.</p></div>
-  <div className="archArrow">→</div>
-  <div className="archNode"><h4>mmap trigram index</h4><p>`base.bgi` + `delta.bgi` per repo. Candidate files only; matches verified exactly.</p></div>
-  <div className="archArrow">→</div>
-  <div className="archNode"><h4>Your files</h4><p>Read at index time and at verification. Never modified, never uploaded.</p></div>
-</div>
+<ol className="archFlow">
+  <li className="archStep">
+    <span className="archBadge" aria-hidden="true">01</span>
+    <div className="archStepBody">
+      <div className="archStepTitle">Agent / you</div>
+      <p>Claude Code, OpenCode, Codex, Antigravity, Grok Build, Hermes, or a shell.</p>
+    </div>
+  </li>
+  <li className="archStep">
+    <span className="archBadge" aria-hidden="true">02</span>
+    <div className="archStepBody">
+      <div className="archStepTitle">CLI or MCP server</div>
+      <p><code>bloodgrep search</code>, hooks, or the <code>search_code</code> MCP tool. Same engine underneath.</p>
+    </div>
+  </li>
+  <li className="archStep">
+    <span className="archBadge" aria-hidden="true">03</span>
+    <div className="archStepBody">
+      <div className="archStepTitle">Global daemon</div>
+      <p>Token-authenticated loopback server. LRU content cache, file watcher, idle shutdown.</p>
+    </div>
+  </li>
+  <li className="archStep">
+    <span className="archBadge" aria-hidden="true">04</span>
+    <div className="archStepBody">
+      <div className="archStepTitle">mmap trigram index</div>
+      <p><code>base.bgi</code> + <code>delta.bgi</code> per repo. Candidate files only; matches verified exactly.</p>
+    </div>
+  </li>
+  <li className="archStep">
+    <span className="archBadge" aria-hidden="true">05</span>
+    <div className="archStepBody">
+      <div className="archStepTitle">Your files</div>
+      <p>Read at index time and at verification. Never modified, never uploaded.</p>
+    </div>
+  </li>
+</ol>
 
 ## The index stores facts, never verdicts
 

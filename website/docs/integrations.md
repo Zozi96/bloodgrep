@@ -1,6 +1,6 @@
 ---
 description: "Native bloodgrep integrations for Claude Code, Antigravity, Codex, OpenCode, Grok Build, and Hermes: setup, doctor, remove, and hook policy."
-sidebar_position: 6
+sidebar_position: 7
 ---
 
 # Integrations

@@ -1,6 +1,6 @@
 ---
 description: "bloodgrep benchmarks vs ripgrep, grep, git grep, and tgrep on a 51k synthetic corpus and Django: daemon, disk index, and scan timings, index size, parity."
-sidebar_position: 7
+sidebar_position: 8
 ---
 
 # Benchmarks
@@ -14,18 +14,37 @@ methodology, historical SQLite-era numbers, and parity detail live in
 [BENCHMARKS.md](https://github.com/Zozi96/bloodgrep/blob/main/BENCHMARKS.md)
 in the repo.
 
-Daemon search time per query on the 51k corpus (ms, log scale, shorter is better):
-
-<div className="benchBars">
-  <div className="benchRow"><span>Q1 · daemon</span><div className="benchTrack"><i style={{width: '20%'}}></i></div><b>4.6</b></div>
-  <div className="benchRow tgrep"><span>Q1 · tgrep</span><div className="benchTrack"><i style={{width: '26%'}}></i></div><b>6.8</b></div>
-  <div className="benchRow"><span>Q2 · daemon</span><div className="benchTrack"><i style={{width: '25%'}}></i></div><b>6.3</b></div>
-  <div className="benchRow tgrep"><span>Q2 · tgrep</span><div className="benchTrack"><i style={{width: '49%'}}></i></div><b>39.7</b></div>
-  <div className="benchRow"><span>Q3 · daemon</span><div className="benchTrack"><i style={{width: '64%'}}></i></div><b>118.1</b></div>
-  <div className="benchRow tgrep"><span>Q3 · tgrep</span><div className="benchTrack"><i style={{width: '100%'}}></i></div><b>1,752.4</b></div>
-  <div className="benchRow"><span>Q5 · daemon</span><div className="benchTrack"><i style={{width: '18%'}}></i></div><b>3.9</b></div>
-  <div className="benchRow tgrep"><span>Q5 · tgrep</span><div className="benchTrack"><i style={{width: '33%'}}></i></div><b>12.0</b></div>
-</div>
+<figure className="benchCard">
+  <figcaption className="benchLegend">
+    <span>51k corpus search time (ms, log scale, shorter is better)</span>
+    <span className="benchLegendKeys">
+      <span className="benchLegendItem"><i className="benchSwatch" aria-hidden="true"></i>bg-daemon</span>
+      <span className="benchLegendItem"><i className="benchSwatch tgrep" aria-hidden="true"></i>tgrep-serve</span>
+    </span>
+  </figcaption>
+  <div className="benchBars">
+    <div className="benchGroup">
+      <div className="benchRow"><span className="benchLabel">Q1 · daemon</span><div className="benchTrack"><i style={{width: '20%'}}></i></div><span className="benchValue">4.6 ms</span></div>
+      <div className="benchRow tgrep"><span className="benchLabel">Q1 · tgrep</span><div className="benchTrack"><i style={{width: '26%'}}></i></div><span className="benchValue">6.8 ms</span></div>
+    </div>
+    <div className="benchGroup">
+      <div className="benchRow"><span className="benchLabel">Q2 · daemon</span><div className="benchTrack"><i style={{width: '25%'}}></i></div><span className="benchValue">6.3 ms</span></div>
+      <div className="benchRow tgrep"><span className="benchLabel">Q2 · tgrep</span><div className="benchTrack"><i style={{width: '49%'}}></i></div><span className="benchValue">39.7 ms</span></div>
+    </div>
+    <div className="benchGroup">
+      <div className="benchRow"><span className="benchLabel">Q3 · daemon</span><div className="benchTrack"><i style={{width: '64%'}}></i></div><span className="benchValue">118.1 ms</span></div>
+      <div className="benchRow tgrep"><span className="benchLabel">Q3 · tgrep</span><div className="benchTrack"><i style={{width: '100%'}}></i></div><span className="benchValue">1,752.4 ms</span></div>
+    </div>
+    <div className="benchGroup">
+      <div className="benchRow"><span className="benchLabel">Q4 · daemon</span><div className="benchTrack"><i style={{width: '63%'}}></i></div><span className="benchValue">115.0 ms</span></div>
+      <div className="benchRow tgrep"><span className="benchLabel">Q4 · tgrep</span><div className="benchTrack"><i style={{width: '100%'}}></i></div><span className="benchValue">1,755.7 ms</span></div>
+    </div>
+    <div className="benchGroup">
+      <div className="benchRow"><span className="benchLabel">Q5 · daemon</span><div className="benchTrack"><i style={{width: '18%'}}></i></div><span className="benchValue">3.9 ms</span></div>
+      <div className="benchRow tgrep"><span className="benchLabel">Q5 · tgrep</span><div className="benchTrack"><i style={{width: '33%'}}></i></div><span className="benchValue">12.0 ms</span></div>
+    </div>
+  </div>
+</figure>
 
 ## Corpora
 

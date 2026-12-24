@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 530" width="920" height="530" role="img" aria-labelledby="title desc">
+  <title id="title">bloodgrep Benchmark Highlights</title>
+  <desc id="desc">Comparison of bloodgrep daemon against tgrep-serve and ripgrep on 51,006-file synthetic and real Django corpora, plus index cold build and disk footprint.</desc>
+  <defs>
+    <linearGradient id="topAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#dc1f3a"/>
+      <stop offset="50%" stop-color="#f43f5e"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#0a0e14"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect x="0" y="0" width="920" height="530" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect x="0" y="0" width="920" height="530" fill="url(#bgGrad)"/>
+    <rect x="0" y="0" width="920" height="5" fill="url(#topAccent)"/>
+
+    <!-- Header -->
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+      <text x="26" y="38" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.3">bloodgrep Benchmark Highlights</text>
+      <text x="26" y="57" fill="#8b949e" font-size="11.5">Linux x86-64 · median of 7 runs · warm cache · -l mode · v0.1.2 (Blood 0.0.21) · lower is better</text>
+
+      <!-- Legend -->
+      <g transform="translate(508, 28)" font-size="11" font-weight="600">
+        <rect x="0" y="0" width="11" height="11" rx="3" fill="#dc1f3a"/>
+        <text x="16" y="9.5" fill="#e6edf3">bg-daemon</text>
+
+        <rect x="92" y="0" width="11" height="11" rx="3" fill="#06b6d4"/>
+        <text x="108" y="9.5" fill="#e6edf3">tgrep-serve</text>
+
+        <rect x="190" y="0" width="11" height="11" rx="3" fill="#f59e0b"/>
+        <text x="206" y="9.5" fill="#e6edf3">ripgrep</text>
+
+        <rect x="262" y="0" width="11" height="11" rx="3" fill="#10b981"/>
+        <text x="278" y="9.5" fill="#e6edf3">bg index size</text>
+      </g>
+    </g>
+
+    <!-- Left Panel: Selective, Regex & Django (0-340 ms) -->
+    <rect x="24" y="76" width="430" height="340" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+      <text x="40" y="100" fill="#f0f6fc" font-size="13" font-weight="700">Selective, Regex &amp; Django Queries</text>
+      <text x="438" y="100" fill="#8b949e" font-size="10.5" text-anchor="end">0–340 ms scale</text>
+
+      <!-- Gridlines (barX=40, maxW=300 => 300/340 = 0.88235 px/ms) -->
+      <line x1="40" y1="112" x2="40" y2="394" stroke="#30363d" stroke-width="1"/>
+      <line x1="128.2" y1="112" x2="128.2" y2="394" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="216.5" y1="112" x2="216.5" y2="394" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="304.7" y1="112" x2="304.7" y2="394" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+      <text x="40" y="407" fill="#6e7681" font-size="9.5" text-anchor="middle">0</text>
+      <text x="128.2" y="407" fill="#6e7681" font-size="9.5" text-anchor="middle">100 ms</text>
+      <text x="216.5" y="407" fill="#6e7681" font-size="9.5" text-anchor="middle">200 ms</text>
+      <text x="304.7" y="407" fill="#6e7681" font-size="9.5" text-anchor="middle">300 ms</text>
+
+      <!-- Group 1: 51k Needle -->
+      <text x="40" y="129" fill="#e6edf3" font-size="11.5" font-weight="600">51k Needle · ZQX_NEEDLE_SYMBOL</text>
+      <rect x="366" y="117" width="72" height="16" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="402" y="128.5" fill="#34d399" font-size="9.5" font-weight="700" text-anchor="middle">68× vs rg</text>
+
+      <rect x="40" y="137" width="6" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="52" y="145.5" fill="#f0f6fc" font-size="10.5" font-weight="700">4.6 ms</text>
+      <rect x="40" y="150" width="6" height="10" rx="3" fill="#06b6d4"/>
+      <text x="52" y="158.5" fill="#8b949e" font-size="10">6.8 ms</text>
+      <rect x="40" y="163" width="277" height="10" rx="3" fill="#f59e0b"/>
+      <text x="323" y="171.5" fill="#fbbf24" font-size="10">313.9 ms</text>
+
+      <!-- Group 2: 51k Regex -->
+      <text x="40" y="198" fill="#e6edf3" font-size="11.5" font-weight="600">51k Regex · fn [a-z_]+_handler</text>
+      <rect x="366" y="186" width="72" height="16" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="402" y="197.5" fill="#34d399" font-size="9.5" font-weight="700" text-anchor="middle">43× vs rg</text>
+
+      <rect x="40" y="206" width="6" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="52" y="214.5" fill="#f0f6fc" font-size="10.5" font-weight="700">6.3 ms</text>
+      <rect x="40" y="219" width="35" height="10" rx="3" fill="#06b6d4"/>
+      <text x="81" y="227.5" fill="#8b949e" font-size="10">39.7 ms</text>
+      <rect x="40" y="232" width="240.6" height="10" rx="3" fill="#f59e0b"/>
+      <text x="286.6" y="240.5" fill="#fbbf24" font-size="10">272.7 ms</text>
+
+      <!-- Group 3: Django Broad -->
+      <text x="40" y="267" fill="#e6edf3" font-size="11.5" font-weight="600">Django Broad · from django</text>
+      <rect x="366" y="255" width="72" height="16" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="402" y="266.5" fill="#34d399" font-size="9.5" font-weight="700" text-anchor="middle">11× vs rg</text>
+
+      <rect x="40" y="275" width="9.4" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="55.4" y="283.5" fill="#f0f6fc" font-size="10.5" font-weight="700">10.7 ms</text>
+      <rect x="40" y="288" width="64" height="10" rx="3" fill="#06b6d4"/>
+      <text x="110" y="296.5" fill="#8b949e" font-size="10">72.5 ms</text>
+      <rect x="40" y="301" width="103.5" height="10" rx="3" fill="#f59e0b"/>
+      <text x="149.5" y="309.5" fill="#fbbf24" font-size="10">117.3 ms</text>
+
+      <!-- Group 4: Django No-Literal -->
+      <text x="40" y="336" fill="#e6edf3" font-size="11.5" font-weight="600">Django No-Literal · [0-9]{4}</text>
+      <rect x="366" y="324" width="72" height="16" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="402" y="335.5" fill="#34d399" font-size="9.5" font-weight="700" text-anchor="middle">8.7× vs rg</text>
+
+      <rect x="40" y="344" width="12.6" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="58.6" y="352.5" fill="#f0f6fc" font-size="10.5" font-weight="700">14.3 ms</text>
+      <rect x="40" y="357" width="86.6" height="10" rx="3" fill="#06b6d4"/>
+      <text x="132.6" y="365.5" fill="#8b949e" font-size="10">98.1 ms</text>
+      <rect x="40" y="370" width="110.2" height="10" rx="3" fill="#f59e0b"/>
+      <text x="156.2" y="378.5" fill="#fbbf24" font-size="10">124.9 ms</text>
+    </g>
+
+    <!-- Right Top Panel: Heavy 51k Full-Corpus Queries (0-1,900 ms) -->
+    <rect x="470" y="76" width="426" height="186" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+      <text x="486" y="100" fill="#f0f6fc" font-size="13" font-weight="700">Heavy 51k Full-Corpus Queries</text>
+      <text x="880" y="100" fill="#8b949e" font-size="10.5" text-anchor="end">0–1,900 ms scale</text>
+
+      <!-- Gridlines (barX=486, maxW=295 => 295/1900 = 0.15526 px/ms) -->
+      <line x1="486" y1="112" x2="486" y2="242" stroke="#30363d" stroke-width="1"/>
+      <line x1="563.6" y1="112" x2="563.6" y2="242" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="641.3" y1="112" x2="641.3" y2="242" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+      <line x1="718.9" y1="112" x2="718.9" y2="242" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+      <text x="486" y="254" fill="#6e7681" font-size="9.5" text-anchor="middle">0</text>
+      <text x="563.6" y="254" fill="#6e7681" font-size="9.5" text-anchor="middle">500 ms</text>
+      <text x="641.3" y="254" fill="#6e7681" font-size="9.5" text-anchor="middle">1,000 ms</text>
+      <text x="718.9" y="254" fill="#6e7681" font-size="9.5" text-anchor="middle">1,500 ms</text>
+
+      <!-- Heavy 1: Ubiquitous -->
+      <text x="486" y="128" fill="#e6edf3" font-size="11.5" font-weight="600">51k Ubiquitous · compute_total</text>
+      <rect x="786" y="116" width="94" height="16" rx="8" fill="#dc1f3a" fill-opacity="0.18" stroke="#dc1f3a" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="833" y="127.5" fill="#fb7185" font-size="9.5" font-weight="700" text-anchor="middle">14.8× vs tgrep</text>
+
+      <rect x="486" y="136" width="18.3" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="510.3" y="144.5" fill="#f0f6fc" font-size="10.5" font-weight="700">118.1 ms</text>
+      <rect x="486" y="149" width="125.7" height="10" rx="3" fill="#f59e0b"/>
+      <text x="617.7" y="157.5" fill="#fbbf24" font-size="10">809.8 ms</text>
+      <rect x="486" y="162" width="272.1" height="10" rx="3" fill="#06b6d4"/>
+      <text x="764.1" y="170.5" fill="#8b949e" font-size="10">1,752.4 ms</text>
+
+      <!-- Heavy 2: No-Literal -->
+      <text x="486" y="191" fill="#e6edf3" font-size="11.5" font-weight="600">51k No-Literal · [0-9]{4}</text>
+      <rect x="786" y="179" width="94" height="16" rx="8" fill="#dc1f3a" fill-opacity="0.18" stroke="#dc1f3a" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="833" y="190.5" fill="#fb7185" font-size="9.5" font-weight="700" text-anchor="middle">15.3× vs tgrep</text>
+
+      <rect x="486" y="199" width="17.9" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="509.9" y="207.5" fill="#f0f6fc" font-size="10.5" font-weight="700">115.0 ms</text>
+      <rect x="486" y="212" width="118.1" height="10" rx="3" fill="#f59e0b"/>
+      <text x="610.1" y="220.5" fill="#fbbf24" font-size="10">760.7 ms</text>
+      <rect x="486" y="225" width="272.6" height="10" rx="3" fill="#06b6d4"/>
+      <text x="764.6" y="233.5" fill="#8b949e" font-size="10">1,755.7 ms</text>
+    </g>
+
+    <!-- Right Bottom Panel: 51k Index Build & Footprint -->
+    <rect x="470" y="276" width="426" height="140" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+      <text x="486" y="300" fill="#f0f6fc" font-size="13" font-weight="700">51k Index Build &amp; Footprint</text>
+      <text x="880" y="300" fill="#8b949e" font-size="10.5" text-anchor="end">linear per metric</text>
+
+      <!-- Cold Build (max 6,200 ms -> 295px) -->
+      <text x="486" y="321" fill="#e6edf3" font-size="11.5" font-weight="600">Cold Index Build (ms)</text>
+      <rect x="794" y="309" width="86" height="16" rx="8" fill="#06b6d4" fill-opacity="0.18" stroke="#06b6d4" stroke-opacity="0.5" stroke-width="1"/>
+      <text x="837" y="320.5" fill="#22d3ee" font-size="9.5" font-weight="700" text-anchor="middle">6.4× faster</text>
+
+      <line x1="486" y1="327" x2="486" y2="351" stroke="#30363d" stroke-width="1"/>
+      <rect x="486" y="328" width="44.5" height="10" rx="3" fill="#dc1f3a"/>
+      <text x="536.5" y="336.5" fill="#f0f6fc" font-size="10.5" font-weight="700">935 ms (bloodgrep)</text>
+      <rect x="486" y="341" width="283.8" height="10" rx="3" fill="#06b6d4"/>
+      <text x="775.8" y="349.5" fill="#8b949e" font-size="10">5,964 ms (tgrep)</text>
+
+      <!-- Index Size (max 140 MB -> 295px) -->
+      <text x="486" y="373" fill="#e6edf3" font-size="11.5" font-weight="600">On-Disk Index Size (MB)</text>
+      <rect x="790" y="361" width="90" height="16" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="835" y="372.5" fill="#34d399" font-size="9.5" font-weight="700" text-anchor="middle">22.0× smaller</text>
+
+      <line x1="486" y1="379" x2="486" y2="403" stroke="#30363d" stroke-width="1"/>
+      <rect x="486" y="380" width="12.9" height="10" rx="3" fill="#10b981"/>
+      <text x="504.9" y="388.5" fill="#f0f6fc" font-size="10.5" font-weight="700">6.1 MB (bloodgrep)</text>
+      <rect x="486" y="393" width="282.1" height="10" rx="3" fill="#06b6d4"/>
+      <text x="774.1" y="401.5" fill="#8b949e" font-size="10">133.9 MB (tgrep)</text>
+    </g>
+
+    <!-- Bottom 4 KPI Cards -->
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+      <!-- KPI 1 -->
+      <rect x="24" y="432" width="209" height="76" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+      <rect x="24" y="432" width="209" height="3.5" rx="1.5" fill="#dc1f3a"/>
+      <text x="128.5" y="468" fill="#fb7185" font-size="22" font-weight="800" text-anchor="middle">1.5× – 15.3×</text>
+      <text x="128.5" y="490" fill="#8b949e" font-size="11" text-anchor="middle">faster than tgrep-serve</text>
+
+      <!-- KPI 2 -->
+      <rect x="245" y="432" width="209" height="76" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+      <rect x="245" y="432" width="209" height="3.5" rx="1.5" fill="#10b981"/>
+      <text x="349.5" y="468" fill="#34d399" font-size="22" font-weight="800" text-anchor="middle">22.0× smaller</text>
+      <text x="349.5" y="490" fill="#8b949e" font-size="11" text-anchor="middle">6.1 MB vs 133.9 MB (51k)</text>
+
+      <!-- KPI 3 -->
+      <rect x="466" y="432" width="209" height="76" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+      <rect x="466" y="432" width="209" height="3.5" rx="1.5" fill="#06b6d4"/>
+      <text x="570.5" y="468" fill="#22d3ee" font-size="22" font-weight="800" text-anchor="middle">6.4× faster build</text>
+      <text x="570.5" y="490" fill="#8b949e" font-size="11" text-anchor="middle">935 ms cold index (51k)</text>
+
+      <!-- KPI 4 -->
+      <rect x="687" y="432" width="209" height="76" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+      <rect x="687" y="432" width="209" height="3.5" rx="1.5" fill="#8b5cf6"/>
+      <text x="791.5" y="468" fill="#a78bfa" font-size="22" font-weight="800" text-anchor="middle">11 / 11 parity</text>
+      <text x="791.5" y="490" fill="#8b949e" font-size="11" text-anchor="middle">daemon = disk = scan</text>
+    </g>
+
+    <!-- Outer border -->
+    <rect x="0.5" y="0.5" width="919" height="529" rx="14" fill="none" stroke="#30363d" stroke-width="1"/>
+  </g>
+</svg>

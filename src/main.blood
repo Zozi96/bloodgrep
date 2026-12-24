@@ -34,7 +34,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "callees" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.refs(rest, .Callees, VERSION) } } }
     if cmd == "explore" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.explore(rest, VERSION) } } }
     if cmd == "index" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
-    if cmd == "status" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.status(rest) } }
+    if cmd == "status" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.status(rest) } } }
     if cmd == "drop" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.drop(rest) } }
     if cmd == "daemon" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.daemon_cmd(rest, VERSION) } }
     // Not in usage: detached global daemon process.

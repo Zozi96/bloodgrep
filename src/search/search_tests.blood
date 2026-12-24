@@ -156,3 +156,102 @@ test "fresh indexed search from a subdirectory agrees with scan" {
     }
 }
 
+test "Teddy multi-match whole-buf path matches line-by-line semantics" {
+    let sc: regex.Scratch = regex.Scratch.new()
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_str("first alpha and bravo\r\n")
+    data.push_str("no match line\n")
+    data.push_str("prealpha charlie_x bravo!\r\n")
+    data.push_str("KIOSK \u{212a}iosk \u{17f}et\n")
+    // Also exercise chunk boundary (> 256 KiB).
+    for _i in 0u64..8200u64 {
+        data.push_str("filler padding bytes on one long line\n")
+    }
+    data.push_str("tail delta and echo\n")
+    let buf: [u8] = data.view_of()
+
+    let cases: Vec<(str, spoor.query.Rules)> = [
+        ("alpha|bravo|charlie|delta|echo", spoor.query.Rules {}),
+        ("alpha|bravo|charlie|delta", spoor.query.Rules { word: true }),
+        ("kiosk|set|delta", spoor.query.Rules { icase: true }),
+        ("alpha|bravo|kiosk|set", spoor.query.Rules { icase: true, word: true }),
+    ]
+    for (pat, rules) in cases {
+        let q: spoor.query.Query = spoor.query.compile(pat, rules)?
+        assert spoor.query.has_teddy(q)
+        for max_per in [0u64, 2u64] {
+            let opts: Options = Options { max_per_file: max_per }
+            let (_, got) = search_bytes(buf, "t.txt", opts, q, mut sc, 0u8)
+            let want = search_bytes_lines(buf, "t.txt", opts, q, mut sc)
+            match (got, want) {
+                (.Some(g), .Some(w)) => {
+                    assert g.total == w.total
+                    assert g.shown.len() == w.shown.len()
+                    for i in 0u64..g.shown.len() {
+                        assert g.shown[i].line == w.shown[i].line
+                        assert g.shown[i].text == w.shown[i].text
+                    }
+                },
+                (.None, .None) => {},
+                _ => assert false,
+            }
+        }
+        let lopts: Options = Options { files_with_matches: true }
+        let (_, lgot) = search_bytes(buf, "t.txt", lopts, q, mut sc, 0u8)
+        let lwant = search_bytes_lines(buf, "t.txt", lopts, q, mut sc)
+        assert lgot.is_some() == lwant.is_some()
+    }
+    // Empty match-free buffer returns None.
+    let q_miss: spoor.query.Query = spoor.query.compile("zzz1|zzz2", spoor.query.Rules {})?
+    assert search_bytes(buf, "t.txt", Options {}, q_miss, mut sc, 0u8).1 is .None
+}
+
+test "scan_pipelined agrees with sorted walk and apply_mtime skips stat when known" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-pipe")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all("$root/d1")?
+            std.sys.Fs.make_dir_all("$root/d2/nested")?
+            std.sys.Fs.make_dir_all("$root/.hid")?
+            std.sys.write_text("$root/d1/a.txt", "alpha NEEDLE\n")?
+            std.sys.write_text("$root/d2/nested/b.txt", "bravo NEEDLE\nother\nNEEDLE again\n")?
+            std.sys.write_text("$root/d2/plain.txt", "nothing here\n")?
+            std.sys.write_text("$root/.hid/h.txt", "hidden NEEDLE\n")?
+            std.sys.Fs.write("$root/d1/bin.dat", [0u8, 'N', 'E', 'E', 'D', 'L', 'E'])?
+
+            let q: spoor.query.Query = spoor.query.compile("NEEDLE|bravo", spoor.query.Rules {})?
+            for hidden in [false, true] {
+                let f: spoor.files.Filters = spoor.files.Filters { hidden: hidden }
+                let opts: Options = Options { filters: f, use_index: .Never, max_per_file: 0u64 }
+                let got: Found = run(root, q, opts)
+                let rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths(root, f)
+                let sc: regex.Scratch = regex.Scratch.new()
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let want_tot: u64 = 0u64
+                let want_files: Vec<str> = []
+                for sr in rows {
+                    let (seen, rec) = read_and_search(sr.abspath, sr.display, opts, q, mut sc, mut buf)
+                    if seen == .Text {
+                        if rec is .Some(r) {
+                            want_tot += r.total
+                            want_files.push("${r.path}:${r.total}")
+                        }
+                    }
+                }
+                let got_files: Vec<str> = []
+                for r in got.files { got_files.push("${r.path}:${r.total}") }
+                assert got.total == want_tot
+                assert got_files == want_files
+            }
+
+            // Non-zero known mtime_ns is applied without stat()'ing disk.
+            let dummy_rec: FileRec = FileRec { path: "ghost.txt", total: 1u64, shown: [] }
+            let (_, applied) = apply_mtime((.Text, .Some(move dummy_rec)), "$root/does_not_exist_ever.txt", 123456789i64)
+            assert applied is .Some(r) && r.mtime_ns == 123456789i64
+        }
+    }
+}
+
+

@@ -56,7 +56,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
         spoor.budget.request(pattern, rules, q, w.root, options, w.shape, if outline { .Walk } else { .Ranked }, "", w.overview, w.cursor.clone())?
     } catch { spoor.contract.BadCursor { why } => fail Refused { why: why } }
     options = spoor.budget.collecting(options)
-    let found: spoor.search.Found = spoor.ask.find(spoor.ask.Wanted {
+    let found: spoor.search.Found = try_daemon_define(w, outline, is_dir, pattern, rules, options) ?? spoor.ask.find(spoor.ask.Wanted {
         version: w.version.clone(), pattern: pattern.clone(), rules: rules, root: w.root.clone(), root_is_dir: is_dir,
         options: options.clone(), no_daemon: w.no_daemon, killable: w.mcp,
     }, q)
@@ -104,4 +104,144 @@ priv fn told(w: Wanted, found: spoor.search.Found, e: spoor.explain.Explained) -
     }
     for line in spoor.explain.notes_on(e, !w.mcp, "definitions") { out.push(line.clone()) }
     out
+}
+
+priv fn rel_under_repo(repo_root: str, abspath: str) -> Option<str> {
+    let norm_root: str = spoor.files.normalize_sep(repo_root)
+    let norm_abs: str = spoor.files.normalize_sep(abspath)
+    let prefix: str = if norm_root == "/" { "/" } else { "$norm_root/" }
+    if norm_abs.starts_with(prefix) {
+        let nb: [u8] = std.bytes.of_str(norm_abs)
+        if nb.len > prefix.len() {
+            return try { .Some(std.text.from_utf8_slice(nb[prefix.len()..nb.len])?) } catch { std.Malformed { .. } => .None }
+        }
+    }
+    .None
+}
+
+priv fn try_daemon_define(
+    w: Wanted,
+    outline: bool,
+    is_dir: bool,
+    pattern: str,
+    rules: spoor.query.Rules,
+    options: spoor.search.Options,
+) -> Option<spoor.search.Found> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    if w.no_daemon { return .None }
+    if outline {
+        let .Some((repo_root, rel_prefix)) = spoor.index.find_index_root(w.root) else { return .None }
+        if rel_prefix.len() == 0u64 { return .None }
+        let .Ok(resp) = move spoor.daemon.try_read_file(w.version, repo_root, rel_prefix) else { return .None }
+        if !resp.exists { return .None }
+        let (seen, maybe_rec) = spoor.search.define_from_bytes(resp.bytes.view_of(), w.root, options, "")
+        let files: Vec<spoor.search.FileRec> = []
+        let total: u64 = 0u64
+        let examined: u64 = 0u64
+        let binary: u64 = 0u64
+        if seen == .Text { examined = 1u64 } else if seen == .Binary { binary = 1u64 }
+        if move maybe_rec is .Some(rec) {
+            rec.mtime_ns = resp.mtime_ns
+            rec.version = resp.version
+            total = rec.total
+            files.push(move rec)
+        }
+        let found: spoor.search.Found = spoor.search.Found {
+            root: w.root.clone(),
+            filters: options.filters,
+            files: move files,
+            total: total,
+            examined: examined,
+            binary: binary,
+            route: .Scan,
+            listing: .Daemon,
+            watched: resp.watched,
+        }
+        spoor.search.keep_changed(mut found, options.window)
+        spoor.search.keep_defined(mut found)
+        return .Some(move found)
+    }
+    if !is_dir || options.use_index is .Never || options.filters.no_ignore || options.filters.include_noise {
+        return .None
+    }
+    let .Some((repo_root, rel_prefix)) = spoor.index.find_index_root(w.root) else { return .None }
+    let .Ok(nom) = move spoor.daemon.try_nominate(w.version, repo_root, rel_prefix, w.root, pattern, rules, options) else { return .None }
+    let .Some(info) = spoor.daemon.read_info(spoor.daemon.runtime_dir()) else { return .None }
+    if info.version != w.version { return .None }
+    let changed: Map<str, u64> = Map.new()
+    for (display, at_ms) in nom.changed { changed.insert(display.clone(), at_ms) }
+    let files: Vec<spoor.search.FileRec> = []
+    let total: u64 = 0u64
+    let examined: u64 = nom.ruled_out
+    let binary: u64 = nom.binary
+    let unreadable: u64 = 0u64
+    let cut_short: bool = false
+    for i in 0u64..nom.targets.len() {
+        if options.deadline_ms > 0u64 && spoor.index.now_ms() >= options.deadline_ms {
+            cut_short = true
+            break
+        }
+        let abspath: str = nom.targets[i].0.clone()
+        let display: str = nom.targets[i].1.clone()
+        let ver: u64 = if i < nom.versions.len() { nom.versions[i] } else { 0u64 }
+        let read_res: Option<spoor.daemon.ReadFileResponse> = match rel_under_repo(repo_root, abspath) {
+            .Some(rel) => match move spoor.daemon.try_read_file_with(info, repo_root, rel) {
+                .Ok(r) => .Some(move r),
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        match move read_res {
+            .Some(resp) => {
+                if !resp.exists {
+                    unreadable += 1u64
+                    continue
+                }
+                let (seen, maybe_rec) = spoor.search.define_from_bytes(resp.bytes.view_of(), display, options, w.name)
+                if seen == .Text { examined += 1u64 } else if seen == .Binary { binary += 1u64 } else { unreadable += 1u64 }
+                if move maybe_rec is .Some(rec) {
+                    let (s2, r2) = spoor.search.apply_mtime((seen, .Some(move rec)), abspath, resp.mtime_ns)
+                    let _ = s2
+                    if move r2 is .Some(fr) {
+                        fr.changed_ms = changed.lookup(fr.path) ?? 0u64
+                        fr.version = if resp.version != 0u64 { resp.version } else { ver }
+                        total += fr.total
+                        files.push(move fr)
+                    }
+                }
+            },
+            .None => {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let ok: bool = try { std.sys.Fs.read_into(abspath, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+                if !ok {
+                    unreadable += 1u64
+                    continue
+                }
+                let (seen, maybe_rec) = spoor.search.with_mtime(spoor.search.define_from_bytes(buf.view_of(), display, options, w.name), abspath)
+                if seen == .Text { examined += 1u64 } else if seen == .Binary { binary += 1u64 } else { unreadable += 1u64 }
+                if move maybe_rec is .Some(fr) {
+                    fr.changed_ms = changed.lookup(fr.path) ?? 0u64
+                    fr.version = ver
+                    total += fr.total
+                    files.push(move fr)
+                }
+            },
+        }
+    }
+    let found: spoor.search.Found = spoor.search.Found {
+        root: w.root.clone(),
+        filters: options.filters,
+        files: move files,
+        total: total,
+        examined: examined,
+        binary: binary,
+        unreadable: unreadable,
+        route: move nom.route,
+        listing: .Daemon,
+        ruled_out: nom.ruled_out,
+        cut_short: cut_short,
+        watched: nom.watched,
+    }
+    spoor.search.keep_changed(mut found, options.window)
+    spoor.search.keep_defined(mut found)
+    .Some(move found)
 }

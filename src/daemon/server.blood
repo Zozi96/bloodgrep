@@ -26,6 +26,8 @@ priv linear enum RepoCmd {
     Reload { repo_root: str, reply: std.sync.Sink<std.Result<(), str>> },
     Detach { repo_root: str, flush: bool, reply: std.sync.Sink<()> },
     PlanSearch { req: SearchRequest, q: spoor.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
+    PlanReadFile { req: ReadFileRequest, reply: std.sync.Sink<std.Result<ReadFilePlan, str>> },
+    ListFiles { req: FindFilesRequest, reply: std.sync.Sink<std.Result<FindFilesResponse, str>> },
     Recall { req: RecallRequest, reply: std.sync.Sink<RecallReply> },
     Remember { served: spoor.search.Served, reply: std.sync.Sink<()> },
     Forget { session: str, repo: str, reply: std.sync.Sink<()> },
@@ -41,6 +43,8 @@ priv fn drop_repo_cmd(move cmd: RepoCmd) {
         .Reload { repo_root: _, reply } => std.sync.Sink.release(move reply),
         .Detach { repo_root: _, flush: _, reply } => std.sync.Sink.release(move reply),
         .PlanSearch { req: _, q: _, reply } => std.sync.Sink.release(move reply),
+        .PlanReadFile { req: _, reply } => std.sync.Sink.release(move reply),
+        .ListFiles { req: _, reply } => std.sync.Sink.release(move reply),
         .Recall { req: _, reply } => std.sync.Sink.release(move reply),
         .Remember { served: _, reply } => std.sync.Sink.release(move reply),
         .Forget { session: _, repo: _, reply } => std.sync.Sink.release(move reply),
@@ -332,7 +336,7 @@ priv fn handle_connection(
         let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
-    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET {
+    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET && op != OP_READ_FILE && op != OP_FIND_FILES {
         let _ = try write_frame_deadline(fd, encode_err(STATUS_ERR, "unknown op").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
@@ -465,6 +469,41 @@ priv fn dispatch_op(
         }
         let found: spoor.search.Found = execute_plan(move plan, req, q, cache)
         return encode_found(found)
+    }
+    if op == OP_READ_FILE {
+        let req: ReadFileRequest = match (try decode_read_file_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<ReadFilePlan, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanReadFile { req: req, reply: rch.sink() })
+        let plan_res: std.Result<ReadFilePlan, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        let plan: ReadFilePlan = match move plan_res {
+            .Ok(p) => move p,
+            .Err(w) => return encode_err(STATUS_ERR, w),
+        }
+        return encode_read_file_resp(execute_read_file(plan, cache))
+    }
+    if op == OP_FIND_FILES {
+        let req: FindFilesRequest = match (try decode_find_files_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<FindFilesResponse, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.ListFiles { req: req, reply: rch.sink() })
+        let res: std.Result<FindFilesResponse, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match move res {
+            .Ok(resp) => encode_find_files_resp(resp),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
     }
     if op == OP_RECALL {
         let req: RecallRequest = match (try decode_recall_req(mut cur)) {
@@ -608,6 +647,20 @@ priv fn repo_actor(
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
             },
+            .PlanReadFile { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<ReadFilePlan, str> = actor_plan_read_file(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.rel_path, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .ListFiles { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<FindFilesResponse, str> = actor_list_files(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.include_hidden, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
             .Recall { req, reply } => {
                 let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
                 let sent: Map<str, SentFile> = memory.of(req.session, canon, spoor.index.now_ms())
@@ -706,17 +759,15 @@ priv fn actor_ensure_attached(
     }
 }
 
-priv fn actor_plan_search(
+priv fn actor_get_or_attach_repo_idx(
     mut repos: Vec<RepoState>,
     mut kept: Map<str, Journal>,
     mut next_repo_id: u64,
     seed: u64,
     cache_root: str,
     canon: str,
-    req: SearchRequest,
-    q: spoor.query.Query,
     cache: GlobalCache,
-) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+) -> std.Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     if find_repo_idx(repos, canon) is .Some(idx) {
         let valid: bool = std.Vec.view_linear(repos)[idx].base_still_valid()
         if !valid {
@@ -729,9 +780,24 @@ priv fn actor_plan_search(
             .Err(w) => return .Err(w),
         }
     }
-    let .Some(idx) = find_repo_idx(repos, canon) else {
-        return .Err("failed to attach repository")
+    match find_repo_idx(repos, canon) {
+        .Some(idx) => .Ok(idx),
+        .None => .Err("failed to attach repository"),
     }
+}
+
+priv fn actor_plan_search(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    req: SearchRequest,
+    q: spoor.query.Query,
+    cache: GlobalCache,
+) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
     // Pop-plan-push avoids mutable indexing on a linear Vec.
     let .Some(target) = take_repo_at(mut repos, idx) else {
         return .Err("failed to attach repository")
@@ -740,6 +806,47 @@ priv fn actor_plan_search(
     std.Vec.push_linear(mut repos, move target)
     match move plan_res {
         .Ok(plan) => .Ok(move plan),
+        .Err(u) => .Err(u.why),
+    }
+}
+
+priv fn actor_plan_read_file(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    rel_path: str,
+    cache: GlobalCache,
+) -> std.Result<ReadFilePlan, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let res: std.Result<ReadFilePlan, str> = target.plan_read_file(rel_path, cache)
+    std.Vec.push_linear(mut repos, move target)
+    move res
+}
+
+priv fn actor_list_files(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    include_hidden: bool,
+    cache: GlobalCache,
+) -> std.Result<FindFilesResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let res: std.Result<FindFilesResponse, spoor.index.Unusable> = try target.list_files(include_hidden, cache)
+    std.Vec.push_linear(mut repos, move target)
+    match move res {
+        .Ok(resp) => .Ok(move resp),
         .Err(u) => .Err(u.why),
     }
 }

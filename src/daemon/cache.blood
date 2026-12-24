@@ -182,6 +182,40 @@ pub fn GlobalCache.search_cached(
     })
 }
 
+/// Read cached file bytes for `(repo_id, file_id)` from the shard LRU (touching
+/// MRU position on hit). On miss, loads `abspath` from disk and populates the LRU
+/// when `len <= MAX_SINGLE_ENTRY`. Returns `.None` if unreadable from disk.
+pub fn GlobalCache.read_bytes(
+    c: GlobalCache,
+    repo_id: u64,
+    file_id: u32,
+    abspath: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if c.max_bytes > 0u64 {
+        let idx: u64 = shard_idx(repo_id, file_id)
+        let key: u64 = make_key(repo_id, file_id)
+        let hit: Option<Vec<u8>> = std.Vec.view_linear(c.shards)[idx].with_mutex({ (mut sh: ShardLru) -> Option<Vec<u8>> =>
+            match sh.index.lookup(key) {
+                .None => .None,
+                .Some(slot) => {
+                    if slot != sh.head {
+                        unlink_slot(mut sh, slot)
+                        push_head(mut sh, slot)
+                    }
+                    .Some(sh.slots[slot.to_u64()].bytes.clone())
+                },
+            }
+        })
+        if hit is .Some(_) { return move hit }
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(abspath)? } catch { std.sys.IoError { .. } => return .None }
+    if c.max_bytes > 0u64 && data.len() <= MAX_SINGLE_ENTRY {
+        let flags: u8 = spoor.search.compute_buf_flags(data.view_of())
+        c.put(repo_id, file_id, data.clone(), flags)
+    }
+    .Some(move data)
+}
+
 /// Check whether `(repo_id, file_id)` is currently resident in cache (for tests).
 pub fn GlobalCache.contains(c: GlobalCache, repo_id: u64, file_id: u32) -> bool {
     if c.max_bytes == 0u64 { return false }

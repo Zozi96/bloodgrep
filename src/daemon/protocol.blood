@@ -22,6 +22,10 @@ pub const OP_RECALL: u8 = 11u8
 pub const OP_REMEMBER: u8 = 12u8
 /// Forget what every session was sent.
 pub const OP_FORGET: u8 = 13u8
+/// Read a single repository file from daemon `GlobalCache` RAM (0 ms watcher drain).
+pub const OP_READ_FILE: u8 = 14u8
+/// List live repository files straight from daemon RAM (`base` + `overlay` minus tombstones).
+pub const OP_FIND_FILES: u8 = 15u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -148,6 +152,37 @@ pub struct NominateResponse {
     pub route: spoor.search.Route,
     /// `FileRec.changed_ms` by display path, only of files that changed.
     pub changed: Vec<(str, u64)> = [],
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+}
+
+pub struct ReadFileRequest {
+    pub repo_root: str,
+    pub rel_path: str,
+}
+
+pub struct ReadFileResponse {
+    pub bytes: Vec<u8>,
+    pub version: u64 = 0,
+    pub mtime_ns: i64 = 0,
+    pub size: i64 = 0,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub exists: bool = false,
+}
+
+pub struct FindFilesRequest {
+    pub repo_root: str,
+    pub include_hidden: bool = false,
+}
+
+pub struct ListedFile {
+    pub rel: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub hidden: bool,
+}
+
+pub struct FindFilesResponse {
+    pub files: Vec<ListedFile>,
     pub watched: spoor.search.Watched = spoor.search.Watched {},
 }
 
@@ -703,6 +738,95 @@ pub fn decode_forget_req(mut c: Cursor) -> (str, str) fails { ProtoError } {
     let session: str = c.str()?
     let repo: str = c.str()?
     (session, repo)
+}
+
+// ---------------- RAM cache read & file list codecs ----------------
+
+pub fn encode_read_file_req(token: Vec<u8>, req: ReadFileRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_READ_FILE)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_path)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_read_file_req(mut c: Cursor) -> ReadFileRequest fails { ProtoError } {
+    ReadFileRequest { repo_root: c.str()?, rel_path: c.str()? }
+}
+
+pub fn encode_read_file_resp(resp: ReadFileResponse) -> Vec<u8> {
+    let est: u64 = 64u64 + resp.bytes.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    b.push_byte(if resp.exists { 1u8 } else { 0u8 })
+    b.push_u64_le(resp.version)
+    b.push_u64_le(resp.mtime_ns.to_u64())
+    b.push_u64_le(resp.size.to_u64())
+    encode_watched(mut b, resp.watched)
+    b.push_u32_le(resp.bytes.len().to_u32())
+    b.push_bytes(resp.bytes.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_read_file_resp(mut c: Cursor) -> ReadFileResponse fails { ProtoError } {
+    let exists: bool = c.u8()? != 0u8
+    let version: u64 = c.u64()?
+    let mtime_ns: i64 = c.u64()?.to_i64()
+    let size: i64 = c.u64()?.to_i64()
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let blen: u64 = c.u32()?.to_u64()
+    if c.pos + blen > c.data.len() { fail ProtoError { why: "truncated file bytes" } }
+    let bytes: Vec<u8> = c.data.view_of()[c.pos..c.pos + blen].to_vec()
+    c.pos += blen
+    ReadFileResponse {
+        bytes: move bytes,
+        version: version,
+        mtime_ns: mtime_ns,
+        size: size,
+        watched: watched,
+        exists: exists,
+    }
+}
+
+pub fn encode_find_files_req(token: Vec<u8>, req: FindFilesRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_FIND_FILES)
+    put_str(mut b, req.repo_root)
+    b.push_byte(if req.include_hidden { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_find_files_req(mut c: Cursor) -> FindFilesRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let include_hidden: bool = c.u8()? != 0u8
+    FindFilesRequest { repo_root: repo_root, include_hidden: include_hidden }
+}
+
+pub fn encode_find_files_resp(resp: FindFilesResponse) -> Vec<u8> {
+    let est: u64 = 64u64 + resp.files.len() * 48u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    encode_watched(mut b, resp.watched)
+    b.push_u32_le(resp.files.len().to_u32())
+    for f in resp.files {
+        put_str(mut b, f.rel)
+        b.push_u64_le(f.mtime_ns.to_u64())
+        b.push_u64_le(f.size.to_u64())
+        b.push_byte(if f.hidden { 1u8 } else { 0u8 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_find_files_resp(mut c: Cursor) -> FindFilesResponse fails { ProtoError } {
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let n: u64 = c.u32()?.to_u64()
+    let files: Vec<ListedFile> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        let rel: str = c.str()?
+        let mtime_ns: i64 = c.u64()?.to_i64()
+        let size: i64 = c.u64()?.to_i64()
+        let hidden: bool = c.u8()? != 0u8
+        files.push(ListedFile { rel: rel, mtime_ns: mtime_ns, size: size, hidden: hidden })
+    }
+    FindFilesResponse { files: move files, watched: watched }
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

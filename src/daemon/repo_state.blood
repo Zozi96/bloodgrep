@@ -11,6 +11,8 @@ pub struct TargetFile {
     pub display: str,
     /// `FileRec.changed_ms`
     pub changed_ms: u64 = 0,
+    /// `FileRec.mtime_ns` served from `base.bgi` / `LiveOverlay` (0 = unknown).
+    pub mtime_ns: i64 = 0,
 }
 
 /// `FileRec.version`: the id, which no other content of the file gets.
@@ -413,7 +415,7 @@ pub fn RepoState.plan_query(
             }
             if (try spoor.index.base_file_at(base_bytes, r.base_hdr, id)) is .Ok(fe) {
                 base_text_matched += 1u64
-                targets.push(make_target(r.root, req.rel_prefix, req.display_root, id, fe.path))
+                targets.push(make_target(r.root, req.rel_prefix, req.display_root, id, fe.path, fe.mtime_ns))
             }
         }
         let delta_live_text: u64 = 0u64
@@ -430,7 +432,7 @@ pub fn RepoState.plan_query(
             delta_live_text += 1u64
             if spoor.index.contains_sorted(ov_hits, f.id) {
                 delta_text_matched += 1u64
-                targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone()))
+                targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone(), f.mtime_ns))
             }
         }
         let ruled_out: u64 = if prefix_empty {
@@ -494,7 +496,7 @@ pub fn RepoState.plan_query(
             continue
         }
         if (try spoor.index.base_file_at(base_bytes, r.base_hdr, i)) is .Ok(fe) {
-            targets.push(make_target(r.root, req.rel_prefix, req.display_root, i, fe.path))
+            targets.push(make_target(r.root, req.rel_prefix, req.display_root, i, fe.path, fe.mtime_ns))
         }
     }
     let ov_added: u64 = 0u64
@@ -507,7 +509,7 @@ pub fn RepoState.plan_query(
             continue
         }
         ov_added += 1u64
-        targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone()))
+        targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone(), f.mtime_ns))
     }
     if ov_added > 0u64 {
         targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
@@ -592,10 +594,10 @@ priv fn RepoState.note_changes(r: RepoState, mut targets: Vec<TargetFile>, req: 
     for t in mut targets { t.changed_ms = by_display.lookup(t.display) ?? 0 }
 }
 
-priv fn make_target(repo_root: str, rel_prefix: str, display_root: str, file_id: u32, rel: str) -> TargetFile {
+priv fn make_target(repo_root: str, rel_prefix: str, display_root: str, file_id: u32, rel: str, mtime_ns: i64) -> TargetFile {
     let abspath: str = join_repo_path(repo_root, rel)
     let display: str = spoor.index.format_display(rel_prefix, display_root, rel)
-    TargetFile { file_id: file_id, abspath: abspath, display: display }
+    TargetFile { file_id: file_id, abspath: abspath, display: display, mtime_ns: mtime_ns }
 }
 
 /// Persist dirty overlay atomically to `delta.bgi`, or compact into a fresh `base.bgi`
@@ -714,7 +716,7 @@ pub fn execute_plan(
                 tally.cut_short = true
                 break
             }
-            let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, options, q, cache, mut sc, mut buf)
+            let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, t.mtime_ns, options, q, cache, mut sc, mut buf)
             tally.add(seen)
             if move maybe_rec is .Some(rec) {
                 rec.changed_ms = t.changed_ms
@@ -840,7 +842,7 @@ priv fn daemon_search_worker(
         })
         sq.with({ qv: spoor.query.Query =>
             for (idx, t) in batch {
-                let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, options, qv, cache, mut sc, mut buf)
+                let (seen, maybe_rec) = search_one_cached(repo_id, t.file_id, t.abspath, t.display, t.mtime_ns, options, qv, cache, mut sc, mut buf)
                 local_tally.add(seen)
                 if move maybe_rec is .Some(rec) {
                     rec.changed_ms = t.changed_ms
@@ -873,6 +875,7 @@ priv fn search_one_cached(
     file_id: u32,
     abspath: str,
     display: str,
+    known_mtime_ns: i64,
     options: spoor.search.Options,
     q: spoor.query.Query,
     cache: GlobalCache,
@@ -880,7 +883,7 @@ priv fn search_one_cached(
     mut buf: std.bytes.Bytes,
 ) -> (spoor.search.Seen, Option<spoor.search.FileRec>) needs { std.sys.Fs } {
     if move cache.search_cached(repo_id, file_id, display, options, q, mut sc) is .Some(hit) {
-        return if spoor.search.wants_mtime(options) { spoor.search.with_mtime(move hit, abspath) } else { move hit }
+        return if spoor.search.wants_mtime(options) { spoor.search.apply_mtime(move hit, abspath, known_mtime_ns) } else { move hit }
     }
     buf.clear()
     let ok: bool = try {
@@ -892,5 +895,187 @@ priv fn search_one_cached(
     let flags: u8 = spoor.search.compute_buf_flags(data)
     let res: (spoor.search.Seen, Option<spoor.search.FileRec>) = spoor.search.search_bytes(data, display, options, q, mut sc, flags)
     cache.put(repo_id, file_id, data.to_vec(), flags)
-    if spoor.search.wants_mtime(options) { spoor.search.with_mtime(move res, abspath) } else { move res }
+    if spoor.search.wants_mtime(options) { spoor.search.apply_mtime(move res, abspath, known_mtime_ns) } else { move res }
+}
+
+// ---------------- RAM cache read & zero-walk file listing ----------------
+
+pub struct ReadFilePlan {
+    pub repo_id: u64,
+    pub file_id: u32,
+    pub in_index: bool,
+    pub abspath: str,
+    pub version: u64,
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub watched: spoor.search.Watched,
+    pub exists: bool,
+}
+
+priv fn validate_rel_path(rel_raw: str) -> std.Result<str, str> {
+    if rel_raw.len() == 0u64 { return .Err("empty path") }
+    let norm: str = spoor.files.normalize_sep(rel_raw)
+    let b: [u8] = std.bytes.of_str(norm)
+    if std.bytes.find_byte(b, 0u64, b.len, 0u8) < b.len { return .Err("invalid path") }
+    if norm.starts_with("/") { return .Err("path outside repository") }
+    if b.len >= 2u64 && b[1u64] == ':' { return .Err("path outside repository") }
+    let i: u64 = 0u64
+    let kept: Vec<str> = []
+    while i < b.len {
+        while i < b.len && b[i] == '/' { i += 1u64 }
+        if i >= b.len { break }
+        let start: u64 = i
+        while i < b.len && b[i] != '/' { i += 1u64 }
+        let seg: str = std.text.from_utf8_slice(b[start..i]) ?? return .Err("invalid utf8 path")
+        if seg == ".." { return .Err("path outside repository") }
+        if seg == "." { continue }
+        kept.push(seg)
+    }
+    if kept.len() == 0u64 { return .Err("empty path") }
+    .Ok(std.text.join(kept, "/"))
+}
+
+priv fn is_inside_root(root: str, resolved_path: str) -> bool {
+    let prefix: str = if root == "/" { "/" } else { "$root/" }
+    resolved_path.starts_with(prefix)
+}
+
+/// Validate `rel_path`, drain watcher synchronously, and resolve file identity
+/// for `OP_READ_FILE`. Actual bytes are loaded by `execute_read_file` on a
+/// connection worker so the repo actor never blocks on disk misses.
+pub fn RepoState.plan_read_file(
+    mut r: RepoState,
+    rel_path: str,
+    cache: GlobalCache,
+) -> std.Result<ReadFilePlan, str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let rel: str = validate_rel_path(rel_path)?
+    let asked_ms: u64 = spoor.index.wall_ms()
+    r.drain_watcher(cache)
+    r.last_used_ms = spoor.index.now_ms()
+    let abspath: str = join_repo_path(r.root, rel)
+    if spoor.index.resolved(abspath) is .Some(canon_path) {
+        if !is_inside_root(r.root, canon_path) {
+            return .Err("path outside repository")
+        }
+        abspath = canon_path
+    }
+    let watched: spoor.search.Watched = r.watched(asked_ms)
+    if r.path_to_id.lookup(rel) is .Some(id) {
+        let mtime_ns: i64 = 0i64
+        let size: i64 = 0i64
+        if id < r.base_hdr.file_count {
+            if (try spoor.index.base_file_at(r.base_map.view_of(), r.base_hdr, id)) is .Ok(fe) {
+                mtime_ns = fe.mtime_ns
+                size = fe.size
+            }
+        } else if r.overlay.path_to_idx.lookup(rel) is .Some(idx) {
+            if idx < r.overlay.files.len() {
+                mtime_ns = r.overlay.files[idx].mtime_ns
+                size = r.overlay.files[idx].size
+            }
+        }
+        return .Ok(ReadFilePlan {
+            repo_id: r.repo_id,
+            file_id: id,
+            in_index: true,
+            abspath: abspath,
+            version: id.to_u64() + 1u64,
+            mtime_ns: mtime_ns,
+            size: size,
+            watched: watched,
+            exists: true,
+        })
+    }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abspath)?) } catch { std.sys.IoError { .. } => .None }
+    match st {
+        .None => .Ok(ReadFilePlan {
+            repo_id: r.repo_id,
+            file_id: 0u32,
+            in_index: false,
+            abspath: abspath,
+            version: 0u64,
+            mtime_ns: 0i64,
+            size: 0i64,
+            watched: watched,
+            exists: false,
+        }),
+        .Some(s) => {
+            if s.kind != std.sys.FileKind.File {
+                return .Err("not a regular file")
+            }
+            .Ok(ReadFilePlan {
+                repo_id: r.repo_id,
+                file_id: 0u32,
+                in_index: false,
+                abspath: abspath,
+                version: 0u64,
+                mtime_ns: s.modified.ns,
+                size: s.len.to_i64(),
+                watched: watched,
+                exists: true,
+            })
+        },
+    }
+}
+
+/// Serve file bytes from `GlobalCache` (populating LRU on miss for indexed files).
+pub fn execute_read_file(plan: ReadFilePlan, cache: GlobalCache) -> ReadFileResponse needs { std.sys.Fs } {
+    if !plan.exists {
+        return ReadFileResponse { bytes: [], version: 0u64, mtime_ns: 0i64, size: 0i64, watched: plan.watched, exists: false }
+    }
+    if plan.in_index {
+        return match cache.read_bytes(plan.repo_id, plan.file_id, plan.abspath) {
+            .Some(data) => ReadFileResponse {
+                bytes: move data,
+                version: plan.version,
+                mtime_ns: plan.mtime_ns,
+                size: plan.size,
+                watched: plan.watched,
+                exists: true,
+            },
+            .None => ReadFileResponse { bytes: [], version: 0u64, mtime_ns: 0i64, size: 0i64, watched: plan.watched, exists: false },
+        }
+    }
+    match (try std.sys.Fs.read(plan.abspath)) {
+        .Ok(data) => ReadFileResponse {
+            bytes: move data,
+            version: 0u64,
+            mtime_ns: plan.mtime_ns,
+            size: plan.size,
+            watched: plan.watched,
+            exists: true,
+        },
+        .Err(_) => ReadFileResponse { bytes: [], version: 0u64, mtime_ns: 0i64, size: 0i64, watched: plan.watched, exists: false },
+    }
+}
+
+/// Return all live repository file rows directly from daemon RAM (`base` + `overlay`
+/// minus tombstones) after a synchronous 0 ms watcher drain, with zero disk walk.
+pub fn RepoState.list_files(
+    mut r: RepoState,
+    include_hidden: bool,
+    cache: GlobalCache,
+) -> FindFilesResponse needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { spoor.index.Unusable } {
+    if include_hidden && !r.base_hdr.has_hidden() {
+        fail spoor.index.Unusable { why: "index does not cover hidden files; rebuild with `spoor index`" }
+    }
+    let asked_ms: u64 = spoor.index.wall_ms()
+    r.drain_watcher(cache)
+    r.last_used_ms = spoor.index.now_ms()
+    let base_bytes: [u8] = r.base_map.view_of()
+    let out: Vec<ListedFile> = Vec.with_capacity(r.path_to_id.len())
+    for i in 0u32..r.base_hdr.file_count {
+        if r.overlay.is_tombstoned(i) { continue }
+        let flags: u16 = spoor.index.base_file_flags(base_bytes, r.base_hdr, i)
+        if !include_hidden && (flags & spoor.index.FILE_FLAG_HIDDEN) != 0u16 { continue }
+        if (try spoor.index.base_file_at(base_bytes, r.base_hdr, i)) is .Ok(fe) {
+            out.push(ListedFile { rel: fe.path, mtime_ns: fe.mtime_ns, size: fe.size, hidden: fe.hidden })
+        }
+    }
+    for f in r.overlay.files {
+        if r.overlay.is_tombstoned(f.id) { continue }
+        if !include_hidden && f.hidden { continue }
+        out.push(ListedFile { rel: f.path.clone(), mtime_ns: f.mtime_ns, size: f.size, hidden: f.hidden })
+    }
+    FindFilesResponse { files: move out, watched: r.watched(asked_ms) }
 }

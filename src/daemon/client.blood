@@ -257,6 +257,51 @@ pub fn try_nominate(
     }
 }
 
+/// Read a single file from an already-running daemon's `GlobalCache` RAM
+/// (never spawns a daemon on miss). Callers fall back to disk on `.Err`.
+pub fn try_read_file(
+    version: str,
+    repo_root: str,
+    rel_path: str,
+) -> std.Result<ReadFileResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_read_file_with(info, repo_root, rel_path)
+}
+
+/// `Env`-free variant of `try_read_file` safe to call inside `PoolTasks` worker threads.
+pub fn try_read_file_with(
+    info: DaemonInfo,
+    repo_root: str,
+    rel_path: str,
+) -> std.Result<ReadFileResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let req: ReadFileRequest = ReadFileRequest { repo_root: repo_root.clone(), rel_path: rel_path.clone() }
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_read_file_req(info.token, req), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_read_file_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+/// List all live repository files straight from an already-running daemon's RAM
+/// (`base` + `overlay` minus tombstones, zero disk walk). Never spawns a daemon.
+pub fn try_list_files(
+    version: str,
+    repo_root: str,
+    include_hidden: bool,
+) -> std.Result<FindFilesResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    let req: FindFilesRequest = FindFilesRequest { repo_root: repo_root.clone(), include_hidden: include_hidden }
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_find_files_req(info.token, req), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_find_files_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
 /// Mark in a result of the daemon what `session` was sent before. Without
 /// an answer nothing is marked, and nothing will be remembered.
 pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, options: spoor.search.Options) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {

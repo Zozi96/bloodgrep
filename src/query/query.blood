@@ -112,10 +112,43 @@ pub fn is_whole_buf_safe(q: Query) -> bool {
     q.can_whole_buf
 }
 
-/// True when the query is an exact case-sensitive literal on the SIMD fast path.
+/// True when the query is an exact case-sensitive or ASCII-folded literal on the SIMD fast path.
 @inline
 pub fn has_fast_literal(q: Query) -> bool {
     q.fast_lit.len() > 0 || q.fast_icase.len() > 0
+}
+
+/// True when the matcher compiled a SIMD Teddy multi-literal table
+/// (either on the DFA path or inside the PikeVM program).
+@inline
+pub fn has_teddy(q: Query) -> bool {
+    q.matcher.has_teddy()
+}
+
+/// True when Teddy alone decides matches without secondary regex verification.
+@inline
+pub fn teddy_is_full(q: Query) -> bool {
+    q.matcher.teddy_is_full()
+}
+
+/// Zero-copy boolean match check starting at byte offset `from` (for `-l` / first-hit checks).
+@inline
+pub fn is_match_bytes_at(q: Query, buf: [u8], from: u64, is_ascii: bool, mut sc: regex.Scratch) -> bool {
+    if from > buf.len { return false }
+    if q.fast_lit.len() > 0 {
+        return find_fast_lit(q.fast_lit.view_of(), q.fast_lit_pair, buf, from, q.word) is .Some(_)
+    }
+    if q.fast_icase.len() > 0 && (!q.fast_icase_has_sk || is_ascii) {
+        return find_fast_icase(q.fast_icase.view_of(), q.fast_icase_pair, buf, from, q.word) is .Some(_)
+    }
+    q.matcher.is_match_bytes_at_scratch(buf, from, mut sc)
+}
+
+/// Collect all non-overlapping matches across `buf` into `out`, reusing `sc`.
+/// Multi-literal alternations hit the hoisted-LUT fused SIMD `teddy_find_all_pf_into` path.
+@inline
+pub fn find_all_bytes_into_scratch(q: Query, buf: [u8], mut sc: regex.Scratch, mut out: buf<regex.Span>) {
+    q.matcher.find_all_bytes_into_scratch(buf, mut sc, mut out)
 }
 
 /// The first match in `line`, as a byte range.

@@ -7,3 +7,103 @@ test "noise paths mirror the kit" {
     assert !is_noise_path("build/deployment/targets.json")
     assert is_noise_path("x/target/out.rs")
 }
+
+priv fn rels_of(rows: Vec<ScanRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { out.push(r.rel.clone()) }
+    out
+}
+
+test "walk_paths_parallel matches walk_paths across ignores, hidden, noise, and git subdir" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-parwalk")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all("$root/.git")?
+            std.sys.Fs.make_dir_all("$root/sub/nested")?
+            std.sys.Fs.make_dir_all("$root/ignored_dir")?
+            std.sys.Fs.make_dir_all("$root/node_modules/pkg")?
+            std.sys.Fs.make_dir_all("$root/core/src/bin")?
+            std.sys.Fs.make_dir_all("$root/bin")?
+            std.sys.Fs.make_dir_all("$root/.hidden_dir")?
+            std.sys.write_text("$root/.gitignore", "*.log\n!keep.log\nignored_dir/\n")?
+            std.sys.write_text("$root/sub/.gitignore", "*.tmp\n")?
+            std.sys.write_text("$root/keep.log", "ok\n")?
+            std.sys.write_text("$root/drop.log", "no\n")?
+            std.sys.write_text("$root/a.txt", "a\n")?
+            std.sys.write_text("$root/Cargo.lock", "lock\n")?
+            std.sys.write_text("$root/ignored_dir/skip.txt", "no\n")?
+            std.sys.write_text("$root/node_modules/pkg/index.js", "no\n")?
+            std.sys.write_text("$root/core/src/bin/tool.rs", "ok\n")?
+            std.sys.write_text("$root/bin/tool.sh", "no\n")?
+            std.sys.write_text("$root/.secret.txt", "hid\n")?
+            std.sys.write_text("$root/.hidden_dir/inside.txt", "hid\n")?
+            std.sys.write_text("$root/sub/b.rs", "b\n")?
+            std.sys.write_text("$root/sub/c.tmp", "no\n")?
+            std.sys.write_text("$root/sub/drop2.log", "no\n")?
+            std.sys.write_text("$root/sub/nested/deep.py", "py\n")?
+
+            for hidden in [false, true] {
+                for no_ignore in [false, true] {
+                    for include_noise in [false, true] {
+                        let f: Filters = Filters { include_noise: include_noise, hidden: hidden, no_ignore: no_ignore }
+                        let serial: Vec<str> = rels_of(walk_paths(root, f))
+                        let par: Vec<str> = rels_of(walk_paths_parallel(root, f))
+                        assert serial == par
+                    }
+                }
+            }
+            // Subdirectory inside git repo must inherit ancestor .gitignore.
+            let sub_f: Filters = Filters {}
+            assert rels_of(walk_paths("$root/sub", sub_f)) == rels_of(walk_paths_parallel("$root/sub", sub_f))
+            // Single file & missing path edge cases.
+            assert rels_of(walk_paths("$root/a.txt", sub_f)) == rels_of(walk_paths_parallel("$root/a.txt", sub_f))
+            assert walk_paths_parallel("$root/nonexistent", sub_f).len() == 0u64
+        }
+    }
+}
+
+test "walk_paths_parallel matches walk_paths for ancestor excludes, non-git .ignore, and hidden re-inclusion" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-parwalk-edge")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+
+            // 1. Subdir search with ancestor .git/info/exclude rooted rules + !.env.example
+            std.sys.Fs.make_dir_all("$root/repo/.git/info")?
+            std.sys.Fs.make_dir_all("$root/repo/sub")?
+            std.sys.write_text("$root/repo/.git/info/exclude", "/foo.txt\n/sub/excl.txt\n")?
+            std.sys.write_text("$root/repo/.gitignore", "!.env.example\n")?
+            std.sys.write_text("$root/repo/sub/foo.txt", "keep (rooted at repo root, not sub)\n")?
+            std.sys.write_text("$root/repo/sub/excl.txt", "drop (matches /sub/excl.txt)\n")?
+            std.sys.write_text("$root/repo/sub/.env.example", "keep (re-included)\n")?
+            std.sys.write_text("$root/repo/sub/.env", "drop (hidden)\n")?
+            std.sys.write_text("$root/repo/sub/ok.txt", "keep\n")?
+
+            let f: Filters = Filters {}
+            let sub_serial: Vec<str> = rels_of(walk_paths("$root/repo/sub", f))
+            let sub_par: Vec<str> = rels_of(walk_paths_parallel("$root/repo/sub", f))
+            assert sub_serial == sub_par
+            assert sub_par.contains("foo.txt")
+            assert !sub_par.contains("excl.txt")
+            assert sub_par.contains(".env.example")
+            assert !sub_par.contains(".env")
+
+            // 2. Non-git directory with ancestor .ignore and .rgignore
+            std.sys.Fs.make_dir_all("$root/plain/child")?
+            std.sys.write_text("$root/plain/.ignore", "*.ign\n")?
+            std.sys.write_text("$root/plain/.rgignore", "*.rg\n")?
+            std.sys.write_text("$root/plain/child/a.ign", "drop\n")?
+            std.sys.write_text("$root/plain/child/b.rg", "drop\n")?
+            std.sys.write_text("$root/plain/child/c.txt", "keep\n")?
+            let p_serial: Vec<str> = rels_of(walk_paths("$root/plain/child", f))
+            let p_par: Vec<str> = rels_of(walk_paths_parallel("$root/plain/child", f))
+            assert p_serial == p_par
+            assert p_par == ["c.txt"]
+        }
+    }
+}
+
+

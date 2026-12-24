@@ -37,7 +37,7 @@ Patterns are close to ripgrep's, with these differences from what you may expect
 - Alternation is `a|b`. The grep spelling `a\|b` looks for a literal `|` and quietly finds nothing.
 - A match stays within one line.
 - Lookbehind, backreferences and nearly all lookahead are refused. Search for the simpler pattern and filter the results yourself.
-- A pattern that starts with `-` is taken for an option, and there is no `--` or `-e` to prevent it. In regex mode (not `-F`), put the dash in brackets: `'[-]-dry-run'` (or use the `search_code` MCP tool, which does not parse CLI options).
+- A pattern that starts with `-` is taken for an option; put `--` before the pattern to stop option parsing, with any options (such as `-F` or `--files-only`) before the `--`: `spoor search -- --dry-run <path>`. There is no `-e` option. In regex mode (not `-F`), the bracket form also works: `'[-]-dry-run'`. (The `search_code` MCP tool does not parse CLI options, so it needs neither.)
 - Options take their value after a space. `--budget=4000` is refused.
 
 ## Read the result before you conclude
@@ -75,7 +75,7 @@ Repeat the search with all three options before you report that something is not
 
 ## Index
 
-An index pays off from about 2,000 searchable files. Smaller repos are always scanned, which is already fast there.
+An index pays off from about 2,000 searchable files. Below that, a repo with no index is scanned, which is already fast there; an existing index is used at any size.
 
 ```sh
 spoor index <repo>       # build it, or bring it up to date
@@ -83,7 +83,7 @@ spoor status <repo>      # what it holds and what changed since
 spoor drop <repo>        # delete it
 ```
 
-- **Index the repo root, not its subfolders.** An index only serves searches of the folder it was built for. Searching a subfolder of an indexed repo therefore scans it, which is fine up to a few thousand files. For a larger one, search the root with a specific pattern.
-- **Once is enough.** Files you edit or add later are read at search time. Index again when spoor says the index cannot be used, for instance after the repo was moved or spoor was upgraded.
+- **Index the repo root, not its subfolders.** A search of a subfolder uses the parent repo's index, scoped to that subfolder, so one root index serves the whole tree. Build a separate index only for a folder you search as a standalone root.
+- **Once is enough.** In the default daemon mode, files you edit or add later are picked up at search time. With `--no-daemon`, a search reads the index as it is on disk, so pass `--fresh` to catch files added since the index was built. Index again when spoor says the index cannot be used, for instance after the repo was moved or spoor was upgraded.
 - **The pattern decides whether the index helps.** Every alternative needs at least 3 literal characters in a row: `parse_config|load_config` uses the index, `parse_config|[0-9]+` reads every file.
 - **It writes `<repo>/.spoor/`.** That is a cache, so make sure `.spoor/` is in the repo's `.gitignore`.

@@ -63,7 +63,28 @@ printf '%03000000d\n' 0 > "$WORK/slow.txt"; mkdir "$WORK/slow"; mv "$WORK/slow.t
 sleep 1; kill -0 "$SLOW" 2>/dev/null; check "slow search is still running" 0 "$?"
 contains "a scan is declared before it is over" "$(cat "$WORK/err")" "bloodgrep: scanning ("
 kill "$SLOW" 2>/dev/null; wait "$SLOW" 2>/dev/null
-check "a scan that was asked for is not" "" "$("$TRI" search BLOODGREP_NEEDLE "$SMALL" --scan --index 2>&1 >/dev/null)"
+"$TRI" search BLOODGREP_NEEDLE "$SMALL" --scan --index >/dev/null 2>"$WORK/err"; RC=$?
+check "--scan with --index exit 2" 2 "$RC"
+contains "--scan with --index conflict is explained" "$(cat "$WORK/err")" "--scan and --index"
+"$TRI" search BLOODGREP_NEEDLE "$SMALL" --index --scan >/dev/null 2>&1; RC=$?
+check "--index with --scan exit 2" 2 "$RC"
+
+# one path per command: a second positional is a usage error, not "last wins"
+for CMD in index status drop; do
+    ERR="$("$TRI" $CMD "$SMALL" "$WORK/small" 2>&1 >/dev/null)"; RC=$?
+    check "$CMD extra positional exit 2" 2 "$RC"
+    contains "$CMD extra positional is explained" "$ERR" "unexpected argument"
+done
+
+# a missing search root is a usage error, never an empty result (text or JSON)
+ERR="$("$TRI" search BLOODGREP_NEEDLE "$WORK/nowhere-search" 2>&1 >/dev/null)"; RC=$?
+check "search of a missing folder exit 2" 2 "$RC"
+contains "search of a missing folder is explained" "$ERR" "no folder at $WORK/nowhere-search"
+OUT="$("$TRI" search BLOODGREP_NEEDLE "$WORK/nowhere-search" --json 2>"$WORK/err")"; RC=$?
+check "search --json of a missing folder exit 2" 2 "$RC"
+check "search --json of a missing folder emits no JSON" "" "$OUT"
+contains "search --json of a missing folder is explained" "$(cat "$WORK/err")" "no folder at $WORK/nowhere-search"
+[ ! -e "$WORK/nowhere-search" ] && say "ok   missing search folder is not created" || { say "FAIL missing search folder created"; FAIL=1; }
 
 # ---- non-ASCII file name ----
 mkdir "$WORK/accent"

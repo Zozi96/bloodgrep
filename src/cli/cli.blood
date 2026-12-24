@@ -17,9 +17,11 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  bloodgrep drop [path]")
     std.sys.Stdio.eprintln("  bloodgrep uninstall [--dry-run] [--yes]")
     std.sys.Stdio.eprintln("  bloodgrep mcp [--timeout SECONDS]")
-    std.sys.Stdio.eprintln("search options: -i -F -w --budget N --max-per-file N --max-files N")
-    std.sys.Stdio.eprintln("                --max-line-chars N --include-noise --hidden --no-ignore")
-    std.sys.Stdio.eprintln("                --json --files-only --scan")
+    std.sys.Stdio.eprintln("search options: -i --ignore-case, -F --fixed-strings, -w --word-regexp")
+    std.sys.Stdio.eprintln("                --budget N (alias --max-tokens), --max-per-file N,")
+    std.sys.Stdio.eprintln("                --max-files N, --max-line-chars N")
+    std.sys.Stdio.eprintln("                --include-noise --hidden --no-ignore")
+    std.sys.Stdio.eprintln("                --json --files-only --scan --index")
 }
 
 pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
@@ -31,6 +33,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
     let root: str = "."
     let have_root: bool = false
     let force_scan: bool = false
+    let want_index: bool = false
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
@@ -54,6 +57,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
             force_scan = true
         } else if a == "--index" {
             options.use_index = .Always
+            want_index = true
         } else if a == "--budget" || a == "--max-tokens" || a == "--max-per-file" || a == "--max-files" || a == "--max-line-chars" {
             if i + 1 >= args.len() {
                 complain("bloodgrep search: $a needs a value")
@@ -85,10 +89,26 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
         usage(version)
         return 2
     }
+    if force_scan && want_index {
+        complain("bloodgrep search: --scan and --index conflict; pass only one")
+        return 2
+    }
     let q: bloodgrep.query.Query = try { bloodgrep.query.compile(pattern, rules)? } catch { bloodgrep.query.Refused { from: f, to: t, why: w } => {
         complain("bloodgrep: regex refused from=${f} to=${t} why=$w")
         return 2
     } }
+    // A root that is not there (or is neither a folder nor a file) is a
+    // usage error, not an empty result: without this, a mistyped path
+    // would read as "no matches" (exit 1), in --json output too.
+    let root_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    let root_ok: bool = match root_stat {
+        .Some(s) => s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File,
+        .None => false,
+    }
+    if !root_ok {
+        complain("bloodgrep search: no folder at $root")
+        return 2
+    }
     if force_scan { options.use_index = .Never }
     let plan: bloodgrep.search.Plan = bloodgrep.search.plan(root, q, options)
     match plan.route {
@@ -102,6 +122,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host } {
 
 pub fn index(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let root: str = "."
+    let have_root: bool = false
     let rebuild: bool = false
     for a in args {
         if a == "--rebuild" {
@@ -109,8 +130,12 @@ pub fn index(args: Vec<str>) -> u8 needs { std.sys.Host } {
         } else if a.starts_with("-") && a.len() > 1 {
             complain("bloodgrep index: unknown option $a")
             return 2
+        } else if have_root {
+            complain("bloodgrep index: unexpected argument $a")
+            return 2
         } else {
             root = a.clone()
+            have_root = true
         }
     }
     let t0: u64 = now_ms()
@@ -145,12 +170,18 @@ pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(bloo
 
 pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let root: str = "."
+    let have_root: bool = false
     for a in args {
         if a.starts_with("-") && a.len() > 1 {
             complain("bloodgrep status: unknown option $a")
             return 2
+        } else if have_root {
+            complain("bloodgrep status: unexpected argument $a")
+            return 2
+        } else {
+            root = a.clone()
+            have_root = true
         }
-        root = a.clone()
     }
     let d: bloodgrep.index.Described = try { bloodgrep.index.describe(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}))? } catch { bloodgrep.index.Unusable { why: w } => {
         say(w)
@@ -168,12 +199,18 @@ pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host } {
 
 pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let root: str = "."
+    let have_root: bool = false
     for a in args {
         if a.starts_with("-") && a.len() > 1 {
             complain("bloodgrep drop: unknown option $a")
             return 2
+        } else if have_root {
+            complain("bloodgrep drop: unexpected argument $a")
+            return 2
+        } else {
+            root = a.clone()
+            have_root = true
         }
-        root = a.clone()
     }
     let had: bool = try { bloodgrep.index.drop(root)? } catch { bloodgrep.index.Unusable { why: w } => {
         complain("bloodgrep drop: $w")

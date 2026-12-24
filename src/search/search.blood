@@ -20,6 +20,11 @@ pub struct Options {
     /// The result will be ranked: also note each matched file's
     /// modification time and which lines look like definitions.
     pub for_ranking: bool = false,
+    /// Only files that changed lately. `keep_changed` applies it to a
+    /// result; a search by itself only notes the times that it needs.
+    pub window: Window = Window {},
+    /// Stop reading files at this time of `spoor.index.now_ms` (0 = never).
+    pub deadline_ms: u64 = 0,
 }
 
 @derive(Copy)
@@ -66,6 +71,8 @@ pub struct Tally {
     pub text: u64 = 0,
     pub binary: u64 = 0,
     pub unreadable: u64 = 0,
+    /// Some files were not looked at, for lack of time.
+    pub cut_short: bool = false,
 }
 
 pub fn Tally.add(mut t: Tally, s: Seen) {
@@ -80,6 +87,7 @@ pub fn Tally.join(mut t: Tally, other: Tally) {
     t.text += other.text
     t.binary += other.binary
     t.unreadable += other.unreadable
+    t.cut_short = t.cut_short || other.cut_short
 }
 
 pub struct MatchRec {
@@ -92,6 +100,9 @@ pub struct MatchRec {
     pub machine: bool = false,
     /// Set when shown: how many other lines of the result read the same.
     pub repeats: u64 = 0,
+    /// Set when shown in a batch: the number of the query that already
+    /// shows this very line, or 0.
+    pub same_as: u64 = 0,
 }
 
 pub struct FileRec {
@@ -100,8 +111,11 @@ pub struct FileRec {
     /// ranking, later definitions.
     pub total: u64,
     pub shown: Vec<MatchRec>,
-    /// Modification time when `Options.for_ranking` asked for it, else 0.
+    /// Modification time when ranking or a window asked for it, else 0.
     pub mtime_ns: i64 = 0,
+    /// When the daemon last saw the file change, in milliseconds since
+    /// 1970; 0 if it did not.
+    pub changed_ms: u64 = 0,
 }
 
 pub struct Found {
@@ -119,6 +133,14 @@ pub struct Found {
     pub unreadable: u64 = 0,
     pub route: Route,
     pub listing: Listing = .Disk,
+    /// How many of `examined` the index ruled out, so that nobody read them.
+    pub ruled_out: u64 = 0,
+    /// The deadline came first: not every file was read.
+    pub cut_short: bool = false,
+    /// What `Options.window` left out.
+    pub older: Older = Older {},
+    /// Set by the daemon.
+    pub watched: Watched = Watched {},
 }
 
 /// Precomputed buffer classification flags stored in daemon LRU cache.
@@ -188,13 +210,14 @@ pub fn plan_from_targets(
 }
 
 /// Read the files of a plan made for the same query, using parallel workers when worthwhile.
-pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let n: u64 = p.files.read.len()
     let options: Options = p.options
     let route: Route = p.route
     let listing: Listing = p.listing
     let root: str = p.root
-    let tally: Tally = Tally { text: p.files.ruled_out, binary: p.files.binary }
+    let ruled_out: u64 = p.files.ruled_out
+    let tally: Tally = Tally { text: ruled_out, binary: p.files.binary }
     let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
     if n <= 8u64 || width <= 1u64 {
         let found: Vec<FileRec> = []
@@ -202,6 +225,10 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
         let sc: regex.Scratch = regex.Scratch.new()
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for f in p.files.read {
+            if out_of_time(options) {
+                tally.cut_short = true
+                break
+            }
             let (seen, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
             tally.add(seen)
             if move maybe_rec is .Some(rec) {
@@ -212,6 +239,7 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
         return Found {
             root: root, filters: options.filters, files: move found, total: total,
             examined: tally.text, binary: tally.binary, unreadable: tally.unreadable, route: move route, listing: listing,
+            ruled_out: ruled_out, cut_short: tally.cut_short,
         }
     }
     let shared_files: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
@@ -244,6 +272,7 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
     Found {
         root: root, filters: options.filters, files: move found, total: total,
         examined: tally.text, binary: tally.binary, unreadable: tally.unreadable, route: move route, listing: listing,
+        ruled_out: ruled_out, cut_short: tally.cut_short,
     }
 }
 
@@ -256,7 +285,7 @@ priv fn spawn_search_workers(
     n: u64,
     chunk: u64,
     options: Options,
-) needs { std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if rem == 0u64 { return }
     scope {
         let h: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -275,7 +304,7 @@ priv fn search_worker(
     n: u64,
     chunk: u64,
     options: Options,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock } {
     let sc: regex.Scratch = regex.Scratch.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let local_tally: Tally = Tally {}
@@ -284,6 +313,10 @@ priv fn search_worker(
     loop {
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
         if start >= n { break }
+        if out_of_time(options) {
+            local_tally.cut_short = true
+            break
+        }
         let end: u64 = std.num.min(start + chunk, n)
         let batch: Vec<(u64, str, str)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, str, str)> =>
             let b: Vec<(u64, str, str)> = Vec.with_capacity(end - start)
@@ -403,7 +436,7 @@ pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query
     } catch { std.sys.IoError { .. } => false }
     if !ok { return (.Unreadable, .None) }
     let res: (Seen, Option<FileRec>) = search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
-    if options.for_ranking { with_mtime(move res, path) } else { move res }
+    if wants_mtime(options) { with_mtime(move res, path) } else { move res }
 }
 
 /// `res` with the time its file last changed, if it matched. Always asked

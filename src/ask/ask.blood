@@ -1,0 +1,61 @@
+namespace spoor.ask
+
+// One search by the best way there is: through the daemon, from the index on
+// disk, or by reading every file. The MCP server and batches ask through
+// this; `spoor search` does the same but tells its route before it reads.
+
+pub struct Wanted {
+    pub version: str,
+    pub pattern: str,
+    pub rules: spoor.query.Rules,
+    pub root: str,
+    pub root_is_dir: bool,
+    pub options: spoor.search.Options,
+    pub no_daemon: bool = false,
+    /// This process can be killed when it takes too long, and the daemon
+    /// cannot: match here what could take any time (the PikeVM).
+    pub killable: bool = false,
+}
+
+/// The result, already narrowed to `options.window`. `cut_short` when the
+/// deadline came first.
+pub fn find(w: Wanted, q: spoor.query.Query) -> spoor.search.Found needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let found: spoor.search.Found = by_daemon(w, q) ?? if late(w.options) {
+        spoor.search.Found { root: w.root.clone(), filters: w.options.filters, files: [], total: 0, examined: 0, route: .Scan, cut_short: true }
+    } else {
+        spoor.search.run(w.root, q, w.options)
+    }
+    spoor.search.keep_changed(mut found, w.options.window)
+    found
+}
+
+priv fn late(o: spoor.search.Options) -> bool needs { std.sys.Clock } { o.deadline_ms > 0 && spoor.index.now_ms() >= o.deadline_ms }
+
+/// Can the daemon answer this? It knows only what the index covers.
+pub fn daemon_can(w: Wanted) -> bool {
+    let f: spoor.files.Filters = w.options.filters
+    w.root_is_dir && !w.no_daemon && !(w.options.use_index is .Never) && !f.hidden && !f.no_ignore && !f.include_noise
+}
+
+priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    if !daemon_can(w) { return .None }
+    let .Some((repo, prefix)) = spoor.index.find_index_root(w.root) else { return .None }
+    if !(w.killable && spoor.query.uses_pike(q)) {
+        return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
+            .Ok(f) => .Some(move f),
+            .Err(_) => .None,
+        }
+    }
+    match spoor.daemon.try_nominate(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
+        .Ok(n) => {
+            let p: spoor.search.Plan = spoor.search.plan_from_targets(w.root, n.targets, n.ruled_out, n.binary, n.route, .Daemon, w.options)
+            let found: spoor.search.Found = spoor.search.carry_out(move p, q)
+            let changed: Map<str, u64> = Map.new()
+            for (display, at_ms) in n.changed { changed.insert(display.clone(), at_ms) }
+            for f in mut found.files { f.changed_ms = changed.lookup(f.path) ?? 0 }
+            found.watched = n.watched
+            .Some(move found)
+        },
+        .Err(_) => .None,
+    }
+}

@@ -156,3 +156,45 @@ test "an explanation gives way to the budget, suggestions first" {
     few.explained.suggestions = [s]
     assert present_page(many(1, 2), few).text == bare
 }
+
+test "a stamp is exact, counts itself, and does not move the page" {
+    let fresh: spoor.explain.Freshness = spoor.explain.Freshness { index: .Current, updated_ms: 5000, generation: 7, age_s: 3 }
+    let t: Telemetry = Telemetry { fresh: fresh, search_ms: 4, examined: 500, ruled_out: 450, inline: true }
+    for size in [400u64, 1000, 2000, 0] {
+        for json in [true, false] {
+            let r: Request = Request { shape: Shape { json: json, max_tokens: size }, telemetry: .Some(t.clone()) }
+            let p: Paged = present_page(many(60, 3), r)
+            assert (size == 0 || p.text.len() <= size * 4) && p.stats == ""
+            let n: u64 = (p.text.len() + 3) / 4
+            if json {
+                assert p.text.ends_with(",\"freshness\":{\"index\":\"current\",\"age_s\":3,\"generation\":\"00000007\"},\"usage\":{\"tokens\":$n,\"search_ms\":4,\"ruled_out_files\":450}}\n")
+            } else {
+                assert p.text.contains("\nstats: $n tokens, 4 ms; read 50 of 500 text files; index current, changed 3 s ago, generation 00000007\n")
+                assert size == 0 || p.text.contains("next cursor: ") && !p.text.split("next cursor: ")[1].contains("stats:")
+            }
+            // Other numbers, same matches: cursors do not depend on the clock.
+            let slow: Telemetry = t.clone()
+            slow.search_ms = 9999999
+            slow.explain_ms = .Some(2000)
+            slow.ruled_out = 50000000
+            slow.examined = 50000001
+            let q: Paged = present_page(many(60, 3), Request { shape: Shape { json: json, max_tokens: size }, telemetry: .Some(slow) })
+            assert size == 0 || q.text.len() <= size * 4
+            if json { assert string(json_of(p)?, "next") == string(json_of(q)?, "next") }
+        }
+    }
+    // Where it has no place in the text, it is told apart from it.
+    t.inline = false
+    let aside: Paged = present_page(many(3, 1), Request { telemetry: .Some(t) })
+    assert !aside.text.contains("stats:") && aside.stats.starts_with("${(aside.text.len() + 3) / 4} tokens, 4 ms; ")
+}
+
+test "json says which window it is and what that left out" {
+    let found: spoor.search.Found = many(3, 1)
+    for i in 0..3 { found.files[i].mtime_ns = i.to_i64() * 1000000000 }
+    let w: spoor.search.Window = spoor.search.Window { since_ns: 1000000000 }
+    spoor.search.keep_changed(mut found, w)
+    let v: std.json.Value = json_of(present_page(found, Request { shape: Shape { json: true }, window: w }))?
+    assert number(v, "total_files") == 2 && number(v.get("window")?, "modified_since_ms") == 1000
+    assert number(v.get("window")?, "left_out_files") == 1 && number(v.get("window")?, "left_out_matches") == 1
+}

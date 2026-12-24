@@ -1,0 +1,100 @@
+namespace spoor.budget
+
+// What a response cost and how fresh it is (ADR-0005 §9, §10). Every number
+// was measured for this very response; there are no estimates of savings.
+
+pub struct Telemetry {
+    pub fresh: spoor.explain.Freshness,
+    pub search_ms: u64,
+    /// Only if there was something to explain.
+    pub explain_ms: Option<u64> = .None,
+    /// Text files searched, and how many of them the index ruled out so
+    /// that they were not read.
+    pub examined: u64,
+    pub ruled_out: u64,
+    /// Put a line into text output. Otherwise `Paged.stats` has it.
+    pub inline: bool = false,
+    /// Bytes of the notes that go along with the page.
+    pub beside: u64 = 0,
+    /// The queries of a batch had several indexes; each tells its own.
+    /// `present_batch` finds that out.
+    pub mixed: bool = false,
+}
+
+/// Room kept for the stamp on a page. It does not depend on the numbers, or
+/// the same search could be cut differently every time.
+priv const STAMP_BYTES: u64 = 200
+
+/// A text budget below this many stamps has none, for want of room.
+priv const STAMP_SHARE: u64 = 5
+
+priv fn stamp_room(t: Option<Telemetry>, json: bool, budget: u64) -> u64 {
+    let .Some(x) = t else { return 0 }
+    if budget == std.u64.MAX || !(json || x.inline) || (!json && budget < STAMP_BYTES * STAMP_SHARE) { return 0 }
+    STAMP_BYTES
+}
+
+/// Tokens as the budget counts them.
+priv fn tokens(bytes: u64) -> u64 { (bytes + 3) / 4 }
+
+/// `page`, a JSON document or a text, with its stamp. Only here is it known
+/// how long the page is, and the stamp counts itself.
+priv fn stamped(page: str, notice: str, t: Telemetry, json: bool, extra: str) -> str {
+    let guess: u64 = tokens(page.len() + t.beside)
+    let out: str = page.clone()
+    // The number of tokens can only grow by a digit or so.
+    for _try in 0..4 {
+        out = if json { join_json(page, "$extra${json_stamp(t, guess)}") } else { before_notice(page, notice, "stats: ${stats(t, guess)}\n") }
+        let real: u64 = tokens(out.len() + t.beside)
+        if real == guess { break }
+        guess = real
+    }
+    out
+}
+
+/// A document with more keys, given as `,"key":value`, at its end.
+priv fn join_json(doc: str, keys: str) -> str {
+    let end: u64 = doc.trim().len() - 1
+    "${doc[0..end]}$keys}\n"
+}
+
+priv fn before_notice(page: str, notice: str, line: str) -> str {
+    if notice.len() == 0 || !page.ends_with("$notice\n") { return "$page$line" }
+    let at: u64 = page.len() - notice.len() - 1
+    "${page[0..at]}$line$notice\n"
+}
+
+priv fn json_stamp(t: Telemetry, total: u64) -> str { "${if t.mixed { "" } else { json_fresh(t.fresh) }},\"usage\":{\"tokens\":$total,${json_cost(t)}}" }
+
+priv fn json_fresh(f: spoor.explain.Freshness) -> str {
+    let known: str = if f.updated_ms > 0 { ",\"age_s\":${f.age_s},\"generation\":\"${generation(f)}\"" } else { "" }
+    ",\"freshness\":{\"index\":\"${f.index.name()}\"$known}"
+}
+
+priv fn json_cost(t: Telemetry) -> str {
+    let explained: str = if t.explain_ms is .Some(ms) { ",\"explain_ms\":$ms" } else { "" }
+    "\"search_ms\":${t.search_ms}$explained,\"ruled_out_files\":${t.ruled_out}"
+}
+
+/// Shorter than the number: it is compared, not calculated with.
+priv fn generation(f: spoor.explain.Freshness) -> str { generation_text(f.generation) }
+
+pub fn generation_text(g: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_hex((g ^ (g >> 32)) & 0xffffffff, 8, .Lower)
+    b.to_str() ?? ""
+}
+
+/// The stamp in words, on one line.
+pub fn stats(t: Telemetry, total: u64) -> str {
+    let explained: str = if t.explain_ms is .Some(ms) { " (+$ms ms to explain)" } else { "" }
+    "$total tokens, ${t.search_ms} ms$explained; read ${t.examined - std.num.min(t.ruled_out, t.examined)} of ${t.examined} text files${if t.mixed { "" } else { "; index ${age(t.fresh)}" }}"
+}
+
+priv fn age(f: spoor.explain.Freshness) -> str {
+    if f.updated_ms == 0 { return f.index.name() }
+    "${f.index.name()}, changed ${f.age_s} s ago, generation ${generation(f)}"
+}
+
+/// `stats` for a text that is printed without a page.
+pub fn stats_of(t: Telemetry, text: str) -> str { stats(t, tokens(text.len() + t.beside)) }

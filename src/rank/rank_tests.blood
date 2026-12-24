@@ -50,6 +50,20 @@ test "short paths and recent files win among equals" {
     assert ranked(found, 5) == "c.rs:1 b.rs:1 a/b/c/d.rs:1"
 }
 
+test "recent order puts age before rank, but only in steps" {
+    let found: spoor.search.Found = result([("a.rs", ["!def"]), ("b.rs", ["use b"]), ("c.rs", ["use c"]), ("d.rs", ["!old def"])])
+    let minute: i64 = 60000000000
+    let newest: i64 = 1000 * minute
+    found.files[0].mtime_ns = newest - minute * 5
+    found.files[1].mtime_ns = newest
+    found.files[2].mtime_ns = newest - minute * 7
+    found.files[3].mtime_ns = newest - minute * 500
+    assert ranked(found, 5) == "a.rs:1 d.rs:1 b.rs:1 c.rs:1"
+    // 5 and 7 minutes are about the same age, so rank decides.
+    assert order_of(found, rank(found, [], .Recent, 5, false)) == "b.rs:1 a.rs:1 c.rs:1 d.rs:1"
+    assert order_of(found, rank(found, [], .Recent, 5, true)) == "b.rs a.rs c.rs d.rs"
+}
+
 test "a rare text comes before a common one" {
     let files: Vec<(str, Vec<str>)> = []
     for i in 0..30 { files.push(("a$i.rs", ["common $i"])) }

@@ -12,7 +12,7 @@ namespace spoor
 // index/status/drop/uninstall/daemon/mcp: 0 = ok, 1 = failed, cancelled,
 // or no index/daemon running, 2 = usage error. See README.md.
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.0"
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return mcp.run(limit_s, VERSION)
     }
     // Not in usage: only the MCP server starts it.
-    if cmd == "mcp-worker" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION, if rest.len() > 0 { std.num.parse_u64(rest[0]) ?? 10 } else { 10 }) } } }
+    if cmd == "mcp-worker" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION, if rest.len() > 0 { std.num.parse_u64(rest[0]) ?? 10 } else { 10 }, if rest.len() > 1 { std.num.parse_u64(rest[1]) ?? 0 } else { 0 }) } } }
     if cmd == "--version" || cmd == "version" {
         cli.say("spoor $VERSION")
         return 0

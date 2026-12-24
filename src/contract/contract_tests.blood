@@ -43,5 +43,14 @@ test "whatever changes the order of a result changes its fingerprint" {
     s = sample()
     s.max_per_file = 6
     others.push(s.clone())
+    s = sample()
+    s.recent = true
+    others.push(s.clone())
+    s = sample()
+    s.since = "2h"
+    others.push(s.clone())
+    s = sample()
+    s.session = true
+    others.push(s.clone())
     for o in others { assert fingerprint(o) != base }
 }

@@ -1,0 +1,110 @@
+namespace spoor.budget
+
+// ---------- tests, all through share and present_batch ----------
+
+priv fn cost(ms: u64) -> Telemetry { Telemetry { fresh: spoor.explain.Freshness { index: .Live, updated_ms: 5000, generation: 7, age_s: 3 }, search_ms: ms, examined: 500, ruled_out: 450 } }
+
+priv fn has(v: std.json.Value, key: str) -> bool {
+    let _found: std.json.Value = v.get(key) catch { std.NotFound { .. } => return false }
+    true
+}
+
+/// `n` files under `dir` with two matching lines each.
+priv fn part(dir: str, n: u64) -> Part {
+    let found: spoor.search.Found = many(n, 2)
+    for f in mut found.files { f.path = "$dir/${f.path}" }
+    // Without an overview: a longer page can buy one with matches.
+    Part { pattern: dir.clone(), found: .Some(found), request: Request { telemetry: .Some(cost(1)), overview: .Off } }
+}
+
+priv fn batch_doc(move parts: Vec<Part>, tokens: u64) -> std.json.Value fails { std.json.Bad } {
+    for p in mut parts { p.request.shape.json = true }
+    let p: Paged = present_batch(parts, Shape { json: true, max_tokens: tokens }, cost(2))
+    assert tokens == 0 || p.text.len() <= tokens * 4
+    let v: std.json.Value = json_of(p)?
+    assert number(v.get("usage") ?? .Null, "tokens") == (p.text.len() + 3) / 4
+    v
+}
+
+test "a budget is shared out like water" {
+    assert share(100, [10, 200, 200]) == [10, 45, 45]
+    assert share(100, [200, 10, 60]) == [45, 10, 45]
+    assert share(90, [200, 200, 200]) == [30, 30, 30]
+    assert share(100, [10, 20, 30]) == [10, 20, 30]
+    assert share(100, [0, std.u64.MAX]) == [0, 100] && share(5, []) == []
+    // Never more than there is, and no one is short while another has room.
+    for whole in [0u64, 7, 99, 1000] {
+        let got: Vec<u64> = share(whole, [3, 50, 700, 41])
+        let sum: u64 = 0
+        for g in got { sum += g }
+        assert sum <= whole && got[2] >= got[1] && got[1] >= got[3] && got[3] >= got[0]
+    }
+}
+
+test "queries of a batch keep to one budget, and a small one leaves room" {
+    for tokens in [700u64, 1200, 2000, 4000] {
+        let v: std.json.Value = batch_doc(move [part("big", 60), part("small", 1), part("large", 60)], tokens)?
+        let q: std.json.Value = v.get("queries")?
+        assert q.len() == 3 && string(q.at(1)?, "pattern") == "small" && number(q.at(1)?, "omitted_matches") == 0
+        let a: u64 = number(q.at(0)?, "shown_matches")
+        let b: u64 = number(q.at(2)?, "shown_matches")
+        assert a > 0 && b > 0
+        // Equal needs are met about equally, wherever they stand.
+        if tokens >= 1200 { assert a <= b + 4 && b <= a + 4 }
+        for i in 0..3 {
+            let one: std.json.Value = q.at(i)?
+            assert number(one, "query") == i + 1 && number(one, "shown_matches") + number(one, "omitted_matches") == number(one, "total_matches")
+        }
+        // What the small one does not need is used, not lost.
+        let alone: std.json.Value = batch_doc(move [part("big", 60), part("other", 60), part("large", 60)], tokens)?
+        assert a >= number(alone.get("queries")?.at(0)?, "shown_matches")
+    }
+}
+
+test "text of a batch keeps to its budget too" {
+    for tokens in [300u64, 700, 2000] {
+        let whole: Telemetry = cost(2)
+        whole.inline = true
+        let p: Paged = present_batch([part("a", 60), Part { pattern: "b(\n", found: .None, error: "refused", request: Request {} }, part("c", 1)], Shape { max_tokens: tokens }, whole)
+        assert p.text.len() <= tokens * 4 && p.text.starts_with("query 1: a\n") && p.text.contains("\nquery 2: b(\\u{a}\n  error: refused\nquery 3: c\n")
+        assert (tokens < 300) || p.text.contains("\nstats: ${(p.text.len() + 3) / 4} tokens, 2 ms; ")
+        assert p.total == 122
+    }
+}
+
+test "a line that two queries match is shown once" {
+    let v: std.json.Value = batch_doc(move [part("a", 2), part("a", 2)], 0)?
+    let first: std.json.Value = v.get("queries")?.at(0)?
+    let again: std.json.Value = v.get("queries")?.at(1)?
+    assert number(first, "shown_matches") == 4 && number(again, "shown_matches") == 4 && number(again, "omitted_matches") == 0
+    let f: std.json.Value = again.get("files")?.at(0)?
+    assert f.get("matches")?.len() == 0 && f.get("shown_elsewhere")?.len() == 2 && number(f.get("shown_elsewhere")?.at(0)?, "query") == 1
+    // Only what really is on the page is referred to.
+    let text: str = present_batch([part("a", 40), part("a", 40)], Shape { max_tokens: 700 }, cost(1)).text
+    let halves: Vec<str> = text.split("query 2: a\n")
+    assert halves.len() == 2 && !halves[0].contains("(shown for query")
+    for line in halves[1].split("\n") {
+        if line.ends_with(" (shown for query 1)") { assert halves[0].contains(line[0..line.len() - " (shown for query 1)".len()].clone()) }
+    }
+    // Another file is another place, whatever its lines say.
+    assert !present_batch([part("a", 2), part("b", 2)], Shape { max_tokens: 0 }, cost(1)).text.contains("(shown for")
+}
+
+test "each query has its own diagnostics, errors and cost" {
+    let empty: Part = part("none", 0)
+    empty.request.explained.diagnostics = .Some(spoor.explain.Diagnostics { by_index: false, index: .Live, examined: 500, binary: 4 })
+    let v: std.json.Value = batch_doc(move [part("a", 1), empty, Part { pattern: "x(", found: .None, error: "refused", request: Request {} }], 2000)?
+    let q: std.json.Value = v.get("queries")?
+    assert !has(q.at(0)?, "diagnostics")
+    assert number(q.at(1)?.get("diagnostics")?.get("skipped")?, "binary") == 4
+    assert string(q.at(2)?, "error") == "refused" && number(q.at(0)?.get("usage")?, "ruled_out_files") == 450
+    assert string(v.get("freshness")?, "index") == "live" && v.get("roots")?.len() == 1
+    // Several indexes: each query tells its own, and no one speaks for all.
+    let other: Part = part("b", 1)
+    let none: Telemetry = cost(1)
+    none.fresh = spoor.explain.Freshness { index: .Missing }
+    other.request.telemetry = .Some(none)
+    let mixed: std.json.Value = batch_doc(move [part("a", 1), other], 2000)?
+    assert !has(mixed, "freshness") && has(mixed, "usage")
+    assert string(mixed.get("queries")?.at(1)?.get("freshness")?, "index") == "none"
+}

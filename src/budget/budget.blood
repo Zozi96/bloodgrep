@@ -222,13 +222,24 @@ priv struct Extras {
     under: str = "",
     next: str = "",
     explained: spoor.explain.Explained = spoor.explain.Explained {},
+    window: spoor.search.Window = spoor.search.Window {},
+    /// The number of the query in a batch, or 0 outside of one.
+    query: u64 = 0,
+    pattern: str = "",
+    /// The batch says what was searched and with which filters.
+    bare: bool = false,
 }
 
 /// The JSON output contract (ADR-0005): `spoor.contract.SCHEMA` says which.
 priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, c: Counts, x: Extras) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
-    w.field_str("schema", spoor.contract.SCHEMA)
+    if x.query > 0 {
+        w.field_u64("query", x.query)
+        w.field_str("pattern", x.pattern)
+    } else {
+        w.field_str("schema", spoor.contract.SCHEMA)
+    }
     w.key("files")
     w.begin_array()
     for f in work {
@@ -237,7 +248,12 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
         w.field_u64("total_matches", f.total)
         w.key("matches")
         w.begin_array()
+        let elsewhere: bool = false
         for m in f.shown {
+            if m.same_as > 0 {
+                elsewhere = true
+                continue
+            }
             w.begin_object()
             w.field_u64("line", m.line)
             w.field_str("text", m.text)
@@ -247,6 +263,18 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
             w.end_object()
         }
         w.end_array()
+        if elsewhere {
+            w.key("shown_elsewhere")
+            w.begin_array()
+            for m in f.shown {
+                if m.same_as == 0 { continue }
+                w.begin_object()
+                w.field_u64("line", m.line)
+                w.field_u64("query", m.same_as)
+                w.end_object()
+            }
+            w.end_array()
+        }
         w.end_object()
     }
     w.end_array()
@@ -258,19 +286,8 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
     w.field_u64("omitted_matches", c.omitted_matches)
     w.field_u64("omitted_files", c.omitted_files)
     w.field_bool("truncated", c.omitted_matches > 0 || c.omitted_files > 0)
-    w.key("roots")
-    w.begin_array()
-    w.str(found.root)
-    w.end_array()
-    w.key("filters")
-    w.begin_object()
-    w.field_bool("hidden", found.filters.hidden)
-    w.field_bool("no_ignore", found.filters.no_ignore)
-    w.field_bool("include_noise", found.filters.include_noise)
-    w.key("globs")
-    w.begin_array()
-    w.end_array()
-    w.end_object()
+    if !x.bare { json_scope(mut w, found.root, found.filters) }
+    if x.window.active() { json_window(mut w, found, x.window) }
     if x.earlier_matches > 0 { w.field_u64("earlier_matches", x.earlier_matches) }
     if x.uncollected_matches > 0 { w.field_u64("uncollected_matches", x.uncollected_matches) }
     if x.drifted { w.field_bool("cursor_drift", true) }
@@ -300,6 +317,39 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
     w.end_object()
     w.newline()
     std.json.Writer.finish(move w)
+}
+
+priv fn json_scope(mut w: std.json.Writer, root: str, filters: spoor.files.Filters) {
+    w.key("roots")
+    w.begin_array()
+    w.str(root)
+    w.end_array()
+    w.key("filters")
+    w.begin_object()
+    w.field_bool("hidden", filters.hidden)
+    w.field_bool("no_ignore", filters.no_ignore)
+    w.field_bool("include_noise", filters.include_noise)
+    w.key("globs")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn json_window(mut w: std.json.Writer, found: spoor.search.Found, window: spoor.search.Window) {
+    w.key("window")
+    w.begin_object()
+    if window.since_ns > 0 { w.field_u64("modified_since_ms", (window.since_ns / 1000000).to_u64()) }
+    if window.session {
+        w.key("session")
+        w.begin_object()
+        w.field_u64("since_ms", spoor.search.session_start(found, window))
+        if found.watched.since_ms > 0 { w.field_u64("watched_since_ms", found.watched.since_ms) }
+        w.field_bool("complete", spoor.search.session_complete(found, window))
+        w.end_object()
+    }
+    w.field_u64("left_out_files", found.older.files)
+    w.field_u64("left_out_matches", found.older.matches)
+    w.end_object()
 }
 
 /// A count that is not there is zero, unless `partial` is.

@@ -1,0 +1,160 @@
+namespace spoor.batch
+
+// Several searches in one call (ADR-0005 §8). They share one time limit as
+// they share one budget: nobody's search takes the time of the others, and
+// what one does not need goes to those that do.
+
+pub struct Query {
+    pub pattern: str,
+    pub rules: spoor.query.Rules,
+    pub root: str,
+    /// As it would be for this search alone, without a deadline.
+    pub options: spoor.search.Options,
+}
+
+pub struct Shared {
+    pub version: str,
+    pub no_daemon: bool,
+    /// See `spoor.ask.Wanted`.
+    pub killable: bool,
+    /// When all of them have to be done, on `spoor.index.now_ms` (0 = no limit).
+    pub deadline_ms: u64,
+}
+
+pub struct Answer {
+    /// None when the search could not be run or finished; `error` says why.
+    pub found: Option<spoor.search.Found> = .None,
+    pub error: str = "",
+    pub search_ms: u64 = 0,
+    pub explained: spoor.explain.Explained = spoor.explain.Explained {},
+    pub explain_ms: Option<u64> = .None,
+}
+
+/// More than this do not fit any sensible budget.
+pub const MOST: u64 = 10
+
+pub const TIMED_OUT: str = "stopped at the time limit that all queries share, no results; narrow its path or search for it alone"
+
+/// The answers, one for each query and in the same order.
+pub fn run(queries: Vec<Query>, s: Shared) -> Vec<Answer> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let out: Vec<Answer> = []
+    let ready: Vec<Option<spoor.query.Query>> = []
+    let open: Vec<u64> = []
+    for i in 0..queries.len() {
+        let a: Answer = Answer {}
+        match prepare(queries[i], s) {
+            .Ok(q) => {
+                open.push(i)
+                ready.push(.Some(q))
+            },
+            .Err(why) => {
+                a.error = why
+                ready.push(.None)
+            },
+        }
+        out.push(move a)
+    }
+    // First everyone gets an equal part of the time that is left. Whoever
+    // needs more tries again with what the others did not use.
+    for again in [false, true] {
+        let late: Vec<u64> = []
+        for k in 0..open.len() {
+            let i: u64 = open[k]
+            let .Some(q) = ready[i] else { continue }
+            let slice: u64 = slice_ms(s, open.len() - k)
+            // No use in trying again with less than was not enough.
+            if slice == 0 || (again && slice <= out[i].search_ms) {
+                late.push(i)
+                continue
+            }
+            let before: u64 = spoor.index.now_ms()
+            let w: spoor.ask.Wanted = wanted(queries[i], s, if s.deadline_ms > 0 { before + slice } else { 0 })
+            let found: spoor.search.Found = spoor.ask.find(w, q)
+            out[i].search_ms += spoor.index.now_ms() - before
+            if found.cut_short { late.push(i) } else { out[i].found = .Some(move found) }
+        }
+        open = move late
+    }
+    for i in open { out[i].error = TIMED_OUT }
+    let few: Vec<u64> = []
+    for i in 0..out.len() { if out[i].found is .Some(f) && f.total <= spoor.explain.FEW { few.push(i) } }
+    for k in 0..few.len() {
+        let i: u64 = few[k]
+        let .Some(found) = out[i].found.clone() else { continue }
+        // Explanations can do without the last half of the time.
+        let ms: u64 = std.num.min(spoor.explain.BUDGET_MS, slice_ms(s, 2 * (few.len() - k)))
+        let before: u64 = spoor.index.now_ms()
+        let w: spoor.ask.Wanted = wanted(queries[i], s, if s.deadline_ms > 0 { before + ms } else { 0 })
+        out[i].explained = spoor.explain.explain(found, spoor.explain.Asked {
+            version: w.version, pattern: w.pattern, rules: w.rules, root: w.root, options: w.options, took_ms: out[i].search_ms,
+        }, ms)
+        out[i].explain_ms = .Some(spoor.index.now_ms() - before)
+    }
+    out
+}
+
+/// The time for the next of `n` queries. Without a limit, more than enough.
+priv fn slice_ms(s: Shared, n: u64) -> u64 needs { std.sys.Clock } {
+    if s.deadline_ms == 0 { return std.u64.MAX }
+    let now: u64 = spoor.index.now_ms()
+    if now >= s.deadline_ms { 0 } else { (s.deadline_ms - now) / n }
+}
+
+priv fn wanted(b: Query, s: Shared, deadline_ms: u64) -> spoor.ask.Wanted needs { std.sys.Fs } {
+    // Collected for ranking, as every page is.
+    let options: spoor.search.Options = spoor.budget.collecting(b.options)
+    options.deadline_ms = deadline_ms
+    spoor.ask.Wanted {
+        version: s.version.clone(), pattern: b.pattern.clone(), rules: b.rules, root: b.root.clone(),
+        root_is_dir: kind(b.root) is .Some(.Dir), options: move options, no_daemon: s.no_daemon, killable: s.killable,
+    }
+}
+
+priv fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn prepare(b: Query, s: Shared) -> std.Result<spoor.query.Query, str> needs { std.sys.Fs } {
+    if b.pattern.len() == 0 { return .Err("the pattern is empty") }
+    match kind(b.root) {
+        .Some(.Dir) | .Some(.File) => (),
+        _ => return .Err("no folder at ${b.root}"),
+    }
+    let q: spoor.query.Query = try { spoor.query.compile(b.pattern, b.rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => return .Err("pattern refused at bytes $f..$t: $w") }
+    // Nothing can stop one of these within a line, so it could take the
+    // results of all the others with it.
+    if s.deadline_ms > 0 && spoor.query.uses_pike(q) { return .Err("this pattern can take too long to share a time limit; search for it alone") }
+    .Ok(q)
+}
+
+/// The answers to `queries` on one page. `inline` and `beside` are as in
+/// `spoor.budget.Telemetry`.
+pub fn present(queries: Vec<Query>, move answers: Vec<Answer>, shape: spoor.budget.Shape, order: spoor.rank.Order, since: str, overview: spoor.budget.Overview, inline: bool, beside: u64) -> spoor.budget.Paged needs { std.sys.Fs, std.sys.Clock } {
+    let whole: spoor.budget.Telemetry = spoor.budget.Telemetry { fresh: spoor.explain.Freshness { index: .Missing }, search_ms: 0, examined: 0, ruled_out: 0, inline: inline, beside: beside }
+    let parts: Vec<spoor.budget.Part> = []
+    let any: bool = false
+    for i in 0..answers.len() {
+        whole.search_ms += answers[i].search_ms
+        let part: spoor.budget.Part = spoor.budget.Part { pattern: queries[i].pattern.clone(), found: .None, error: answers[i].error.clone(), request: spoor.budget.Request {} }
+        if answers[i].found.clone() is .Some(found) {
+            // Each query is the same search as it would be alone, so that its
+            // cursors can be used on their own.
+            let q: spoor.query.Query = try { spoor.query.compile(queries[i].pattern, queries[i].rules)? } catch { spoor.query.Refused { .. } => continue }
+            part.request = try { spoor.budget.request(queries[i].pattern, queries[i].rules, q, queries[i].root, queries[i].options, shape, order, since, overview, .None)? } catch { spoor.contract.BadCursor { .. } => continue }
+            let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
+                fresh: spoor.explain.freshness(found, queries[i].root, answers[i].explained), search_ms: answers[i].search_ms,
+                explain_ms: answers[i].explain_ms, examined: found.examined, ruled_out: found.ruled_out,
+            }
+            if !any { whole.fresh = t.fresh }
+            any = true
+            whole.examined += t.examined
+            whole.ruled_out += t.ruled_out
+            if t.explain_ms is .Some(ms) { whole.explain_ms = .Some((whole.explain_ms ?? 0) + ms) }
+            part.request.telemetry = .Some(t)
+            part.request.explained = answers[i].explained.clone()
+            part.found = .Some(move found)
+        }
+        parts.push(move part)
+    }
+    spoor.budget.present_batch(move parts, shape, whole)
+}

@@ -13,6 +13,9 @@ pub enum Order {
     Ranked
     /// As the files were walked.
     Walk
+    /// Files modified lately first, and ranked among those of about the
+    /// same age.
+    Recent
 }
 
 /// What a page shows or leaves out as a whole: neighbouring matching
@@ -56,6 +59,7 @@ pub fn rank(found: spoor.search.Found, required: Vec<str>, order: Order, max_per
     let hits: Vec<Hit> = []
     let slots: Vec<Slot> = []
     let bonus: Vec<Vec<u64>> = rarity(found, required)
+    let ages: Vec<u64> = if order == .Recent { age_steps(found) } else { zeros(found.files.len()) }
     for i in 0..found.files.len() {
         let best: i64 = files[i]
         let first: bool = true
@@ -63,10 +67,10 @@ pub fn rank(found: spoor.search.Found, required: Vec<str>, order: Order, max_per
             let score: i64 = line_score(found.files[i], k, files[i], if bonus.len() > 0 { bonus[i][k] } else { 0 })
             if first || score > best { best = score }
             first = false
-            if !by_file { hits.push(Hit { down: down(score), place: place[i], line: found.files[i].shown[k].line, file: i, at: k }) }
+            if !by_file { hits.push(Hit { down: down(score) + ages[i], place: place[i], line: found.files[i].shown[k].line, file: i, at: k }) }
         }
         if by_file || first {
-            slots.push(Slot { round: 0, repeated: false, down: down(best), place: place[i], line: 0, file: i, from: 0, to: 0 })
+            slots.push(Slot { round: 0, repeated: false, down: down(best) + ages[i], place: place[i], line: 0, file: i, from: 0, to: 0 })
         }
     }
     hits.sort()
@@ -206,6 +210,7 @@ priv const CODE: i64 = 2
 priv const DEFINITION: i64 = 3
 
 priv const DAY_NS: i64 = 86400000000000
+priv const MINUTE_NS: i64 = 60000000000
 
 /// What every line of a file starts from.
 priv fn file_scores(found: spoor.search.Found) -> Vec<i64> {
@@ -222,6 +227,17 @@ priv fn file_scores(found: spoor.search.Found) -> Vec<i64> {
         score -= std.num.min(depth + rel.len() / 16, 32).to_i64()
         out.push(score)
     }
+    out
+}
+
+/// For each file, how much later its age puts it: more than any score could
+/// make up for with every doubling, from one minute behind the newest file.
+/// Relative to that one, so that the order does not change with the clock.
+priv fn age_steps(found: spoor.search.Found) -> Vec<u64> {
+    let newest: i64 = 0
+    for f in found.files { newest = std.num.max(newest, f.mtime_ns) }
+    let out: Vec<u64> = Vec.with_capacity(found.files.len())
+    for f in found.files { out.push(bit_length(((newest - f.mtime_ns) / MINUTE_NS).to_u64()).to_u64() * 10000000) }
     out
 }
 

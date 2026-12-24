@@ -107,6 +107,12 @@ pub struct Search {
     pub by_file: bool,
     pub max_per_file: u64,
     pub max_line_chars: u64,
+    /// Newest files first, a third order.
+    pub recent: bool = false,
+    /// The window as it was asked for. `2h` stays the same search although
+    /// it begins later on the next page; what that moves is drift.
+    pub since: str = "",
+    pub session: bool = false,
 }
 
 pub fn fingerprint(s: Search) -> u64 {
@@ -115,7 +121,11 @@ pub fn fingerprint(s: Search) -> u64 {
     for flag in [s.rules.fixed, s.rules.icase, s.rules.word, s.filters.hidden, s.filters.no_ignore, s.filters.include_noise, s.ranked, s.by_file] {
         h = hash_u64(h, if flag { 1 } else { 0 })
     }
-    hash_u64(hash_u64(h, s.max_per_file), s.max_line_chars)
+    h = hash_u64(hash_u64(h, s.max_per_file), s.max_line_chars)
+    if s.recent { h = hash_text(h, "recent") }
+    if s.session { h = hash_text(h, "session") }
+    if s.since.len() > 0 { h = hash_text(hash_text(h, "since"), s.since) }
+    h
 }
 
 pub const HASH_START: u64 = 0xcbf29ce484222325

@@ -160,21 +160,31 @@ pub fn current_ping() -> Option<PingResponse> needs { std.sys.Fs, std.sys.Env, s
     probe_ping(info)
 }
 
-priv fn send_with_autostart(version: str, req: SearchRequest, timeout_ms: u64) -> std.Result<Vec<u8>, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+priv fn send_with_autostart(version: str, req: SearchRequest, options: spoor.search.Options, most_ms: u64) -> std.Result<Vec<u8>, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     let dir: str = runtime_dir()
     let skip_pid: u32 = 0u32
     let skip_port: u16 = 0u16
     if read_info(dir) is .Some(info) {
         if info.version == version {
-            if (send_rpc_timeout(info, encode_search_req(info.token, req.clone()), timeout_ms)) is .Ok(resp) {
+            if (send_rpc_timeout(info, encode_search_req(info.token, req.clone()), time_left(options, most_ms)?)) is .Ok(resp) {
                 return .Ok(move resp)
             }
+            // Out of time says nothing about the daemon: do not replace it.
+            let _ = time_left(options, most_ms)?
             skip_pid = info.pid
             skip_port = info.port
         }
     }
     let info: DaemonInfo = ensure_running_skip(version, .None, skip_pid, skip_port) ?? return .Err("daemon unavailable")
-    send_rpc_timeout(info, encode_search_req(info.token, req), timeout_ms)
+    send_rpc_timeout(info, encode_search_req(info.token, req), time_left(options, most_ms)?)
+}
+
+/// What the reply may take: `most`, or less if the search has a deadline.
+priv fn time_left(options: spoor.search.Options, most: u64) -> std.Result<u64, str> needs { std.sys.Clock } {
+    if options.deadline_ms == 0 { return .Ok(most) }
+    let now: u64 = spoor.index.now_ms()
+    if now >= options.deadline_ms { return .Err("out of time") }
+    .Ok(std.num.min(options.deadline_ms - now, most))
 }
 
 pub fn try_search(
@@ -198,8 +208,10 @@ pub fn try_search(
         max_per_file: options.max_per_file,
         max_line_chars: options.max_line_chars,
         nominate_only: false,
+        mtime: spoor.search.wants_mtime(options),
+        limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
     }
-    let resp: Vec<u8> = send_with_autostart(version, req, CLIENT_SEARCH_TIMEOUT_MS)?
+    let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_SEARCH_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
     match (try decode_found(mut cur, display_root, options.filters)) {
         .Ok(f) => .Ok(move f),
@@ -228,8 +240,10 @@ pub fn try_nominate(
         max_per_file: options.max_per_file,
         max_line_chars: options.max_line_chars,
         nominate_only: true,
+        mtime: spoor.search.wants_mtime(options),
+        limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
     }
-    let resp: Vec<u8> = send_with_autostart(version, req, CLIENT_NOMINATE_TIMEOUT_MS)?
+    let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_NOMINATE_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
     match (try decode_nominate(mut cur)) {
         .Ok(n) => .Ok(move n),

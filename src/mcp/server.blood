@@ -98,6 +98,7 @@ priv fn write_props(mut w: std.json.Writer, properties: Vec<(str, str, str)>, re
         w.key(name)
         w.begin_object()
         w.field_str("type", kind)
+        if name == "also" { write_also(mut w) }
         if description.len() > 0 { w.field_str("description", description) }
         w.end_object()
     }
@@ -111,6 +112,27 @@ priv fn write_props(mut w: std.json.Writer, properties: Vec<(str, str, str)>, re
     w.end_object()
 }
 
+/// What an item of `also` can have: whatever makes it another search.
+priv fn write_also(mut w: std.json.Writer) {
+    w.key("items")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    for (name, kind) in [("pattern", "string"), ("path", "string"), ("fixed", "boolean"), ("ignore_case", "boolean"), ("word", "boolean")] {
+        w.key(name)
+        w.begin_object()
+        w.field_str("type", kind)
+        w.end_object()
+    }
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("pattern")
+    w.end_array()
+    w.end_object()
+}
+
 priv fn tools(id: std.json.Value) -> str {
     let w: std.json.Writer = reply(id)
     w.key("result")
@@ -121,7 +143,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 1. search_code
     w.begin_object()
     w.field_str("name", "search_code")
-    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, best matches first within a token budget, with a cursor to the rest. When nothing matches, it says what was skipped and suggests similar names that do match. When the index cannot be used, every file is read instead and a second text says why.")
+    w.field_str("description", "Search code in a repository with spoor: indexed trigram search with exact regex verification, best matches first within a token budget, with a cursor to the rest. Several searches can go in one call (also). When nothing matches, it says what was skipped and suggests similar names that do match. When the index cannot be used, every file is read instead and a second text says why.")
     write_annotations(mut w, true, false, true)
     let search_props: Vec<(str, str, str)> = [
         ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
@@ -144,8 +166,11 @@ priv fn tools(id: std.json.Value) -> str {
         ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
         ("json", "boolean", "Emit the versioned JSON result (spoor.search/v1, with an id for every match) instead of text"),
         ("cursor", "string", "Continue a result, or open one group of its rollup: pass the cursor from the output and repeat every other argument except budget, max_files and json"),
-        ("order", "string", "ranked (default): definitions, then code, tests, vendored files; walk: by path"),
+        ("order", "string", "ranked (default): definitions, then code, tests, vendored files; walk: by path; recent: files modified lately first"),
         ("overview", "string", "Count matches by folder, extension and top files: auto (default, when most files are left out), on, off"),
+        ("also", "array", "Up to 9 more searches to run in this call; they share the budget and the time limit. Each has a pattern, and its own path, fixed, ignore_case or word where they differ"),
+        ("modified_since", "string", "Only files modified since then: an age such as 90m, 2h or 3d, or a UTC time such as 2026-12-24T18:30Z"),
+        ("changed_this_session", "boolean", "Only files that changed since this server started"),
     ]
     write_props(mut w, search_props, ["pattern"])
     w.end_object()
@@ -284,7 +309,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn run(limit_s: u64, version: str) -> u8 needs { std.sys.Host } {
-    let searcher: Searcher = new_searcher(limit_s)
+    let searcher: Searcher = new_searcher(limit_s, wall_ms())
     let input: Lines = new_lines()
     while next_line(mut input) is .Some(line) {
         if mcp_handle(line, mut searcher, version) is .Some(r) { write_line(r) }

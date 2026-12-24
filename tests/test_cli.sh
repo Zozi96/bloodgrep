@@ -128,12 +128,14 @@ check "indexed search exit 0" 0 "$RC"
 contains "indexed finds planted file" "$OUT" "file_1234.rs"
 lacks "indexed respects gitignore" "$OUT" "skipped.rs"
 
+# the results without what the search cost and which index it had
+bare() { sed -E 's/,"freshness":\{[^}]*\},"usage":\{[^}]*\}\}$/}/'; }
 # the index must never hide a match a scan finds, whatever the syntax
 same() { # same <label> <search args...>
     L="$1"; shift
     I="$("$TRI" search "$@" "$BIG" --index --json --budget 0 2>"$WORK/err")"; RC=$?
     check "index finds $L" 0 "$RC"
-    check "index equals scan for $L" "$("$TRI" search "$@" "$BIG" --scan --json --budget 0 2>/dev/null)" "$I"
+    check "index equals scan for $L" "$("$TRI" search "$@" "$BIG" --scan --json --budget 0 2>/dev/null | bare)" "$(printf '%s\n' "$I" | bare)"
 }
 same "POSIX class" '[[:alpha:]]_handler'
 same "Unicode property" '\p{Lu}foo'
@@ -390,7 +392,7 @@ contains "daemon search finds initial file" "$("$TRI" search LIVE_INIT_TOK "$WOR
 # Parent-index discovery & subdir display parity vs --scan
 SUB_D="$("$TRI" search LIVE_SUB_TOK "$WORK/live/sub" --json --budget 0 2>/dev/null)"
 SUB_S="$("$TRI" search LIVE_SUB_TOK "$WORK/live/sub" --scan --json --budget 0 2>/dev/null)"
-check "subdir parent-index matches --scan" "$SUB_S" "$SUB_D"
+check "subdir parent-index matches --scan" "$(printf '%s\n' "$SUB_S" | bare)" "$(printf '%s\n' "$SUB_D" | bare)"
 
 # Live edits seen immediately via daemon watcher without --fresh or reindex
 printf 'LIVE_EDIT_TOK\n' > "$WORK/live/a.txt"
@@ -593,9 +595,11 @@ d=json.loads(p.stdout)
 assert rel(d)[0]=="z/def.rs" and d["files"][0]["matches"][0]["id"]==repo+"/z/def.rs#L1",d
 order=[r.split("/")[0] for r in rel(doc("--budget","0"))[1:]]
 assert order==["a"]*9+["z"]*9+["tests"]*9,order
-# every way to search ranks the same, to the byte
+# every way to search ranks the same, to the byte; only the stamp of what
+# it cost and of the index is its own, and it comes last
 routes=([],["--no-daemon"],["--no-daemon","--fresh"],["--scan"])
-assert len({run("--json","--budget","400",*r).stdout for r in routes})==1
+def unstamped(s): d=json.loads(s); assert list(d)[-2:]==["freshness","usage"],d; return s[:s.rindex(',"freshness":')]
+assert len({unstamped(run("--json","--budget","400",*r).stdout) for r in routes})==1
 # pages, each from another route, have every match once and keep to the budget
 ids,cursor,pages=[],[],0
 while True:
@@ -698,6 +702,124 @@ write("lib/two.rs","get_user_name\n"); d=doc("get_user_name")[1]
 assert d["total_matches"]==1 and "diagnostics" not in d and d["suggestions"]==[{"pattern":"getUserName","kind":"style","matches":3,"files":2}],d
 # plain matches say nothing more
 assert set(doc("getUserName")[1])&{"diagnostics","suggestions"}==set()
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+
+# ---- batches, windows and stamps (ADR-0005 8-10) ----
+python3 - "$TRI" "$WORK/v3" <<'PYEOF' && say "ok   batches share a budget, a time limit and their lines" || { say "FAIL batches share a budget, a time limit and their lines"; FAIL=1; }
+import json,os,subprocess,sys,time
+tri,repo=sys.argv[1],sys.argv[2]
+def write(path,data):
+    path=os.path.join(repo,path); os.makedirs(os.path.dirname(path),exist_ok=True)
+    with open(path,"w") as f: f.write(data)
+for i in range(60): write(f"a/f{i}.rs",f"let x{i} = common_one({i}); // {'pad '*i}\nlet y{i} = common_two({i});\n")
+write("b/rare.rs","fn rare_thing() { common_one(1) }\n")
+write("b/slow.txt","a"*2000000+"\n")
+def run(*a): return subprocess.run([tri,"search",*a],capture_output=True,text=True)
+def doc(*a,rc=0):
+    p=run(*a,"--json"); assert p.returncode==rc,(p.returncode,p.stderr); d=json.loads(p.stdout)
+    assert d["usage"]["tokens"]==(len(p.stdout.encode())+3)//4,d["usage"]; return d
+ids=lambda q:[m["id"] for f in q["files"] for m in f["matches"]]
+subprocess.run([tri,"index",repo],capture_output=True,check=True)
+for route in ([],["--no-daemon"],["--scan"]):
+    for budget in (800,2000):
+        d=doc("common_one",repo,"--also","rare_thing","--also","common_two","--budget",str(budget),"--no-overview",*route)
+        assert d["schema"]=="spoor.search/v1" and d["usage"]["tokens"]<=budget and d["truncated"] is True,d
+        one,rare,two=d["queries"]
+        # the small one is whole, the large ones share the rest about equally
+        assert rare["omitted_matches"]==0 and one["shown_matches"]>1 and two["shown_matches"]>1
+        assert abs(one["shown_matches"]-two["shown_matches"])<=5,(one["shown_matches"],two["shown_matches"])
+        for q in d["queries"]: assert q["shown_matches"]+q["omitted_matches"]==q["total_matches"] and q["usage"]["ruled_out_files"]<=q["examined_files"]
+    # together they get what each gets alone, and a cursor works alone
+    alone=json.loads(run("common_one",repo,"--json","--budget","0","--max-files","0",*route).stdout)
+    assert alone["total_matches"]==one["total_matches"]==61
+    more=json.loads(run("common_one",repo,"--json","--cursor",one["next"],"--no-overview",*route).stdout)
+    assert more["earlier_matches"]==one["shown_matches"] and "cursor_drift" not in more and not set(ids(more))&set(ids(one)),more
+# a line that two queries match is paid for once, and nothing is lost
+d=doc("common_one",repo+"/b","--also","rare_thing","--also","common_one","--budget","0"); a,b,c=d["queries"]
+assert len(ids(a))==1 and ids(b)==ids(c)==[] and b["shown_matches"]==c["shown_matches"]==1,d
+assert b["files"][0]["shown_elsewhere"]==[{"line":1,"query":1}],b
+# what goes wrong with one is its own; so are its diagnostics
+d=doc("common_one",repo,"--also","ab(?=c)","--also","Rare_Thing","--also","zzz_absent")
+assert "refused at bytes 2..5" in d["queries"][1]["error"] and "files" not in d["queries"][1],d["queries"][1]
+assert d["queries"][2]["diagnostics"]["index"]=="live" and d["queries"][2]["suggestions"][0]["pattern"]=="rare_thing",d["queries"][2]
+assert "suggestions" not in d["queries"][3] and "diagnostics" in d["queries"][3] and "diagnostics" not in d["queries"][0],d
+assert "explain_ms" in d["queries"][3]["usage"] and "explain_ms" not in d["queries"][0]["usage"]
+# one time limit for all: what cannot keep to it does not cost the others theirs
+start=time.monotonic(); d=doc("(?:\\w??){4000}[~%]",repo,"--also","rare_thing","--timeout","2")
+assert time.monotonic()-start<4 and "search for it alone" in d["queries"][0]["error"] and d["queries"][1]["total_matches"]==1,d
+# text: a heading for each, notes and the stamp on stderr
+p=run("common_one",repo,"--also","ab(?=c)","--also","zzz_absent","--budget","300")
+assert p.stdout.startswith("query 1: common_one\n") and "\nquery 2: ab(?=c)\n  error: " in p.stdout and "\nquery 3: zzz_absent\n" in p.stdout and len(p.stdout)<=1200,p.stdout
+assert "spoor: query 3: nothing in 62 text files" in p.stderr and "index live" in p.stderr,p.stderr
+# exit codes and usage errors
+assert run("zzz_a",repo,"--also","zzz_b").returncode==1 and run("ab(?=c)",repo,"--also","zzz_b").returncode==2
+for bad in (["--also"],["--also","x","--cursor","y"],["--timeout","3"],["--also","x","--timeout","x"],["--order","best"],["--modified-since","yesterday"],sum((["--also","x"] for _ in range(10)),[])):
+    p=run("common_one",repo,*bad); assert p.returncode==2 and p.stdout=="" and p.stderr,(bad,p)
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+python3 - "$TRI" "$WORK/recent" <<'PYEOF' && say "ok   windows, session changes and stamps come from real data" || { say "FAIL windows, session changes and stamps come from real data"; FAIL=1; }
+import json,os,re,subprocess,sys,time
+tri,repo=sys.argv[1],sys.argv[2]
+os.makedirs(repo+"/src")
+now=time.time()
+def write(path,age=None,text="win_tok\n"):
+    p=os.path.join(repo,path)
+    with open(p,"w") as f: f.write(text)
+    if age is not None: os.utime(p,(now-age,now-age))
+for name,age in (("m5",300),("h3",3*3600),("d2",2*86400),("d40",40*86400)): write(f"src/{name}.rs",age)
+write("src/other.rs",60,"nothing here\n")
+def run(*a,pat="win_tok"): return subprocess.run([tri,"search",pat,repo,*a],capture_output=True,text=True)
+def doc(*a,rc=0,pat="win_tok"):
+    p=run(*a,"--json",pat=pat); assert p.returncode==rc,(p.returncode,p.stderr); return json.loads(p.stdout)
+rel=lambda d:sorted(os.path.basename(f["path"])[:-3] for f in d["files"])
+routes=([],["--no-daemon"],["--no-daemon","--fresh"],["--scan"])
+def windows(routes):
+    for r in routes:
+        for since,want in (("1h",["m5"]),("4h",["h3","m5"]),("7d",["d2","h3","m5"]),("2020-01-01",["d2","d40","h3","m5"])):
+            d=doc("--modified-since",since,*r); w=d["window"]
+            assert rel(d)==want and d["total_files"]==len(want) and w["left_out_files"]==w["left_out_matches"]==4-len(want),(r,since,d)
+        # nothing in the window: the matches outside of it are the reason
+        d=doc("--modified-since","1m",*r,rc=1); assert d["window"]["left_out_matches"]==4 and "suggestions" not in d and "diagnostics" in d,d
+        assert "left out 4 matches in 4 files that did not change since 20" in run("--modified-since","1m",*r).stderr
+        assert [os.path.basename(f["path"]) for f in doc("--order","recent",*r)["files"]]==["m5.rs","h3.rs","d2.rs","d40.rs"],r
+        assert run("--modified-since","1h",*r).stdout.startswith(repo+"/src/m5.rs (1 matches)\n  L1: win_tok\n") 
+        assert run("--modified-since","1h","-l",*r).stdout==repo+"/src/m5.rs\n",r
+        # pages of a window keep to it
+        first=doc("--modified-since","7d","--max-files","1",*r); rest=doc("--modified-since","7d","--cursor",first["next"],*r)
+        assert sorted(rel(first)+rel(rest))==["d2","h3","m5"] and "cursor_drift" not in rest,(first,rest)
+        assert run("--modified-since","1h","--cursor",first["next"],*r).returncode==2
+windows([["--scan"],["--no-daemon"]])
+assert doc()["freshness"]=={"index":"none"} and doc("--scan")["usage"]["ruled_out_files"]==0
+subprocess.run([tri,"index",repo],capture_output=True,check=True)
+windows(routes)
+# the stamp: the state of the index, its age, and one generation on every route
+states=[doc(*r)["freshness"] for r in routes]
+assert [s["index"] for s in states]==["live","unchecked","current","unused"] and set(states[3])=={"index"},states
+assert len({s["generation"] for s in states[:3]})==1 and all(0<=s["age_s"]<60 for s in states[:3]),states
+out=subprocess.run([tri,"status",repo],capture_output=True,text=True).stdout; assert f"generation: {states[0]['generation']}\n" in out,out
+u=doc()["usage"]; d=doc(); assert d["examined_files"]==5 and u["ruled_out_files"]==1 and 0<=u["search_ms"]<5000 and "explain_ms" not in u,(u,d)
+# plain text has nothing new unless asked, then on stderr
+p=run("--no-daemon"); q=run("--no-daemon","--stats")
+assert p.stderr=="" and p.stdout==q.stdout and "stats" not in p.stdout,p
+assert re.fullmatch(r"spoor: (\d+) tokens, \d+ ms; read 4 of 5 text files; index unchecked, changed \d+ s ago, generation [0-9a-f]{8}\n",q.stderr) and int(q.stderr.split()[1])==(len(q.stdout)+3)//4,q.stderr
+# a session has what the daemon saw change, even under an old time
+S="--changed-this-session"
+assert doc(S,rc=1)["window"]["session"]["complete"] is True
+write("src/new.rs"); write("src/d40.rs",50*86400,"win_tok again\n"); os.rename(repo+"/src/d2.rs",repo+"/src/moved.rs"); os.remove(repo+"/src/h3.rs")
+time.sleep(0.3); d=doc(S)
+assert rel(d)==["d40","moved","new"] and d["window"]["left_out_files"]==1,d
+g=d["freshness"]; assert g["generation"]!=states[0]["generation"] and g["index"]=="live",g
+assert rel(doc("--modified-since","1h"))==["m5","new"]
+assert rel(doc(S,"--also","again")["queries"][1])==["d40"]
+# a new index does not end the session, but no one watched in between
+subprocess.run([tri,"index",repo,"--rebuild"],capture_output=True,check=True); d=doc(S)
+assert rel(d)==["d40","moved","new"] and d["window"]["session"]["complete"] is False,d
+assert "earlier changes of the session are known by modification time only" in run(S).stderr
+# without a daemon there is no session, and none is made up
+for r in (["--no-daemon"],["--scan"],["--hidden"]):
+    p=run(S,*r); assert p.returncode==2 and p.stdout=="" and "--modified-since" in p.stderr,p
+    p=run(S,"--also","again",*r); assert p.returncode==2 and p.stdout=="",p
 PYEOF
 "$TRI" daemon stop >/dev/null 2>&1 || true
 

@@ -444,10 +444,12 @@ priv fn dispatch_op(
         }
         if req.nominate_only {
             let targets: Vec<(str, str)> = Vec.with_capacity(plan.targets.len())
+            let changed: Vec<(str, u64)> = []
             for t in plan.targets {
                 targets.push((t.abspath.clone(), t.display.clone()))
+                if t.changed_ms > 0 { changed.push((t.display.clone(), t.changed_ms)) }
             }
-            return encode_nominate(NominateResponse { targets: move targets, ruled_out: plan.ruled_out, binary: plan.binary, route: move plan.route })
+            return encode_nominate(NominateResponse { targets: move targets, ruled_out: plan.ruled_out, binary: plan.binary, route: move plan.route, changed: move changed, watched: plan.watched })
         }
         let found: spoor.search.Found = execute_plan(move plan, req, q, cache)
         return encode_found(found)
@@ -519,19 +521,21 @@ priv fn repo_actor(
     pid: u32,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
     let repos: Vec<RepoState> = std.Vec.new_linear()
+    // Journals of repos whose index was replaced, until they are attached again.
+    let kept: Map<str, Journal> = Map.new()
     let next_repo_id: u64 = 1u64
     let last_nonempty_ms: u64 = spoor.index.now_ms()
     loop {
         let cmd: RepoCmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move cmd {
             .Attach { repo_root, skip_reconcile, reply } => {
-                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut next_repo_id, repo_root, skip_reconcile, false, cache)
+                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut kept, mut next_repo_id, repo_root, skip_reconcile, false, cache)
                 let _ = std.sync.Sink.send(reply, res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
             },
             .Reload { repo_root, reply } => {
-                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut next_repo_id, repo_root, true, true, cache)
+                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut kept, mut next_repo_id, repo_root, true, true, cache)
                 let _ = std.sync.Sink.send(reply, res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
@@ -539,12 +543,13 @@ priv fn repo_actor(
             .Detach { repo_root, flush, reply } => {
                 let canon: str = spoor.index.resolved(repo_root) ?? repo_root
                 actor_detach(mut repos, canon, flush, cache, pid)
+                let _ = kept.remove(canon)
                 let _ = std.sync.Sink.send(reply, ())
                 std.sync.Sink.release(move reply)
             },
             .PlanSearch { req, q, reply } => {
                 let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
-                let res: std.Result<PlanResult, str> = actor_plan_search(mut repos, mut next_repo_id, canon, req, q, cache)
+                let res: std.Result<PlanResult, str> = actor_plan_search(mut repos, mut kept, mut next_repo_id, canon, req, q, cache)
                 let _ = std.sync.Sink.send(reply, move res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
@@ -561,7 +566,7 @@ priv fn repo_actor(
             },
             .Maintenance { reply } => {
                 let now: u64 = spoor.index.now_ms()
-                actor_maintain(mut repos, cache, repo_idle_ms, now, pid)
+                actor_maintain(mut repos, mut kept, cache, repo_idle_ms, now, pid)
                 let should_exit: bool = if std.Vec.len_linear(repos) > 0u64 {
                     last_nonempty_ms = now
                     false
@@ -591,23 +596,24 @@ priv fn repo_actor(
 
 priv fn actor_ensure_attached(
     mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
     mut next_repo_id: u64,
     repo_root: str,
     skip_reconcile: bool,
     force_reload: bool,
     cache: GlobalCache,
-) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     let .Some(canon) = spoor.index.resolved(repo_root) else {
         return .Err(spoor.index.reason(.NoPath, repo_root))
     }
     let found_idx: Option<u64> = find_repo_idx(repos, canon)
     if found_idx is .Some(_) {
         if !force_reload { return .Ok(()) }
-        actor_detach(mut repos, canon, false, cache, 0u32)
+        actor_set_aside(mut repos, mut kept, canon, cache)
     }
     let rid: u64 = next_repo_id
     next_repo_id += 1u64
-    match (try RepoState.attach(rid, canon, skip_reconcile, cache)) {
+    match (try RepoState.attach(rid, canon, skip_reconcile, kept.remove(canon), cache)) {
         .Ok(state) => {
             std.Vec.push_linear(mut repos, move state)
             .Ok(())
@@ -618,6 +624,7 @@ priv fn actor_ensure_attached(
 
 priv fn actor_plan_search(
     mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
     mut next_repo_id: u64,
     canon: str,
     req: SearchRequest,
@@ -627,11 +634,11 @@ priv fn actor_plan_search(
     if find_repo_idx(repos, canon) is .Some(idx) {
         let valid: bool = std.Vec.view_linear(repos)[idx].base_still_valid()
         if !valid {
-            actor_detach(mut repos, canon, false, cache, 0u32)
+            actor_set_aside(mut repos, mut kept, canon, cache)
         }
     }
     if find_repo_idx(repos, canon) is .None {
-        match actor_ensure_attached(mut repos, mut next_repo_id, canon, false, false, cache) {
+        match actor_ensure_attached(mut repos, mut kept, mut next_repo_id, canon, false, false, cache) {
             .Ok(_) => {},
             .Err(w) => return .Err(w),
         }
@@ -646,6 +653,22 @@ priv fn actor_plan_search(
     let plan: PlanResult = target.plan_query(req, q, cache)
     std.Vec.push_linear(mut repos, move target)
     .Ok(move plan)
+}
+
+/// Detach a repo whose index was replaced, but keep what is known of its
+/// changes for when it is attached again.
+priv fn actor_set_aside(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    canon: str,
+    cache: GlobalCache,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let .Some(idx) = find_repo_idx(repos, canon) else { return }
+    let .Some(r) = take_repo_at(mut repos, idx) else { return }
+    r.drain_watcher(cache)
+    kept.insert(canon.clone(), r.journal.set_aside(spoor.index.wall_ms()))
+    cache.invalidate_repo(r.repo_id)
+    RepoState.close(move r)
 }
 
 priv fn actor_detach(
@@ -666,16 +689,24 @@ priv fn actor_detach(
 
 priv fn actor_maintain(
     mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
     cache: GlobalCache,
     repo_idle_ms: u64,
     now: u64,
     pid: u32,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    // No one came back for these: their session is over.
+    let wall: u64 = spoor.index.wall_ms()
+    for root in kept.keys() {
+        if kept.lookup(root) is .Some(j) && wall >= j.closed_ms && wall - j.closed_ms >= repo_idle_ms { let _ = kept.remove(root) }
+    }
     let keep: Vec<RepoState> = std.Vec.new_linear()
     while std.Vec.len_linear(repos) > 0u64 {
         match (try std.Vec.pop_linear(mut repos)) {
             .Ok(r) => {
                 if !r.base_still_valid() {
+                    r.drain_watcher(cache)
+                    kept.insert(r.root.clone(), r.journal.set_aside(wall))
                     cache.invalidate_repo(r.repo_id)
                     RepoState.close(move r)
                     continue

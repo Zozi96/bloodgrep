@@ -218,6 +218,41 @@ def main():
     assert said["SPOOR_NEEDLE"] == (again["total_matches"], again["total_files"]), (said, again)
     print("ok   an empty search says what was skipped and which names do match")
 
+    # The pinned tool list has room for a batch in search_code itself.
+    assert sc_props["also"]["type"] == "array" and sc_props["also"]["items"]["required"] == ["pattern"], sc_props
+    assert {"modified_since", "changed_this_session"} <= set(sc_props), sc_props
+    failed, doc = search(47, json=True, budget=1500, also=[{"pattern": "spoor_needle", "ignore_case": True}, {"pattern": "spoorNeedle"}, {"pattern": "ab(?=c)"}, "SPOOR_NEEDLE"])
+    doc = json.loads(doc)
+    assert not failed and [q["query"] for q in doc["queries"]] == [1, 2, 3, 4, 5], doc
+    assert doc["usage"]["tokens"] <= 1500 and doc["freshness"] == {"index": "none"}, doc
+    assert doc["queries"][0]["total_matches"] == again["total_matches"] <= doc["queries"][1]["total_matches"], doc
+    assert doc["queries"][2]["diagnostics"]["skipped"]["ignored"] == 2 and "error" in doc["queries"][3], doc
+    assert all(f["matches"] == [] for f in doc["queries"][4]["files"]) and doc["queries"][4]["shown_matches"] > 0, doc
+    failed, text = search(48, also=[{"pattern": "ab(?=c)"}, {"pattern": "main", "path": os.path.join(fixture, "no-such-dir")}])
+    assert not failed and "query 2: ab(?=c)\n  error: " in text and "query 3: main\n  error: no folder" in text and "\nstats: " in text, text
+    for bad in ({"also": []}, {"also": "x"}, {"also": [{}]}, {"also": [{"pattern": "x"}] * 10}, {"also": [{"pattern": "x"}], "cursor": "y"}, {"modified_since": "soon"}):
+        failed, text = search(49, **bad)
+        assert failed and text.startswith("search_code: "), (bad, text)
+    assert search(49, pattern="ab(?=c)", also=[{"pattern": "a(?=b)"}])[0]
+    print("ok   a batch goes through search_code, with one budget and a result for each")
+
+    failed, doc = search(50, json=True, changed_this_session=True)
+    doc = json.loads(doc)
+    assert not failed and doc["total_matches"] == 0 and doc["window"]["left_out_matches"] == again["total_matches"], doc
+    assert doc["window"]["session"]["complete"] is False, doc  # nobody watched: by modification time
+    fresh = os.path.join(fixture, "just_now.rs")
+    with open(fresh, "w") as f:
+        f.write("SPOOR_NEEDLE\n")
+    try:
+        doc = json.loads(search(50, json=True, changed_this_session=True)[1])
+        assert [os.path.basename(f["path"]) for f in doc["files"]] == ["just_now.rs"], doc
+        assert doc["usage"]["ruled_out_files"] == 0 and doc["usage"]["search_ms"] >= 0, doc
+        text = search(50, modified_since="2020-01-01", order="recent")[1]
+        assert "just_now.rs" in text.split("\n")[0] and "\nstats: " in text and "index none" in text, text
+    finally:
+        os.remove(fresh)
+    print("ok   windows, and a stamp on every result")
+
     # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",
           "params": {"name": "index_status", "arguments": {"path": fixture}}})

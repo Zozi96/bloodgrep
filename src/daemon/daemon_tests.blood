@@ -21,6 +21,8 @@ test "protocol codecs round trip and token compare" {
         max_per_file: 5u64,
         max_line_chars: 180u64,
         nominate_only: true,
+        mtime: true,
+        limit_ms: 1500,
     }
     let raw: Vec<u8> = encode_search_req(tok, req)
     assert raw[32u64] == OP_SEARCH
@@ -30,6 +32,7 @@ test "protocol codecs round trip and token compare" {
     assert dec.rel_prefix == "src"
     assert dec.rules.icase && dec.rules.word && !dec.rules.fixed
     assert dec.files_with_matches && !dec.fresh && dec.nominate_only
+    assert dec.mtime && dec.limit_ms == 1500 && !dec.for_ranking
 
     let nom: NominateResponse = NominateResponse {
         targets: [("/tmp/repo/src/a.rs", "a.rs")],
@@ -51,10 +54,14 @@ test "protocol codecs round trip and token compare" {
             path: "a.rs",
             total: 1u64,
             shown: [spoor.search.MatchRec { line: 7u64, text: "hello", clipped: false }],
+            changed_ms: 1234,
         }],
         total: 1u64,
         examined: 10u64,
         route: .NoIndex("no literal"),
+        ruled_out: 4,
+        cut_short: true,
+        watched: spoor.search.Watched { began_ms: 1000, since_ms: 1100, updated_ms: 1200, generation: 0xfeed },
     }
     let fraw: Vec<u8> = encode_found(found)
     let fcur: Cursor = Cursor.new(move fraw, 1u64)
@@ -62,6 +69,9 @@ test "protocol codecs round trip and token compare" {
     assert fdec.total == 1u64 && fdec.examined == 10u64
     assert fdec.files.len() == 1u64 && fdec.files[0u64].shown[0u64].line == 7u64
     assert fdec.route is .NoIndex(_)
+    assert fdec.ruled_out == 4 && fdec.cut_short && fdec.files[0].changed_ms == 1234
+    let w: spoor.search.Watched = fdec.watched
+    assert w.began_ms == 1000 && w.since_ms == 1100 && w.updated_ms == 1200 && w.generation == 0xfeed
 }
 
 test "sharded LRU cache searches in place, evicts tail, and invalidates" {

@@ -81,7 +81,7 @@ pub struct Asked {
 pub const BUDGET_MS: u64 = 2000
 
 /// Results this small can mean that the name is mostly spelled otherwise.
-priv const FEW: u64 = 2
+pub const FEW: u64 = 2
 /// Unasked-for work on a search that did find something stays below this.
 priv const FEW_BUDGET_MS: u64 = 200
 priv const MAX_SUGGESTIONS: u64 = 5
@@ -95,7 +95,8 @@ pub fn explain(found: spoor.search.Found, a: Asked, budget_ms: u64) -> Explained
     let half: u64 = start + budget_ms / 2
     let scope: spoor.files.Scope = spoor.files.scope_until(a.root, a.options.filters, half)
     let d: Diagnostics = diagnose(found, a, scope, half)
-    let suggestions: Vec<Suggestion> = near_misses(found, a, scope.files, start + budget_ms, mut d.partial)
+    // Matches that only a window leaves out were not misspelled.
+    let suggestions: Vec<Suggestion> = if found.older.matches > 0 { [] } else { near_misses(found, a, scope.files, start + budget_ms, mut d.partial) }
     Explained { diagnostics: .Some(d), suggestions: move suggestions }
 }
 
@@ -105,11 +106,7 @@ priv fn diagnose(found: spoor.search.Found, a: Asked, scope: spoor.files.Scope, 
     let home: Option<(str, str)> = spoor.index.find_index_root(a.root)
     let d: Diagnostics = Diagnostics {
         by_index: found.route is .Index,
-        index: match found.listing {
-            .Daemon => .Live,
-            .Index => .Unchecked,
-            .Disk => if found.route is .Index { .Current } else if home is .Some(_) { .Unused } else { .Missing },
-        },
+        index: state(found, home.is_some()),
         examined: found.examined,
         binary: found.binary,
         unreadable: found.unreadable + scope.unreadable,
@@ -207,6 +204,8 @@ priv fn look_up(a: Asked, listing: spoor.search.Listing, files: Vec<spoor.files.
             spoor.search.carry_out(spoor.search.plan_from_targets(a.root, targets, 0, 0, .Scan, .Disk, options), q)
         },
     }
+    if found.cut_short { return .None }
+    spoor.search.keep_changed(mut found, options.window)
     .Some((found.total, found.files.len()))
 }
 

@@ -52,6 +52,7 @@ pub struct Described {
     /// Wall clock, milliseconds since 1970.
     pub created_ms: u64,
     pub updated_ms: u64,
+    pub generation: u64,
     /// What a refresh would fold in.
     pub added: u64,
     pub changed: u64,
@@ -397,9 +398,11 @@ pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs {
     let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(root, base_hdr.header_hash)
     let next_id: u64 = base_hdr.next_id.to_u64()
     let updated_ms: u64 = base_hdr.updated_ms
+    let tombstones: u64 = 0
     if maybe_delta is .Some((_, dh)) {
         if dh.next_id.to_u64() > next_id { next_id = dh.next_id.to_u64() }
         if dh.updated_ms > updated_ms { updated_ms = dh.updated_ms }
+        tombstones = dh.tombstone_count.to_u64()
     }
     let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], root, "")?
     let d: Diff = compare(rows, files)
@@ -415,11 +418,41 @@ pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs {
         stale: if next_id > file_count { next_id - file_count } else { 0u64 },
         created_ms: base_hdr.created_ms,
         updated_ms: updated_ms,
+        generation: generation(base_hdr.header_hash, next_id.to_u32(), tombstones),
         added: d.fold.len() - d.changed,
         changed: d.changed,
         gone: d.dropped.len() - d.changed,
         unchanged: d.unchanged,
     }
+}
+
+/// When the index last changed, and which state of it this is.
+@derive(Copy)
+pub struct Version {
+    /// Milliseconds since 1970.
+    pub updated_ms: u64,
+    pub generation: u64,
+}
+
+/// A number for one state of an index: it is another one after every file
+/// that is added, changed or removed, and after a rebuild. In memory and on
+/// disk the same state has the same number.
+pub fn generation(base_tag: u64, next_id: u32, tombstones: u64) -> u64 {
+    spoor.contract.hash_u64(spoor.contract.hash_u64(base_tag, next_id.to_u64()), tombstones)
+}
+
+/// The version of the index on disk.
+pub fn version_of(root: str) -> Option<Version> needs { std.sys.Fs } {
+    let opened: std.Result<(std.ReadMap, BaseHeader), Fault> = try open_base_map(root)
+    let .Ok((base_map, h)) = move opened else { return .None }
+    defer { let _ = try std.ReadMap.close(move base_map) }
+    let v: Version = Version { updated_ms: h.updated_ms, generation: generation(h.header_hash, h.next_id, 0) }
+    if move open_delta_map(root, h.header_hash) is .Some((dm, dh)) {
+        defer { let _ = try std.ReadMap.close(move dm) }
+        v.updated_ms = std.num.max(v.updated_ms, dh.updated_ms)
+        v.generation = generation(h.header_hash, std.num.max(h.next_id, dh.next_id), dh.tombstone_count.to_u64())
+    }
+    .Some(v)
 }
 
 /// How far the files under `rel_prefix` have moved on from the index.

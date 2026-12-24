@@ -1,0 +1,67 @@
+namespace spoor.search
+
+// ---------- tests ----------
+
+test "a time is an age or a UTC date" {
+    let now: i64 = 1000000000000000000
+    assert parse_since("90m", now) == .Some(now - 5400000000000) && parse_since("2h", now) == .Some(now - 7200000000000)
+    assert parse_since("1w", now) == parse_since("7d", now) && parse_since("30s", now) == .Some(now - 30000000000)
+    // Checked against `date -u -d ... +%s`.
+    assert parse_since("2026-12-24", now) == .Some(1798070400000000000)
+    assert parse_since("2026-12-24T18:30Z", now) == .Some(1798137000000000000) && parse_since("2024-02-29T23:59:59Z", now) == .Some(1709251199000000000)
+    for bad in ["", "h", "2", "2x", "-2h", "2 h", "2026-02-29", "2026-13-01", "2026-12-24T18:30", "2026-12-24T24:00Z", "2026-12-24 18:30Z", "99999999999999d", "yesterday"] {
+        assert parse_since(bad, now) is .None
+    }
+    // Longer ago than 1970 is any time, not "no window".
+    assert parse_since("900w", now) is .Some(_) && parse_since("9000w", now) == .Some(1)
+    assert utc(1798137000000) == "2026-12-24T18:30:00Z" && utc(1709251199000) == "2024-02-29T23:59:59Z" && utc(0) == "1970-01-01T00:00:00Z"
+}
+
+priv fn dated(files: Vec<(str, i64, u64)>) -> Found {
+    let f: Found = Found { root: ".", filters: spoor.files.Filters {}, files: [], total: 0, examined: 9, route: .Scan }
+    for (path, mtime_ms, changed_ms) in files {
+        f.files.push(FileRec { path: path.clone(), total: 2, shown: [], mtime_ns: mtime_ms * 1000000, changed_ms: changed_ms })
+        f.total += 2
+    }
+    f
+}
+
+test "a window counts what it leaves out" {
+    let all: Found = dated([("old", 100, 0), ("new", 500, 0), ("moved", 100, 450)])
+    let f: Found = all.clone()
+    keep_changed(mut f, Window {})
+    assert f.files.len() == 3 && f.older.files == 0
+    keep_changed(mut f, Window { since_ns: 500000000 })
+    assert f.files.len() == 1 && f.files[0].path == "new" && f.total == 2 && f.older.files == 2 && f.older.matches == 4
+    // A session has what was modified in it and what the daemon saw change.
+    let s: Found = all.clone()
+    s.watched = Watched { began_ms: 200, since_ms: 200 }
+    keep_changed(mut s, Window { session: true, session_ms: 400 })
+    assert s.files.len() == 2 && s.files[0].path == "new" && s.files[1].path == "moved" && s.older.files == 1
+    assert session_complete(s, Window { session: true, session_ms: 400 }) && !session_complete(s, Window { session: true, session_ms: 100 })
+    // Without its own start, it is as long as the daemon has watched.
+    let d: Found = all.clone()
+    d.watched = Watched { began_ms: 460, since_ms: 460 }
+    keep_changed(mut d, Window { session: true })
+    assert d.files.len() == 1 && d.files[0].path == "new"
+    // Nobody knows of a session: nothing is made up.
+    let none: Found = all.clone()
+    keep_changed(mut none, Window { session: true })
+    assert none.files.len() == 0 && none.older.files == 3 && window_notes(none, Window { session: true }).len() == 2
+}
+
+test "a search stops at its deadline and says so" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-deadline")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            for i in 0..40 { std.sys.write_text("$root/f$i.txt", "needle")? }
+            let q: spoor.query.Query = spoor.query.compile("needle", spoor.query.Rules {})?
+            let late: Found = run(root, q, Options { deadline_ms: 1 })
+            assert late.cut_short && late.total == 0
+            let done: Found = run(root, q, Options { deadline_ms: spoor.index.now_ms() + 60000 })
+            assert !done.cut_short && done.total == 40
+        }
+    }
+}

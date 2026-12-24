@@ -27,7 +27,9 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --include-noise --hidden --no-ignore")
     std.sys.Stdio.eprintln("                --json --files-only -l --files-with-matches")
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
-    std.sys.Stdio.eprintln("                --order ranked|walk, --cursor TOKEN, --overview, --no-overview")
+    std.sys.Stdio.eprintln("                --order ranked|walk|recent, --cursor TOKEN, --overview, --no-overview")
+    std.sys.Stdio.eprintln("                --modified-since TIME (90m, 2h, 3d, 2026-12-24), --changed-this-session")
+    std.sys.Stdio.eprintln("                --also PATTERN (repeatable; one budget for all), --timeout SECONDS, --stats")
 }
 
 pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
@@ -45,6 +47,10 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     let order: Option<spoor.rank.Order> = .None
     let token: Option<str> = .None
     let overview: spoor.budget.Overview = .Auto
+    let since: str = ""
+    let also: Vec<str> = []
+    let limit_s: Option<u64> = .None
+    let want_stats: bool = false
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
@@ -93,7 +99,11 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
             overview = .On
         } else if a == "--no-overview" {
             overview = .Off
-        } else if a == "--cursor" || a == "--order" {
+        } else if a == "--changed-this-session" {
+            options.window.session = true
+        } else if a == "--stats" {
+            want_stats = true
+        } else if a == "--cursor" || a == "--order" || a == "--also" || a == "--modified-since" || a == "--timeout" {
             if i + 1 >= args.len() {
                 complain("spoor search: $a needs a value")
                 return 2
@@ -101,12 +111,30 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
             let v: str = args[i + 1].clone()
             if a == "--cursor" {
                 token = .Some(v)
+            } else if a == "--also" {
+                also.push(v)
+            } else if a == "--modified-since" {
+                let .Some(ns) = spoor.search.parse_since(v, std.sys.Clock.wall().ns) else {
+                    complain("spoor search: --modified-since is an age such as 90m, 2h, 3d or 1w, or a UTC time such as 2026-12-24 or 2026-12-24T18:30Z, not $v")
+                    return 2
+                }
+                options.window.since_ns = ns
+                since = v
+            } else if a == "--timeout" {
+                let n: u64 = std.num.parse_u64(v) ?? std.u64.MAX
+                if n > MCP_TIMEOUT_MAX_S {
+                    complain("spoor search: --timeout needs whole seconds, 0 (no limit) to $MCP_TIMEOUT_MAX_S")
+                    return 2
+                }
+                limit_s = .Some(n)
             } else if v == "ranked" {
                 order = .Some(.Ranked)
             } else if v == "walk" {
                 order = .Some(.Walk)
+            } else if v == "recent" {
+                order = .Some(.Recent)
             } else {
-                complain("spoor search: --order is ranked or walk, not $v")
+                complain("spoor search: --order is ranked, walk or recent, not $v")
                 return 2
             }
             i += 1
@@ -145,6 +173,24 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         complain("spoor search: --scan and --index conflict; pass only one")
         return 2
     }
+    if also.len() == 0 && limit_s is .Some(_) {
+        complain("spoor search: --timeout is for searches with --also")
+        return 2
+    }
+    if also.len() > 0 {
+        if token.is_some() {
+            complain("spoor search: a cursor belongs to one search; repeat it without --also")
+            return 2
+        }
+        if also.len() >= spoor.batch.MOST {
+            complain("spoor search: at most ${spoor.batch.MOST} patterns in one call")
+            return 2
+        }
+        if force_scan { options.use_index = .Never }
+        let patterns: Vec<str> = [pattern]
+        for p in also { patterns.push(p.clone()) }
+        return search_all(version, patterns, rules, root, options, shape, order ?? .Ranked, since, overview, no_daemon, limit_s ?? MCP_TIMEOUT_S)
+    }
     let q: spoor.query.Query = try { spoor.query.compile(pattern, rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => {
         complain("spoor: regex refused from=${f} to=${t} why=$w")
         return 2
@@ -168,9 +214,9 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     if force_scan { options.use_index = .Never }
     // Plain text stays as it always was, in walk order, until something
     // that needs pages is asked for.
-    let paged: bool = shape.json || token.is_some() || overview == .On || order is .Some(.Ranked)
+    let paged: bool = shape.json || token.is_some() || overview == .On || order is .Some(.Ranked) || order is .Some(.Recent)
     let page: spoor.budget.Request = try {
-        spoor.budget.request(pattern, rules, q, root, options, shape, order ?? .Ranked, overview, token)?
+        spoor.budget.request(pattern, rules, q, root, options, shape, order ?? .Ranked, since, overview, token)?
     } catch { spoor.contract.BadCursor { why: w } => {
         complain("spoor search: $w")
         return 2
@@ -186,9 +232,13 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
                     .Index | .Scan => (),
                 }
                 asked.took_ms = now_ms() - started_ms
-                return show(move found, shape, page, paged, asked)
+                return show(move found, shape, page, paged, asked, want_stats)
             }
         }
+    }
+    if options.window.session {
+        complain(NO_SESSION)
+        return 2
     }
     let plan: spoor.search.Plan = spoor.search.plan(root, q, options)
     match plan.route {
@@ -197,27 +247,78 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     }
     let found: spoor.search.Found = spoor.search.carry_out(move plan, q)
     asked.took_ms = now_ms() - started_ms
-    show(move found, shape, page, paged, asked)
+    show(move found, shape, page, paged, asked, want_stats)
 }
 
 /// Print a result and return the exit code of the search.
-priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, asked_page: spoor.budget.Request, paged: bool, asked: spoor.explain.Asked) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn show(move found: spoor.search.Found, shape: spoor.budget.Shape, asked_page: spoor.budget.Request, paged: bool, asked: spoor.explain.Asked, want_stats: bool) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let page: spoor.budget.Request = asked_page.clone()
+    let window: spoor.search.Window = asked.options.window
+    spoor.search.keep_changed(mut found, window)
+    let before: u64 = now_ms()
     // A page past the first belongs to a result that was explained before.
-    if page.cursor is .None { page.explained = spoor.explain.explain(found, asked, spoor.explain.BUDGET_MS) }
+    let explained: bool = page.cursor is .None && found.total <= spoor.explain.FEW
+    if explained { page.explained = spoor.explain.explain(found, asked, spoor.explain.BUDGET_MS) }
+    let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
+        fresh: spoor.explain.freshness(found, asked.root, page.explained), search_ms: asked.took_ms,
+        explain_ms: if explained { .Some(now_ms() - before) } else { .None },
+        examined: found.examined, ruled_out: found.ruled_out,
+    }
+    for line in spoor.search.window_notes(found, window) { complain("spoor: $line") }
     if !shape.json { for line in spoor.explain.notes(page.explained, true) { complain("spoor: $line") } }
     let total: u64 = found.total
     let text: str = ""
+    let stats: str = ""
     if paged {
+        page.telemetry = .Some(t)
         let p: spoor.budget.Paged = spoor.budget.present_page(move found, page)
         if p.drifted { complain("spoor: ${spoor.budget.DRIFTED}") }
         total = p.total
         text = p.text
+        stats = p.stats
     } else {
         text = spoor.budget.present(found, shape)
+        // Plain text is what it always was, on stderr too.
+        if want_stats { stats = spoor.budget.stats_of(t, text) }
     }
+    if stats.len() > 0 { complain("spoor: $stats") }
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
     if total > 0 { 0 } else { 1 }
+}
+
+priv const NO_SESSION: str = "spoor search: --changed-this-session needs the daemon and an index at the root of the repo, to tell what changed; use --modified-since instead"
+
+/// Several patterns with one budget and one time limit (ADR-0005 §8).
+priv fn search_all(version: str, patterns: Vec<str>, rules: spoor.query.Rules, root: str, options: spoor.search.Options, shape: spoor.budget.Shape, order: spoor.rank.Order, since: str, overview: spoor.budget.Overview, no_daemon: bool, limit_s: u64) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let queries: Vec<spoor.batch.Query> = []
+    for p in patterns { queries.push(spoor.batch.Query { pattern: p.clone(), rules: rules, root: root.clone(), options: options.clone() }) }
+    let started_ms: u64 = now_ms()
+    let answers: Vec<spoor.batch.Answer> = spoor.batch.run(queries, spoor.batch.Shared {
+        version: version.clone(), no_daemon: no_daemon, killable: false, deadline_ms: if limit_s > 0 { started_ms + limit_s * 1000 } else { 0 },
+    })
+    let failed: bool = false
+    for i in 0..answers.len() {
+        if options.window.session && answers[i].found is .Some(f) && f.listing != .Daemon {
+            complain(NO_SESSION)
+            return 2
+        }
+        if answers[i].error.len() > 0 {
+            failed = true
+            complain("spoor: query ${i + 1}: ${answers[i].error}")
+        }
+        if answers[i].found is .Some(f) {
+            match f.route {
+                .FewFiles(why) | .NoIndex(why) => complain("spoor: query ${i + 1}: scanned ($why)"),
+                .Index | .Scan => (),
+            }
+            for line in spoor.search.window_notes(f, options.window) { complain("spoor: query ${i + 1}: $line") }
+        }
+        if !shape.json { for line in spoor.explain.notes(answers[i].explained, true) { complain("spoor: query ${i + 1}: $line") } }
+    }
+    let p: spoor.budget.Paged = spoor.batch.present(queries, move answers, shape, order, since, overview, false, 0)
+    if p.stats.len() > 0 { complain("spoor: ${p.stats}") }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(p.text))? } catch { std.sys.IoError { .. } => () }
+    if p.total > 0 { 0 } else if failed { 2 } else { 1 }
 }
 
 pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
@@ -297,6 +398,7 @@ pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, spoor.dae
     say("root: ${d.root}")
     say("files: ${d.files} (${d.binary} binary), ${d.stale} stale entries")
     say("size: ${d.bytes} bytes, created_ms: ${d.created_ms}, updated_ms: ${d.updated_ms} (age ${age_s}s)")
+    say("generation: ${spoor.budget.generation_text(d.generation)}")
     say("pending: +${d.added} new, ~${d.changed} changed, -${d.gone} gone (${d.unchanged} unchanged)")
     if spoor.daemon.current_ping() is .Some(p) {
         let canon: str = spoor.index.resolved(root) ?? root

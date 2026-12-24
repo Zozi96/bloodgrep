@@ -274,23 +274,37 @@ pub fn nominate(root: str, files: Vec<bloodgrep.files.WalkRow>, required: Vec<st
 
 /// Full walk+stat freshness nomination against `base.bgi` + `delta.bgi` (used by `--fresh`).
 pub fn nominate_fresh(root: str, files: Vec<bloodgrep.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    nominate_fresh_scoped(root, "", files, required)?
+}
+
+/// Full walk+stat freshness nomination scoped to `rel_prefix` (`""` = whole repo).
+/// Each `WalkRow.rel` is relative to the searched subdirectory and is matched against
+/// repo-relative index entries via `rel_prefix`.
+pub fn nominate_fresh_scoped(
+    repo_root: str,
+    rel_prefix: str,
+    files: Vec<bloodgrep.files.WalkRow>,
+    required: Vec<str>,
+) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
     if !can_nominate(required) {
         fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
-    let (base_map, base_hdr) = try { open_base_map(root)? } catch { f => fail Unusable { why: advice(f, root) } }
+    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
     let base_bytes: [u8] = base_map.view_of()
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(root, base_hdr.header_hash)
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
     let base_hits: Vec<u32> = try { base_hits_for(base_bytes, base_hdr, required.clone())? } catch { f => {
         if move maybe_delta is .Some((dm, _)) { let _ = try std.ReadMap.close(move dm) }
-        fail Unusable { why: advice(f, root) }
+        fail Unusable { why: advice(f, repo_root) }
     } }
-    let (rows, delta_hits) = load_all_live_rows(base_bytes, base_hdr, move maybe_delta, required, root)?
+    let (rows, delta_hits) = load_all_live_rows(base_bytes, base_hdr, move maybe_delta, required, repo_root, rel_prefix)?
     let hits: Vec<u32> = union_sorted(base_hits, delta_hits)
     let known: Map<str, Row> = by_path(rows)
     let n: Nomination = Nomination { read: [], ruled_out: 0u64 }
+    let prefix_empty: bool = rel_prefix.len() == 0u64
     for f in files {
-        if known.lookup(f.rel) is .Some(r) {
+        let key: str = if prefix_empty { f.rel.clone() } else { "$rel_prefix/${f.rel}" }
+        if known.lookup(key) is .Some(r) {
             if fresh(r, f) {
                 if r.binary { continue }
                 if !contains_sorted(hits, r.id.to_u32()) {
@@ -310,10 +324,13 @@ priv fn load_all_live_rows(
     move maybe_delta: Option<(std.ReadMap, DeltaHeader)>,
     required: Vec<str>,
     root: str,
+    rel_prefix: str,
 ) -> (Vec<Row>, Vec<u32>) needs { std.sys.Fs } fails { Unusable } {
     let tombs: Set<u32> = Set.new()
     let delta_rows: Vec<Row> = []
     let delta_hits: Vec<u32> = []
+    let prefix_bytes: [u8] = std.bytes.of_str(rel_prefix)
+    let prefix_empty: bool = prefix_bytes.len == 0u64
     if move maybe_delta is .Some((dm, dh)) {
         defer { let _ = try std.ReadMap.close(move dm) }
         let db: [u8] = dm.view_of()
@@ -323,7 +340,7 @@ priv fn load_all_live_rows(
         }
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, root) } }
-            if !tombs.contains(fe.id) {
+            if !tombs.contains(fe.id) && (prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes)) {
                 delta_rows.push(Row { id: fe.id.to_u64(), path: fe.path, mtime_ns: fe.mtime_ns, size: fe.size, binary: fe.binary })
             }
         }
@@ -331,6 +348,7 @@ priv fn load_all_live_rows(
     let rows: Vec<Row> = Vec.with_capacity(base_hdr.file_count.to_u64() + delta_rows.len())
     for i in 0u32..base_hdr.file_count {
         if tombs.contains(i) { continue }
+        if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
         let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, root) } }
         rows.push(Row { id: fe.id.to_u64(), path: fe.path, mtime_ns: fe.mtime_ns, size: fe.size, binary: fe.binary })
     }
@@ -362,7 +380,7 @@ pub fn describe(root: str, files: Vec<bloodgrep.files.WalkRow>) -> Described nee
         if dh.next_id.to_u64() > next_id { next_id = dh.next_id.to_u64() }
         if dh.updated_ms > updated_ms { updated_ms = dh.updated_ms }
     }
-    let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], root)?
+    let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], root, "")?
     let d: Diff = compare(rows, files)
     let binary: u64 = 0u64
     for r in rows { if r.binary { binary += 1u64 } }
@@ -410,7 +428,7 @@ priv fn refresh_locked(root: str, files: Vec<bloodgrep.files.WalkRow>, rebuild: 
             base_tag = bh.header_hash
             base_next_id = bh.next_id
             let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(root, base_tag)
-            let loaded: (Vec<Row>, Vec<u32>) = load_all_live_rows(bm.view_of(), bh, move maybe_delta, [], root)?
+            let loaded: (Vec<Row>, Vec<u32>) = load_all_live_rows(bm.view_of(), bh, move maybe_delta, [], root, "")?
             existing_rows = move loaded.0
         },
         .Err(f) => {

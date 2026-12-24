@@ -121,6 +121,9 @@ jobs:
           "$dest/blood" --version
           clang --version
 
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
       - name: Check and run Blood tests
         run: |
           blood check

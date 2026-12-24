@@ -1,6 +1,6 @@
 # 0005: Agent output contract, ranked pages, and rollups
 
-- **Status:** Accepted for §1–§4 (v0.2 Wave 1, implemented). §5 is direction, not decided.
+- **Status:** Accepted for §1–§4 (v0.2 Wave 1) and §5 (Wave 2), implemented. §6 is a constraint on later work. §7 is direction, not decided.
 - **Date:** 2026-12-24
 - **Extends:** [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md)
 - **Replaces:** the first draft of this ADR (commit `6791993`). See "What changed from the draft".
@@ -17,7 +17,7 @@ One rule comes before the others: ranking decides **what is shown first**. It ne
 
 - `"schema": "spoor.search/v1"` is the first key of every document. The keys that existed before keep their names, types and meaning. Within v1, keys are only added; anything else is `v2`.
 - Every match has an `id`, `<path>#L<line>`, with the path as emitted. It names a place, not content. To take it apart, split at the last `#L`.
-- Optional keys appear only when they say something: `next`, `rollup`, `repeats`, `earlier_matches`, `uncollected_matches`, `cursor_drift`.
+- Optional keys appear only when they say something: `next`, `rollup`, `repeats`, `earlier_matches`, `uncollected_matches`, `cursor_drift`, and since Wave 2 `diagnostics` and `suggestions` (§5).
 - `shown_matches + omitted_matches + earlier_matches = total_matches` on every page. `truncated` means that something is still left.
 - With `files_only`, `matches` is now empty. It used to hold lines that the option promises to leave out.
 
@@ -59,7 +59,7 @@ When a first page shows fewer than half of 20 or more matched files, it adds cou
 
 New: `spoor.contract` -> `query`, `files`; `spoor.rank` -> `search`, `contract`. Changed: `budget` -> `rank`, `contract`, `search`, `query`; `cli` and `mcp` also -> `rank`, `contract`. Still acyclic.
 
-The daemon's search reply now carries ranking signals, so its opcode is new (7). A client and daemon that disagree get "unknown op", and the client searches by itself.
+The daemon's search reply now carries ranking signals, so its opcode is new (7; see §5 for 8). A client and daemon that disagree get "unknown op", and the client searches by itself.
 
 ## What changed from the draft
 
@@ -80,9 +80,34 @@ The daemon's search reply now carries ranking signals, so its opcode is new (7).
 - **Cost:** medians on the 51k-file corpus, JSON through the daemon, before and after: 4 → 4 ms, 4 → 8 ms and 16 → 27 ms for three selective queries. When all 51,006 files match: 157 → about 415–450 ms. The draft's target of 5% is not met. The time goes to a `stat` per matched file, more lines per file, and sorting.
 - Ranking is a guess and can be wrong. `--order walk` is the way out, and totals never depend on it.
 
-## 5. Later waves (not decided)
+## 5. Empty results (v0.2 Wave 2)
 
-- **Zero results:** say what was skipped, and suggest verified near misses.
+A search that finds nothing is explained, in `diagnostics` and `suggestions` in JSON and as notes in text. Both keys are additive, so the schema stays `v1`. One rule comes before the others: **every number was counted, and every suggestion was looked up, for that search.** What was not found out is left out, and `partial` says so.
+
+- **Skipped files** come from the walk itself: the tree is walked with and without the ignore rules, and the difference is what they leave out. There is no second reading of `.gitignore` that could disagree. A file can count for several reasons, so that each number is true by itself. `.git` and `.spoor` are not counted.
+- **Binary and unreadable files** are counted by the search as it passes them over, or by the index, which knows the binary ones. The daemon's replies carry both, so its opcode is new again (8).
+- **The index** is `current` or `stale` after comparing it with the disk (`--no-daemon`), and `live` with the daemon. If the daemon knows fewer files than are on disk, that is `stale` too. A scan says `none` or `unused`: it reads every file, so the index cannot be the reason.
+- **Near misses** start from the whole names in the pattern of 4 letters or more; `get\w+` has none. Names in the searched files are compared: the same up to case, the same words joined otherwise, or similar. Similar means at least half of all trigrams shared, or one typing mistake in 5 letters or more; names with different digits never are. The trigrams of the index only decide which files are read first (at most 2,000). A scan reads them all.
+- Each of at most 5 suggestions is then searched for with the same rules, filters and route, put in its place in the pattern if that matches, else by itself. A name that is in the files as typed gets no suggestions, and similar names are left out when there is another spelling.
+- **Few results:** with 1 or 2 matches, a pattern that is a single name gets its usual other spellings, looked up in at most 200 ms. There are no diagnostics, and nothing is read to find similar names.
+- **Limits:** 2 seconds, and in MCP at most half of what is left of the time limit. A pattern that needs the PikeVM is never tried with a suggestion in it. In a short token budget, suggestions go first, then diagnostics; no match gives way to them.
+
+New module: `spoor.explain` -> `search`, `daemon`, `index`, `files`, `query`. Changed: `budget`, `cli` and `mcp` also -> `explain`. Still acyclic.
+
+**Cost**, only for searches that find nothing; medians: Django (7,000 files) about 250–300 ms with the index and 0.5–0.8 s on a scan, from under 10 and about 95 ms. 51,000 files: 0.15–0.3 s with the daemon, 0.3–1 s with `--no-daemon`, 2.1 s on a scan.
+
+## 6. Addendum: room for symbols (v0.3, design note only)
+
+v0.3 plans symbol queries (`find_symbol`, approximate callers, `explore`) that work at query time, on top of the daemon's `nominate_only`: the index names files, and the symbols are read from them as they are now. Nothing of that is built here. The contract must not stand in its way, so:
+
+- **An id names a place, not a kind of result.** A symbol result points to its lines with the same `<path>#L<line>`, and an id from `search_code` can be the input of a symbol query. What a symbol adds, such as its name, kind, end line or confidence, goes in new keys. The form of the id does not change.
+- **A cursor belongs to a list of pieces, not to text matches.** Its fingerprint covers whatever decides that list. A symbol query uses its own fingerprint, with the kind of query in it, so that cursors of one are refused by the other. A piece can be a symbol or a caller; offset, stamp and narrowing keep their meaning.
+- **The output layer takes results, it does not make them.** `budget` and `contract` must not assume that a piece came from a regex match, or that there is one query per response. A different kind of document gets its own `schema` name, not a `v2` of this one.
+- **Approximate means marked.** Callers found by name are guesses. They say so in the result, and totals never mix them with verified matches.
+- **`nominate_only` stays a nomination.** It returns files to read, never symbols.
+
+## 7. Later waves (not decided)
+
 - **Batch queries** with one shared budget, **working set** from the daemon's watch events, and **cost per response**. New keys are additive in v1.
 - **Expanding an id** to the lines around it.
 - **Session memory:** cursors and ids do not depend on a session, so it can be added without `v2`.

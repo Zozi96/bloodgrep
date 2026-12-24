@@ -6,3 +6,6 @@
 __pycache__/
 .bloodgrep/
 evals/results/
+website/node_modules/
+website/build/
+website/.docusaurus/

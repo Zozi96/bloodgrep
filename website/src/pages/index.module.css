@@ -1,0 +1,224 @@
+.hero {
+  padding: 5.5rem 0 4rem;
+  text-align: left;
+  position: relative;
+  overflow: hidden;
+  border-bottom: 1px solid #262626;
+}
+
+.heroInner {
+  max-width: 1080px;
+  padding-inline: 1.5rem;
+  margin: 0 auto;
+}
+
+.wordmark {
+  display: block;
+  max-width: min(430px, 80vw);
+  height: auto;
+  margin-bottom: 1.6rem;
+}
+
+.statNum {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: clamp(1.7rem, 3.6vw, 2.6rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: #ff4d5e;
+  line-height: 1.05;
+  margin-bottom: 0.35rem;
+  white-space: nowrap;
+}
+
+.statsGrid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+}
+@media screen and (max-width: 1000px) {
+  .statsGrid { grid-template-columns: 1fr; }
+}
+
+.heroTitle {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: clamp(2.6rem, 7vw, 4.6rem);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.02;
+  margin: 0 0 1rem;
+  color: #f7f4ef;
+}
+.heroTitle em {
+  font-style: normal;
+  color: #ff4d5e;
+}
+
+.heroSub {
+  font-size: clamp(1.05rem, 2.2vw, 1.3rem);
+  color: #b9b4ad;
+  max-width: 640px;
+  line-height: 1.55;
+  margin-bottom: 2rem;
+}
+
+.terminal {
+  background: #0d0b0c;
+  border: 1px solid #33222a;
+  border-radius: 10px;
+  max-width: 760px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  margin-bottom: 2.2rem;
+}
+.terminalBar {
+  display: flex;
+  gap: 7px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #262626;
+  background: #141414;
+}
+.terminalBar span {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #3a3a3a;
+}
+.terminalBar span:first-child {
+  background: #dc1f3a;
+}
+.terminal pre {
+  margin: 0;
+  padding: 18px 20px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.84rem;
+  line-height: 1.65;
+  color: #d8d3cc;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere; /* last resort only; <wbr> and spaces break first */
+  background: transparent;
+  border: none;
+}
+/* One block per terminal line; soft-wrapped continuations hang-indent so a
+   wrapped line never reads as a new one. Match lines hang under their code. */
+.termLine,
+.termMatch {
+  display: block;
+  padding-left: 4ch;
+  text-indent: -4ch;
+}
+.termMatch {
+  padding-left: 6ch;
+  text-indent: -6ch;
+}
+.prompt { color: #ff4d5e; }
+.hit { color: #ffb3bc; }
+.dim { color: #8a8a8a; }
+
+.buttons {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.btnPrimary,
+.btnGhost {
+  white-space: nowrap;
+}
+.btnPrimary {
+  background: #dc1f3a;
+  color: #fff5f6 !important;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 600;
+  padding: 0.8rem 1.6rem;
+  border-radius: 6px;
+  text-decoration: none !important;
+}
+.btnPrimary:hover { background: #b8152f; }
+.btnGhost {
+  border: 1px solid #8a5566;
+  color: #f2f0ec !important;
+  font-family: 'JetBrains Mono', monospace;
+  padding: 0.8rem 1.6rem;
+  border-radius: 6px;
+  text-decoration: none !important;
+}
+.btnGhost:hover { border-color: #ff4d5e; }
+
+.section {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 3.6rem 1.5rem 0.6rem;
+}
+.section:last-child {
+  padding-bottom: 3rem;
+}
+.sectionTitle {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 1.7rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: #f7f4ef;
+  margin-bottom: 0.4rem;
+}
+.sectionSub { color: #b9b4ad; margin-bottom: 1.8rem; max-width: 680px; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+}
+.card {
+  background: #121011;
+  border: 1px solid #2c2126;
+  border-radius: 10px;
+  padding: 1.3rem 1.3rem 1.1rem;
+}
+.card h3 {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 1.02rem;
+  color: #ff8291;
+  margin-bottom: 0.5rem;
+}
+.card p { color: #b9b4ad; font-size: 0.94rem; line-height: 1.55; margin: 0; }
+.card code { font-size: 0.82rem; }
+
+/* Inline code is one token: never break `-l` at its hyphen or
+   `bloodgrep setup` at its space. Code blocks (pre > code) are untouched. */
+.hero :not(pre) > code,
+.main :not(pre) > code {
+  white-space: nowrap;
+}
+/* Hyphenated tokens and compounds in prose that must not split (tgrep-serve). */
+.nobr { white-space: nowrap; }
+
+.agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.agent {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.9rem;
+  border: 1px solid #3d2831;
+  background: #171114;
+  color: #f2f0ec;
+  padding: 0.55rem 1rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+@media screen and (min-width: 641px) and (max-width: 1000px) {
+  .grid { grid-template-columns: repeat(2, 1fr); }
+}
+
+@media screen and (max-width: 640px) {
+  .grid { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .hero { padding: 3.4rem 0 2.6rem; }
+  .section { padding: 2.4rem 1.1rem 0.4rem; }
+  .terminal pre {
+    font-size: 0.74rem;
+    padding: 14px;
+  }
+}

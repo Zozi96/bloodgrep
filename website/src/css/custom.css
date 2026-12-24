@@ -1,0 +1,206 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;800&family=Inter:wght@400;500;600;700&display=swap');
+
+:root {
+  --ifm-color-primary: #ff4d5e;
+  --ifm-color-primary-dark: #e83647;
+  --ifm-color-primary-darker: #dc1f3a;
+  --ifm-color-primary-darkest: #a3122a;
+  --ifm-color-primary-light: #ff6b7a;
+  --ifm-color-primary-lighter: #ff8291;
+  --ifm-color-primary-lightest: #ffb3bc;
+  --ifm-font-family-base: 'Inter', system-ui, sans-serif;
+  --ifm-font-family-monospace: 'JetBrains Mono', ui-monospace, monospace;
+  --ifm-heading-font-family: 'JetBrains Mono', ui-monospace, monospace;
+  --ifm-code-font-size: 92%;
+  --ifm-background-color: #0a0a0a;
+  --docusaurus-highlighted-code-line-bg: rgba(220, 31, 58, 0.18);
+}
+
+html {
+  background: #0a0a0a;
+}
+
+body {
+  background:
+    radial-gradient(1100px 500px at 85% -10%, rgba(90, 34, 54, 0.35), transparent 60%),
+    radial-gradient(900px 480px at -10% 0%, rgba(220, 31, 58, 0.12), transparent 55%),
+    #0a0a0a;
+  color: #e8e6e3;
+}
+
+.navbar {
+  background: rgba(10, 10, 10, 0.92);
+  border-bottom: 1px solid #262626;
+  backdrop-filter: blur(8px);
+}
+
+.navbar__title {
+  font-family: var(--ifm-font-family-monospace);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.footer--dark {
+  background: #070707;
+  border-top: 1px solid #262626;
+  --ifm-footer-color: #b9b4ad;
+  --ifm-footer-link-color: #b9b4ad;
+  --ifm-footer-title-color: #f2f0ec;
+}
+
+:root {
+  --ifm-link-color: #ff6b7a;
+  --ifm-navbar-link-color: #d8d3cc;
+  --ifm-menu-color: #b9b4ad;
+  --ifm-toc-link-color: #8f8a84;
+}
+
+.menu__link--active,
+.table-of-contents__link--active {
+  color: #ff8291;
+  font-weight: 700;
+}
+.table-of-contents__link--active {
+  border-left: 2px solid #dc1f3a;
+  margin-left: -2px;
+}
+
+/* Prose links carry a non-color cue (WCAG 1.4.1) */
+.markdown a,
+.heroSub a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+:focus-visible {
+  outline: 2px solid #ffb3bc;
+  outline-offset: 3px;
+}
+
+.theme-doc-sidebar-container {
+  border-right: 1px solid #262626 !important;
+}
+
+article h1,
+article h2 {
+  letter-spacing: -0.02em;
+}
+
+code {
+  background: #1c1114;
+  border: 1px solid #33222a;
+  color: #ffb3bc;
+}
+
+pre code {
+  background: transparent;
+  border: none;
+  color: inherit;
+}
+
+.theme-code-block {
+  border: 1px solid #33222a;
+  box-shadow: none !important;
+}
+
+.prism-code,
+div[class*='codeBlockContainer'] {
+  background: #0d0b0c !important;
+}
+
+table {
+  font-size: 0.92rem;
+}
+table th {
+  white-space: nowrap;
+}
+.markdown table code {
+  white-space: nowrap;
+}
+.markdown p code,
+.markdown li code {
+  white-space: nowrap;
+}
+.benchBars {
+  margin: 1.2rem 0 1.8rem;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.82rem;
+}
+.benchRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0;
+}
+.benchRow > span {
+  flex: 0 0 168px;
+  color: #b9b4ad;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.benchTrack {
+  flex: 1;
+  min-width: 0;
+}
+.benchTrack i {
+  display: block;
+  height: 14px;
+  background: #dc1f3a;
+  border-radius: 3px;
+  min-width: 4px;
+}
+.benchRow.tgrep .benchTrack i {
+  background: #5a2236;
+}
+.benchRow b {
+  flex: 0 0 64px;
+  color: #f2f0ec;
+  font-weight: 600;
+}
+@media screen and (max-width: 640px) {
+  .benchRow > span { flex-basis: 118px; font-size: 0.74rem; }
+  .benchRow b { flex-basis: 52px; }
+}
+
+.archFlow {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 1.4rem 0;
+  font-family: var(--ifm-font-family-monospace);
+  max-width: 560px;
+}
+.archNode {
+  border: 1px solid #2c2126;
+  border-left: 3px solid #dc1f3a;
+  border-radius: 8px;
+  background: #141414;
+  padding: 12px 14px;
+}
+.archNode h4 {
+  margin: 0 0 6px;
+  font-size: 0.95rem;
+  color: #f2f0ec;
+}
+.archNode p {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #b9b4ad;
+  line-height: 1.5;
+}
+.archArrow {
+  align-self: center;
+  color: #dc1f3a;
+  font-size: 1.2rem;
+  transform: rotate(90deg);
+  line-height: 1;
+}
+table thead {
+  background: #171114;
+}
+table th,
+table td {
+  border-color: #2c2126;
+}

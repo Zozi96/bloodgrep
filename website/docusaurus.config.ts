@@ -1,0 +1,110 @@
+import {themes as prismThemes} from 'prism-react-renderer';
+import type {Config} from '@docusaurus/types';
+import type * as Preset from '@docusaurus/preset-classic';
+
+const config: Config = {
+  title: 'bloodgrep',
+  tagline: 'Indexed code search built for coding agents. Written in Blood.',
+  favicon: 'img/icon.svg',
+
+  future: {
+    v4: true,
+  },
+
+  url: 'https://zozi96.github.io',
+  baseUrl: '/bloodgrep/',
+
+  organizationName: 'Zozi96',
+  projectName: 'bloodgrep',
+
+  onBrokenLinks: 'throw',
+
+  i18n: {
+    defaultLocale: 'en',
+    locales: ['en'],
+  },
+
+  presets: [
+    [
+      'classic',
+      {
+        docs: {
+          sidebarPath: './sidebars.ts',
+          editUrl: 'https://github.com/Zozi96/bloodgrep/tree/main/website/',
+        },
+        blog: false,
+        theme: {
+          customCss: './src/css/custom.css',
+        },
+      } satisfies Preset.Options,
+    ],
+  ],
+
+  themeConfig: {
+    image: 'img/social-card.png',
+    colorMode: {
+      defaultMode: 'dark',
+      disableSwitch: true,
+      respectPrefersColorScheme: false,
+    },
+    navbar: {
+      title: 'bloodgrep',
+      logo: {
+        alt: '',
+        src: 'img/icon.svg',
+      },
+      items: [
+        {type: 'docSidebar', sidebarId: 'docs', position: 'left', label: 'Docs'},
+        {to: '/docs/benchmarks', label: 'Benchmarks', position: 'left'},
+        {to: '/docs/integrations', label: 'Integrations', position: 'left'},
+        {
+          href: 'https://github.com/Zozi96/bloodgrep',
+          label: 'GitHub',
+          position: 'right',
+        },
+        {
+          href: 'https://github.com/Zozi96/bloodgrep/releases/tag/v0.2.0',
+          label: 'v0.2.0',
+          position: 'right',
+        },
+      ],
+    },
+    footer: {
+      style: 'dark',
+      links: [
+        {
+          title: 'Docs',
+          items: [
+            {label: 'Introduction', to: '/docs/intro'},
+            {label: 'Install', to: '/docs/install'},
+            {label: 'Commands', to: '/docs/commands'},
+            {label: 'How it works', to: '/docs/how-it-works'},
+          ],
+        },
+        {
+          title: 'Project',
+          items: [
+            {label: 'GitHub', href: 'https://github.com/Zozi96/bloodgrep'},
+            {label: 'Releases', href: 'https://github.com/Zozi96/bloodgrep/releases'},
+            {label: 'Benchmarks', to: '/docs/benchmarks'},
+          ],
+        },
+        {
+          title: 'Blood',
+          items: [
+            {label: 'Blood language', href: 'https://github.com/anomalyco/blood'},
+            {label: 'blood-lang.org', href: 'https://blood-lang.org'},
+          ],
+        },
+      ],
+      copyright: `bloodgrep is MIT licensed. Built with Blood, a pre-alpha language by Anomaly.`,
+    },
+    prism: {
+      theme: prismThemes.github,
+      darkTheme: prismThemes.dracula,
+      additionalLanguages: ['bash', 'toml'],
+    },
+  } satisfies Preset.ThemeConfig,
+};
+
+export default config;

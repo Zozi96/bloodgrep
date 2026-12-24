@@ -51,7 +51,7 @@ The server stops a search after 10 seconds (`index_repo` gets at least 60 second
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | spoor mcp
 ```
 
-The reply is one line of JSON listing `search_code`, `index_repo`, `index_status`, and `drop_index`.
+The reply is one line of JSON listing `search_code`, `find_symbol`, `find_references`, `explore`, `index_repo`, `index_status`, and `drop_index`.
 
 ## Uninstall
 

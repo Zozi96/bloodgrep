@@ -275,10 +275,18 @@ pub fn remember(served: spoor.search.Served) needs { std.sys.Fs, std.sys.Env, st
     let _ = send_rpc_timeout(info, encode_remember_req(info.token, served), CLIENT_MEMORY_TIMEOUT_MS)
 }
 
+/// Have a running daemon forget what was sent to `session` (or `repo` as
+/// fallback, or every session when both are empty).
+pub fn forget_sent_scoped(session: str, repo: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    if read_info(runtime_dir()) is .Some(info) {
+        let _ = send_rpc_timeout(info, encode_forget_scoped_req(info.token, session, repo), CLIENT_CTRL_TIMEOUT_MS)
+    }
+}
+
 /// Have a running daemon forget what was sent, to every session: some agent
 /// lost its context, and nobody can tell which one.
 pub fn forget_sent() needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
-    if read_info(runtime_dir()) is .Some(info) { let _ = send_rpc_timeout(info, encode_forget_req(info.token), CLIENT_CTRL_TIMEOUT_MS) }
+    forget_sent_scoped("", "")
 }
 
 pub fn client_attach(info: DaemonInfo, repo_root: str, skip_reconcile: bool) -> std.Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {

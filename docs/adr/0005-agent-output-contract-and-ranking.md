@@ -1,6 +1,6 @@
 # 0005: Agent output contract, ranked pages, and rollups
 
-- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2), §8–§10 (Wave 3), §11 (session memory), §12–§14 (N2–N4 query-time symbols, refs, explore), and §15 (C7 sidecar declined for v0.2.0), implemented. §6 is a constraint on later work. §7 is direction, not decided.
+- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2), §8–§10 (Wave 3), §11 (session memory), §12–§14 (N2–N4 query-time symbols, refs, explore), §15 (C7 sidecar declined for v0.2.0), and §16 (C6 gated hooks and session link), implemented. §6 is a constraint on later work. §7 is direction, not decided.
 - **Date:** 2026-12-24
 - **Extends:** [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md)
 - **Replaces:** the first draft of this ADR (commit `6791993`). See "What changed from the draft".
@@ -286,3 +286,39 @@ Candidate C7 / H1 asked whether to add an indexed symbol sidecar (`sym.bgi`) to 
 ### Decision and re-open criteria
 
 **Do not build `sym.bgi` in v0.2.0.** Computing symbols, references, callers, callees, and `explore` at query time on top of `nominate_only` keeps `.spoor/` at +0 bytes, avoids any sidecar invalidation/staleness bugs across edits or daemon restarts, avoids adding cold-indexing cost, and already runs in 5–49 ms on Django (4–5 ms on selective queries in a 51k-file repo). Re-open C7 only if real multi-100k-file repositories show frequent symbol queries with >2,000 post-trigram candidates pushing median latency past ~200 ms.
+
+## 16. Gated hook push and session link (v0.2, C6)
+
+C6 adds two strictly gated push channels to `spoor hook` (zero spam, fail-open, never blocking edits) and closes the hook-session ↔ MCP-session gap left pending by C2 (§11).
+
+### 1. Hook-session ↔ MCP-session link
+
+Hooks receive the host's session id in stdin JSON (`session_id`, `sessionID`, or `conversation_id`, falling back to `SPOOR_SESSION`), while an MCP server uses `SPOOR_SESSION` or generates an anonymous `mcp-<hex>`. We never guess a session id from PID/PPID.
+
+On `SessionStart` with `source` in `{"compact", "clear"}`, the hook resolves `repo_root` via `spoor.index.find_index_root(cwd)` and calls `OP_FORGET` (extended backward-compatibly: 0-byte payload = global forget; non-empty payload = `[str session][str repo]`). Inside `Memory.forget_scoped(session, repo)`, **every** branch advances `era` so racing `Remember` RPCs can never resurrect forgotten lines:
+
+1. **Tier 1 (exact session match):** If `session` is non-empty and any seat in `m.seats` has `seat.session == session`, remove only seats belonging to `session` (other concurrent sessions in the same repo and other repos stay warm).
+2. **Tier 2 (repo-scoped fallback):** Else if `repo` is non-empty (canonical indexed repo root), remove all seats for `repo` (handles hosts that do not pass `SPOOR_SESSION` into MCP, preserving sessions in other repos).
+3. **Tier 3 (global fallback):** Else clear all seats (`m.forget()`).
+
+**Known limit:** If a host does not set `SPOOR_SESSION` and a single anonymous MCP server searched a second repo before compacting inside Repo A, Tier 2 forgets Repo A only; setting `SPOOR_SESSION` links hook and MCP across all repos via Tier 1.
+
+### 2. `SessionStart` hot map (`< 250 tokens`, cap `960 bytes`)
+
+- Only fires in indexed repos (`find_index_root` succeeds); unindexed repos keep the existing behavior (silent under 2,000 files, `spoor index` hint at 2,000+ files without mutating the repo).
+- Reads `base.bgi` (plus `delta.bgi` when present) directly via read-only `mmap`: 0 disk walks, 0 `stat` calls.
+- Always keeps `"spoor index is active"` for compatibility, and appends a `hot map:` line only when live non-binary indexed files `>= 20` (`HOTMAP_MIN_FILES = 20`).
+- Summarizes top 5 top-level areas/folders by file count, top 5 extensions by file count, and top 5 most recently modified files (`FileEntry.mtime_ns`), sanitized with `spoor.budget.one_line`, stopping strictly at `HOTMAP_MAX_BYTES = 960` (`< 250 tokens`).
+
+### 3. Pre-edit fan-out guardrail (advisory only, never blocks)
+
+Hooks listen on edit tools (`Edit`/`MultiEdit` for Claude, `replace_file_content`/`multi_replace_file_content` for Antigravity, `apply_patch` for Codex, `edit`/`edit_file`/`str_replace_editor` for Grok/Cursor, `edit`/`multiedit` for OpenCode, `patch`/`edit_file`/`edit` for Hermes) and pass a strict 5-stage gate (silent allow on any miss, error, or timeout):
+
+1. Target file lies inside an indexed repo (`find_index_root`); never walks unindexed repos or starts the daemon.
+2. Target file is a **Tier 1** language (`spoor.symbols.language_of(...).solid()`).
+3. Target file is production code (`spoor.rank.path_class(rel) == spoor.rank.CODE`).
+4. `old_text` contains a Tier 1 symbol definition (`function`, `method`, `class`, `struct`, `interface`, `trait`, `enum`, `type`) with `name.len() >= 4`, not starting with `_`, outside a small boilerplate stoplist (`main`, `init`, `drop`, `clone`, `default`, `from`, `into`, `fmt`, `hash`, `toString`, `equals`, `hashCode`), and its trimmed definition line is **not** preserved verbatim in `new_text` (skips body edits that only anchor on the signature). Checks at most 3 candidate names.
+5. Read-only `spoor.index.nominate_mmap` plus whole-word disk verification (excluding the edited file), capped at `200` candidate files and a `120 ms` deadline, emits a concise advisory note (`<= 240 B`) **only** if verified `other_files >= 15`.
+
+Advisory responses always allow the edit (`permissionDecision: "allow"` / `decision: "allow"` / `action: "allow"` with `additionalContext` or Antigravity `injectSteps`).
+

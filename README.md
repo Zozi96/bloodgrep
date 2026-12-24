@@ -108,16 +108,16 @@ There are no custom C or Rust files: the regex engine, directory walker, and cro
 
 ## Agent Integrations
 
-`spoor` ships embedded offline templates, intelligent `PreToolUse` redirection (only in indexed repos or repos with ≥2,000 examinable files), and non-mutating `SessionStart` daemon warm-up / index hints.
+`spoor` ships embedded offline templates, intelligent `PreToolUse` redirection (only in indexed repos or repos with ≥2,000 examinable files), advisory pre-edit fan-out warnings (15+ files, never blocks), and non-mutating `SessionStart` daemon warm-up / `<250`-token hot map / index hints.
 
-| Agent | MCP (7 tools) | Skill | Rules | `PreToolUse` Redirect | `SessionStart` | Native Bundle |
+| Agent | MCP (7 tools) | Skill | Rules | `PreToolUse` Redirect & Guardrail | `SessionStart` | Native Bundle |
 |---|:---:|:---:|:---:|---|---|---|
-| **Claude Code** | `~/.claude.json` (`.mcp.json`) | `~/.claude/skills/spoor/` | `~/.claude/rules/spoor.md` | `Grep` + `Bash` | Warm / hint | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json` |
-| **Antigravity** | `mcp_config.json` | Plugin skill | `rules/AGENTS.md` | `run_command` + `grep_search` | `injectSteps` | `integrations/antigravity/` (root `hooks.json`) |
-| **Codex** | `config.toml` | `~/.codex/skills/spoor/` | `AGENTS.md` block | `Bash` | Warm / hint | `.codex-plugin/`, `.agents/plugins/`, `hooks/codex-hooks.json` |
-| **OpenCode** | `opencode.json(c)` (auto V2/V1) | `skills/spoor/` | Skill + MCP instructions | `tool.execute.before` (JS) | `session.created` | `integrations/opencode/` (`index.js`, zero deps) |
-| **Grok Build** *(TUI + Desktop)* | `config.toml` (+ `~/.cursor/mcp.json`) | `~/.grok/skills/spoor/` | `spoor.md` (+ `.mdc`) | `Bash\|Grep` (dedup guard) | Silent warm (TUI) | `.cursor-plugin/`, `plugin.json`, `mcp.json` |
-| **Hermes Agent** | `config.yaml` | `$HERMES_HOME/skills/spoor/` | Project `AGENTS.md` block | `pre_tool_call` (Python) | `on_session_start` | `integrations/hermes/` (`__init__.py`, stdlib only) |
+| **Claude Code** | `~/.claude.json` (`.mcp.json`) | `~/.claude/skills/spoor/` | `~/.claude/rules/spoor.md` | `Grep`, `Bash`, `Edit\|MultiEdit` (advisory) | Warm / hot map / hint | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json` |
+| **Antigravity** | `mcp_config.json` | Plugin skill | `rules/AGENTS.md` | `run_command`, `grep_search`, `replace_file_content` (advisory) | `injectSteps` + hot map | `integrations/antigravity/` (root `hooks.json`) |
+| **Codex** | `config.toml` | `~/.codex/skills/spoor/` | `AGENTS.md` block | `Bash`, `apply_patch` (advisory) | Warm / hot map / hint | `.codex-plugin/`, `.agents/plugins/`, `hooks/codex-hooks.json` |
+| **OpenCode** | `opencode.json(c)` (auto V2/V1) | `skills/spoor/` | Skill + MCP instructions | `tool.execute.before` (JS, advisory edit) | `session.created` | `integrations/opencode/` (`index.js`, zero deps) |
+| **Grok Build** *(TUI + Desktop)* | `config.toml` (+ `~/.cursor/mcp.json`) | `~/.grok/skills/spoor/` | `spoor.md` (+ `.mdc`) | `Bash\|Grep\|Edit\|edit_file` (dedup guard) | Silent warm (TUI) | `.cursor-plugin/`, `plugin.json`, `mcp.json` |
+| **Hermes Agent** | `config.yaml` | `$HERMES_HOME/skills/spoor/` | Project `AGENTS.md` block | `pre_tool_call` (Python, advisory edit) | `on_session_start` | `integrations/hermes/` (`__init__.py`, stdlib only) |
 
 ```sh
 spoor setup                                 # auto-detect & configure installed agents

@@ -45,6 +45,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "spoor hook pre-tool --agent claude",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [

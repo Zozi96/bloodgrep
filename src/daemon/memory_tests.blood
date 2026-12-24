@@ -124,3 +124,46 @@ test "what is asked and told about the memory arrives as it was sent" {
     let short: Cursor = Cursor.new(raw.slice(0, raw.len() - 1), 33)
     assert (try decode_remember_req(mut short)).is_err()
 }
+
+test "forget_scoped links exact session first, then repo, then global" {
+    let m: Memory = Memory.new(10)
+    m.note("s1", "/repo-a", "a.py", some_file(1, 1, [(1, 11)]), 1)
+    m.note("s2", "/repo-a", "a.py", some_file(1, 1, [(1, 11)]), 1)
+    m.note("s1", "/repo-b", "b.py", some_file(1, 1, [(1, 11)]), 1)
+    m.note("anon-b", "/repo-b", "b.py", some_file(1, 1, [(1, 11)]), 1)
+
+    // Tier 1: exact session match forgets s1 in both repos, leaves s2 and anon-b intact.
+    let e0: u64 = m.era
+    m.forget_scoped("s1", "/repo-a")
+    assert m.era != e0
+    assert m.of("s1", "/repo-a", 2).len() == 0
+    assert m.of("s1", "/repo-b", 2).len() == 0
+    assert m.of("s2", "/repo-a", 2).len() == 1
+    assert m.of("anon-b", "/repo-b", 2).len() == 1
+
+    // Tier 2: unknown session falls back to canonical repo, leaves other repos intact.
+    let e1: u64 = m.era
+    m.forget_scoped("unmatched-hook-id", "/repo-a")
+    assert m.era != e1
+    assert m.of("s2", "/repo-a", 3).len() == 0
+    assert m.of("anon-b", "/repo-b", 3).len() == 1
+
+    // Tier 3: empty session and empty repo clears globally.
+    let e2: u64 = m.era
+    m.forget_scoped("", "")
+    assert m.era != e2
+    assert m.of("anon-b", "/repo-b", 4).len() == 0
+
+    // Protocol roundtrip for empty and scoped OP_FORGET payloads.
+    let tok: Vec<u8> = Vec.filled(32, 2u8)
+    let raw_empty: Vec<u8> = encode_forget_scoped_req(tok.clone(), "", "")
+    assert raw_empty.len() == 33u64
+    let ce: Cursor = Cursor.new(raw_empty, 33)
+    let (es, er) = decode_forget_req(mut ce)?
+    assert es == "" && er == ""
+    let raw_scoped: Vec<u8> = encode_forget_scoped_req(tok, "sess-1", "/repo-a")
+    let cs: Cursor = Cursor.new(raw_scoped, 33)
+    let (ss, sr) = decode_forget_req(mut cs)?
+    assert ss == "sess-1" && sr == "/repo-a"
+}
+

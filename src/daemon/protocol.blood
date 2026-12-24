@@ -682,6 +682,22 @@ pub fn encode_forget_req(token: Vec<u8>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(begin_req(token, OP_FORGET))
 }
 
+pub fn encode_forget_scoped_req(token: Vec<u8>, session: str, repo: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_FORGET)
+    if session.len() > 0 || repo.len() > 0 {
+        put_str(mut b, session)
+        put_str(mut b, repo)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_forget_req(mut c: Cursor) -> (str, str) fails { ProtoError } {
+    if c.pos >= c.data.len() { return ("", "") }
+    let session: str = c.str()?
+    let repo: str = c.str()?
+    (session, repo)
+}
+
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(why.len() + 8u64)
     b.push_byte(status)

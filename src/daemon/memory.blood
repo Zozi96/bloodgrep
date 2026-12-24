@@ -83,8 +83,32 @@ pub fn Memory.forget(mut m: Memory) {
 }
 
 pub fn Memory.forget_repo(mut m: Memory, repo: str) {
+    m.era = spoor.contract.hash_u64(m.era, 1)
     let seats: Vec<Seat> = std.mem.take(mut m.seats)
     for s in move seats { if s.repo != repo { m.seats.push(move s) } }
+}
+
+/// Forget what a compacted/cleared session had in context (ADR-0005 §16):
+/// exact session match first, then canonical repo fallback, then global.
+/// Every branch bumps `era` so racing `Remember` calls cannot resurrect data.
+pub fn Memory.forget_scoped(mut m: Memory, session: str, repo: str) {
+    if session.len() > 0 {
+        let matched: bool = false
+        for s in m.seats {
+            if s.session == session { matched = true }
+        }
+        if matched {
+            m.era = spoor.contract.hash_u64(m.era, 1)
+            let seats: Vec<Seat> = std.mem.take(mut m.seats)
+            for s in move seats { if s.session != session { m.seats.push(move s) } }
+            return
+        }
+    }
+    if repo.len() > 0 {
+        m.forget_repo(repo)
+        return
+    }
+    m.forget()
 }
 
 /// Drop what was not used for `idle_ms`: those sessions are over.

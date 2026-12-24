@@ -25,6 +25,7 @@ spoor setup [--agent LIST|all] [--scope user|project]
                 [--dir PATH] [--dry-run] [--remove]
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
+    grep redirect, advisory pre-edit fan-out check, scoped compact forget, and <250-token hot map
 spoor mcp [--timeout 30]
     MCP server on stdio (7 tools)
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]

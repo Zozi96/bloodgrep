@@ -21,7 +21,7 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
 - **`spoor` CLI** otherwise, or when running directly in the shell.
 - **Neither**: installing runs a script from the internet or builds from source, so ask the user first, then follow [references/setup.md](references/setup.md). Until then use your usual search tool.
 
-If a `PreToolUse` hook redirects a built-in grep or shell `rg`/`grep`/`git grep` call in an indexed or large repository, run the exact `search_code` call or `spoor search` command suggested in the hook message.
+If a `PreToolUse` hook redirects a built-in grep or shell `rg`/`grep`/`git grep` call in an indexed or large repository, run the exact `search_code` call or `spoor search` command suggested in the hook message. On indexed repos, `SessionStart` may include a compact `hot map` (< 250 tokens), and editing a widely referenced Tier 1 definition (15+ files) emits an advisory allow note suggesting `explore` before changing its signature.
 
 To connect or verify integrations across Claude Code, Antigravity, Codex, OpenCode, Grok Build, and Hermes Agent (`spoor setup`, `spoor doctor`), or to uninstall spoor (`spoor uninstall`), follow [references/setup.md](references/setup.md).
 

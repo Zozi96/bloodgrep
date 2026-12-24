@@ -249,6 +249,50 @@ priv fn emit_pre_tool_deny(agent: Agent, reason: str) -> str {
     std.json.Writer.finish(move w)
 }
 
+priv fn emit_pre_tool_note(agent: Agent, msg: str) -> str {
+    if msg.len() == 0u64 { return emit_allow(agent) }
+    let w: std.json.Writer = std.json.Writer.new()
+    match agent {
+        .Claude | .Codex | .Auto => {
+            w.begin_object()
+            w.key("hookSpecificOutput")
+            w.begin_object()
+            w.field_str("hookEventName", "PreToolUse")
+            w.field_str("permissionDecision", "allow")
+            w.field_str("additionalContext", msg)
+            w.end_object()
+            w.end_object()
+        },
+        .Antigravity => {
+            w.begin_object()
+            w.field_str("decision", "allow")
+            w.key("injectSteps")
+            w.begin_array()
+            w.begin_object()
+            w.key("systemMessage")
+            w.begin_object()
+            w.field_str("systemMessage", msg)
+            w.end_object()
+            w.end_object()
+            w.end_array()
+            w.end_object()
+        },
+        .Grok | .OpenCode => {
+            w.begin_object()
+            w.field_str("decision", "allow")
+            w.field_str("additionalContext", msg)
+            w.end_object()
+        },
+        .Hermes => {
+            w.begin_object()
+            w.field_str("action", "allow")
+            w.field_str("additionalContext", msg)
+            w.end_object()
+        },
+    }
+    std.json.Writer.finish(move w)
+}
+
 priv fn emit_session_context(agent: Agent, msg: str) -> str {
     if msg.len() == 0u64 { return emit_allow(agent) }
     match agent {
@@ -330,6 +374,12 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
         }
     }
     let lower_tool: str = std.text.ascii_lower_str(tool_name)
+    if is_edit_tool(lower_tool) {
+        return match check_pre_edit(lower_tool, tool_input, cwd) {
+            .Some(msg) => emit_pre_tool_note(agent, msg),
+            .None => emit_allow(agent),
+        }
+    }
     let parsed_opt: Option<ParsedSearch> = if lower_tool == "grep" || lower_tool == "grep_search" || lower_tool == "search_files" {
         parse_builtin_grep(tool_input, cwd)
     } else if lower_tool == "bash" || lower_tool == "run_command" || lower_tool == "terminal" || lower_tool == "shell" {
@@ -378,18 +428,45 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
 pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => .Null }
     let agent: Agent = if payload.is_object() { resolve_agent(requested, payload) } else { requested }
-    // The agent starts over with an empty context. The payload names its
-    // session, but not the one that its MCP server uses, so everyone's
-    // memory goes: that costs others some tokens and never a wrong claim.
-    let source: str = first_str(payload, ["source"])
-    if source == "compact" || source == "clear" { spoor.daemon.forget_sent() }
-    if is_claude_deduped(agent) { return "" }
     let cwd: str = if payload.is_object() { extract_cwd(payload) } else { "." }
     let dir: str = spoor.index.resolved(cwd) ?? cwd
-    if spoor.index.find_index_root(dir) is .Some((repo_root, _)) {
+    let repo_opt: Option<(str, str)> = spoor.index.find_index_root(dir)
+    // Link hook compaction to the MCP session when host passes a matching id
+    // (or SPOOR_SESSION); otherwise fall back to this repo, then global.
+    let source: str = first_str(payload, ["source"])
+    if source == "compact" || source == "clear" {
+        let hook_session: str = if payload.is_object() {
+            first_str(payload, ["session_id", "sessionID", "conversation_id"])
+        } else {
+            ""
+        }
+        if hook_session.len() == 0u64 {
+            hook_session = std.sys.Env.var("SPOOR_SESSION") ?? ""
+        }
+        let scope_repo: str = match repo_opt {
+            .Some((r, _)) => r.clone(),
+            .None => "",
+        }
+        spoor.daemon.forget_sent_scoped(hook_session, scope_repo)
+    }
+    if is_claude_deduped(agent) { return "" }
+    if repo_opt is .Some((repo_root, _)) {
         let _ = spoor.daemon.ensure_running(version, .None)
         let clean: str = spoor.budget.one_line(repo_root)
-        return emit_session_context(agent, "spoor index is active for $clean. Prefer the search_code MCP tool (or spoor search) for fast, token-budgeted code search.")
+        let base_head: str = "spoor index is active for $clean. Prefer search_code, explore, find_symbol, or find_references over grep."
+        let room: u64 = if HOTMAP_MAX_BYTES > base_head.len() + 25u64 { HOTMAP_MAX_BYTES - base_head.len() - 25u64 } else { 0u64 }
+        let (live_files, hot) = build_hot_map(repo_root, room)
+        let head: str = if live_files > 0u64 {
+            "spoor index is active for $clean ($live_files files). Prefer search_code, explore, find_symbol, or find_references over grep."
+        } else {
+            base_head
+        }
+        let msg: str = if hot.len() > 0u64 && head.len() + 1u64 + hot.len() <= HOTMAP_MAX_BYTES {
+            "$head\n$hot"
+        } else {
+            head
+        }
+        return emit_session_context(agent, msg)
     }
     if spoor.files.reaches_file_threshold(dir, FILE_THRESHOLD, SESSION_WALK_TIMEOUT_MS) {
         return emit_session_context(agent, "This repository has 2,000+ searchable files and no spoor index yet. Suggest or run `spoor index` (or the index_repo MCP tool) for fast indexed searches.")

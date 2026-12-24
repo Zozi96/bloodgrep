@@ -29,7 +29,7 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
 - **`spoor` CLI** otherwise, or when running directly in the shell.
 - **Neither**: installing runs a script from the internet or builds from source, so ask the user first, then follow [references/setup.md](references/setup.md). Until then use your usual search tool.
 
-If a `PreToolUse` hook redirects a built-in grep or shell `rg`/`grep`/`git grep` call in an indexed or large repository, run the exact `search_code` call or `spoor search` command suggested in the hook message.
+If a `PreToolUse` hook redirects a built-in grep or shell `rg`/`grep`/`git grep` call in an indexed or large repository, run the exact `search_code` call or `spoor search` command suggested in the hook message. On indexed repos, `SessionStart` may include a compact `hot map` (< 250 tokens), and editing a widely referenced Tier 1 definition (15+ files) emits an advisory allow note suggesting `explore` before changing its signature.
 
 To connect or verify integrations across Claude Code, Antigravity, Codex, OpenCode, Grok Build, and Hermes Agent (`spoor setup`, `spoor doctor`), or to uninstall spoor (`spoor uninstall`), follow [references/setup.md](references/setup.md).
 
@@ -187,7 +187,7 @@ The server stops a search after 10 seconds (`index_repo` gets at least 60 second
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | spoor mcp
 ```
 
-The reply is one line of JSON listing `search_code`, `index_repo`, `index_status`, and `drop_index`.
+The reply is one line of JSON listing `search_code`, `find_symbol`, `find_references`, `explore`, `index_repo`, `index_status`, and `drop_index`.
 
 ## Uninstall
 
@@ -273,8 +273,14 @@ function runHook(event, payload, timeoutMs) {
 
 function checkPreTool(tool, args, directory) {
   const name = String(tool || "").toLowerCase();
-  if (name !== "grep" && name !== "bash" && name !== "shell") {
-    return;
+  if (
+    name !== "grep" &&
+    name !== "bash" &&
+    name !== "shell" &&
+    name !== "edit" &&
+    name !== "multiedit"
+  ) {
+    return null;
   }
   const decision = runHook(
     "pre-tool",
@@ -288,14 +294,15 @@ function checkPreTool(tool, args, directory) {
   if (decision && decision.decision === "deny" && decision.reason) {
     throw new Error(decision.reason);
   }
+  return decision;
 }
 
-function notifySessionStart(directory) {
-  return runHook(
-    "session-start",
-    { cwd: directory || process.cwd() },
-    SESSION_TIMEOUT_MS,
-  );
+function notifySessionStart(directory, sessionID) {
+  const payload = { cwd: directory || process.cwd() };
+  if (sessionID) {
+    payload.sessionID = sessionID;
+  }
+  return runHook("session-start", payload, SESSION_TIMEOUT_MS);
 }
 
 // OpenCode V1 function plugin export (`plugin: [...]` / `.opencode/plugins/*.js`).
@@ -313,7 +320,7 @@ export const SpoorPlugin = async (input) => {
         const sid = event?.properties?.info?.id || "default";
         if (seenSessions.has(sid)) return;
         seenSessions.add(sid);
-        notifySessionStart(directory);
+        notifySessionStart(directory, event?.properties?.info?.id);
       }
     },
   };
@@ -329,13 +336,37 @@ const plugin = {
 
     if (typeof ctx?.hooks?.on === "function") {
       ctx.hooks.on("tool.execute.before", async (event) => {
-        checkPreTool(event?.tool, event?.args, event?.directory || directory);
+        const decision = checkPreTool(
+          event?.tool,
+          event?.args,
+          event?.directory || directory,
+        );
+        if (
+          decision?.decision === "allow" &&
+          decision?.additionalContext &&
+          event?.sessionID &&
+          typeof ctx?.session?.instructions?.entry?.put === "function"
+        ) {
+          try {
+            await ctx.session.instructions.entry.put({
+              sessionID: event.sessionID,
+              key: "spoor-fanout",
+              value: decision.additionalContext,
+            });
+          } catch {
+            // Fail open if instructions API is unavailable.
+          }
+        }
       });
       ctx.hooks.on("session.created", async (event) => {
         const sid = event?.sessionID || event?.properties?.info?.id || "default";
         if (seenSessions.has(sid)) return;
         seenSessions.add(sid);
-        const note = notifySessionStart(event?.directory || directory) || startup;
+        const note =
+          notifySessionStart(
+            event?.directory || directory,
+            event?.sessionID || event?.properties?.info?.id,
+          ) || startup;
         if (
           note?.additionalContext &&
           event?.sessionID &&
@@ -407,7 +438,7 @@ def _run_hook(event, payload, timeout_s):
 
 def _on_pre_tool_call(tool_name="", args=None, cwd=None, **_kwargs):
     name = str(tool_name or "").lower()
-    if name not in ("search_files", "terminal", "bash", "grep"):
+    if name not in ("search_files", "terminal", "bash", "grep", "patch", "edit_file", "edit"):
         return None
     tool_args = args if isinstance(args, dict) else {}
     effective_cwd = cwd or tool_args.get("workdir") or tool_args.get("cwd") or os.getcwd()
@@ -416,14 +447,24 @@ def _on_pre_tool_call(tool_name="", args=None, cwd=None, **_kwargs):
         {"tool_name": name, "tool_input": tool_args, "cwd": effective_cwd},
         _PRE_TOOL_TIMEOUT_S,
     )
-    if isinstance(res, dict) and res.get("action") == "block" and res.get("reason"):
-        return {"action": "block", "reason": str(res["reason"])}
+    if isinstance(res, dict):
+        if res.get("action") == "block" and res.get("reason"):
+            return {"action": "block", "reason": str(res["reason"])}
+        if res.get("action") == "allow" and res.get("additionalContext"):
+            return {"action": "allow", "additionalContext": str(res["additionalContext"])}
     return None
 
 
-def _on_session_start(cwd=None, **_kwargs):
+def _on_session_start(cwd=None, session_id=None, **kwargs):
     effective_cwd = cwd or os.getcwd()
-    _run_hook("session-start", {"cwd": effective_cwd}, _SESSION_TIMEOUT_S)
+    payload = {"cwd": effective_cwd}
+    sid = session_id or kwargs.get("sessionID") or kwargs.get("conversation_id")
+    if sid:
+        payload["session_id"] = str(sid)
+    source = kwargs.get("source")
+    if source:
+        payload["source"] = str(source)
+    _run_hook("session-start", payload, _SESSION_TIMEOUT_S)
     return None
 
 

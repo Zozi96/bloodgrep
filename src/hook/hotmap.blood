@@ -1,0 +1,204 @@
+namespace spoor.hook
+
+// Bounded SessionStart hot map read directly from `base.bgi` + optional
+// `delta.bgi` via read-only mmap: zero disk walks, zero stat syscalls,
+// strictly under 250 tokens (960 bytes) total (ADR-0005 §16).
+
+pub const HOTMAP_MIN_FILES: u64 = 20u64
+pub const HOTMAP_MAX_BYTES: u64 = 960u64
+
+priv const TOP_ITEMS: u64 = 5u64
+
+priv fn bump_count(mut m: Map<str, u64>, key: str) {
+    let cur: u64 = m.lookup(key) ?? 0u64
+    m.insert(key.clone(), cur + 1u64)
+}
+
+priv fn top_area_of(rel: str) -> str {
+    let raw: [u8] = std.bytes.of_str(rel)
+    let slash: u64 = std.bytes.find_byte(raw, 0u64, raw.len, '/')
+    if slash < raw.len {
+        let seg: str = std.text.from_utf8_slice(raw[0u64..slash]) ?? "."
+        if seg.len() > 0u64 { return seg }
+    }
+    "."
+}
+
+priv fn ext_of(rel: str) -> str {
+    let raw: [u8] = std.bytes.of_str(rel)
+    let start: u64 = 0u64
+    let i: u64 = raw.len
+    while i > 0u64 {
+        if raw[i - 1u64] == '/' {
+            start = i
+            break
+        }
+        i -= 1u64
+    }
+    let dot: u64 = raw.len
+    while dot > start {
+        if raw[dot - 1u64] == '.' {
+            if dot - 1u64 > start && raw.len - (dot - 1u64) <= 12u64 {
+                return std.text.from_utf8_slice(raw[(dot - 1u64)..raw.len]) ?? ""
+            }
+            return ""
+        }
+        dot -= 1u64
+    }
+    ""
+}
+
+priv fn note_recent(mut recent: Vec<(i64, str)>, mtime_ns: i64, rel: str) {
+    if mtime_ns <= 0i64 { return }
+    if recent.len() == TOP_ITEMS && mtime_ns <= recent[TOP_ITEMS - 1u64].0 { return }
+    let pos: u64 = recent.len()
+    let i: u64 = 0u64
+    while i < recent.len() {
+        if mtime_ns > recent[i].0 {
+            pos = i
+            break
+        }
+        i += 1u64
+    }
+    if recent.len() < TOP_ITEMS {
+        recent.push((mtime_ns, rel.clone()))
+    }
+    let j: u64 = recent.len() - 1u64
+    while j > pos {
+        recent[j] = recent[j - 1u64].clone()
+        j -= 1u64
+    }
+    recent[pos] = (mtime_ns, rel.clone())
+}
+
+priv fn record_live(
+    rel: str,
+    mtime_ns: i64,
+    mut areas: Map<str, u64>,
+    mut exts: Map<str, u64>,
+    mut recent: Vec<(i64, str)>,
+) {
+    bump_count(mut areas, top_area_of(rel))
+    let ext: str = ext_of(rel)
+    if ext.len() > 0u64 { bump_count(mut exts, ext) }
+    note_recent(mut recent, mtime_ns, rel)
+}
+
+priv fn top_counts(m: Map<str, u64>, limit: u64) -> Vec<(str, u64)> {
+    let all: Vec<(str, u64)> = []
+    for k in m.keys() {
+        all.push((k.clone(), m.lookup(k) ?? 0u64))
+    }
+    let picked: Vec<bool> = []
+    for _ in 0u64..all.len() { picked.push(false) }
+    let out: Vec<(str, u64)> = []
+    while out.len() < limit && out.len() < all.len() {
+        let best_i: Option<u64> = .None
+        for i in 0u64..all.len() {
+            if picked[i] { continue }
+            match best_i {
+                .None => { best_i = .Some(i) },
+                .Some(bi) => {
+                    if all[i].1 > all[bi].1 || (all[i].1 == all[bi].1 && all[i].0 < all[bi].0) {
+                        best_i = .Some(i)
+                    }
+                },
+            }
+        }
+        let .Some(bi) = best_i else { break }
+        picked[bi] = true
+        out.push(all[bi].clone())
+    }
+    out
+}
+
+priv fn append_within(mut out: str, part: str, limit: u64) -> bool {
+    if out.len() + part.len() > limit { return false }
+    out.push(part)
+    true
+}
+
+priv fn format_section(mut out: str, sep: str, label: str, items: Vec<str>, limit: u64) -> bool {
+    if items.len() == 0u64 { return false }
+    let head: str = "$sep$label: "
+    let first: str = "$head${items[0u64]}"
+    if out.len() + first.len() > limit { return false }
+    out.push(first)
+    let i: u64 = 1u64
+    while i < items.len() {
+        let piece: str = ", ${items[i]}"
+        if !append_within(mut out, piece, limit) { break }
+        i += 1u64
+    }
+    true
+}
+
+/// Read `base.bgi` (+ optional `delta.bgi`) and return `(live_text_files, hot_map)`.
+/// Returns an empty `hot_map` when live text files < `HOTMAP_MIN_FILES` or budget is too small.
+pub fn build_hot_map(repo_root: str, max_bytes: u64) -> (u64, str) needs { std.sys.Fs } {
+    let (base_map, base_hdr) = try { spoor.index.open_base_map(repo_root)? } catch { _ => return (0u64, "") }
+    defer { let _ = try std.ReadMap.close(move base_map) }
+    let base_bytes: [u8] = base_map.view_of()
+    let maybe_delta: Option<(std.ReadMap, spoor.index.DeltaHeader)> = spoor.index.open_delta_map(repo_root, base_hdr.header_hash)
+
+    let tomb_set: Set<u32> = Set.new()
+    let live: u64 = 0u64
+    let areas: Map<str, u64> = Map.new()
+    let exts: Map<str, u64> = Map.new()
+    let recent: Vec<(i64, str)> = []
+
+    if move maybe_delta is .Some((dm, dh)) {
+        defer { let _ = try std.ReadMap.close(move dm) }
+        let db: [u8] = dm.view_of()
+        for tid in spoor.index.delta_tombstones(db, dh) {
+            let _ = tomb_set.insert(tid)
+        }
+        for i in 0u32..dh.file_count {
+            let fe: spoor.index.FileEntry = match (try spoor.index.delta_file_at(db, dh, i)) {
+                .Ok(e) => e,
+                .Err(_) => continue,
+            }
+            if tomb_set.contains(fe.id) || fe.binary { continue }
+            live += 1u64
+            record_live(fe.path, fe.mtime_ns, mut areas, mut exts, mut recent)
+        }
+    }
+
+    for i in 0u32..base_hdr.file_count {
+        if tomb_set.contains(i) || spoor.index.base_file_is_binary(base_bytes, base_hdr, i) { continue }
+        let fe: spoor.index.FileEntry = match (try spoor.index.base_file_at(base_bytes, base_hdr, i)) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        live += 1u64
+        record_live(fe.path, fe.mtime_ns, mut areas, mut exts, mut recent)
+    }
+
+    if live < HOTMAP_MIN_FILES || max_bytes < 32u64 {
+        return (live, "")
+    }
+
+    let area_items: Vec<str> = []
+    for (k, n) in top_counts(areas, TOP_ITEMS) {
+        area_items.push("${spoor.budget.one_line(k)} ($n)")
+    }
+    let ext_items: Vec<str> = []
+    for (k, n) in top_counts(exts, TOP_ITEMS) {
+        ext_items.push("${spoor.budget.one_line(k)} ($n)")
+    }
+    let recent_items: Vec<str> = []
+    for (_, p) in recent {
+        recent_items.push(spoor.budget.one_line(p))
+    }
+
+    let out: str = "hot map:"
+    let wrote: bool = false
+    if format_section(mut out, " ", "areas", area_items, max_bytes) { wrote = true }
+    let sep: str = if wrote { "; " } else { " " }
+    if format_section(mut out, sep, "types", ext_items, max_bytes) { wrote = true }
+    let sep2: str = if wrote { "; " } else { " " }
+    if format_section(mut out, sep2, "recent", recent_items, max_bytes) { wrote = true }
+
+    if !wrote || out.len() > max_bytes { return (live, "") }
+    (live, out)
+}

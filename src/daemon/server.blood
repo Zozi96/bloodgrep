@@ -28,7 +28,7 @@ priv linear enum RepoCmd {
     PlanSearch { req: SearchRequest, q: spoor.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
     Recall { req: RecallRequest, reply: std.sync.Sink<RecallReply> },
     Remember { served: spoor.search.Served, reply: std.sync.Sink<()> },
-    Forget { reply: std.sync.Sink<()> },
+    Forget { session: str, repo: str, reply: std.sync.Sink<()> },
     Ping { reply: std.sync.Sink<Vec<RepoSummary>> },
     Maintenance { reply: std.sync.Sink<bool> },
     FlushAll { reply: std.sync.Sink<()> },
@@ -43,7 +43,7 @@ priv fn drop_repo_cmd(move cmd: RepoCmd) {
         .PlanSearch { req: _, q: _, reply } => std.sync.Sink.release(move reply),
         .Recall { req: _, reply } => std.sync.Sink.release(move reply),
         .Remember { served: _, reply } => std.sync.Sink.release(move reply),
-        .Forget { reply } => std.sync.Sink.release(move reply),
+        .Forget { session: _, repo: _, reply } => std.sync.Sink.release(move reply),
         .Ping { reply } => std.sync.Sink.release(move reply),
         .Maintenance { reply } => std.sync.Sink.release(move reply),
         .FlushAll { reply } => std.sync.Sink.release(move reply),
@@ -327,7 +327,7 @@ priv fn handle_connection(
     }
     let op: u8 = hdr33.view_of()[32u64]
     let payload_len: u64 = body_len - 33u64
-    if (op == OP_PING || op == OP_SHUTDOWN || op == OP_FORGET) && payload_len != 0u64 {
+    if (op == OP_PING || op == OP_SHUTDOWN) && payload_len != 0u64 {
         let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
@@ -482,7 +482,14 @@ priv fn dispatch_op(
     if op == OP_REMEMBER || op == OP_FORGET {
         let rch: std.sync.Channel<()> = std.sync.Channel.new(1u64)
         if op == OP_FORGET {
-            let _ = send_cmd(cmd_sink, RepoCmd.Forget { reply: rch.sink() })
+            let (session, repo) = match (try decode_forget_req(mut cur)) {
+                .Ok(pair) => pair,
+                .Err(e) => {
+                    std.sync.Channel.release(move rch)
+                    return encode_err(STATUS_ERR, e.why)
+                },
+            }
+            let _ = send_cmd(cmd_sink, RepoCmd.Forget { session: session, repo: repo, reply: rch.sink() })
         } else {
             match (try decode_remember_req(mut cur)) {
                 .Ok(s) => { let _ = send_cmd(cmd_sink, RepoCmd.Remember { served: s, reply: rch.sink() }) },
@@ -620,8 +627,9 @@ priv fn repo_actor(
                 let _ = std.sync.Sink.send(reply, ())
                 std.sync.Sink.release(move reply)
             },
-            .Forget { reply } => {
-                memory.forget()
+            .Forget { session, repo, reply } => {
+                let canon: str = if repo.len() > 0 { spoor.index.resolved(repo) ?? repo } else { "" }
+                memory.forget_scoped(session, canon)
                 let _ = std.sync.Sink.send(reply, ())
                 std.sync.Sink.release(move reply)
             },

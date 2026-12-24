@@ -205,9 +205,9 @@ priv fn path_order(found: spoor.search.Found) -> Vec<u64> {
 // one in a test, or of a longer name than was asked for, comes half a
 // class before what it would otherwise be equal to.
 priv const CLASS: i64 = 256
-priv const VENDORED: i64 = 0
-priv const TEST: i64 = 1
-priv const CODE: i64 = 2
+pub const VENDORED: i64 = 0
+pub const TEST: i64 = 1
+pub const CODE: i64 = 2
 priv const DEFINITION: i64 = 3
 
 priv const DAY_NS: i64 = 86400000000000

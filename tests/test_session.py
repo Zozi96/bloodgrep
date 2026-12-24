@@ -285,13 +285,31 @@ def test_opt_out_and_identity():
     assert sent(c.doc()) == ALL
     assert c.call(r"(?:\w??){4000}[~%]", path=os.path.dirname(slow()))["isError"]
     assert known(c.doc()) == KNOWN
-    # After a compaction nobody has anything in context.
+    # After a compaction, Tier 1 forgets only the matching SPOOR_SESSION;
+    # Tier 2 falls back to the compacted repo without touching other repos.
     s.doc()
     for source, forgets in (("startup", False), ("compact", True), ("clear", True)):
         subprocess.run([SPOOR, "hook", "session-start", "--agent", "claude"], check=True, stdout=subprocess.DEVNULL,
-                       input=json.dumps({"cwd": WORK, "source": source, "session_id": "abc"}), text=True)
+                       input=json.dumps({"cwd": repo, "source": source, "session_id": "abc"}), text=True)
         assert (sent(s.doc()) == ALL) is forgets, source
         s.doc()
+    s1, s2 = Server(repo, SPOOR_SESSION="hook-t1-a"), Server(repo, SPOOR_SESSION="hook-t1-b")
+    s1.doc(), s1.doc("nothing_at_all")
+    s2.doc(), s2.doc("nothing_at_all")
+    subprocess.run([SPOOR, "hook", "session-start", "--agent", "claude"], check=True, stdout=subprocess.DEVNULL,
+                   input=json.dumps({"cwd": repo, "source": "compact", "session_id": "hook-t1-a"}), text=True)
+    assert sent(s1.doc()) == ALL, "Tier 1 must forget matching session"
+    assert known(s2.doc()) == KNOWN, "Tier 1 must preserve sibling session in same repo"
+    s1.close(), s2.close()
+    repo_b = make_repo("who_b")
+    sa, sb = Server(repo), Server(repo_b)
+    sa.doc(), sa.doc("nothing_at_all")
+    sb.doc(), sb.doc("nothing_at_all")
+    subprocess.run([SPOOR, "hook", "session-start", "--agent", "claude"], check=True, stdout=subprocess.DEVNULL,
+                   input=json.dumps({"cwd": repo, "source": "compact", "session_id": "unmatched-id"}), text=True)
+    assert sent(sa.doc()) == ALL, "Tier 2 must forget compacted repo when session id does not match"
+    assert known(sb.doc()) == KNOWN, "Tier 2 must preserve sessions in other repos"
+    sa.close(), sb.close()
     print("ok   sessions are told apart, can opt out, and end with their context")
 
 

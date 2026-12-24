@@ -1,0 +1,101 @@
+namespace spoor.rank
+
+/// A result with one file for each `(path, lines)`; `!` in front of a line
+/// makes it a definition, `~` one of a longer name. Lines are numbered from 1.
+priv fn result(files: Vec<(str, Vec<str>)>) -> spoor.search.Found {
+    let found: spoor.search.Found = spoor.search.Found { root: ".", filters: spoor.files.Filters {}, files: [], total: 0, examined: 1000, route: .Scan }
+    for (path, lines) in files {
+        let f: spoor.search.FileRec = spoor.search.FileRec { path: path.clone(), total: lines.len(), shown: [] }
+        for i in 0..lines.len() {
+            let defines: u8 = if lines[i].starts_with("!") { spoor.search.DEFINES_NAME } else if lines[i].starts_with("~") { spoor.search.DEFINES_LONGER } else { spoor.search.DEFINES_NOTHING }
+            f.shown.push(spoor.search.MatchRec { line: i * 10 + 1, text: if defines > 0 { lines[i][1..lines[i].len()].clone() } else { lines[i].clone() }, clipped: false, defines: defines })
+        }
+        found.total += f.total
+        found.files.push(move f)
+    }
+    found
+}
+
+/// `path:line` of every line in `pieces`, in order.
+priv fn order_of(found: spoor.search.Found, pieces: Vec<Piece>) -> str {
+    let out: Vec<str> = []
+    for p in pieces {
+        let f: spoor.search.FileRec = found.files[p.file].clone()
+        if p.lines.len() == 0 { out.push(f.path.clone()) }
+        for l in p.lines { out.push("${f.path}:${f.shown[l.at].line}") }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn ranked(found: spoor.search.Found, max_per_file: u64) -> str { order_of(found, rank(found, [], .Ranked, max_per_file, false)) }
+
+test "definitions, then code, then prose, tests and vendored files" {
+    let found: spoor.search.Found = result([
+        ("README.md", ["read"]), ("a/use.rs", ["use"]), ("node_modules/x.js", ["!vendored"]), ("tests/t.rs", ["test", "!helper", "~helper2"]), ("z/def.rs", ["~def2", "!def"]),
+    ])
+    assert ranked(found, 5) == "z/def.rs:11 tests/t.rs:11 z/def.rs:1 a/use.rs:1 README.md:1 tests/t.rs:21 tests/t.rs:1 node_modules/x.js:1"
+    // The order does not depend on the order files were found in.
+    let turned: spoor.search.Found = found.clone()
+    turned.files.reverse()
+    assert ranked(turned, 5) == ranked(found, 5)
+    assert order_of(found, rank(found, [], .Walk, 5, false)) == "README.md:1 a/use.rs:1 node_modules/x.js:1 tests/t.rs:1 tests/t.rs:11 tests/t.rs:21 z/def.rs:1 z/def.rs:11"
+    assert order_of(found, rank(found, [], .Ranked, 5, true)) == "z/def.rs tests/t.rs a/use.rs README.md node_modules/x.js"
+}
+
+test "short paths and recent files win among equals" {
+    let found: spoor.search.Found = result([("a/b/c/d.rs", ["1"]), ("b.rs", ["2"]), ("c.rs", ["3"])])
+    assert ranked(found, 5) == "b.rs:1 c.rs:1 a/b/c/d.rs:1"
+    found.files[1].mtime_ns = 1000 * DAY_NS
+    found.files[2].mtime_ns = 1030 * DAY_NS
+    assert ranked(found, 5) == "c.rs:1 b.rs:1 a/b/c/d.rs:1"
+}
+
+test "a rare text comes before a common one" {
+    let files: Vec<(str, Vec<str>)> = []
+    for i in 0..30 { files.push(("a$i.rs", ["common $i"])) }
+    files.push(("z.rs", ["RARE thing"]))
+    let found: spoor.search.Found = result(files)
+    assert order_of(found, rank(found, ["common", "rare"], .Ranked, 5, false)).starts_with("z.rs:1 ")
+    assert !ranked(found, 5).starts_with("z.rs")
+}
+
+test "a line is repeated only after all that are new, and none is lost" {
+    let found: spoor.search.Found = result([("a.rs", ["import x", "one"]), ("b.rs", ["  import x"]), ("c.rs", ["import x", "two"])])
+    let pieces: Vec<Piece> = rank(found, [], .Ranked, 5, false)
+    assert order_of(found, pieces) == "a.rs:1 a.rs:11 c.rs:11 b.rs:1 c.rs:1"
+    assert pieces[0].lines[0].repeats == 2 && pieces[1].lines[0].repeats == 0 && pieces[3].lines[0].repeats == 0
+}
+
+test "neighbouring lines are one piece, of limited size" {
+    let found: spoor.search.Found = result([("a.rs", ["1", "2", "3", "4", "5", "6", "7", "8"])])
+    for i in 0..8 { found.files[0].shown[i].line = if i < 7 { i + 1 } else { 20 } }
+    let sizes: Vec<u64> = []
+    for p in rank(found, [], .Ranked, 0, false) { sizes.push(p.lines.len()) }
+    assert sizes == [5u64, 2, 1]
+}
+
+test "every file gets its best lines before any gets more" {
+    let found: spoor.search.Found = result([("a.rs", ["1", "2", "!3"]), ("b.rs", ["4", "5"])])
+    assert ranked(found, 1) == "a.rs:21 b.rs:1 a.rs:1 b.rs:11 a.rs:11"
+    assert order_of(found, rank(found, [], .Walk, 1, false)) == "a.rs:1 b.rs:1 a.rs:11 b.rs:11 a.rs:21"
+}
+
+test "a rollup opens the wide folders and adds up" {
+    let files: Vec<(str, Vec<str>)> = [("/r/README.md", ["x"]), ("/r/Makefile", ["x"])]
+    for i in 0..10 { files.push(("/r/src/core/a$i.rs", ["x", "y"])) }
+    for i in 0..5 { files.push(("/r/src/ui/b$i.ts", ["x"])) }
+    let found: spoor.search.Found = result(files)
+    let r: Rollup = roll_up(found, 8)
+    let labels: Vec<str> = []
+    for g in r.dirs { labels.push("${g.label} ${g.files} ${g.matches} ${g.under}") }
+    assert labels == ["/r/src/core/ 10 20 /r/src/core", "/r/src/ui/ 5 5 /r/src/ui", "/r/* 2 2 "]
+    assert r.exts.len() == 4 && r.exts[0].label == ".rs" && r.exts[0].ext == ".rs" && r.files.len() == 8 && r.files[0].under == "/r/src/core/a0.rs"
+    // What does not fit is summed up.
+    let small: Rollup = roll_up(found, 2)
+    assert small.exts.len() == 2 && small.exts[1].label == "(3 more)" && small.exts[1].files == 7 && small.exts[1].ext == ""
+    for groups in [r.dirs, r.exts, small.dirs, small.exts] {
+        let matches: u64 = 0
+        for g in groups { matches += g.matches }
+        assert matches == found.total
+    }
+}

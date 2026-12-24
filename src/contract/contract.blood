@@ -1,0 +1,139 @@
+namespace spoor.contract
+
+// What spoor promises to programs and agents that read its output
+// (ADR-0005): the schema marker, hit handles, and the cursor that
+// continues a result. Nothing here searches or prints.
+
+/// The first key of every JSON document. Within v1, keys are only added.
+pub const SCHEMA: str = "spoor.search/v1"
+
+/// Names one matching line: `src/a.rs#L42`. The path is spelled as in the
+/// result; split at the last `#L` to take it apart.
+pub fn handle(path: str, line: u64) -> str { "$path#L$line" }
+
+// ---------------- cursor ----------------
+
+/// Where to go on in a result. There is no state behind it: whoever gets
+/// one runs the same search again and skips what was already served.
+pub struct Cursor {
+    /// `fingerprint` of the search it belongs to.
+    pub search: u64,
+    /// Ranked pieces already served.
+    pub offset: u64 = 0,
+    /// `spoor.rank.served` of those pieces, to notice when they changed.
+    pub stamp: u64 = 0,
+    /// Only the files at or below this path (empty = any).
+    pub under: str = "",
+    /// Only the files with this extension, dot included (empty = any).
+    pub ext: str = "",
+}
+
+pub struct BadCursor { pub why: str }
+
+/// First byte of every cursor. A new layout gets a new number.
+priv const CURSOR_FORMAT: u8 = 1
+
+/// The cursor as clients see it: base64url, opaque to them.
+pub fn encode_cursor(c: Cursor) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(CURSOR_FORMAT)
+    b.push_u64_le(c.search)
+    push_varint(mut b, c.offset)
+    b.push_u64_le(c.stamp)
+    push_varint(mut b, c.under.len())
+    b.push_str(c.under)
+    b.push_str(c.ext)
+    std.enc.base64_str(b.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// The cursor a client sent back, if it belongs to the search with
+/// fingerprint `search`.
+pub fn open_cursor(token: str, search: u64) -> Cursor fails { BadCursor } {
+    let raw: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(token.trim()), std.enc.Base64.UrlNoPad)? } catch { std.Malformed { .. } => fail damaged() }
+    let d: [u8] = raw.view_of()
+    if d.len < 9 { fail damaged() }
+    if d[0] != CURSOR_FORMAT { fail BadCursor { why: "the cursor comes from another version of spoor; search again without it" } }
+    if std.bytes.load_u64_le(d, 1) != search {
+        fail BadCursor { why: "the cursor belongs to another search; repeat the pattern, path and options it came from" }
+    }
+    let at: u64 = 9
+    let offset: u64 = read_varint(d, mut at)?
+    if d.len - at < 8 { fail damaged() }
+    let stamp: u64 = std.bytes.load_u64_le(d, at)
+    at += 8
+    let n: u64 = read_varint(d, mut at)?
+    if n > d.len - at { fail damaged() }
+    let under: str = try { std.text.from_utf8_slice(d[at..at + n])? } catch { std.Malformed { .. } => fail damaged() }
+    let ext: str = try { std.text.from_utf8_slice(d[at + n..d.len])? } catch { std.Malformed { .. } => fail damaged() }
+    Cursor { search: search, offset: offset, stamp: stamp, under: under, ext: ext }
+}
+
+priv fn damaged() -> BadCursor { BadCursor { why: "not a cursor from spoor, or not all of it" } }
+
+priv fn push_varint(mut b: std.bytes.Bytes, v: u64) {
+    let rest: u64 = v
+    while rest >= 128 {
+        b.push_byte((rest % 128 + 128).to_u8())
+        rest = rest / 128
+    }
+    b.push_byte(rest.to_u8())
+}
+
+priv fn read_varint(d: [u8], mut at: u64) -> u64 fails { BadCursor } {
+    let v: u64 = 0
+    // Nine groups of 7 bits hold any offset there can be.
+    for group in 0..9 {
+        if at >= d.len { break }
+        let c: u64 = d[at].to_u64()
+        at += 1
+        v = v | ((c & 127) << (group * 7))
+        if c < 128 { return v }
+    }
+    fail damaged()
+}
+
+// ---------------- fingerprints ----------------
+
+/// What decides which pieces a search has and in which order. The token
+/// budget, the file cap and the output format are not in it: they only
+/// decide how much of that list one page shows.
+pub struct Search {
+    pub pattern: str,
+    pub rules: spoor.query.Rules,
+    pub filters: spoor.files.Filters,
+    pub root: str,
+    pub ranked: bool,
+    /// One piece per file instead of per matching line.
+    pub by_file: bool,
+    pub max_per_file: u64,
+    pub max_line_chars: u64,
+}
+
+pub fn fingerprint(s: Search) -> u64 {
+    let h: u64 = hash_text(HASH_START, s.pattern)
+    h = hash_text(h, s.root)
+    for flag in [s.rules.fixed, s.rules.icase, s.rules.word, s.filters.hidden, s.filters.no_ignore, s.filters.include_noise, s.ranked, s.by_file] {
+        h = hash_u64(h, if flag { 1 } else { 0 })
+    }
+    hash_u64(hash_u64(h, s.max_per_file), s.max_line_chars)
+}
+
+pub const HASH_START: u64 = 0xcbf29ce484222325
+
+/// FNV-1a. It tells searches apart; it does not protect anything.
+@overflow(wrap)
+priv fn hash_bytes(h: u64, bytes: [u8]) -> u64 {
+    let x: u64 = h
+    for b in bytes { x = (x ^ b.to_u64()) * 0x100000001b3 }
+    x
+}
+
+/// Length first, so that neighbouring texts cannot run into each other.
+pub fn hash_text(h: u64, s: str) -> u64 { hash_bytes(hash_u64(h, s.len()), std.bytes.of_str(s)) }
+
+@overflow(wrap)
+pub fn hash_u64(h: u64, v: u64) -> u64 {
+    let x: u64 = h
+    for i in 0..8 { x = (x ^ ((v >> (i * 8)) & 255)) * 0x100000001b3 }
+    x
+}

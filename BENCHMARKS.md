@@ -155,6 +155,40 @@ exited immediately with 0 files (~4 ms) and is omitted from the table.
 | Django Q1 needle | 589 ms | **4.6 ms** daemon / **7.0 ms** disk |
 | Django Q4 no literal | 337 ms | **14.3 ms** daemon / **48.5 ms** disk |
 
+## vs CodeGraph (semantic code graph for agents)
+
+Measured 2026-12-24 on the same VM, same methodology (median of 7,
+warm cache), against **CodeGraph 1.6.7** (`@colbymchenry/codegraph`,
+colbymchenry/codegraph) — a pre-indexed symbol/relationship graph
+(tree-sitter AST in SQLite) exposed over MCP + CLI. `spoor` measured is
+v0.1.0 (Blood 0.0.22, `--release`). Corpora: the synthetic 51k corpus
+and a fresh Django clone (7,138 files); a 10,006-file synthetic variant
+was added because CodeGraph did not finish the 51k corpus.
+
+| Metric | spoor | CodeGraph |
+|---|---|---|
+| Cold index, synthetic-51k | **4,778 ms** | did not finish in 39 min (stopped; partial index 420 MB) |
+| Cold index, Django | **2,240 ms** | 77,081 ms |
+| Cold index, synthetic-10k | **396 ms** | 101,791 ms |
+| No-change re-index / sync, Django | **200 ms** | 2,485 ms |
+| Index size, synthetic-51k | **6.1 MB** | ≥420 MB (partial) |
+| Index size, Django | **7.2 MB** | 185.9 MB |
+| Index size, synthetic-10k | **1.2 MB** | 56.4 MB |
+| Search, Django `class QuerySet` / `QuerySet` | **2.5 ms** | 370 ms (per CLI call; Node startup floor) |
+| Search, synthetic-10k `compute_total` | **17.5 ms** | 356 ms (per CLI call) |
+| Full output, pattern in all 51k files | **6,141 B** (token-budgeted) | no text-search equivalent |
+| Full output, Django QuerySet query | **791 B** | query (limit 10) 911 B; explore 8,130 B |
+
+Semantics differ and both are reported honestly: on Django, spoor's
+literal search returns the 4 files that define `class QuerySet`;
+CodeGraph's symbol query returns 139 files holding a `QuerySet` node
+(definitions, subclasses, references) — the 4 are a subset of the 139.
+A needle that is a string-literal *value* is found by spoor and not by
+CodeGraph (symbol search does not see content); regex/free-text search
+exists only in spoor. CodeGraph's graph layer — callers/callees, impact
+analysis, call-path context across 30+ languages — has no equivalent in
+spoor today; that is a scope difference, not a search-speed result.
+
 ## Reproducing
 
 ```sh

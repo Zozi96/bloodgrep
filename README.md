@@ -20,7 +20,8 @@
   <a href="#agent-integrations"><strong>Agent Integrations</strong></a> ·
   <a href="#benchmarks"><strong>Benchmarks</strong></a> ·
   <a href="#architecture"><strong>Architecture</strong></a> ·
-  <a href="#usage"><strong>CLI &amp; MCP</strong></a>
+  <a href="#usage"><strong>CLI &amp; MCP</strong></a> ·
+  <a href="https://zozi96.github.io/bloodgrep/"><strong>Docs Site</strong></a>
 </p>
 
 </div>
@@ -290,10 +291,17 @@ Text output that leaves something out says how much in its last line (also with 
 
 ---
 
+## Built with Blood
+
+bloodgrep is a personal project by [Zozi](https://github.com/Zozi96), designed and written by one person, and it is implemented **100% in [Blood](https://github.com/anomalyco/blood)**, the pre-alpha systems language from Anomaly ([blood-lang.org](https://blood-lang.org)): the index, the daemon, the MCP server, and all six agent integrations are Blood code, with no custom C or Rust. Blood is **pre-alpha** and changes fast, so bloodgrep pins Blood **0.0.21** exactly; if you build from source, expect the pin to matter. The full documentation site lives at **[zozi96.github.io/bloodgrep](https://zozi96.github.io/bloodgrep/)**.
+
+**Contributions and feedback are welcome.** Try it with your agent, open an [issue](https://github.com/Zozi96/bloodgrep/issues) when something confuses it (or you), or send a PR: [CONTRIBUTING.md](CONTRIBUTING.md) covers building with the pinned Blood and running the test harnesses.
+
 ## Documentation & License
 
 | Document | Purpose |
 |---|---|
+| **[Documentation site](https://zozi96.github.io/bloodgrep/)** | Install, commands, architecture, MCP, integrations, benchmarks, and FAQ |
 | **[BENCHMARKS.md](BENCHMARKS.md)** | Full methodology, parity checks, historical SQLite comparison, and reproduction scripts |
 | **[GLOSSARY.md](GLOSSARY.md)** | Domain vocabulary (**Query**, **Required Text**, **Index**, **Nomination**, **Scan**, **Budget**) |
 | **[docs/integrations/README.md](docs/integrations/README.md)** | Capability matrix, hook policy, agent-delegated & manual setup guides |

@@ -214,8 +214,8 @@ A definition query uses the same routing as `search_code` except that when the d
 
 ### Language tiers
 
-- **Tier 1** (language-specific patterns, solid confidence): Python, Go, Rust, Ruby, PHP, JavaScript/TypeScript, Kotlin, Swift, Blood, PowerShell, and Shell (`sh`/`bash`/`zsh`, functions only).
-- **Tier 2** (generic declaring-word patterns grouped by comment style — `//`, `#`, `--` — covering Java, C/C++, C#, Scala, Dart, Perl, Elixir, Lua, Haskell, SQL, and others): every match is marked `confidence: "low"` in JSON and `(low confidence)` in text.
+- **Tier 1** (language-specific patterns, solid confidence): Python, Go, Rust, Ruby, PHP, JavaScript/TypeScript, Kotlin, Swift, Blood, PowerShell, Shell (`sh`/`bash`/`zsh`, functions only), C# (`.cs`), C (`.c`, `.h`), and C++ (`.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`).
+- **Tier 2** (generic declaring-word patterns grouped by comment style — `//`, `#`, `--` — covering Java, Objective-C, Scala, Dart, Perl, Elixir, Lua, Haskell, SQL, and others): every match is marked `confidence: "low"` in JSON and `(low confidence)` in text.
 - **Prose and data** (`.md`, `.json`, unknown extensions without a recognized shebang): yield no definitions.
 
 `code_of` blanks comments, strings, raw/heredoc literals, and markup while preserving byte offsets so line numbers and column spans map directly back to the original file.
@@ -230,6 +230,11 @@ A definition query uses the same routing as `search_code` except that when the d
 
 - Lexical stripping and line/token patterns, not an AST: exotic macros, dynamically generated methods, or unusual formatting can be missed or misclassified, and Tier 2 results are explicitly marked low confidence.
 - Names may have hyphens inside (`Append-Path`). In PowerShell and Shell a hyphen joins a name, so `Path` is not found in `Append-Path`; in other languages it is a minus.
+- C and C++ share one family, because a `.h` file can be either. A function is a name with a type before it, balanced parentheses and a `{`, outside of other code. A prototype is none, and neither are `= default`, `= delete` and pure virtual functions.
+- In C and C++, preprocessor lines are not read, so a `#define` defines nothing. Functions made or named by a macro are not found: `SYSCALL_DEFINE3(read, ...) {`, `TEST(Shop, Pays) {`. Neither are K&R parameter lists, functions that return a function pointer, operators, destructors, and file-level variables and constants.
+- In C++, a member defined outside of its class (`Shop::pay`) is in the last qualifier. Without types a namespace there cannot be told from a class, so `void llvm::verify() {` is a method in `llvm`.
+- In C#, a method needs a body (`{` or `=>`): members of an interface and abstract methods are not found. Neither are local functions, properties, fields, events, delegates, operators, destructors and namespaces. A constructor is a method with the name of its type. A use inside a `=>` body counts as in the type, not in the method.
+- In C#, C and C++, each branch of an `#if` is read as if it were the only one, so a definition in two branches is found twice.
 - PowerShell and Shell commands are called without parentheses, so such calls are classified as `reference`, not `call`.
 - Names are matched as plain identifiers without type resolution; ambiguous names always report the total count and breakdown by kind first.
 

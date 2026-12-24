@@ -102,6 +102,16 @@ priv fn lex_internal(d: [u8], lang: Language, want_tags: bool) -> (Vec<u8>, Vec<
                 continue
             }
         }
+        if c == '\'' && (lang is .C | .Cpp) && in_number(d, i) {
+            // `1'000'000`
+            i += 1
+            continue
+        }
+        if c == '"' && (lang is .CSharp | .C | .Cpp) {
+            let end: u64 = if lang == .CSharp { csharp_string_end(d, i) } else { cpp_string_end(d, i) }
+            i = blank_to(mut out, mut tags, i, end, LEX_STRING)
+            continue
+        }
         if c == '"' || c == '\'' {
             if at(d, i, if c == '"' { "\"\"\"" } else { "'''" }) && (lang == .Python || c == '"' && (lang is .Kotlin | .Swift | .Slashes)) {
                 i = blank_to(mut out, mut tags, i, triple_end(d, i, lang != .Kotlin), LEX_STRING)
@@ -187,7 +197,7 @@ priv fn starts_comment(d: [u8], i: u64, lang: Language) -> bool {
         .Powershell => d[i] == '#' && (i == 0 || !is_name(d[i - 1])),
         .Dashes => at(d, i, "--"),
         .Php => at(d, i, "//") || d[i] == '#' && !at(d, i, "#["),
-        .Go | .Rust | .Script | .Kotlin | .Swift | .Blood | .Slashes => at(d, i, "//"),
+        .Go | .Rust | .Script | .Kotlin | .Swift | .Blood | .CSharp | .C | .Cpp | .Slashes => at(d, i, "//"),
         .None => false,
     }
 }
@@ -287,6 +297,50 @@ priv fn triple_end(d: [u8], from: u64, escapes: bool) -> u64 {
         i += 1
     }
     d.len
+}
+
+/// Is the quote at `i` inside a number?
+priv fn in_number(d: [u8], i: u64) -> bool {
+    let k: u64 = i
+    while k > 0 && (is_name(d[k - 1]) || d[k - 1] == '\'') { k -= 1 }
+    k < i && d[k] >= '0' && d[k] <= '9'
+}
+
+/// The end of a C# string: `"..."`, `@"..."` over several lines with `""`
+/// for a quote, or a raw one between three quotes or more.
+priv fn csharp_string_end(d: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    if from > 0 && d[from - 1] == '@' || from > 1 && d[from - 1] == '$' && d[from - 2] == '@' {
+        loop {
+            i = std.bytes.find_byte(d, i + 1, d.len, '"') + 1
+            if i >= d.len { return d.len }
+            if d[i] != '"' { return i }
+        }
+    }
+    while i < d.len && d[i] == '"' { i += 1 }
+    let quotes: u64 = i - from
+    if quotes < 3 { return string_end(d, from, false) }
+    let run: u64 = 0
+    while i < d.len {
+        run = if d[i] == '"' { run + 1 } else { 0 }
+        i += 1
+        if run >= quotes && (i >= d.len || d[i] != '"') { return i }
+    }
+    d.len
+}
+
+/// The end of a C or C++ string: `"..."`, or `R"x(...)x"` as it stands.
+priv fn cpp_string_end(d: [u8], from: u64) -> u64 {
+    let k: u64 = from
+    while k > 0 && is_name(d[k - 1]) { k -= 1 }
+    if !one_of(d[k..from], ["R", "LR", "uR", "UR", "u8R"]) { return string_end(d, from, false) }
+    let open: u64 = from + 1
+    while open < d.len && open < from + 18 && d[open] != '(' && d[open] > ' ' && d[open] != '"' { open += 1 }
+    if open >= d.len || d[open] != '(' { return string_end(d, from, false) }
+    let mark: Vec<u8> = [')']
+    for j in from + 1..open { mark.push(d[j]) }
+    mark.push('"')
+    std.num.min(std.bytes.find(d, open, d.len, mark) + mark.len(), d.len)
 }
 
 /// The end of a raw string such as `r"..."`, `r#"..."#` or `br"..."`, or

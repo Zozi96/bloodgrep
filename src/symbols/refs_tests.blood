@@ -131,3 +131,18 @@ Get-Item -Path (1)
     assert ref_lines("a.py", "x = total-tax\n", "tax") == "1 reference"
     assert ref_lines("a.md", "Append-Path\nAppend-Path-All\n", "Append-Path") == "1 text"
 }
+
+test "csharp, c and cpp: what encloses a use, and what a body calls" {
+    let cs: str = "class Shop\n{\n    public int Pay(int x)\n    {\n        foreach (var y in All()) { lock (y) { Send(y); } }\n        return x;\n    }\n    int Late(int x)\n        => Pay(Send(x));\n}\n"
+    assert ref_lines("a.cs", cs, "Send") == "5 call in Shop.Pay\n9 call in Shop"
+    let pay: Vec<str> = callee_names("a.cs", cs, "Pay")
+    assert pay.len() == 2 && pay[0] == "All:1" && pay[1] == "Send:1"
+    let late: Vec<str> = callee_names("a.cs", cs, "Late")
+    assert late.len() == 2 && late[0] == "Pay:1" && late[1] == "Send:1"
+    let c: str = "#include <send.h>\nint send(int x);\nint pay(int x)\n{\n\treturn send(x);\n}\n"
+    assert ref_lines("a.c", c, "send") == "1 import\n2 call\n5 call in pay"
+    let cpp: str = "int Shop::pay(int x) {\n  static_assert(sizeof(x) == 4);\n  return send(x);\n}\n"
+    assert ref_lines("a.cpp", cpp, "send") == "3 call in Shop.pay"
+    let calls: Vec<str> = callee_names("a.cpp", cpp, "pay")
+    assert calls.len() == 1 && calls[0] == "send:1"
+}

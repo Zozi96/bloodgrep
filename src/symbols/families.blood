@@ -574,6 +574,384 @@ pub fn Scan.shell(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
     if s.byte(skip_space(s.c, i)) == '{' { s.define(a, b, "function", .Some(.Code)) } else { end }
 }
 
+// ---------------- C# ----------------
+
+priv const CSHARP_MODIFIERS: [str; 18] = [
+    "public", "private", "internal", "protected", "static", "sealed", "abstract", "partial", "readonly", "ref", "unsafe", "file",
+    "virtual", "override", "async", "extern", "new", "required",
+]
+
+/// Words that a `(` can follow without a method of that name.
+priv const CSHARP_WORDS: [str; 24] = [
+    "if", "for", "foreach", "while", "switch", "catch", "using", "lock", "fixed", "return", "when", "where", "new", "base", "this",
+    "typeof", "nameof", "sizeof", "default", "delegate", "async", "static", "await", "operator",
+]
+
+pub fn Scan.csharp(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    // `@class` is a name.
+    if from > 0 && s.c[from - 1] == '@' { return to }
+    let modified: bool = s.word_to > s.word_from && s.is_one(s.word_from, s.word_to, CSHARP_MODIFIERS)
+    if s.is_one(from, to, ["class", "interface", "struct", "enum", "record"]) && (first || modified || s.has_last("{};]")) {
+        let (a, b) = s.next_word(to)
+        if s.is_word(from, to, "record") && s.is_one(a, b, ["struct", "class"]) {
+            let (x, y) = s.next_word(b)
+            a = x
+            b = y
+        }
+        // `where T : class where U : struct`
+        if b == a || s.is_word(a, b, "where") { return to }
+        let i: u64 = skip_space(s.c, b)
+        if !s.has(i, "{:<(;") && !s.is_word(i, s.word_end(i), "where") { return to }
+        return s.define(a, b, s.text(from, to), .Some(if s.is_word(from, to, "enum") { .Other } else { .Members }))
+    }
+    if s.is_word(from, to, "namespace") {
+        // Every file opens it again: no definition.
+        s.opens(0, 0, .Some(.Same))
+        return to
+    }
+    if !(s.in_type() && s.level == s.floor()) { return to }
+    // `void IDisposable.Dispose()` is a method of the type around.
+    let (_, _, a, b) = s.qualified(from, to, ".")
+    let i: u64 = skip_space(s.c, s.past_types(b))
+    if s.byte(i) != '(' || s.is_one(a, b, CSHARP_WORDS) { return b }
+    // `= new Shop(1) { Open = true }`, `explicit operator Shop(int x) {`
+    if s.word_to > s.word_from && s.is_one(s.word_from, s.word_to, ["new", "operator"]) { return b }
+    let (x, y) = s.around()
+    let builds: bool = s.last != '~' && y > x && s.text(a, b) == s.text(x, y)
+    // A type ends in a word, or as in `List<int>`, `int[]`, `int?`, `int*` and `(int, int)`.
+    if !(builds || s.has_last("a>]?*)")) { return b }
+    let end: u64 = s.past_group(i)
+    if end == i { return b }
+    let body: u64 = s.csharp_body(end)
+    if body == 0 { return b }
+    if s.byte(body) == '{' {
+        s.define(a, b, "method", .Some(.Code))
+        return body
+    }
+    let known: u64 = s.found.len()
+    s.define(a, b, "method", .None)
+    if s.found.len() > known {
+        // The value can begin on the next line.
+        let value: u64 = skip_space(s.c, body + 2)
+        s.found[known].body_from = value
+        s.found[known].body_to = s.statement_end(value)
+    }
+    body
+}
+
+/// The `{` or `=>` of the method whose parameters end at `from`, after
+/// `: base(x)` or `where T : new()`. 0 if there is none.
+pub fn Scan.csharp_body(s: Scan, from: u64) -> u64 {
+    let i: u64 = skip_space(s.c, from)
+    if s.has(i, ":") {
+        i = skip_space(s.c, i + 1)
+        let e: u64 = s.word_end(i)
+        if !s.is_one(i, e, ["base", "this"]) { return 0 }
+        i = skip_space(s.c, s.past_group(skip_space(s.c, e)))
+    } else if s.is_word(i, s.word_end(i), "where") {
+        while i < s.c.len() && !s.has(i, "{;}") && !s.arrow(i) { i = if s.byte(i) == '(' { std.num.max(s.past_group(i), i + 1) } else { i + 1 } }
+    }
+    if s.byte(i) == '{' || s.arrow(i) { i } else { 0 }
+}
+
+/// The `;` that ends what is at `from`.
+pub fn Scan.statement_end(s: Scan, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.c.len() && !s.has(i, ";})") { i = if s.has(i, "([{") { std.num.max(s.past_group(i), i + 1) } else { i + 1 } }
+    i
+}
+
+// ---------------- C and C++ ----------------
+
+/// Words that a `(` can follow without a function of that name.
+priv const C_WORDS: [str; 34] = [
+    "if", "for", "while", "switch", "catch", "return", "sizeof", "do", "else", "new", "delete", "throw", "defined", "typeof",
+    "alignas", "alignof", "decltype", "noexcept", "static_assert", "requires", "explicit", "asm", "operator", "void", "int", "bool", "char",
+    "long", "short", "float", "double", "unsigned", "signed", "auto",
+]
+
+/// Words before a name that are no type.
+priv const C_NO_TYPES: [str; 8] = ["static", "extern", "virtual", "explicit", "friend", "template", "return", "else"]
+
+/// One family for both, since a `.h` file can be either: what only C++ has
+/// means nothing in C.
+pub fn Scan.c_family(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    if s.is_one(from, to, ["struct", "union", "enum", "class"]) { return s.c_type(from, to) }
+    if s.is_word(from, to, "typedef") { return s.c_typedef(to) }
+    let next: u64 = skip_space(s.c, to)
+    // What comes after `template <...>` is defined like anything else.
+    if s.is_word(from, to, "template") { return s.past_types(next) }
+    if s.is_word(from, to, "operator") { return s.c_operator(to) }
+    if s.is_word(from, to, "extern") && s.byte(next) == '{' {
+        // `extern "C" {`
+        s.opens(0, 0, .Some(.Same))
+        return to
+    }
+    if s.is_word(from, to, "namespace") { return s.c_namespace(to) }
+    if s.is_word(from, to, "using") {
+        let (a, b) = s.next_word(to)
+        return if b > a && s.binds(skip_space(s.c, b)) { s.define(a, b, "type", .None) } else { to }
+    }
+    if !s.in_the_open() { return to }
+    // `void Shop::pay(` defines `pay` for a `Shop`.
+    let (x, y, a, b) = s.qualified(from, to, "::")
+    if s.is_word(a, b, "operator") { return s.c_operator(b) }
+    let i: u64 = skip_space(s.c, b)
+    if b == a || s.byte(i) != '(' || s.is_one(a, b, C_WORDS) { return b }
+    let outside: bool = y > x
+    if !outside {
+        let (p, q) = s.around()
+        x = p
+        y = q
+    }
+    let builds: bool = s.last != '~' && y > x && s.text(a, b) == s.text(x, y)
+    if !(builds || outside) {
+        // `TEST(Shop, Pays) {` uses a macro: no type is before it.
+        let typed: bool = if s.word_to > s.word_from { !s.is_one(s.word_from, s.word_to, C_NO_TYPES) } else { s.has_last("*&>") || s.last == ')' && !first }
+        if !typed { return b }
+    }
+    let end: u64 = s.past_group(i)
+    if end == i { return b }
+    let body: u64 = s.c_body(end, builds)
+    if body == 0 { return b }
+    s.define_in(a, b, if y > x { "method" } else { "function" }, .Some(.Code), x, y)
+    body
+}
+
+/// The last name in `Shop::Order<T>::pay`, and the one before it. Without
+/// `mark` in it that is `from..to` itself.
+pub fn Scan.qualified(s: Scan, from: u64, to: u64, mark: str) -> (u64, u64, u64, u64) {
+    let on: (u64, u64) = (0, 0)
+    let a: u64 = from
+    let b: u64 = to
+    loop {
+        let i: u64 = s.past_types(b)
+        if !at(s.c, i, mark) { return (on.0, on.1, a, b) }
+        on = (a, b)
+        a = skip_space(s.c, i + mark.len())
+        b = s.word_end(a)
+        // `Shop::~Shop`, `Shop::*`
+        if b == a { return (0, 0, a, a) }
+    }
+}
+
+/// The position after the `<...>` at `from`, which can go on over lines;
+/// `from` if there is none.
+pub fn Scan.past_types(s: Scan, from: u64) -> u64 {
+    if s.byte(from) != '<' { return from }
+    let depth: u64 = 0
+    let i: u64 = from
+    let end: u64 = std.num.min(s.c.len(), from + REACH)
+    while i < end && !s.has(i, ";{})") {
+        if s.has(i, "([") {
+            i = std.num.max(s.past_group(i), i + 1)
+            continue
+        }
+        if s.c[i] == '<' { depth += 1 }
+        if s.c[i] == '>' && s.c[i - 1] != '-' && s.c[i - 1] != '=' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    from
+}
+
+/// Is it written like a macro or an attribute: `LLVM_ABI`, `__packed`?
+pub fn Scan.is_mark(s: Scan, from: u64, to: u64) -> bool { at(s.c, from, "__") || s.bound_kind(from, to) == "constant" }
+
+/// `struct LLVM_ABI Order final : Base {`. Without a body it only uses one.
+pub fn Scan.c_type(mut s: Scan, from: u64, to: u64) -> u64 {
+    let on: (u64, u64) = s.around()
+    let name: (u64, u64) = (0, 0)
+    let i: u64 = skip_space(s.c, to)
+    while i < s.c.len() {
+        if at(s.c, i, "::") && name.1 > 0 {
+            on = name
+            name = (0, 0)
+            i += 2
+        } else if at(s.c, i, "[[") {
+            i = std.num.max(s.past_group(i), i + 1)
+        } else if s.byte(i) == '<' && name.1 > 0 {
+            let end: u64 = s.past_types(i)
+            if end == i { return to }
+            i = end
+        } else if is_name(s.c[i]) {
+            let e: u64 = s.word_end(i)
+            let after: u64 = skip_space(s.c, e)
+            if s.byte(after) == '(' {
+                // `__attribute__((packed))`; else a function that gives one.
+                let used: bool = name.1 > 0 && !s.is_mark(name.0, name.1)
+                if used || !s.is_mark(i, e) && !s.is_word(i, e, "alignas") { return to }
+                e = s.past_group(after)
+                if e == after { return to }
+            } else if s.is_word(from, to, "enum") && name.1 == 0 && s.is_one(i, e, ["class", "struct"]) || name.1 > 0 && s.is_word(i, e, "final") || s.is_word(i, e, "__packed") {
+                // `enum class Color`, `struct Order final`
+            } else if name.1 == 0 || s.is_mark(name.0, name.1) {
+                name = (i, e)
+            } else if !s.is_mark(i, e) {
+                return to
+            }
+            i = e
+        } else {
+            break
+        }
+        i = skip_space(s.c, i)
+    }
+    if name.1 == 0 { return to }
+    if s.byte(i) == ':' { while i < s.c.len() && !s.has(i, "{;=)}") { i = if s.byte(i) == '(' { std.num.max(s.past_group(i), i + 1) } else { i + 1 } } }
+    if s.byte(i) != '{' { return to }
+    s.define_in(name.0, name.1, s.text(from, to), .Some(if s.is_word(from, to, "enum") { .Other } else { .Members }), on.0, on.1)
+    i
+}
+
+/// The names that the `typedef` ending at `from` gives, which are after
+/// the type: `typedef struct { int x; } Point, *Points;`.
+pub fn Scan.c_typedef(mut s: Scan, from: u64) -> u64 {
+    let names: Vec<(u64, u64)> = []
+    let name: (u64, u64) = (0, 0)
+    // A body without a name of its own is that of the first name.
+    let body: Option<Holds> = .None
+    let past_body: bool = false
+    let is_enum: bool = false
+    let i: u64 = skip_space(s.c, from)
+    while s.byte(i) != ';' {
+        if i >= s.c.len() || s.has(i, "})=") { return from }
+        let next: u64 = i + 1
+        if is_name(s.c[i]) {
+            next = s.word_end(i)
+            let after: u64 = skip_space(s.c, next)
+            if s.is_word(i, next, "enum") { is_enum = true }
+            if s.byte(after) == '(' && (at(s.c, i, "__") || s.is_one(i, next, ["alignas", "decltype", "typeof"])) {
+                next = std.num.max(s.past_group(after), after + 1)
+            } else if !(past_body && name.1 > 0 && at(s.c, i, "__")) {
+                name = (i, next)
+            }
+        } else if s.byte(i) == '<' {
+            next = std.num.max(s.past_types(i), i + 1)
+        } else if s.byte(i) == '[' {
+            next = std.num.max(s.past_group(i), i + 1)
+        } else if s.byte(i) == '{' {
+            if s.is_one(name.0, name.1, ["struct", "union", "enum", "class"]) || at(s.c, name.0, "__") { body = .Some(if is_enum { .Other } else { .Members }) }
+            next = s.past_braces(i)
+            name = (0, 0)
+            past_body = true
+        } else if s.byte(i) == '(' {
+            next = s.past_group(i)
+            if next == i { return from }
+            // `(*Handler)(int x)`, or the parameters of `Handler(int x)`.
+            if s.byte(skip_space(s.c, i + 1)) == '*' || s.byte(skip_space(s.c, next)) == '(' {
+                let k: u64 = i + 1
+                while k < next && s.c[k] != '*' { k += 1 }
+                while k < next && !is_name(s.c[k]) { k += 1 }
+                if k < next { name = (k, s.word_end(k)) }
+            }
+        } else if s.byte(i) == ',' {
+            if name.1 > 0 { names.push(name) }
+            name = (0, 0)
+        }
+        i = skip_space(s.c, next)
+    }
+    if name.1 > 0 { names.push(name) }
+    // The first one last: the body is still to come.
+    let k: u64 = names.len()
+    while k > 0 {
+        k -= 1
+        s.define(names[k].0, names[k].1, "type", if k == 0 { body } else { .None })
+    }
+    from
+}
+
+/// The position after the `}` that closes the `{` at `from`, however far.
+pub fn Scan.past_braces(s: Scan, from: u64) -> u64 {
+    let depth: u64 = 0
+    for i in from..s.c.len() {
+        if s.c[i] == '{' { depth += 1 }
+        if s.c[i] == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    s.c.len()
+}
+
+/// `namespace shop::billing {`, or one without a name.
+pub fn Scan.c_namespace(mut s: Scan, from: u64) -> u64 {
+    let name: (u64, u64) = (0, 0)
+    let i: u64 = skip_space(s.c, from)
+    while is_name(s.byte(i)) || s.byte(i) == ':' {
+        if is_name(s.c[i]) {
+            name = (i, s.word_end(i))
+            i = name.1
+        } else {
+            i += 1
+        }
+        i = skip_space(s.c, i)
+    }
+    if s.byte(i) != '{' { return from }
+    if name.1 > 0 { s.define(name.0, name.1, "module", .Some(.Same)) } else { s.opens(0, 0, .Some(.Same)) }
+    i
+}
+
+/// Go on at the parameters of an operator, which has no name to ask for.
+pub fn Scan.c_operator(s: Scan, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.c.len() && !s.has(i, "(;{}") { i += 1 }
+    i
+}
+
+/// The `{` of the function whose parameters end at `from`, on this line or
+/// a later one. 0 if there is none: a prototype, or a call.
+pub fn Scan.c_body(s: Scan, from: u64, builds: bool) -> u64 {
+    let i: u64 = skip_space(s.c, from)
+    while i < s.c.len() {
+        if s.c[i] == '{' { return i }
+        if at(s.c, i, "->") {
+            // `auto pay() -> int {`
+            while i < s.c.len() && !s.has(i, "{;}") { i = if s.byte(i) == '(' { std.num.max(s.past_group(i), i + 1) } else { i + 1 } }
+            return if s.byte(i) == '{' { i } else { 0 }
+        }
+        if s.c[i] == ':' { return if builds { s.c_initialized(i + 1) } else { 0 } }
+        if s.c[i] == '&' {
+            i += 1
+        } else if at(s.c, i, "[[") {
+            i = std.num.max(s.past_group(i), i + 1)
+        } else if is_name(s.c[i]) {
+            // `const noexcept(true) override`, `__releases(lock)`
+            let e: u64 = s.word_end(i)
+            if !s.is_mark(i, e) && !s.is_one(i, e, ["const", "volatile", "noexcept", "override", "final", "try", "throw"]) { return 0 }
+            i = skip_space(s.c, e)
+            if s.byte(i) == '(' { i = std.num.max(s.past_group(i), i + 1) }
+        } else {
+            return 0
+        }
+        i = skip_space(s.c, i)
+    }
+    0
+}
+
+/// The `{` after `rate(1), Base<T>{x}` in a constructor, or 0.
+pub fn Scan.c_initialized(s: Scan, from: u64) -> u64 {
+    let i: u64 = from
+    loop {
+        i = skip_space(s.c, i)
+        while is_name(s.byte(i)) || s.byte(i) == ':' { i += 1 }
+        i = skip_space(s.c, s.past_types(i))
+        // `Base<T>::Base(x)`
+        while is_name(s.byte(i)) || s.byte(i) == ':' { i += 1 }
+        i = skip_space(s.c, i)
+        if !s.has(i, "({") { return 0 }
+        let end: u64 = s.past_group(i)
+        if end == i { return 0 }
+        i = skip_space(s.c, end)
+        while s.byte(i) == '.' { i += 1 }
+        i = skip_space(s.c, i)
+        if s.byte(i) == '{' { return i }
+        if s.byte(i) != ',' { return 0 }
+        i += 1
+    }
+}
+
 // ---------------- tier 2 ----------------
 
 /// Words that declare a name in many languages, and as what.

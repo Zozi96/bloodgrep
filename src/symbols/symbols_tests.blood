@@ -433,9 +433,223 @@ last() { :; }
     assert lang == .Shell && name == "shell" && lang.solid() && solid(name)
 }
 
+test "csharp: definitions, and what is none" {
+    let text: str = r##"using System;
+#region Don't { count this
+namespace Shop.Billing;
+[Serializable, Obsolete("class Fake {")]
+public sealed partial class Order<T> : Base<T>, IPayer where T : class, new()
+{
+    private const string Path = @"C:\";
+    private readonly List<int> _items = new List<int>(3) { 1 };
+    public int Total { get; set; } = Sum(1);
+    public string Name => Format(Total);
+    [JsonIgnore] public int[] Codes { get { return Load(); } }
+    public Order(int id) : base(id) { }
+    static Order() { }
+    ~Order() { Close(); }
+    [HttpGet("{id}")]
+    public static async Task<List<int?>> PayAsync<K>(K order, int by = 3)
+        where K : struct
+    {
+        var x = Load();
+        if (x) { Send(x); }
+        foreach (var y in x) { Send(y); }
+        using (var z = Open()) { }
+        lock (x) { }
+        x.Run(() => { Send(1); });
+        var o = new Order(1) { Total = 2 };
+        return await Load(x);
+    }
+    protected internal virtual int[] Codes2() => Load();
+    public string? Find(string name)
+        => $"void Fake() {{ {name} }}";
+    void IPayer.Pay(Order o) { Send(o); }
+    (int, int) Pair() { return (1, 2); }
+    public Func<int, int> Twice = (x) => { return Send(x); };
+    public Func<Task> Later = async () => { await Load(); };
+    public static explicit operator int(Order<T> o) { return 1; }
+    public static bool operator ==(Order<T> a, Order<T> b) { return true; }
+    public int this[int i] { get { return i; } }
+    // void Fake() { }
+    /* class Fake { } */
+    protected abstract void Late(int x);
+#if NET8_0
+    public void Close(int a) {
+#else
+    public void Close() {
+#endif
+    }
+    private enum Status { Open }
+    internal readonly record struct Point(int X, int Y);
+}
+public interface IPayer { void Pay(Order o); }
+public record Person(string Name) : Base(Name);
+public record class Pet { }
+file static class Extensions
+{
+    const string Text = """
+        class Fake { "quoted"
+        """;
+    public static void Send(this Order o) { }
+}
+public unsafe ref struct Span { }
+"##
+    same(outline("a.cs", text), "5 class Order\n12 method Order.Order\n13 method Order.Order\n16 method Order.PayAsync\n28 method Order.Codes2\n29 method Order.Find\n31 method Order.Pay\n32 method Order.Pair\n42 method Order.Close\n44 method Order.Close\n47 enum Order.Status\n48 record Order.Point\n50 interface IPayer\n51 record Person\n52 record Pet\n53 class Extensions\n58 method Extensions.Send\n60 struct Span")
+    assert only_uses("a.cs", "Pay", "class A {\n    int x = Pay(1);\n    object y = new Pay(1) { X = 1 };\n    void Other(int Pay) {\n        Pay(1);\n        x.Pay(2);\n        var z = Pay(3);\n        // void Pay() {}\n        var s = \"void Pay() {}\";\n    }\n    [Pay(1)] int Pay2 { get; }\n    int Pay { get; }\n    bool P => Pay(1);\n}\n")
+    let (lang, name) = language_of("a.cs", [])
+    assert lang == .CSharp && name == "csharp" && lang.solid() && solid(name)
+}
+
+test "c: definitions, and what is none" {
+    let text: str = r#"#include <linux/fs.h>
+#define MAX(a, b) do { \
+	if (a) { \
+#define call(x) x(1)
+struct file;
+struct inode *lookup(struct file *file);
+extern int prototype(int a,
+		     int b);
+struct task_struct {
+	int pid;
+	struct file *file;
+	int (*run)(struct file *file);
+	union { int a; } u;
+	struct { int b; } __packed v;
+	enum state { OPEN, SHUT } state;
+};
+union __packed bits { int a; } __aligned(8);
+enum { ANON };
+typedef unsigned int u32;
+typedef struct { int x; } point_t, *point_p;
+typedef struct node { struct node *next; } __attribute__((packed)) node_t;
+typedef int (*handler_t)(struct file *file, void (*done)(int));
+typedef int compare_fn(const void *a, const void *b);
+static const struct file_operations fops = {
+	.open	= simple_open,
+	.read	= FIELD(3),
+};
+static int table[] = { SIZE(1), SIZE(2) };
+ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+	ssize_t ret = check(file);
+	struct file local = { 0 };
+	char c = '{';
+
+	if (!(file->f_mode & FMODE_READ))
+		return -EBADF;
+	for (;;) { helper(ret); }
+	list_for_each(a, b) {
+		log("int fake(void) {");
+	}
+	switch (ret) { case 1: { break; } }
+	return ret;
+}
+EXPORT_SYMBOL(vfs_read);
+/* int fake(void) { } */
+static inline struct inode *file_inode(const struct file *f) { return f->f_inode; }
+#ifdef CONFIG_SMP
+int balance(int cpu) {
+	if (cpu) {
+#else
+int balance(void) {
+	{
+#endif
+	}
+}
+static void __init setup(void) __acquires(lock)
+{
+}
+unsigned long
+old_style (int a)
+{
+  return a;
+}
+SYSCALL_DEFINE1(close, unsigned int, fd)
+{
+	return 0;
+}
+int main() { return 0; }
+#define KEY "a" \
+	    "b"
+
+static enum usb_speed __speed(int x) { return x; }
+static struct speed __speed2(int x) { return x; }
+struct __packed { int a; } nameless;
+typedef struct __packed { int a; } anon_t;
+"#
+    same(outline("a.c", text), "9 struct task_struct\n15 enum task_struct.state\n17 union bits\n19 type u32\n20 type point_t\n20 type point_p\n21 struct node\n21 type node_t\n22 type handler_t\n23 type compare_fn\n29 function vfs_read\n46 function file_inode\n48 function balance\n51 function balance\n56 function setup\n60 function old_style\n68 function main\n72 function __speed\n73 function __speed2\n75 type anon_t")
+    let header: str = "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint shut(void);\nstatic inline int open_it(void) { return shut(); }\n#ifdef __cplusplus\n}\n#endif\nnamespace llvm {\nclass Value;\nclass LLVM_ABI Module final : public Base<int> {\n  Module(int x) : x(x), y{1} {}\n  int size() const { return x; }\n  void dump();\n};\n}\n"
+    same(outline("a.h", header), "5 function open_it\n9 module llvm\n11 class Module\n12 method Module.Module\n13 method Module.size")
+    assert only_uses("a.c", "pay", "int pay(int x);\nint other(int pay)\n{\n\tpay(1);\n\tint x = pay(2);\n\tif (pay(3)) {\n\t}\n\treturn pay(4);\n}\n// int pay(void) {}\nchar *s = \"int pay(void) {}\";\n#include <pay>\n#define pay(x) { x }\nint pay;\nstruct pay *p;\nstruct pay q = { 1 };\n")
+    for path in ["a.c", "a.h"] {
+        let (lang, name) = language_of(path, [])
+        assert lang == .C && name == "c" && lang.solid() && solid(name)
+    }
+}
+
+test "cpp: definitions, and what is none" {
+    let text: str = r#"#include "Module.h"
+using namespace llvm;
+using Orders = std::vector<Order>;
+namespace shop::billing {
+namespace {
+struct Hidden { int size = 0xd49a'cd1b'8afe; };
+}
+class Order;
+class Shop : public Base<Order>, private Other {
+public:
+  explicit Shop(int x) : Base<Order>(x), rate{x} { open(); }
+  ~Shop() { shut(); }
+  virtual void late() = 0;
+  template <typename T,
+            typename = std::enable_if_t<(sizeof(T) > 3)>>
+  T convert(T x) const noexcept(true) { return T(x); }
+  bool operator==(const Shop &o) const { return same(o); }
+  operator bool() const { return true; }
+  static auto make() -> Shop { return Shop(1); }
+  std::function<void(int)> done;
+  enum class Status : uint8_t { Open };
+};
+}
+template <class T> class Box final { T x; };
+template <> struct hash<Shop> { };
+Shop::Shop(const Shop &o)
+    : Base(o),
+      rate(o.rate) {
+  open();
+}
+Shop::~Shop() { shut(); }
+const Order *Shop::pay(Order &o) const {
+  auto f = [&](int a) { return call(a); };
+  Order local(3);
+  std::sort(a, b);
+  const char *s = R"x(int fake() { ")x";
+  return find(o);
+}
+template <typename T> void Box<T>::put(T x) { }
+Shop &Shop::operator=(const Shop &o) { return *this; }
+void Shop::Inner::
+    deep() { }
+template <typename T> T twice(T x) { return x + x; }
+std::vector<int> all() { return {}; }
+float constexpr half(float x) { return x / 2; }
+std::string name(global(3));
+TEST(ShopTest, Pays) { pay(1); }
+// void fake() {}
+int main() { }
+"#
+    for path in ["a.cpp", "a.cc", "a.cxx", "a.hh", "a.hpp", "a.hxx"] {
+        same(outline(path, text), "3 type Orders\n4 module billing\n6 struct Hidden\n9 class Shop\n11 method Shop.Shop\n16 method Shop.convert\n19 method Shop.make\n21 enum Shop.Status\n24 class Box\n25 struct hash\n26 method Shop.Shop\n32 method Shop.pay\n39 method Box.put\n42 method Inner.deep\n43 function twice\n44 function all\n45 function half\n49 function main")
+        let (lang, name) = language_of(path, [])
+        assert lang == .Cpp && name == "cpp" && lang.solid() && solid(name)
+    }
+    assert only_uses("a.cpp", "pay", "#include <pay>\nint pay(int x);\nvoid other() {\n  pay(1);\n  x.pay(2);\n  x->pay(3);\n  Shop::pay(4);\n  if (Shop::pay(5)) { }\n  int pay = 1;\n}\n// void pay() {}\nauto s = \"void pay() {}\";\nclass A { void pay(); };\n")
+}
+
 test "tier 2 knows declaring words only, and data has no definitions" {
     same(outline("A.java", "public final class Shop extends Base {\n  // class Fake\n  void pay() {}\n  enum Status { OPEN }\n}\ninterface Payer {}\n"), "1 class Shop\n4 enum Status\n6 interface Payer")
-    same(outline("a.cpp", "struct point;\nstruct point *next;\nenum class Color { Red };\nnamespace shop {\nclass Shop : public Base {\n/* class Fake {} */\n"), "3 class Color\n4 module shop\n5 class Shop")
+    same(outline("a.mm", "struct point;\nstruct point *next;\nenum class Color { Red };\nnamespace shop {\nclass Shop : public Base {\n/* class Fake {} */\n"), "3 class Color\n4 module shop\n5 class Shop")
     same(outline("a.pl", "sub deploy {\n  1; # sub fake\n}\n"), "1 function deploy")
     same(outline("a.lua", "function M.open(x)\nlocal function shut()\n-- function fake()\n"), "1 function open\n2 function shut")
     same(outline("a.ex", "defmodule Shop.Order do\n  def pay(x), do: x\nend\n"), "1 module Order\n2 function pay")
@@ -447,8 +661,8 @@ test "tier 2 knows declaring words only, and data has no definitions" {
 }
 
 test "broken files are read to their end" {
-    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "<#", "@\"\n", "\"$$(", "$$'", "a-", "function a:", "<<-A\n", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '"] {
-        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.sh", "a.ps1", "a.lua"] {
+    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "<#", "@\"\n", "\"$$(", "$$'", "a-", "function a:", "<<-A\n", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '", "R\"x(", "@\"", "\"\"\"\"", "typedef struct {", "typedef (", "struct A::", "A::", "#if\n#else", "#else\n#endif\n#endif", "#define A \\", "int f(", "A(int x) :", "template <", "namespace a", "void F() =>", "record struct"] {
+        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.cpp", "a.cs", "a.sh", "a.ps1", "a.lua"] {
             let _ = outline(path, text)
             let _ = outline(path, "<?php $text")
             let _ = outline(path, "class A { $text")

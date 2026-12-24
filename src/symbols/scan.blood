@@ -48,6 +48,7 @@ pub fn definitions(d: [u8], lang: Language, name: str) -> Vec<Definition> {
     if lang == .None { return [] }
     let s: Scan = Scan { c: code_of(d, lang), lang: lang, want: std.bytes.of_str(name) }
     s.run(d)
+    s.sort_found()
     fill_def_lines(d, mut s.found)
     s.found
 }
@@ -62,6 +63,7 @@ pub fn layout(d: [u8], lang: Language, name: str) -> FileLayout {
     let s: Scan = Scan { c: c.clone(), lang: lang, want: std.bytes.of_str(name), record_spans: true }
     s.run(d)
     s.close_all(s.c.len())
+    s.sort_found()
     fill_def_lines(d, mut s.found)
     fill_span_lines(d, mut s.spans)
     fill_expr_bodies(c.view_of(), mut s.found)
@@ -277,9 +279,15 @@ pub struct Scan {
     /// Record `ScopeSpan` entries as scopes close (used by `layout`).
     record_spans: bool = false,
     spans: Vec<ScopeSpan> = [],
+    /// For each open `#if`: what was open before it.
+    branches: Vec<(Vec<Scope>, u64)> = [],
 }
 
+/// The languages with lines such as `#if` and `#define`.
+priv fn has_directives(lang: Language) -> bool { lang is .CSharp | .C | .Cpp }
+
 pub fn Scan.run(mut s: Scan, d: [u8]) {
+    if has_directives(s.lang) { s.blank_directives() }
     let i: u64 = 0
     let n: u64 = s.c.len()
     let line: u64 = 0
@@ -294,6 +302,7 @@ pub fn Scan.run(mut s: Scan, d: [u8]) {
             continue
         }
         if ch <= ' ' {
+            if ch >= BRANCH_IF && ch <= BRANCH_END && has_directives(s.lang) { s.branch(ch) }
             i += 1
             continue
         }
@@ -314,6 +323,66 @@ pub fn Scan.run(mut s: Scan, d: [u8]) {
         s.word_to = s.word_from
         i += 1
     }
+}
+
+/// What stands for `#if`, `#else` and `#endif` in blanked code. All of them
+/// count as blanks.
+priv const BRANCH_IF: u8 = 1
+priv const BRANCH_ELSE: u8 = 2
+priv const BRANCH_END: u8 = 3
+
+/// Blank the lines that begin with `#` and what a `\` adds to them: braces
+/// in a macro are not those of the code around.
+priv fn Scan.blank_directives(mut s: Scan) {
+    let n: u64 = s.c.len()
+    let i: u64 = 0
+    while i < n {
+        let from: u64 = skip_blanks(s.c, i)
+        let end: u64 = line_end(s.c, from)
+        if from < n && s.c[from] == '#' {
+            let (a, b) = s.next_word(from + 1)
+            let mark: u8 = if s.is_one(a, b, ["if", "ifdef", "ifndef"]) {
+                BRANCH_IF
+            } else if s.is_one(a, b, ["else", "elif", "elifdef", "elifndef"]) {
+                BRANCH_ELSE
+            } else if s.is_word(a, b, "endif") {
+                BRANCH_END
+            } else {
+                ' '
+            }
+            let line: u64 = from
+            loop {
+                let last: u64 = end
+                while last > line && s.c[last - 1] <= ' ' { last -= 1 }
+                if end >= n || last == line || s.c[last - 1] != '\\' { break }
+                line = end + 1
+                end = line_end(s.c, line)
+            }
+            for k in from..end { if s.c[k] != '\n' { s.c[k] = ' ' } }
+            s.c[from] = mark
+        }
+        i = end + 1
+    }
+}
+
+/// Each branch of an `#if` begins with what was open before it, so that a
+/// `{` in both of them counts once.
+priv fn Scan.branch(mut s: Scan, mark: u8) {
+    if mark == BRANCH_IF {
+        s.branches.push((s.scopes.clone(), s.level))
+    } else if mark == BRANCH_END {
+        let _ = try s.branches.pop()
+    } else if s.branches.len() > 0 {
+        let (scopes, level) = s.branches[s.branches.len() - 1].clone()
+        s.scopes = scopes
+        s.level = level
+        s.pending = .None
+    }
+}
+
+/// The name of a `typedef` comes after what is in its braces.
+priv fn Scan.sort_found(mut s: Scan) {
+    if s.lang is .C | .Cpp { s.found.sort_by_key({ (def: Definition) -> u64 => def.from }) }
 }
 
 pub fn Scan.punctuation(mut s: Scan, ch: u8, pos: u64) {
@@ -572,6 +641,8 @@ pub fn Scan.word(mut s: Scan, d: [u8], from: u64, to: u64, first: bool) -> u64 {
         .Blood => s.blood(from, to, first),
         .Powershell => s.powershell(from, to, first),
         .Shell => s.shell(from, to, first),
+        .CSharp => s.csharp(from, to, first),
+        .C | .Cpp => s.c_family(from, to, first),
         .Slashes | .Hashes | .Dashes => s.generic(from, to, first),
         .None => to,
     }

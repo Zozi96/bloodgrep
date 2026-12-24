@@ -21,6 +21,10 @@ pub enum Language {
     Powershell
     /// The Bourne family: sh, bash and zsh.
     Shell
+    CSharp
+    /// C, and headers: those of C++ are `.h` files as well.
+    C
+    Cpp
     /// Tier 2, by how its comments look: `//`, `#` or `--`.
     Slashes
     Hashes
@@ -48,10 +52,10 @@ priv const EXTENSIONS: [(str, Language, str); 61] = [
     (".kt", .Kotlin, "kotlin"), (".kts", .Kotlin, "kotlin"), (".swift", .Swift, "swift"), (".blood", .Blood, "blood"),
     (".ps1", .Powershell, "powershell"), (".psm1", .Powershell, "powershell"), (".psd1", .Powershell, "powershell"),
     (".sh", .Shell, "shell"), (".bash", .Shell, "shell"), (".zsh", .Shell, "shell"),
-    (".java", .Slashes, "java"), (".cs", .Slashes, "csharp"), (".scala", .Slashes, "scala"), (".dart", .Slashes, "dart"),
+    (".java", .Slashes, "java"), (".cs", .CSharp, "csharp"), (".scala", .Slashes, "scala"), (".dart", .Slashes, "dart"),
     (".groovy", .Slashes, "groovy"), (".gradle", .Slashes, "groovy"), (".zig", .Slashes, "zig"), (".proto", .Slashes, "protobuf"),
-    (".c", .Slashes, "c"), (".h", .Slashes, "c"), (".cc", .Slashes, "cpp"), (".cpp", .Slashes, "cpp"), (".cxx", .Slashes, "cpp"),
-    (".hh", .Slashes, "cpp"), (".hpp", .Slashes, "cpp"), (".hxx", .Slashes, "cpp"), (".m", .Slashes, "objective-c"), (".mm", .Slashes, "objective-c"),
+    (".c", .C, "c"), (".h", .C, "c"), (".cc", .Cpp, "cpp"), (".cpp", .Cpp, "cpp"), (".cxx", .Cpp, "cpp"),
+    (".hh", .Cpp, "cpp"), (".hpp", .Cpp, "cpp"), (".hxx", .Cpp, "cpp"), (".m", .Slashes, "objective-c"), (".mm", .Slashes, "objective-c"),
     (".sol", .Slashes, "solidity"), (".vue", .Slashes, "vue"), (".svelte", .Slashes, "svelte"),
     (".pl", .Hashes, "perl"), (".pm", .Hashes, "perl"), (".ex", .Hashes, "elixir"), (".exs", .Hashes, "elixir"),
     (".jl", .Hashes, "julia"), (".cr", .Hashes, "crystal"), (".nim", .Hashes, "nim"), (".r", .Hashes, "r"),

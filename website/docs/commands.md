@@ -35,7 +35,10 @@ spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 | `--max-per-file N` | Cap matches shown per file |
 | `--max-files N` | Cap files shown |
 | `--max-line-chars N` | Truncate long lines |
-| `--json` | Stable JSON output |
+| `--json` | Versioned JSON output (`spoor.search/v1`), best matches first |
+| `--order ranked\|walk` | Best matches first, or by path (default: `ranked` for `--json` and MCP, `walk` for text) |
+| `--cursor TOKEN` | Continue a ranked result, or open one group of its rollup; repeat the same pattern, path and options |
+| `--overview`, `--no-overview` | Always or never add counts by folder, extension and top files |
 | `--files-only` | File paths with counts and an omitted-matches notice |
 | `-l`, `--files-with-matches` | Plain path per line, early exit |
 | `--scan` | Force a plain parallel scan |

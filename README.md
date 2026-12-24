@@ -229,7 +229,7 @@ The server sets `initialize.instructions` and exposes four annotated tools:
 
 | Tool | Annotations | Description |
 |---|---|---|
-| **`search_code`** | `read-only` | Full CLI parity (`pattern`, `path`, `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`, `max_line_chars`, `files_only`, `files_with_matches`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`). Linear-time DFA queries run through the global daemon for low-latency RAM execution; potentially expensive PikeVM queries only nominate candidate paths from the daemon and verify inside the killable `mcp-worker` subprocess so `--timeout` aborts cleanly. When a search cannot use the index, a second text block explains why. |
+| **`search_code`** | `read-only` | Full CLI parity (`pattern`, `path`, `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`, `max_line_chars`, `files_only`, `files_with_matches`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`), plus `cursor`, `order` and `overview`. Results are ranked. Linear-time DFA queries run through the global daemon for low-latency RAM execution; potentially expensive PikeVM queries only nominate candidate paths from the daemon and verify inside the killable `mcp-worker` subprocess so `--timeout` aborts cleanly. When a search cannot use the index, a second text block explains why. |
 | **`index_repo`** | `idempotent` | Builds or updates `<repo>/.spoor/` and notifies the daemon (minimum `60 s` timeout). |
 | **`index_status`** | `read-only` | Inspects **Index** state, pending changes, and daemon status. |
 | **`drop_index`** | `destructive`, `idempotent` | Detaches from the daemon and deletes `<repo>/.spoor/`. |
@@ -253,7 +253,10 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 - `--include-noise` — also search files excluded by the noise filter (lockfiles, generated files, `node_modules`, …).
 - `--hidden` — also walk hidden files and folders.
 - `--no-ignore` — do not apply `.gitignore` rules.
-- `--json` — emit stable JSON instead of text.
+- `--json` — emit versioned JSON instead of text (`"schema": "spoor.search/v1"`, see below), best matches first.
+- `--order ranked|walk` — best matches first, or by path. Default: `ranked` for `--json` and MCP, `walk` for plain text.
+- `--cursor TOKEN` — continue a ranked result, or open one group of its rollup. Repeat the pattern, path and options it came from.
+- `--overview`, `--no-overview` — always or never count matches by folder, extension and top files. Default: when a ranked page leaves out most of 20 files or more.
 - `--files-only` — print only paths and match counts of matching files.
 - `-l`, `--files-with-matches` — print plain matching file paths only (early exit on first match; no counts, `scope:`, or omitted notice).
 - `--scan` — never use the **Index**; read every file in parallel.
@@ -262,6 +265,12 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 - `--fresh` — force a parallel walk+stat freshness check against disk.
 
 `--scan` and `--index` conflict: passing both is a usage error (exit `2`).
+
+#### Ranked pages
+
+`--json`, MCP `search_code`, and text with `--order ranked` spend the **Budget** on the most useful matches: definitions, then other code, then docs, tests, and vendored or generated files; within each, rare terms, short paths and recently changed files first. Repeated identical lines come after everything new. The order is the same with the daemon, `--no-daemon` and `--scan`. What does not fit is counted, and `next` (in text, `next cursor: …`) continues right after it. Cursors hold no state on either side; if files changed in between, the page says so (`cursor_drift`).
+
+In JSON, each match has an `id` (`<path>#L<line>`). Optional keys appear only when they say something: `next`, `rollup` (`by_dir`, `by_ext`, `top_files`, each group with its own `cursor`), `repeats`, `earlier_matches`, `uncollected_matches` (counted, but past the lines kept per file; raise `--max-per-file`), and `cursor_drift`. Within `v1`, keys are only ever added. Details: [ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md).
 
 #### Output safety & Unicode
 

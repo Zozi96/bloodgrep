@@ -31,7 +31,13 @@ Point any MCP host at the binary:
 `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`,
 `max_line_chars`, `files_only`, `files_with_matches`, `hidden`,
 `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`,
-`json`.
+`json`, `cursor`, `order`, `overview`.
+
+Results are ranked: definitions first, then other code, docs, tests, and
+vendored files. When a page ends before the result does, its last line has
+the cursor to the next one; repeat the call with it as `cursor`. When most
+of many files are left out, a rollup counts the matches by folder,
+extension and top files, each with a cursor of its own.
 
 ## Timeout protection
 

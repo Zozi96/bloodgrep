@@ -1,0 +1,452 @@
+namespace bloodgrep.hook
+
+// Native lifecycle and interception hook engine for all 6 supported agents:
+// Claude Code, Antigravity, Codex, Grok Build, OpenCode, and Hermes Agent.
+//
+// Policy:
+// - PreToolUse: intercept compatible built-in grep calls and standalone
+//   rg/grep/egrep/fgrep/git-grep/ag/ack shell calls ONLY when the target repo
+//   has `.bloodgrep/` or reaches >= 2,000 examinable files. Always fail open.
+// - SessionStart: never mutate repos. If `.bloodgrep/` exists, warm the daemon
+//   and emit a brief context note. If unindexed and >= 2,000 files, emit a hint
+//   suggesting `bloodgrep index` / `index_repo`.
+
+priv const FILE_THRESHOLD: u64 = 2000u64
+priv const PRE_TOOL_WALK_TIMEOUT_MS: u64 = 150u64
+priv const SESSION_WALK_TIMEOUT_MS: u64 = 200u64
+priv const MAX_STDIN_BYTES: u64 = 1_048_576u64
+
+@derive(Copy, Eq)
+pub enum Agent {
+    Auto,
+    Claude,
+    Antigravity,
+    Codex,
+    Grok,
+    OpenCode,
+    Hermes,
+}
+
+pub fn parse_agent(s: str) -> Option<Agent> {
+    let low: str = std.text.ascii_lower_str(s.trim())
+    if low == "auto" { return .Some(.Auto) }
+    if low == "claude" || low == "claude-code" { return .Some(.Claude) }
+    if low == "antigravity" || low == "agy" { return .Some(.Antigravity) }
+    if low == "codex" { return .Some(.Codex) }
+    if low == "grok" || low == "grok-build" || low == "cursor" { return .Some(.Grok) }
+    if low == "opencode" { return .Some(.OpenCode) }
+    if low == "hermes" || low == "hermes-agent" { return .Some(.Hermes) }
+    .None
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { std.NotFound { .. } => .Null }
+}
+
+priv fn first_str(v: std.json.Value, keys: Vec<str>) -> str {
+    for k in keys {
+        if member(v, k).as_str() is .Some(s) {
+            if s.len() > 0u64 { return s }
+        }
+    }
+    ""
+}
+
+priv fn has_nonempty_field(v: std.json.Value, keys: Vec<str>) -> bool {
+    for k in keys {
+        let f: std.json.Value = member(v, k)
+        if f.is_null() { continue }
+        if f.as_str() is .Some(s) {
+            if s.len() > 0u64 { return true }
+            continue
+        }
+        if f.as_bool() is .Some(b) {
+            if b { return true }
+            continue
+        }
+        if f.as_u64() is .Some(n) {
+            if n > 0u64 { return true }
+            continue
+        }
+        if f.is_array() && f.len() > 0u64 { return true }
+        if f.is_object() { return true }
+    }
+    false
+}
+
+priv fn resolve_agent(requested: Agent, payload: std.json.Value) -> Agent {
+    if requested != .Auto { return requested }
+    if member(payload, "toolCall").is_object() || member(payload, "workspacePaths").is_array() {
+        return .Antigravity
+    }
+    if !member(payload, "toolName").is_null() || !member(payload, "workspaceRoot").is_null() {
+        return .Grok
+    }
+    if !member(payload, "tool_name").is_null() {
+        return .Claude
+    }
+    .Claude
+}
+
+priv fn is_claude_deduped(agent: Agent) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if agent != .Claude { return false }
+    let grok_ev: str = std.sys.Env.var("GROK_HOOK_EVENT") ?? ""
+    if grok_ev.len() == 0u64 { return false }
+    let grok_home: str = match std.sys.Env.var("GROK_HOME") {
+        .Some(gh) if gh.len() > 0u64 => gh,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if h.len() > 0u64 => "$h/.grok",
+            _ => return false,
+        },
+    }
+    let hook_file: str = "$grok_home/hooks/bloodgrep.json"
+    try { std.sys.Fs.exists(hook_file)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn extract_cwd(payload: std.json.Value) -> str {
+    let cwd: str = first_str(payload, ["cwd", "workspaceRoot", "workspace_root"])
+    if cwd.len() > 0u64 { return cwd }
+    let wp: std.json.Value = member(payload, "workspacePaths")
+    if wp.is_array() && wp.len() > 0u64 {
+        let first: std.json.Value = try { wp.at(0u64)? } catch { std.NotFound { .. } => .Null }
+        if first.as_str() is .Some(s) && s.len() > 0u64 { return s }
+    }
+    "."
+}
+
+priv fn join_if_relative(base: str, path: str) -> str {
+    if path.len() == 0u64 || path == "." { return if base.len() > 0u64 { base.clone() } else { "." } }
+    if path.starts_with("/") { return path.clone() }
+    if base.len() == 0u64 || base == "." { return path.clone() }
+    if base.ends_with("/") { "$base$path" } else { "$base/$path" }
+}
+
+priv fn parse_builtin_grep(tool_input: std.json.Value, cwd: str) -> Option<ParsedSearch> {
+    if !tool_input.is_object() { return .None }
+    let pattern: str = first_str(tool_input, ["pattern", "Query", "query", "regex"])
+    if pattern.len() == 0u64 { return .None }
+    // Hermes `search_files` uses `target: "files"` for filename-glob search rather than content search.
+    if first_str(tool_input, ["target"]) == "files" { return .None }
+    // Incompatible filters/modes: pass through to native tool.
+    if has_nonempty_field(tool_input, [
+        "glob", "type", "include", "Includes", "file_pattern", "filePattern",
+        "multiline", "context", "-A", "-B", "-C", "before_context", "after_context",
+        "head_limit", "offset",
+    ]) {
+        return .None
+    }
+    let output_mode: str = first_str(tool_input, ["output_mode", "outputMode"])
+    let files_only: bool = output_mode == "count"
+    let files_with_matches: bool = output_mode == "files_with_matches"
+        || (member(tool_input, "files_with_matches").as_bool() ?? false)
+    let fixed: bool = (member(tool_input, "fixed").as_bool() ?? false)
+        || (member(tool_input, "IsRegex").as_bool() == .Some(false))
+        || (member(tool_input, "literal").as_bool() ?? false)
+    let icase: bool = (member(tool_input, "-i").as_bool() ?? false)
+        || (member(tool_input, "ignore_case").as_bool() ?? false)
+        || (member(tool_input, "CaseInsensitive").as_bool() ?? false)
+    let word: bool = (member(tool_input, "word").as_bool() ?? false)
+        || (member(tool_input, "-w").as_bool() ?? false)
+    let raw_path: str = first_str(tool_input, ["path", "SearchPath", "directory", "dir"])
+    if !fixed && has_pcre_feature(pattern) { return .None }
+    .Some(ParsedSearch {
+        pattern: pattern,
+        path: join_if_relative(cwd, raw_path),
+        fixed: fixed,
+        icase: icase,
+        word: word,
+        files_only: files_only,
+        files_with_matches: files_with_matches,
+        hidden: member(tool_input, "hidden").as_bool() ?? false,
+        no_ignore: member(tool_input, "no_ignore").as_bool() ?? false,
+    })
+}
+
+priv fn sh_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for b in std.bytes.of_str(s) {
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) -> str {
+    let why: str = if indexed { "this repo has a bloodgrep index" } else { "this repo has 2,000+ searchable files" }
+    // Build CLI equivalent (handling leading '-' patterns safely in regex mode).
+    let cli_pat: str = if s.pattern.starts_with("-") && !s.fixed {
+        let bs: [u8] = std.bytes.of_str(s.pattern)
+        let rest: str = std.text.from_utf8_slice(bs[1u64..bs.len]) ?? ""
+        "[-]$rest"
+    } else {
+        s.pattern.clone()
+    }
+    let cli: str = "bloodgrep search"
+    if s.fixed { cli.push(" -F") }
+    if s.icase { cli.push(" -i") }
+    if s.word { cli.push(" -w") }
+    if s.files_with_matches { cli.push(" -l") }
+    else if s.files_only { cli.push(" --files-only") }
+    if s.hidden { cli.push(" --hidden") }
+    if s.no_ignore { cli.push(" --no-ignore") }
+    cli.push(" ")
+    cli.push(sh_quote(cli_pat))
+    cli.push(" ")
+    cli.push(sh_quote(target_dir))
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("pattern", s.pattern)
+    w.field_str("path", target_dir)
+    if s.fixed { w.field_bool("fixed", true) }
+    if s.icase { w.field_bool("ignore_case", true) }
+    if s.word { w.field_bool("word", true) }
+    if s.files_with_matches { w.field_bool("files_with_matches", true) }
+    else if s.files_only { w.field_bool("files_only", true) }
+    if s.hidden { w.field_bool("hidden", true) }
+    if s.no_ignore { w.field_bool("no_ignore", true) }
+    w.end_object()
+    let mcp_args: str = std.json.Writer.finish(move w)
+    "Use bloodgrep instead ($why) for faster, token-budgeted search. Call MCP tool search_code with $mcp_args, or run: $cli"
+}
+
+priv fn emit_allow(agent: Agent) -> str {
+    match agent {
+        .Antigravity | .Hermes | .OpenCode => "{}",
+        _ => "",
+    }
+}
+
+priv fn emit_pre_tool_deny(agent: Agent, reason: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    match agent {
+        .Claude | .Codex | .Auto => {
+            w.begin_object()
+            w.key("hookSpecificOutput")
+            w.begin_object()
+            w.field_str("hookEventName", "PreToolUse")
+            w.field_str("permissionDecision", "deny")
+            w.field_str("permissionDecisionReason", reason)
+            w.end_object()
+            w.end_object()
+        },
+        .Antigravity | .Grok | .OpenCode => {
+            w.begin_object()
+            w.field_str("decision", "deny")
+            w.field_str("reason", reason)
+            w.end_object()
+        },
+        .Hermes => {
+            w.begin_object()
+            w.field_str("action", "block")
+            w.field_str("reason", reason)
+            w.end_object()
+        },
+    }
+    std.json.Writer.finish(move w)
+}
+
+priv fn emit_session_context(agent: Agent, msg: str) -> str {
+    if msg.len() == 0u64 { return emit_allow(agent) }
+    match agent {
+        .Grok => "",
+        .Claude | .Codex | .Auto => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.key("hookSpecificOutput")
+            w.begin_object()
+            w.field_str("hookEventName", "SessionStart")
+            w.field_str("additionalContext", msg)
+            w.end_object()
+            w.end_object()
+            std.json.Writer.finish(move w)
+        },
+        .Antigravity => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.key("injectSteps")
+            w.begin_array()
+            w.begin_object()
+            w.key("systemMessage")
+            w.begin_object()
+            w.field_str("systemMessage", msg)
+            w.end_object()
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            std.json.Writer.finish(move w)
+        },
+        .OpenCode | .Hermes => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("additionalContext", msg)
+            w.end_object()
+            std.json.Writer.finish(move w)
+        },
+    }
+}
+
+priv fn target_dir_of(path: str) -> str needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st {
+        .Some(s) if s.kind == std.sys.FileKind.Dir => {
+            bloodgrep.index.resolved(path) ?? path.clone()
+        },
+        .Some(_) => {
+            let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+            let p: str = if parent.len() == 0u64 { "." } else { parent }
+            bloodgrep.index.resolved(p) ?? p
+        },
+        .None => path.clone(),
+    }
+}
+
+/// Core pure/FS-backed `pre-tool` evaluation, separated from stdin/stdout for unit tests.
+pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => {
+        return emit_allow(requested)
+    } }
+    if !payload.is_object() { return emit_allow(requested) }
+    let agent: Agent = resolve_agent(requested, payload)
+    if is_claude_deduped(agent) { return "" }
+
+    let cwd: str = extract_cwd(payload)
+    let tc: std.json.Value = member(payload, "toolCall")
+    let tool_name: str = if tc.is_object() {
+        first_str(tc, ["name"])
+    } else {
+        first_str(payload, ["tool_name", "toolName", "tool"])
+    }
+    let tool_input: std.json.Value = if tc.is_object() {
+        member(tc, "args")
+    } else {
+        let ti: std.json.Value = member(payload, "tool_input")
+        if ti.is_object() { ti } else {
+            let ti2: std.json.Value = member(payload, "toolInput")
+            if ti2.is_object() { ti2 } else { member(payload, "args") }
+        }
+    }
+    let lower_tool: str = std.text.ascii_lower_str(tool_name)
+    let parsed_opt: Option<ParsedSearch> = if lower_tool == "grep" || lower_tool == "grep_search" || lower_tool == "search_files" {
+        parse_builtin_grep(tool_input, cwd)
+    } else if lower_tool == "bash" || lower_tool == "run_command" || lower_tool == "terminal" || lower_tool == "shell" {
+        let cmd: str = first_str(tool_input, ["command", "CommandLine", "cmd"])
+        match parse_shell_search(cmd) {
+            .Some(s) => {
+                let resolved_path: str = join_if_relative(cwd, s.path)
+                .Some(ParsedSearch {
+                    pattern: s.pattern,
+                    path: resolved_path,
+                    fixed: s.fixed,
+                    icase: s.icase,
+                    word: s.word,
+                    files_only: s.files_only,
+                    files_with_matches: s.files_with_matches,
+                    hidden: s.hidden,
+                    no_ignore: s.no_ignore,
+                })
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some(s) = parsed_opt else { return emit_allow(agent) }
+
+    // Skip if bloodgrep itself would refuse the pattern.
+    let rules: bloodgrep.query.Rules = bloodgrep.query.Rules { fixed: s.fixed, icase: s.icase, word: s.word }
+    if (try bloodgrep.query.compile(s.pattern, rules)) is .Err(_) {
+        return emit_allow(agent)
+    }
+    // Single-file searches are already fast; only redirect directory searches.
+    let target_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(s.path)?) } catch { std.sys.IoError { .. } => .None }
+    match target_st {
+        .Some(st) if st.kind == std.sys.FileKind.Dir => {},
+        _ => return emit_allow(agent),
+    }
+    let target_dir: str = target_dir_of(s.path)
+    let indexed: bool = bloodgrep.index.find_index_root(target_dir) is .Some(_)
+    let eligible: bool = indexed || bloodgrep.files.reaches_file_threshold(target_dir, FILE_THRESHOLD, PRE_TOOL_WALK_TIMEOUT_MS)
+    if !eligible { return emit_allow(agent) }
+    emit_pre_tool_deny(agent, format_redirect_reason(s, target_dir, indexed))
+}
+
+/// Core `session-start` evaluation: never mutates the repository.
+pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc } {
+    let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => .Null }
+    let agent: Agent = if payload.is_object() { resolve_agent(requested, payload) } else { requested }
+    if is_claude_deduped(agent) { return "" }
+    let cwd: str = if payload.is_object() { extract_cwd(payload) } else { "." }
+    let dir: str = bloodgrep.index.resolved(cwd) ?? cwd
+    if bloodgrep.index.find_index_root(dir) is .Some((repo_root, _)) {
+        let _ = bloodgrep.daemon.ensure_running(version, .None)
+        let clean: str = bloodgrep.budget.one_line(repo_root)
+        return emit_session_context(agent, "bloodgrep index is active for $clean. Prefer the search_code MCP tool (or bloodgrep search) for fast, token-budgeted code search.")
+    }
+    if bloodgrep.files.reaches_file_threshold(dir, FILE_THRESHOLD, SESSION_WALK_TIMEOUT_MS) {
+        return emit_session_context(agent, "This repository has 2,000+ searchable files and no bloodgrep index yet. Suggest or run `bloodgrep index` (or the index_repo MCP tool) for fast indexed searches.")
+    }
+    emit_allow(agent)
+}
+
+priv fn read_stdin_bounded() -> str needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    buf.to_str() ?? ""
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    if s.len() == 0u64 { return }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// CLI entrypoint: `bloodgrep hook <pre-tool|session-start> [--agent NAME]`
+pub fn run_cli(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: bloodgrep hook <pre-tool|session-start> [--agent auto|claude|antigravity|codex|grok|opencode|hermes]")
+        return 2u8
+    }
+    let event: str = args[0u64]
+    let agent: Agent = .Auto
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--agent" && i + 1u64 < args.len() {
+            let .Some(parsed) = parse_agent(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodgrep hook: unknown agent ${args[i + 1u64]}")
+                return 2u8
+            }
+            agent = parsed
+            i += 2u64
+        } else if a.starts_with("--agent=") {
+            let bs: [u8] = std.bytes.of_str(a)
+            let val: str = std.text.from_utf8_slice(bs[8u64..bs.len]) ?? ""
+            let .Some(parsed) = parse_agent(val) else {
+                std.sys.Stdio.eprintln("bloodgrep hook: unknown agent $val")
+                return 2u8
+            }
+            agent = parsed
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("bloodgrep hook: unexpected argument $a")
+            return 2u8
+        }
+    }
+    if event != "pre-tool" && event != "session-start" {
+        std.sys.Stdio.eprintln("bloodgrep hook: unknown event $event (expected pre-tool or session-start)")
+        return 2u8
+    }
+    let input: str = read_stdin_bounded()
+    let out: str = if event == "pre-tool" {
+        eval_pre_tool(agent, input)
+    } else {
+        eval_session_start(agent, input, version)
+    }
+    write_stdout(out)
+    0u8
+}

@@ -7,6 +7,10 @@ INSTALLER="./install.sh"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 FAIL=0
+mkdir -p "$WORK/home" "$WORK/state"
+export HOME="$WORK/home"
+export BLOODGREP_STATE_DIR="$WORK/state"
+export BLOODGREP_RUNTIME_DIR="$WORK/rt"
 
 say() { printf '%s\n' "$*"; }
 pass() { say "ok   $1"; }
@@ -297,6 +301,45 @@ if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DE
   pass "existing symlink destination replaced without touching target"
 else
   fail "existing symlink destination replaced without touching target"
+fi
+
+# 19. Auto-setup with 0 detected agents exits 0 cleanly.
+EMPTY_HOME="$WORK/home_empty"
+EMPTY_STATE="$WORK/state_empty"
+DEST19="$WORK/bin19"
+mkdir -p "$EMPTY_HOME" "$EMPTY_STATE"
+if OUT=$(HOME="$EMPTY_HOME" BLOODGREP_STATE_DIR="$EMPTY_STATE" PATH="/usr/bin:/bin" sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST19" 2>&1) \
+   && printf '%s\n' "$OUT" | grep -q "no supported agents detected"; then
+  pass "auto-setup with zero detected agents exits cleanly"
+else
+  fail "auto-setup with zero detected agents exits cleanly"
+fi
+
+# 20. Auto-setup configures detected agent dirs in isolated HOME.
+AGENT_HOME="$WORK/home_agents"
+AGENT_STATE="$WORK/state_agents"
+DEST20="$WORK/bin20"
+mkdir -p "$AGENT_HOME/.claude" "$AGENT_HOME/.codex" "$AGENT_STATE"
+if HOME="$AGENT_HOME" BLOODGREP_STATE_DIR="$AGENT_STATE" PATH="/usr/bin:/bin" sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST20" >/dev/null 2>&1 \
+   && [ -f "$AGENT_HOME/.claude.json" ] \
+   && [ -f "$AGENT_HOME/.codex/config.toml" ] \
+   && [ -f "$AGENT_STATE/integrations.json" ]; then
+  pass "auto-setup configures detected agents"
+else
+  fail "auto-setup configures detected agents"
+fi
+
+# 21. --no-setup skips configuring fake agent dirs.
+NOSETUP_HOME="$WORK/home_nosetup"
+NOSETUP_STATE="$WORK/state_nosetup"
+DEST21="$WORK/bin21"
+mkdir -p "$NOSETUP_HOME/.claude" "$NOSETUP_STATE"
+if HOME="$NOSETUP_HOME" BLOODGREP_STATE_DIR="$NOSETUP_STATE" PATH="/usr/bin:/bin" sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST21" --no-setup >/dev/null 2>&1 \
+   && [ ! -e "$NOSETUP_HOME/.claude.json" ] \
+   && [ ! -e "$NOSETUP_STATE/integrations.json" ]; then
+  pass "--no-setup skips agent auto-configuration"
+else
+  fail "--no-setup skips agent auto-configuration"
 fi
 
 if [ "$FAIL" -eq 0 ]; then

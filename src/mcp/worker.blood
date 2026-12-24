@@ -14,19 +14,19 @@ priv fn close_searcher(move searcher: Searcher) needs { std.sys.Process } {
     if move child is .Some(c) { std.sys.IoChild.abort(move c) }
 }
 
-/// Pass a search_code request to the worker and return its reply, or a
+/// Pass a tools/call request to the worker and return its reply, or a
 /// tool error once the time limit is over. The limit covers everything a
-/// search does: compiling, walking, reading the index and matching.
-priv fn supervised_search(mut searcher: Searcher, request: str, id: std.json.Value) -> str needs { std.sys.Host } {
+/// call does: compiling, walking, reading/writing the index, and matching.
+priv fn supervised_call(mut searcher: Searcher, request: str, id: std.json.Value, tool_name: str, limit_s: u64) -> str needs { std.sys.Host } {
     let running: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .None)
     let ready: std.Result<std.sys.IoChild, std.sys.IoError> = match move running {
         .Some(c) => .Ok(move c),
         .None => try start_worker(),
     }
     match move ready {
-        .Err(e) => tool_error(id, "cannot start the search process: ${e.kind}"),
+        .Err(e) => tool_error(id, tool_name, "cannot start the search process: ${e.kind}"),
         .Ok(c) => {
-            let reply: std.Result<str, std.sys.IoError> = try ask_worker(mut c, request, searcher.limit_s * 1000000000)
+            let reply: std.Result<str, std.sys.IoError> = try ask_worker(mut c, request, limit_s * 1000000000)
             match reply {
                 .Ok(r) => {
                     let before: Option<std.sys.IoChild> = std.mem.replace(mut searcher.child, .Some(move c))
@@ -36,9 +36,9 @@ priv fn supervised_search(mut searcher: Searcher, request: str, id: std.json.Val
                 .Err(e) => {
                     std.sys.IoChild.abort(move c)
                     if e.kind == .TimedOut {
-                        tool_error(id, "stopped after the ${searcher.limit_s} s time limit, no results; search a narrower path, simplify the pattern, or run `bloodgrep index` if a large repo has no index")
+                        tool_error(id, tool_name, "stopped after the ${limit_s} s time limit, no results; search a narrower path, simplify the pattern, or run `bloodgrep index` if a large repo has no index")
                     } else {
-                        tool_error(id, "the search process ended unexpectedly (${e.kind}), no results")
+                        tool_error(id, tool_name, "the search process ended unexpectedly (${e.kind}), no results")
                     }
                 },
             }
@@ -81,32 +81,79 @@ priv fn ask_worker(mut c: std.sys.IoChild, request: str, limit_ns: u64) -> str n
     text.trim()
 }
 
-/// Run one tools/call search_code request, in the worker.
-priv fn search_reply(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+/// Dispatch one tools/call request inside the worker process.
+priv fn dispatch_tool_call(request: str, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let v: std.json.Value = try { std.json.Value.parse(request.trim())? } catch { std.json.Bad { .. } => .Null }
     let id: std.json.Value = id_of(v)
-    let args: std.json.Value = member(member(v, "params"), "arguments")
+    let params: std.json.Value = member(v, "params")
+    let name: str = member(params, "name").as_str() ?? ""
+    let args: std.json.Value = member(params, "arguments")
+    if name == "search_code" { return search_reply(id, args, version) }
+    if name == "index_repo" { return index_reply(id, args, version) }
+    if name == "index_status" { return status_reply(id, args) }
+    if name == "drop_index" { return drop_reply(id, args) }
+    rpc_error(id, -32602, "unknown tool: $name")
+}
+
+/// Run one tools/call search_code request, in the worker.
+priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     let pattern: str = member(args, "pattern").as_str() ?? ""
-    if pattern.len() == 0 { return tool_error(id, "argument 'pattern' is required") }
+    if pattern.len() == 0 { return tool_error(id, "search_code", "argument 'pattern' is required") }
+    let force_scan: bool = member(args, "scan").as_bool() ?? false
+    let want_index: bool = member(args, "index").as_bool() ?? false
+    if force_scan && want_index {
+        return tool_error(id, "search_code", "'scan' and 'index' conflict; pass only one")
+    }
+    let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
     let rules: bloodgrep.query.Rules = bloodgrep.query.Rules {
         fixed: member(args, "fixed").as_bool() ?? false,
         icase: member(args, "ignore_case").as_bool() ?? false,
         word: member(args, "word").as_bool() ?? false,
     }
-    let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape { json: member(args, "json").as_bool() ?? false }
+    let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape {
+        json: member(args, "json").as_bool() ?? false,
+        files_only: member(args, "files_only").as_bool() ?? false,
+        files_with_matches: member(args, "files_with_matches").as_bool() ?? false,
+    }
     shape.max_tokens = member(args, "budget").as_u64() ?? shape.max_tokens
+    shape.max_files = member(args, "max_files").as_u64() ?? shape.max_files
     let path: str = member(args, "path").as_str() ?? ""
     let search_root: str = if path.len() > 0 { path } else { "." }
     let q: bloodgrep.query.Query = try { bloodgrep.query.compile(pattern, rules)? } catch { bloodgrep.query.Refused { from: f, to: t, why: w } => {
-        return tool_error(id, "pattern refused at bytes $f..$t: $w")
+        return tool_error(id, "search_code", "pattern refused at bytes $f..$t: $w")
     } }
-    let opts: bloodgrep.search.Options = bloodgrep.search.Options {}
+    let opts: bloodgrep.search.Options = bloodgrep.search.Options {
+        filters: bloodgrep.files.Filters {
+            include_noise: member(args, "include_noise").as_bool() ?? false,
+            hidden: member(args, "hidden").as_bool() ?? false,
+            no_ignore: member(args, "no_ignore").as_bool() ?? false,
+        },
+        files_with_matches: shape.files_with_matches,
+        fresh: member(args, "fresh").as_bool() ?? false,
+    }
+    opts.max_per_file = member(args, "max_per_file").as_u64() ?? opts.max_per_file
+    opts.max_line_chars = member(args, "max_line_chars").as_u64() ?? opts.max_line_chars
+    if force_scan {
+        opts.use_index = .Never
+    } else if want_index {
+        opts.use_index = .Always
+    }
     let root_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(search_root)?) } catch { std.sys.IoError { .. } => .None }
-    let is_dir: bool = match root_stat {
-        .Some(s) => s.kind == std.sys.FileKind.Dir,
+    let root_is_dir: bool = false
+    let root_ok: bool = match root_stat {
+        .Some(s) => {
+            root_is_dir = s.kind == std.sys.FileKind.Dir
+            s.kind == std.sys.FileKind.Dir || s.kind == std.sys.FileKind.File
+        },
         .None => false,
     }
-    let found: bloodgrep.search.Found = if is_dir {
+    if !root_ok {
+        return tool_error(id, "search_code", bloodgrep.budget.one_line("no folder at $search_root"))
+    }
+    let can_use_daemon: bool = root_is_dir && !force_scan && !no_daemon && !opts.filters.hidden && !opts.filters.no_ignore && !opts.filters.include_noise
+    let found: bloodgrep.search.Found = if can_use_daemon {
         if bloodgrep.index.find_index_root(search_root) is .Some((repo_root, rel_prefix)) {
             if !bloodgrep.query.uses_pike(q) {
                 match bloodgrep.daemon.try_search(version, repo_root, rel_prefix, search_root, pattern, rules, opts) {
@@ -135,6 +182,78 @@ priv fn search_reply(request: str, version: str) -> str needs { std.sys.Host, st
     tool_result(id, texts, false)
 }
 
+priv fn index_reply(id: std.json.Value, args: std.json.Value, version: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let path: str = member(args, "path").as_str() ?? ""
+    let root: str = if path.len() > 0 { path } else { "." }
+    let rebuild: bool = member(args, "rebuild").as_bool() ?? false
+    let no_daemon: bool = member(args, "no_daemon").as_bool() ?? false
+    let t0: u64 = std.sys.Clock.now() / 1000000
+    let r: bloodgrep.index.Refreshed = try {
+        bloodgrep.index.refresh(root, bloodgrep.files.walked_parallel(root, bloodgrep.files.Filters {}), rebuild)?
+    } catch { bloodgrep.index.Unusable { why: w } => {
+        return tool_error(id, "index_repo", bloodgrep.budget.one_line(w))
+    } }
+    bloodgrep.daemon.notify_indexed(version, root, !no_daemon)
+    let ms: u64 = (std.sys.Clock.now() / 1000000) - t0
+    let msg: str = if r.compacted {
+        "compacted index for $root (added ${r.added}, changed ${r.changed}, gone ${r.gone}) in $ms ms"
+    } else if r.built is .Some(b) {
+        "indexed ${b.files} files, ${b.trigrams} trigrams, ${b.postings} postings (${b.bytes} bytes) in $ms ms"
+    } else if r.added + r.changed + r.gone == 0 {
+        "index up to date: ${r.unchanged} files unchanged in $ms ms"
+    } else {
+        "updated index: +${r.added} new, ~${r.changed} changed, -${r.gone} gone, ${r.unchanged} unchanged in $ms ms"
+    }
+    let texts: Vec<str> = []
+    if r.replaced.len() > 0 {
+        texts.push(bloodgrep.budget.one_line("rebuilt from scratch (${r.replaced})"))
+    }
+    texts.push(bloodgrep.budget.one_line(msg))
+    tool_result(id, texts, false)
+}
+
+priv fn status_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc } {
+    let path: str = member(args, "path").as_str() ?? ""
+    let root: str = if path.len() > 0 { path } else { "." }
+    let d: bloodgrep.index.Described = try {
+        bloodgrep.index.describe(root, bloodgrep.files.walked(root, bloodgrep.files.Filters {}))?
+    } catch { bloodgrep.index.Unusable { why: w } => {
+        return tool_result(id, [bloodgrep.budget.one_line(w)], false)
+    } }
+    let now: u64 = wall_ms()
+    let age_s: u64 = if now > d.updated_ms { (now - d.updated_ms) / 1000 } else { 0 }
+    let out: str = bloodgrep.budget.one_line("index: ${d.path}")
+    out.push("\n")
+    out.push(bloodgrep.budget.one_line("root: ${d.root}"))
+    out.push("\n")
+    out.push("files: ${d.files} (${d.binary} binary), ${d.stale} stale entries\n")
+    out.push("size: ${d.bytes} bytes, created_ms: ${d.created_ms}, updated_ms: ${d.updated_ms} (age ${age_s}s)\n")
+    out.push("pending: +${d.added} new, ~${d.changed} changed, -${d.gone} gone (${d.unchanged} unchanged)")
+    if bloodgrep.daemon.current_ping() is .Some(p) {
+        let canon: str = bloodgrep.index.resolved(root) ?? root
+        let used_mb: u64 = p.cache_used_bytes / (1024u64 * 1024u64)
+        let max_mb: u64 = p.cache_max_bytes / (1024u64 * 1024u64)
+        for rep in p.repos {
+            if rep.root == canon {
+                out.push("\ndaemon: attached (overlay ${rep.overlay_files} files, ${rep.dirty} dirty, cache ${used_mb}/${max_mb} MiB)")
+                break
+            }
+        }
+    }
+    tool_result(id, [out], false)
+}
+
+priv fn drop_reply(id: std.json.Value, args: std.json.Value) -> str needs { std.sys.Host, std.os.Libc } {
+    let path: str = member(args, "path").as_str() ?? ""
+    let root: str = if path.len() > 0 { path } else { "." }
+    bloodgrep.daemon.notify_dropped(root)
+    let had: bool = try { bloodgrep.index.drop(root)? } catch { bloodgrep.index.Unusable { why: w } => {
+        return tool_error(id, "drop_index", bloodgrep.budget.one_line(w))
+    } }
+    let msg: str = if had { "dropped index for $root" } else { "no index present for $root" }
+    tool_result(id, [bloodgrep.budget.one_line(msg)], false)
+}
+
 /// The worker's side: a reply line for every request line. Input is read
 /// by a second thread so that the end of input, which is also how the
 /// worker learns that the server died, stops it in the middle of a search.
@@ -150,7 +269,7 @@ pub fn run_worker(version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tas
         }
         while true {
             let request: str = try { requests.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            write_line(search_reply(request, version))
+            write_line(dispatch_tool_call(request, version))
         }
         std.tasks.Task.join_ok(move reader)
     }

@@ -16,7 +16,10 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  bloodgrep status [path]")
     std.sys.Stdio.eprintln("  bloodgrep drop [path]")
     std.sys.Stdio.eprintln("  bloodgrep daemon start [--cache-mb N] | stop | status")
-    std.sys.Stdio.eprintln("  bloodgrep uninstall [--dry-run] [--yes]")
+    std.sys.Stdio.eprintln("  bloodgrep setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]")
+    std.sys.Stdio.eprintln("  bloodgrep doctor [--agent LIST|all] [--scope user|project] [--dir PATH]")
+    std.sys.Stdio.eprintln("  bloodgrep hook <pre-tool|session-start> [--agent NAME]")
+    std.sys.Stdio.eprintln("  bloodgrep uninstall [--keep-integrations] [--dry-run] [--yes]")
     std.sys.Stdio.eprintln("  bloodgrep mcp [--timeout SECONDS]")
     std.sys.Stdio.eprintln("search options: -i --ignore-case, -F --fixed-strings, -w --word-regexp")
     std.sys.Stdio.eprintln("                --budget N (alias --max-tokens), --max-per-file N,")
@@ -335,15 +338,18 @@ pub fn daemon_cmd(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.
 priv struct UninstallArgs {
     dry_run: bool,
     yes: bool,
+    keep_integrations: bool,
 }
 
 priv fn parse_uninstall_args(args: Vec<str>) -> Option<UninstallArgs> needs { std.sys.Stdio } {
-    let opts: UninstallArgs = UninstallArgs { dry_run: false, yes: false }
+    let opts: UninstallArgs = UninstallArgs { dry_run: false, yes: false, keep_integrations: false }
     for a in args {
         if a == "--dry-run" {
             opts.dry_run = true
         } else if a == "--yes" || a == "-y" {
             opts.yes = true
+        } else if a == "--keep-integrations" {
+            opts.keep_integrations = true
         } else if a.starts_with("-") && a.len() > 1 {
             complain("bloodgrep uninstall: unknown option $a")
             return .None
@@ -379,22 +385,30 @@ pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Host } {
         .Some(raw) => try { .Some(std.text.from_utf8(raw.view_of().to_vec())?) } catch { std.Malformed { .. } => .None },
         .None => .None,
     }
-    uninstall_run(opts.dry_run, opts.yes, self_path, path_env, home_dir, invoked_as, expected_self_id)
+    uninstall_run(opts.dry_run, opts.yes, opts.keep_integrations, self_path, path_env, home_dir, invoked_as, expected_self_id)
 }
 
 priv const CONFIRM_MAX_BYTES: u64 = 256
 
-priv fn uninstall_run(dry_run: bool, yes: bool, self_path: str, path_env: Option<str>, home_dir: Option<str>, invoked_as: Option<str>, expected_self_id: Option<std.sys.FileId>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn uninstall_run(dry_run: bool, yes: bool, keep_integrations: bool, self_path: str, path_env: Option<str>, home_dir: Option<str>, invoked_as: Option<str>, expected_self_id: Option<std.sys.FileId>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let p: bloodgrep.uninstall.Plan = try {
         bloodgrep.uninstall.plan(self_path, path_env, home_dir, invoked_as, expected_self_id)?
     } catch { bloodgrep.uninstall.Error { why } => {
         complain("bloodgrep uninstall: $why")
         return 1
     } }
+    let int_preview: bloodgrep.integrate.CleanupSummary = if keep_integrations {
+        bloodgrep.integrate.CleanupSummary { lines: [], failures: [] }
+    } else {
+        bloodgrep.integrate.remove_all_recorded(true)
+    }
     for s in p.skipped {
         complain("note: leaving ${s.path} (${s.why})")
     }
     if dry_run {
+        for l in int_preview.lines {
+            say(l)
+        }
         for t in p.targets {
             say("would remove ${describe_target(t)}")
         }
@@ -407,6 +421,11 @@ priv fn uninstall_run(dry_run: bool, yes: bool, self_path: str, path_env: Option
         }
         let prompt: std.bytes.Bytes = std.bytes.Bytes.new()
         prompt.push_str("will remove:\n")
+        for l in int_preview.lines {
+            prompt.push_str("  ")
+            prompt.push_str(bloodgrep.budget.one_line(l))
+            prompt.push_str("\n")
+        }
         for t in p.targets {
             prompt.push_str("  ")
             prompt.push_str(bloodgrep.budget.one_line(describe_target(t)))
@@ -423,6 +442,17 @@ priv fn uninstall_run(dry_run: bool, yes: bool, self_path: str, path_env: Option
         }
         if !read_confirmation() {
             complain("bloodgrep uninstall: cancelled")
+            return 1
+        }
+    }
+    if !keep_integrations {
+        let int_res: bloodgrep.integrate.CleanupSummary = bloodgrep.integrate.remove_all_recorded(false)
+        for l in int_res.lines { say(l) }
+        for f in int_res.failures {
+            complain("bloodgrep uninstall: $f")
+        }
+        if int_res.failures.len() > 0 {
+            complain("bloodgrep uninstall: kept binary so you can retry after fixing the failure above")
             return 1
         }
     }

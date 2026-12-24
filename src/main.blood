@@ -34,6 +34,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if cmd == "daemon" { provide { std.os.Libc } { return cli.daemon_cmd(rest, VERSION) } }
     // Not in usage: detached global daemon process.
     if cmd == "daemon-run" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return daemon.run_daemon_args(rest, VERSION) } } }
+    if cmd == "setup" { return integrate.run_setup(rest, VERSION) }
+    if cmd == "doctor" { provide { std.os.Libc } { return integrate.run_doctor(rest, VERSION) } }
+    if cmd == "hook" { provide { std.os.Libc } { return hook.run_cli(rest, VERSION) } }
     if cmd == "uninstall" { return cli.uninstall(rest) }
     if cmd == "mcp" {
         let .Some(limit_s) = cli.parse_mcp_timeout(rest) else { return 2 }

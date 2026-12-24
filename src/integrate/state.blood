@@ -1,0 +1,195 @@
+namespace bloodgrep.integrate
+
+// Tracks every file, directory, and config entry created or modified by
+// `bloodgrep setup` so `bloodgrep setup --remove` and `bloodgrep uninstall`
+// cleanly revert only bloodgrep-managed state without touching user settings.
+
+pub struct ModifiedConfig {
+    pub path: str,
+    /// Tag identifying which removal rule applies:
+    /// "mcp_servers", "claude_hooks", "codex_hooks", "codex_toml",
+    /// "grok_toml", "grok_hooks", "cursor_hooks", "opencode_json",
+    /// "hermes_yaml", "md_block".
+    pub kind: str,
+}
+
+pub struct StateEntry {
+    pub agent: str,
+    pub scope: str,
+    pub scope_root: str,
+    pub bin_path: str,
+    pub files: Vec<str>,
+    pub dirs: Vec<str>,
+    pub configs: Vec<ModifiedConfig>,
+}
+
+pub struct State {
+    pub entries: Vec<StateEntry>,
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODGREP_STATE_DIR") is .Some(d) && d.len() > 0u64 {
+        return d
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(x) && x.len() > 0u64 {
+        return "$x/bloodgrep"
+    }
+    if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
+        return "$h/.local/state/bloodgrep"
+    }
+    ".bloodgrep-state"
+}
+
+pub fn state_path() -> str needs { std.sys.Env } {
+    "${state_dir()}/integrations.json"
+}
+
+pub fn load_state() -> State needs { std.sys.Env, std.sys.Fs } {
+    load_state_from(state_path())
+}
+
+pub fn load_state_from(path: str) -> State needs { std.sys.Fs } {
+    let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return State { entries: [] },
+        std.Malformed { .. } => return State { entries: [] },
+    }
+    let root: std.json.Value = try { parse_json_obj(raw)? } catch { std.json.Bad { .. } => return State { entries: [] } }
+    let entries: Vec<StateEntry> = []
+    if json_get(root, "entries") is .Some(.List { items }) {
+        let n: u64 = std.buf.len(items)
+        for i in 0u64..n {
+            let e: std.json.Value = std.buf.get(items, i)
+            if !e.is_object() { continue }
+            let agent: str = opt_str_or(json_get(e, "agent"), "")
+            let scope: str = opt_str_or(json_get(e, "scope"), "user")
+            let scope_root: str = opt_str_or(json_get(e, "scope_root"), "")
+            let bin_path: str = opt_str_or(json_get(e, "bin_path"), "")
+            let files: Vec<str> = read_str_list(json_get(e, "files"))
+            let dirs: Vec<str> = read_str_list(json_get(e, "dirs"))
+            let configs: Vec<ModifiedConfig> = []
+            if json_get(e, "configs") is .Some(.List { items: citems }) {
+                let m: u64 = std.buf.len(citems)
+                for j in 0u64..m {
+                    let c: std.json.Value = std.buf.get(citems, j)
+                    if !c.is_object() { continue }
+                    let cpath: str = opt_str_or(json_get(c, "path"), "")
+                    let ckind: str = opt_str_or(json_get(c, "kind"), "")
+                    if cpath.len() > 0u64 && ckind.len() > 0u64 {
+                        configs.push(ModifiedConfig { path: cpath, kind: ckind })
+                    }
+                }
+            }
+            if agent.len() > 0u64 {
+                entries.push(StateEntry {
+                    agent: agent,
+                    scope: scope,
+                    scope_root: scope_root,
+                    bin_path: bin_path,
+                    files: files,
+                    dirs: dirs,
+                    configs: configs,
+                })
+            }
+        }
+    }
+    State { entries: entries }
+}
+
+priv fn read_str_list(v_opt: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v_opt is .Some(.List { items }) {
+        let n: u64 = std.buf.len(items)
+        for i in 0u64..n {
+            if std.buf.get(items, i).as_str() is .Some(s) && s.len() > 0u64 {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn opt_str_or(v_opt: Option<std.json.Value>, fallback: str) -> str {
+    match v_opt {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn save_state(st: State) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_state_to(state_path(), st)?
+}
+
+pub fn save_state_to(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.entries.len() == 0u64 {
+        let _ = try std.sys.Fs.remove(path)
+        let p: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+        if p.len() > 0u64 {
+            let _ = try std.sys.Fs.remove(p)
+        }
+        return
+    }
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if parent.len() > 0u64 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1u64)
+    w.key("entries")
+    w.begin_array()
+    for e in st.entries {
+        w.begin_object()
+        w.field_str("agent", e.agent)
+        w.field_str("scope", e.scope)
+        w.field_str("scope_root", e.scope_root)
+        w.field_str("bin_path", e.bin_path)
+        w.key("files")
+        w.begin_array()
+        for f in e.files { w.str(f) }
+        w.end_array()
+        w.key("dirs")
+        w.begin_array()
+        for d in e.dirs { w.str(d) }
+        w.end_array()
+        w.key("configs")
+        w.begin_array()
+        for c in e.configs {
+            w.begin_object()
+            w.field_str("path", c.path)
+            w.field_str("kind", c.kind)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let raw: str = std.json.Writer.finish(move w)
+    let pretty: str = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("$pretty\n"))?
+}
+
+pub fn upsert_entry(mut st: State, entry: StateEntry) {
+    let next: Vec<StateEntry> = []
+    for e in st.entries {
+        if !(e.agent == entry.agent && e.scope == entry.scope && e.scope_root == entry.scope_root) {
+            next.push(e.clone())
+        }
+    }
+    next.push(entry.clone())
+    st.entries = next
+}
+
+pub fn remove_entry(mut st: State, agent: str, scope: str, scope_root: str) -> Option<StateEntry> {
+    let next: Vec<StateEntry> = []
+    let found: Option<StateEntry> = .None
+    for e in st.entries {
+        if e.agent == agent && e.scope == scope && e.scope_root == scope_root {
+            found = .Some(e.clone())
+        } else {
+            next.push(e.clone())
+        }
+    }
+    st.entries = next
+    found
+}

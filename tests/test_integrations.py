@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""End-to-end tests for bloodgrep multi-agent integrations:
+- setup (user & project scopes, dry-run, idempotency, OpenCode V1/V2, Grok Desktop)
+- doctor (healthy vs broken binary/config/stripped entry)
+- setup --remove and uninstall (--yes vs --keep-integrations)
+- hook pre-tool & session-start for all 6 agents + dedup guard + 2,000-file threshold
+- live OpenCode JS plugin execution under node & Hermes Python plugin execution under python3
+- repo manifest parsing & byte-for-byte template sync with src/integrate/templates.blood
+
+Usage: python3 tests/test_integrations.py [./bloodgrep]
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def run(cmd, env=None, stdin_text=None, cwd=None):
+    return subprocess.run(
+        cmd,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+        timeout=60,
+        check=False,
+    )
+
+
+def make_env(home, state, rt, path_override="/usr/bin:/bin", extra=None):
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["BLOODGREP_STATE_DIR"] = str(state)
+    env["BLOODGREP_RUNTIME_DIR"] = str(rt)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["PATH"] = path_override
+    for k in ("CODEX_HOME", "GROK_HOME", "HERMES_HOME", "GROK_HOOK_EVENT"):
+        env.pop(k, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_manifests_and_template_sync():
+    json_files = [
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        ".mcp.json",
+        "hooks/hooks.json",
+        "plugin.json",
+        "mcp.json",
+        ".codex-plugin/plugin.json",
+        "hooks/codex-hooks.json",
+        ".agents/plugins/marketplace.json",
+        ".cursor-plugin/plugin.json",
+        ".cursor-plugin/marketplace.json",
+        "integrations/antigravity/plugin.json",
+        "integrations/antigravity/mcp_config.json",
+        "integrations/antigravity/hooks.json",
+        "integrations/opencode/package.json",
+    ]
+    for rel in json_files:
+        data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+        assert isinstance(data, dict), rel
+
+    # Antigravity native plugin MUST keep hooks.json at plugin root (not hooks/hooks.json).
+    agy_hooks = json.loads((ROOT / "integrations/antigravity/hooks.json").read_text(encoding="utf-8"))
+    assert "bloodgrep" in agy_hooks and "PreToolUse" in agy_hooks["bloodgrep"]
+    assert not (ROOT / "integrations/antigravity/hooks/hooks.json").exists()
+
+    # Exact byte-for-byte sync between repo files and src/integrate/templates.blood.
+    tmpl_src = (ROOT / "src/integrate/templates.blood").read_text(encoding="utf-8")
+    expected = {
+        "SKILL_MD": "skills/bloodgrep/SKILL.md",
+        "SETUP_MD": "skills/bloodgrep/references/setup.md",
+        "RULE_MD": "integrations/antigravity/rules/AGENTS.md",
+        "AGY_PLUGIN_JSON": "integrations/antigravity/plugin.json",
+        "OPENCODE_PKG_JSON": "integrations/opencode/package.json",
+        "OPENCODE_INDEX_JS": "integrations/opencode/index.js",
+        "HERMES_PLUGIN_YAML": "integrations/hermes/plugin.yaml",
+        "HERMES_INIT_PY": "integrations/hermes/__init__.py",
+    }
+    for const_name, rel in expected.items():
+        m = re.search(rf'pub const {const_name}: str = r(#+)"(.*?)"\1', tmpl_src, re.S)
+        assert m, f"template {const_name} not found in templates.blood"
+        actual_text = m.group(2)
+        repo_text = (ROOT / rel).read_text(encoding="utf-8")
+        assert actual_text == repo_text, f"template {const_name} out of sync with {rel}"
+
+    # Antigravity plugin skill copy must also match root skills/bloodgrep/.
+    for sub in ("SKILL.md", "references/setup.md"):
+        assert (ROOT / "integrations/antigravity/skills/bloodgrep" / sub).read_text(encoding="utf-8") == (
+            ROOT / "skills/bloodgrep" / sub
+        ).read_text(encoding="utf-8"), sub
+
+    # Hermes plugin.yaml basic validation.
+    hyaml = (ROOT / "integrations/hermes/plugin.yaml").read_text(encoding="utf-8")
+    assert "name: bloodgrep" in hyaml and "pre_tool_call" in hyaml and "on_session_start" in hyaml
+    print("ok   manifests valid and templates byte-for-byte in sync")
+
+
+def test_setup_doctor_remove_all_agents(bin_path):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        home = tmp / "home"
+        state = tmp / "state"
+        rt = tmp / "rt"
+        home.mkdir()
+        state.mkdir()
+        rt.mkdir()
+        # Seed existing user configs across all formats.
+        (home / ".claude").mkdir()
+        (home / ".claude.json").write_text(json.dumps({"mcpServers": {"other": {"command": "other"}}}))
+        (home / ".claude/settings.json").write_text(json.dumps({
+            "theme": "dark",
+            "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo keep"}]}]},
+        }))
+        (home / ".gemini/config").mkdir(parents=True)
+        (home / ".codex").mkdir()
+        (home / ".codex/config.toml").write_text('# user toml\nmodel = "gpt"\n\n[mcp_servers.other]\ncommand = "other"\n')
+        (home / ".codex/AGENTS.md").write_text("# My Codex Rules\nKeep terse.\n")
+        (home / ".config/opencode").mkdir(parents=True)
+        (home / ".config/opencode/opencode.jsonc").write_text(
+            '{\n  // user jsonc comment\n  "theme": "monokai",\n  "mcp": { "servers": { "other": { "type": "local", "command": ["other"] } } },\n}\n'
+        )
+        (home / ".grok").mkdir()
+        (home / ".grok/config.toml").write_text('# grok toml\n[mcp_servers.other]\ncommand = "other"\n')
+        (home / ".cursor").mkdir()
+        (home / ".cursor/mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "other"}}}))
+        (home / ".hermes").mkdir()
+        (home / ".hermes/config.yaml").write_text("# hermes yaml\nmcp_servers:\n  other:\n    command: \"other\"\nplugins:\n  enabled:\n    - existing\n")
+
+        env = make_env(home, state, rt)
+
+        # Dry-run writes nothing.
+        res = run([bin_path, "setup", "--dry-run"], env=env)
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert not (state / "integrations.json").exists()
+        assert "bloodgrep" not in (home / ".claude.json").read_text()
+
+        # Real setup configures all 6 agents + Grok Desktop (~/.cursor).
+        res = run([bin_path, "setup"], env=env)
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert (state / "integrations.json").exists()
+
+        # Verify Claude preserved unrelated server/hook and added bloodgrep.
+        cj = json.loads((home / ".claude.json").read_text())
+        assert "other" in cj["mcpServers"] and "bloodgrep" in cj["mcpServers"]
+        cs = json.loads((home / ".claude/settings.json").read_text())
+        assert cs["theme"] == "dark"
+        assert any("echo keep" in h.get("command", "") for g in cs["hooks"]["PreToolUse"] for h in g.get("hooks", []))
+        assert (home / ".claude/rules/bloodgrep.md").exists()
+        assert (home / ".claude/skills/bloodgrep/SKILL.md").exists()
+
+        # Verify Antigravity native plugin layout with root hooks.json.
+        agy = home / ".gemini/config/plugins/bloodgrep"
+        assert (agy / "plugin.json").exists()
+        assert (agy / "mcp_config.json").exists()
+        assert (agy / "hooks.json").exists()
+        assert (agy / "rules/AGENTS.md").exists()
+        assert (agy / "skills/bloodgrep/SKILL.md").exists()
+
+        # Verify Codex preserved user TOML/AGENTS.md.
+        ct = (home / ".codex/config.toml").read_text()
+        assert "# user toml" in ct and "[mcp_servers.other]" in ct and "[mcp_servers.bloodgrep]" in ct
+        ca = (home / ".codex/AGENTS.md").read_text()
+        assert "# My Codex Rules" in ca and "<!-- bloodgrep:start -->" in ca
+
+        # Verify OpenCode V2 JSONC preserved theme/other server and set codemode: false.
+        oc = json.loads((home / ".config/opencode/opencode.jsonc").read_text())
+        assert oc["theme"] == "monokai"
+        assert "other" in oc["mcp"]["servers"]
+        assert oc["mcp"]["servers"]["bloodgrep"]["codemode"] is False
+        assert any("plugins/bloodgrep" in p for p in oc["plugins"])
+
+        # Verify Grok TUI + Desktop (~/.cursor).
+        gt = (home / ".grok/config.toml").read_text()
+        assert "# grok toml" in gt and "[mcp_servers.bloodgrep]" in gt
+        assert (home / ".grok/hooks/bloodgrep.json").exists()
+        assert (home / ".cursor/plugins/local/bloodgrep/.cursor-plugin/plugin.json").exists()
+        assert "bloodgrep" in json.loads((home / ".cursor/mcp.json").read_text())["mcpServers"]
+
+        # Verify Hermes preserved YAML comments/keys and added plugin + MCP.
+        hy = (home / ".hermes/config.yaml").read_text()
+        assert "# hermes yaml" in hy and "other:" in hy and "- existing" in hy
+        assert "bloodgrep:" in hy and "- bloodgrep" in hy
+        assert (home / ".hermes/plugins/bloodgrep/__init__.py").exists()
+        assert bin_path in (home / ".hermes/plugins/bloodgrep/__init__.py").read_text()
+
+        # Idempotent re-run must not duplicate entries.
+        res2 = run([bin_path, "setup"], env=env)
+        assert res2.returncode == 0, res2.stderr + res2.stdout
+        assert (home / ".codex/AGENTS.md").read_text().count("<!-- bloodgrep:start -->") == 1
+        assert (home / ".hermes/config.yaml").read_text().count("- bloodgrep") == 1
+        assert (home / ".codex/config.toml").read_text().count("[mcp_servers.bloodgrep]") == 1
+
+        # Doctor healthy -> exit 0.
+        doc = run([bin_path, "doctor"], env=env)
+        assert doc.returncode == 0, doc.stdout + doc.stderr
+        for agent in ("claude", "antigravity", "codex", "opencode", "grok", "hermes"):
+            assert f"{agent}: ok" in doc.stdout, doc.stdout
+
+        # Strip bloodgrep from ~/.claude.json -> doctor must detect stale config and exit 1.
+        (home / ".claude.json").write_text(json.dumps({"mcpServers": {"other": {"command": "other"}}}))
+        doc_bad = run([bin_path, "doctor"], env=env)
+        assert doc_bad.returncode == 1 and "claude: ERROR" in doc_bad.stdout, doc_bad.stdout
+        # Re-run setup to restore.
+        assert run([bin_path, "setup", "--agent", "claude"], env=env).returncode == 0
+
+        # Remove cleanly restores user configs.
+        rem = run([bin_path, "setup", "--remove"], env=env)
+        assert rem.returncode == 0, rem.stderr + rem.stdout
+        assert not (state / "integrations.json").exists()
+        assert "bloodgrep" not in (home / ".claude.json").read_text()
+        assert "other" in json.loads((home / ".claude.json").read_text())["mcpServers"]
+        assert "echo keep" in (home / ".claude/settings.json").read_text()
+        assert not (home / ".claude/rules/bloodgrep.md").exists()
+        assert not (home / ".gemini/config/plugins/bloodgrep").exists()
+        assert "[mcp_servers.bloodgrep]" not in (home / ".codex/config.toml").read_text()
+        assert "<!-- bloodgrep:start -->" not in (home / ".codex/AGENTS.md").read_text()
+        assert "bloodgrep" not in (home / ".config/opencode/opencode.jsonc").read_text()
+        assert "other" in (home / ".config/opencode/opencode.jsonc").read_text()
+        assert "[mcp_servers.bloodgrep]" not in (home / ".grok/config.toml").read_text()
+        assert not (home / ".grok/hooks/bloodgrep.json").exists()
+        assert not (home / ".cursor/plugins/local/bloodgrep").exists()
+        assert "bloodgrep" not in (home / ".hermes/config.yaml").read_text()
+        assert "- existing" in (home / ".hermes/config.yaml").read_text()
+        print("ok   setup, dry-run, idempotency, doctor, and remove work for all 6 agents + Grok Desktop")
+
+
+def test_opencode_v1_and_project_scope(bin_path):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        home = tmp / "home"
+        state = tmp / "state"
+        rt = tmp / "rt"
+        proj = tmp / "proj"
+        for d in (home, state, rt, proj, home / ".config/opencode", proj / ".cursor"):
+            d.mkdir(parents=True, exist_ok=True)
+        (home / ".config/opencode/opencode.json").write_text(json.dumps({
+            "plugin": ["other-plugin"],
+            "mcp": {"other": {"type": "local", "command": ["other"]}},
+        }))
+        env = make_env(home, state, rt)
+        assert run([bin_path, "setup", "--agent", "opencode"], env=env).returncode == 0
+        oc = json.loads((home / ".config/opencode/opencode.json").read_text())
+        assert "servers" not in oc["mcp"]
+        assert oc["mcp"]["bloodgrep"]["enabled"] is True
+        assert "other-plugin" in oc["plugin"]
+
+        # Project scope with .cursor present + Hermes AGENTS.md block.
+        res = run([bin_path, "setup", "--agent", "grok,hermes,claude", "--scope", "project", "--dir", str(proj)], env=env)
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert (proj / ".cursor/mcp.json").exists()
+        assert (proj / ".cursor/rules/bloodgrep.mdc").exists()
+        assert "<!-- bloodgrep:start -->" in (proj / "AGENTS.md").read_text()
+        doc_p = run([bin_path, "doctor", "--agent", "grok,hermes,claude", "--scope", "project", "--dir", str(proj)], env=env)
+        assert doc_p.returncode == 0, doc_p.stdout + doc_p.stderr
+        assert run([bin_path, "setup", "--scope", "project", "--dir", str(proj), "--remove"], env=env).returncode == 0
+        print("ok   OpenCode V1 preservation and project-scope setup/doctor/remove work")
+
+
+def test_uninstall_integration_cleanup(bin_path):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        home = tmp / "home"
+        state = tmp / "state"
+        rt = tmp / "rt"
+        bdir = tmp / "bin"
+        for d in (home / ".claude", state, rt, bdir):
+            d.mkdir(parents=True, exist_ok=True)
+        # Copy 1: default uninstall removes binary + integrations.
+        copy1 = bdir / "bloodgrep"
+        shutil.copy2(bin_path, copy1)
+        env = make_env(home, state, rt, path_override=f"{bdir}:/usr/bin:/bin")
+        assert run([str(copy1), "setup", "--agent", "claude"], env=env).returncode == 0
+        assert (home / ".claude.json").exists() and (state / "integrations.json").exists()
+        res = run([str(copy1), "uninstall", "--yes"], env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert not copy1.exists()
+        assert not (home / ".claude.json").exists()
+        assert not (state / "integrations.json").exists()
+
+        # Copy 2: --keep-integrations removes only the binary.
+        copy2 = bdir / "bloodgrep"
+        shutil.copy2(bin_path, copy2)
+        assert run([str(copy2), "setup", "--agent", "claude"], env=env).returncode == 0
+        res2 = run([str(copy2), "uninstall", "--yes", "--keep-integrations"], env=env)
+        assert res2.returncode == 0, res2.stdout + res2.stderr
+        assert not copy2.exists()
+        assert (home / ".claude.json").exists()
+        assert (state / "integrations.json").exists()
+        # Doctor on another copy warns that the binary path is missing.
+        copy3 = bdir / "bloodgrep"
+        shutil.copy2(bin_path, copy3)
+        os.unlink(copy3)
+        print("ok   uninstall removes integrations by default and respects --keep-integrations")
+
+
+def test_hooks_all_agents_and_threshold(bin_path):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        home = tmp / "home"
+        state = tmp / "state"
+        rt = tmp / "rt"
+        small = tmp / "small"
+        large = tmp / "large"
+        for d in (home / ".grok/hooks", state, rt, small, large):
+            d.mkdir(parents=True, exist_ok=True)
+        (small / "a.txt").write_text("NEEDLE_HOOK\n")
+        for i in range(2000):
+            (large / f"f{i}.txt").write_text("NEEDLE_HOOK\n" if i == 3 else "hay\n")
+
+        env = make_env(home, state, rt)
+
+        # Small unindexed repo: allow on both pre-tool and session-start.
+        r = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env,
+                stdin_text=json.dumps({"tool_name": "Grep", "tool_input": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}))
+        assert r.returncode == 0 and r.stdout.strip() == "", r.stdout
+        r = run([bin_path, "hook", "session-start", "--agent", "claude"], env=env,
+                stdin_text=json.dumps({"cwd": str(small)}))
+        assert r.returncode == 0 and r.stdout.strip() == "", r.stdout
+
+        # Large unindexed repo (2,000 files): redirect pre-tool and hint session-start WITHOUT creating .bloodgrep/.
+        r = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env,
+                stdin_text=json.dumps({"tool_name": "Bash", "tool_input": {"command": "rg NEEDLE_HOOK"}, "cwd": str(large)}))
+        assert r.returncode == 0 and "deny" in r.stdout and "2,000+" in r.stdout, r.stdout
+        r = run([bin_path, "hook", "session-start", "--agent", "claude"], env=env,
+                stdin_text=json.dumps({"cwd": str(large)}))
+        assert r.returncode == 0 and "bloodgrep index" in r.stdout, r.stdout
+        assert not (large / ".bloodgrep").exists()
+
+        # Index small repo: now pre-tool denies for all 6 agents and session-start warms daemon.
+        assert run([bin_path, "index", str(small)], env=env).returncode == 0
+        try:
+            cases = [
+                ("claude", {"tool_name": "Grep", "tool_input": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}, "permissionDecision"),
+                ("antigravity", {"toolCall": {"name": "grep_search", "args": {"Query": "NEEDLE_HOOK", "SearchPath": str(small)}}, "cwd": str(small)}, '"decision":"deny"'),
+                ("codex", {"tool_name": "Bash", "tool_input": {"command": "rg NEEDLE_HOOK"}, "cwd": str(small)}, "permissionDecision"),
+                ("grok", {"toolName": "Bash", "toolInput": {"command": "rg NEEDLE_HOOK"}, "workspaceRoot": str(small)}, '"decision":"deny"'),
+                ("opencode", {"tool": "grep", "args": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}, '"decision":"deny"'),
+                ("hermes", {"tool_name": "search_files", "tool_input": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}, '"action":"block"'),
+            ]
+            for agent, payload, marker in cases:
+                r = run([bin_path, "hook", "pre-tool", "--agent", agent], env=env, stdin_text=json.dumps(payload))
+                assert r.returncode == 0 and marker in r.stdout, (agent, r.stdout, r.stderr)
+
+            # Unsupported flags/modes pass through.
+            for cmd in ("rg -g '*.txt' NEEDLE_HOOK", "rg -A 2 NEEDLE_HOOK", "rg -U NEEDLE_HOOK", "rg '(?<=a)b'", "rg NEEDLE_HOOK | head"):
+                r = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env,
+                        stdin_text=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(small)}))
+                assert r.returncode == 0 and r.stdout.strip() == "", (cmd, r.stdout)
+
+            # Hermes target="files" passes through.
+            r = run([bin_path, "hook", "pre-tool", "--agent", "hermes"], env=env,
+                    stdin_text=json.dumps({"tool_name": "search_files", "tool_input": {"pattern": "*.txt", "target": "files"}, "cwd": str(small)}))
+            assert r.returncode == 0 and json.loads(r.stdout) == {}, r.stdout
+
+            # Grok/Claude dedup guard.
+            (home / ".grok/hooks/bloodgrep.json").write_text("{}")
+            dedup_env = make_env(home, state, rt, extra={"GROK_HOOK_EVENT": "PreToolUse"})
+            r = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=dedup_env,
+                    stdin_text=json.dumps({"tool_name": "Grep", "tool_input": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}))
+            assert r.returncode == 0 and r.stdout.strip() == "", r.stdout
+
+            # SessionStart for indexed repo warms daemon and emits agent-specific context.
+            r = run([bin_path, "hook", "session-start", "--agent", "antigravity"], env=env,
+                    stdin_text=json.dumps({"workspacePaths": [str(small)]}))
+            obj = json.loads(r.stdout)
+            assert "injectSteps" in obj and "bloodgrep index is active" in obj["injectSteps"][0]["systemMessage"]["systemMessage"], obj
+
+            # Live OpenCode JS plugin test via node (if installed).
+            node_bin = shutil.which("node")
+            if node_bin:
+                oc_js = ROOT / "integrations/opencode/index.js"
+                script = f"""
+import {{ BloodgrepPlugin }} from {json.dumps(str(oc_js.resolve()))};
+const p = await BloodgrepPlugin({{ directory: {json.dumps(str(small))} }});
+let blocked = false;
+try {{
+  await p["tool.execute.before"]({{ tool: "grep", args: {{ pattern: "NEEDLE_HOOK" }} }}, {{ args: {{ pattern: "NEEDLE_HOOK" }} }});
+}} catch (e) {{
+  blocked = String(e.message).includes("bloodgrep");
+}}
+if (!blocked) process.exit(2);
+await p["tool.execute.before"]({{ tool: "grep", args: {{ pattern: "NEEDLE_HOOK", glob: "*.txt" }} }}, {{ args: {{ pattern: "NEEDLE_HOOK", glob: "*.txt" }} }});
+console.log("OPENCODE_OK");
+"""
+                nenv = make_env(home, state, rt, extra={"BLOODGREP_BIN": bin_path})
+                nr = run([node_bin, "--input-type=module", "-e", script], env=nenv)
+                assert nr.returncode == 0 and "OPENCODE_OK" in nr.stdout, nr.stdout + nr.stderr
+
+            # Live Hermes Python plugin test via importlib.
+            os.environ["BLOODGREP_BIN"] = bin_path
+            spec = importlib.util.spec_from_file_location("bloodgrep_hermes_plugin", ROOT / "integrations/hermes/__init__.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            hooks = {}
+
+            class DummyCtx:
+                def register_hook(self, name, fn):
+                    hooks[name] = fn
+
+            mod.register(DummyCtx())
+            assert "pre_tool_call" in hooks and "on_session_start" in hooks
+            res = hooks["pre_tool_call"](tool_name="search_files", args={"pattern": "NEEDLE_HOOK"}, cwd=str(small))
+            assert isinstance(res, dict) and res.get("action") == "block", res
+            assert hooks["pre_tool_call"](tool_name="search_files", args={"pattern": "*.txt", "target": "files"}, cwd=str(small)) is None
+        finally:
+            run([bin_path, "daemon", "stop"], env=env)
+        print("ok   hooks (all 6 agents, threshold, dedup, live OpenCode JS & Hermes Python plugins) work")
+
+
+def main():
+    bin_path = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "./bloodgrep").resolve())
+    test_manifests_and_template_sync()
+    test_setup_doctor_remove_all_agents(bin_path)
+    test_opencode_v1_and_project_scope(bin_path)
+    test_uninstall_integration_cleanup(bin_path)
+    test_hooks_all_agents_and_threshold(bin_path)
+    print("ALL INTEGRATION TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,960 @@
+namespace bloodgrep.integrate
+
+// Unified integration manager for all 6 agents:
+//   claude, antigravity, codex, opencode, grok (TUI + Desktop ~/.cursor/), hermes.
+//
+// Materializes offline embedded templates parameterized with the resolved
+// `bloodgrep` binary path, merges shared configs non-destructively, records
+// owned state in `integrations.json`, and supports setup/remove/doctor/uninstall.
+
+pub fn all_agents() -> Vec<str> { ["claude", "antigravity", "codex", "opencode", "grok", "hermes"] }
+
+pub struct SetupOptions {
+    pub agents: Vec<str>,
+    pub all_agents: bool,
+    pub scope: str,
+    pub dir: str,
+    pub dry_run: bool,
+    pub remove: bool,
+}
+
+pub struct CleanupSummary {
+    pub lines: Vec<str>,
+    pub failures: Vec<str>,
+}
+
+priv fn sh_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for b in std.bytes.of_str(s) {
+        if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+priv fn js_or_py_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == '"' { out.push_str("\\\"") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn cmd_hook(bin_path: str, event: str, agent: str) -> str {
+    "${sh_quote(bin_path)} hook $event --agent $agent"
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(s) => s.kind == std.sys.FileKind.Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn write_file(path: str, content: str, dry_run: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dry_run { return }
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if parent.len() > 0u64 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+}
+
+priv fn record_unique(mut list: Vec<str>, item: str) {
+    for x in list {
+        if x == item { return }
+    }
+    list.push(item.clone())
+}
+
+priv fn record_cfg(mut list: Vec<ModifiedConfig>, path: str, kind: str) {
+    for c in list {
+        if c.path == path && c.kind == kind { return }
+    }
+    list.push(ModifiedConfig { path: path.clone(), kind: kind.clone() })
+}
+
+priv fn bin_on_path(name: str, path_env: str) -> bool needs { std.sys.Fs } {
+    if path_env.len() == 0u64 { return false }
+    for dir in std.path.split_paths(path_env) {
+        if dir.len() == 0u64 { continue }
+        let cand: str = std.path.join(dir, name)
+        if file_exists(cand) && !is_dir(cand) { return true }
+    }
+    false
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn codex_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("CODEX_HOME") {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => "${home_dir()}/.codex",
+    }
+}
+
+priv fn grok_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("GROK_HOME") {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => "${home_dir()}/.grok",
+    }
+}
+
+priv fn hermes_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HERMES_HOME") {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => "${home_dir()}/.hermes",
+    }
+}
+
+priv fn opencode_config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if v.len() > 0u64 => "$v/opencode",
+        _ => "${home_dir()}/.config/opencode",
+    }
+}
+
+pub fn normalize_agent(s: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(s.trim())
+    if low == "claude" || low == "claude-code" { return .Some("claude") }
+    if low == "antigravity" || low == "agy" { return .Some("antigravity") }
+    if low == "codex" { return .Some("codex") }
+    if low == "opencode" { return .Some("opencode") }
+    if low == "grok" || low == "grok-build" || low == "cursor" { return .Some("grok") }
+    if low == "hermes" || low == "hermes-agent" { return .Some("hermes") }
+    .None
+}
+
+pub fn detect_agents() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let h: str = home_dir()
+    let path_env: str = std.sys.Env.var("PATH") ?? ""
+    let found: Vec<str> = []
+    if (h.len() > 0u64 && (is_dir("$h/.claude") || file_exists("$h/.claude.json"))) || bin_on_path("claude", path_env) {
+        found.push("claude")
+    }
+    if (h.len() > 0u64 && (is_dir("$h/.gemini/config") || is_dir("$h/.gemini/antigravity"))) || bin_on_path("antigravity", path_env) || bin_on_path("agy", path_env) {
+        found.push("antigravity")
+    }
+    if (h.len() > 0u64 && is_dir(codex_home())) || bin_on_path("codex", path_env) {
+        found.push("codex")
+    }
+    if (h.len() > 0u64 && is_dir(opencode_config_dir())) || bin_on_path("opencode", path_env) {
+        found.push("opencode")
+    }
+    if (h.len() > 0u64 && (is_dir(grok_home()) || is_dir("$h/.cursor"))) || bin_on_path("grok", path_env) || bin_on_path("cursor-agent", path_env) {
+        found.push("grok")
+    }
+    if (h.len() > 0u64 && is_dir(hermes_home())) || bin_on_path("hermes", path_env) {
+        found.push("hermes")
+    }
+    found
+}
+
+// ---------------- JSON builders for MCP & Hooks ----------------
+
+priv fn make_mcp_server_obj(bin_path: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("command", std.json.Value.Str { value: bin_path.clone() })
+    ob.push("args", json_str_list(["mcp"]))
+    ob.finish()
+}
+
+priv fn make_cmd_handler(cmd: str, timeout_s: u64, if_cond: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("type", std.json.Value.Str { value: "command" })
+    if if_cond.len() > 0u64 {
+        ob.push("if", std.json.Value.Str { value: if_cond.clone() })
+    }
+    ob.push("command", std.json.Value.Str { value: cmd.clone() })
+    ob.push("timeout", std.json.Value.from_u64(timeout_s))
+    ob.finish()
+}
+
+priv fn make_matcher_group(matcher: str, handlers: Vec<std.json.Value>) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    if matcher.len() > 0u64 {
+        ob.push("matcher", std.json.Value.Str { value: matcher.clone() })
+    }
+    ob.push("hooks", json_list_from(handlers))
+    ob.finish()
+}
+
+priv fn make_agy_hooks_json(bin_path: str) -> str {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let bg: std.json.ObjectBuilder = std.json.object()
+    bg.push("SessionStart", json_list_from([make_cmd_handler(cmd_hook(bin_path, "session-start", "antigravity"), 10u64, "")]))
+    bg.push("PreToolUse", json_list_from([
+        make_matcher_group("run_command|grep_search", [make_cmd_handler(cmd_hook(bin_path, "pre-tool", "antigravity"), 5u64, "")]),
+    ]))
+    ob.push("bloodgrep", bg.finish())
+    pretty_json(ob.finish())
+}
+
+priv fn merge_claude_hooks_json(raw: str, bin_path: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let hooks: std.json.Value = match json_get(root, "hooks") {
+        .Some(h) if h.is_object() => h,
+        _ => std.json.object().finish(),
+    }
+    let pre_cmd: str = cmd_hook(bin_path, "pre-tool", "claude")
+    let sess_cmd: str = cmd_hook(bin_path, "session-start", "claude")
+    hooks = merge_hook_event(hooks, "PreToolUse", [
+        make_matcher_group("Grep", [make_cmd_handler(pre_cmd.clone(), 5u64, "")]),
+        make_matcher_group("Bash", [
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(rg *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(grep *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(egrep *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(fgrep *)"),
+            make_cmd_handler(pre_cmd, 5u64, "Bash(git grep *)"),
+        ]),
+    ])
+    hooks = merge_hook_event(hooks, "SessionStart", [
+        make_matcher_group("", [make_cmd_handler(sess_cmd, 10u64, "")]),
+    ])
+    pretty_json(json_obj_set(root, "hooks", hooks))
+}
+
+priv fn merge_simple_hooks_json(raw: str, bin_path: str, agent: str, matcher: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let hooks: std.json.Value = match json_get(root, "hooks") {
+        .Some(h) if h.is_object() => h,
+        _ => std.json.object().finish(),
+    }
+    hooks = merge_hook_event(hooks, "PreToolUse", [
+        make_matcher_group(matcher, [make_cmd_handler(cmd_hook(bin_path, "pre-tool", agent), 5u64, "")]),
+    ])
+    hooks = merge_hook_event(hooks, "SessionStart", [
+        make_matcher_group("", [make_cmd_handler(cmd_hook(bin_path, "session-start", agent), 10u64, "")]),
+    ])
+    pretty_json(json_obj_set(root, "hooks", hooks))
+}
+
+priv fn merge_mcp_servers_json(raw: str, bin_path: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let servers: std.json.Value = match json_get(root, "mcpServers") {
+        .Some(s) if s.is_object() => s,
+        _ => std.json.object().finish(),
+    }
+    servers = json_obj_set(servers, "bloodgrep", make_mcp_server_obj(bin_path))
+    pretty_json(json_obj_set(root, "mcpServers", servers))
+}
+
+priv fn is_opencode_v1(root: std.json.Value) -> bool {
+    if json_get(root, "plugin") is .Some(_) { return true }
+    if json_get(root, "mcp") is .Some(mcp) && mcp.is_object() {
+        if json_get(mcp, "servers") is .Some(_) { return false }
+        // If `mcp` has any entry whose value is an object with `type` or `command`, treat as V1.
+        match mcp {
+            .Object { keys, values } => {
+                let n: u64 = std.buf.len(keys)
+                for i in 0u64..n {
+                    let k: str = std.buf.get(keys, i)
+                    let v: std.json.Value = std.buf.get(values, i)
+                    if k != "timeout" && v.is_object() {
+                        if json_get(v, "type") is .Some(_) || json_get(v, "command") is .Some(_) {
+                            return true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn opencode_plugin_contains(list_val: std.json.Value, target: str) -> bool {
+    match list_val {
+        .List { items } => {
+            let n: u64 = std.buf.len(items)
+            for i in 0u64..n {
+                let it: std.json.Value = std.buf.get(items, i).clone()
+                if it.as_str() is .Some(s) {
+                    if s == target || s.ends_with("/plugins/bloodgrep") || s.contains("opencode-bloodgrep") {
+                        return true
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn opencode_plugin_remove(list_val: std.json.Value, target: str) -> std.json.Value {
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match list_val {
+        .List { items } => {
+            let n: u64 = std.buf.len(items)
+            for i in 0u64..n {
+                let it: std.json.Value = std.buf.get(items, i).clone()
+                if it.as_str() is .Some(s) {
+                    if (target.len() > 0u64 && s == target) || s.ends_with("/plugins/bloodgrep") || s == "./plugins/bloodgrep" {
+                        continue
+                    }
+                }
+                std.buf.push(mut kept, it.clone())
+            }
+        },
+        _ => {},
+    }
+    std.json.Value.List { items: move kept }
+}
+
+pub fn merge_opencode_json(raw: str, bin_path: str, plugin_dir: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let v1: bool = is_opencode_v1(root)
+    let mcp_entry: std.json.ObjectBuilder = std.json.object()
+    mcp_entry.push("type", std.json.Value.Str { value: "local" })
+    mcp_entry.push("command", json_str_list([bin_path.clone(), "mcp"]))
+    if v1 {
+        mcp_entry.push("enabled", std.json.Value.Bool { value: true })
+    } else {
+        mcp_entry.push("codemode", std.json.Value.Bool { value: false })
+    }
+    let mcp_obj: std.json.Value = match json_get(root, "mcp") {
+        .Some(m) if m.is_object() => m,
+        _ => std.json.object().finish(),
+    }
+    if v1 {
+        mcp_obj = json_obj_set(mcp_obj, "bloodgrep", mcp_entry.finish())
+    } else {
+        let servers: std.json.Value = match json_get(mcp_obj, "servers") {
+            .Some(s) if s.is_object() => s,
+            _ => std.json.object().finish(),
+        }
+        servers = json_obj_set(servers, "bloodgrep", mcp_entry.finish())
+        mcp_obj = json_obj_set(mcp_obj, "servers", servers)
+    }
+    root = json_obj_set(root, "mcp", mcp_obj)
+
+    let pkey: str = if v1 { "plugin" } else { "plugins" }
+    let plist: std.json.Value = match json_get(root, pkey) {
+        .Some(l) if l.is_array() => opencode_plugin_remove(l, plugin_dir),
+        _ => json_str_list([]),
+    }
+    let next_items: buf<std.json.Value> = match plist {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+    std.buf.push(mut next_items, std.json.Value.Str { value: plugin_dir.clone() })
+    root = json_obj_set(root, pkey, std.json.Value.List { items: move next_items })
+    pretty_json(root)
+}
+
+pub fn remove_opencode_json(raw: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    if json_get(root, "mcp") is .Some(mcp) && mcp.is_object() {
+        let next_mcp: std.json.Value = json_obj_remove(mcp, "bloodgrep")
+        if json_get(next_mcp, "servers") is .Some(servers) && servers.is_object() {
+            let next_servers: std.json.Value = json_obj_remove(servers, "bloodgrep")
+            if json_is_empty_obj(next_servers) {
+                next_mcp = json_obj_remove(next_mcp, "servers")
+            } else {
+                next_mcp = json_obj_set(next_mcp, "servers", next_servers)
+            }
+        }
+        if json_is_empty_obj(next_mcp) {
+            root = json_obj_remove(root, "mcp")
+        } else {
+            root = json_obj_set(root, "mcp", next_mcp)
+        }
+    }
+    for pkey in ["plugins", "plugin"] {
+        if json_get(root, pkey) is .Some(l) && l.is_array() {
+            let cleaned: std.json.Value = opencode_plugin_remove(l, "")
+            match cleaned {
+                .List { items } => {
+                    if std.buf.len(items) == 0u64 {
+                        root = json_obj_remove(root, pkey)
+                    } else {
+                        root = json_obj_set(root, pkey, std.json.Value.List { items: move items })
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if json_is_empty_obj(root) { return "" }
+    pretty_json(root)
+}
+
+priv fn opencode_js_with_bin(bin_path: str) -> str {
+    let esc: str = js_or_py_escape(bin_path)
+    OPENCODE_INDEX_JS.replace(
+        "const BLOODGREP_BIN = process.env.BLOODGREP_BIN || \"bloodgrep\";",
+        "const BLOODGREP_BIN = process.env.BLOODGREP_BIN || \"$esc\";",
+    )
+}
+
+priv fn hermes_py_with_bin(bin_path: str) -> str {
+    let esc: str = js_or_py_escape(bin_path)
+    HERMES_INIT_PY.replace(
+        "BLOODGREP_BIN = os.environ.get(\"BLOODGREP_BIN\", \"bloodgrep\")",
+        "BLOODGREP_BIN = os.environ.get(\"BLOODGREP_BIN\", \"$esc\")",
+    )
+}
+
+priv fn write_skill(base_dir: str, mut entry: StateEntry, dry_run: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skill_dir: str = "$base_dir/bloodgrep"
+    let ref_dir: str = "$skill_dir/references"
+    let skill_file: str = "$skill_dir/SKILL.md"
+    let ref_file: str = "$ref_dir/setup.md"
+    write_file(skill_file, SKILL_MD, dry_run)?
+    write_file(ref_file, SETUP_MD, dry_run)?
+    record_unique(mut entry.files, skill_file)
+    record_unique(mut entry.files, ref_file)
+    record_unique(mut entry.dirs, ref_dir)
+    record_unique(mut entry.dirs, skill_dir)
+}
+
+priv fn opencode_config_path(cfg_dir: str) -> str needs { std.sys.Fs } {
+    let jsonc: str = "$cfg_dir/opencode.jsonc"
+    let json: str = "$cfg_dir/opencode.json"
+    if file_exists(jsonc) && !file_exists(json) { jsonc } else { json }
+}
+
+priv fn install_agent_safe(agent: str, scope: str, project_dir: str, bin_path: str, dry_run: bool) -> (StateEntry, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        install_agent(agent, scope, project_dir, bin_path, dry_run)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+        std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: "" },
+    }
+}
+
+priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, dry_run: bool) -> (StateEntry, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let h: str = home_dir()
+    let scope_root: str = if scope == "project" { project_dir.clone() } else { h.clone() }
+    let entry: StateEntry = StateEntry {
+        agent: agent.clone(),
+        scope: scope.clone(),
+        scope_root: scope_root.clone(),
+        bin_path: bin_path.clone(),
+        files: [],
+        dirs: [],
+        configs: [],
+    }
+    let actions: Vec<str> = []
+
+    if agent == "claude" {
+        let mcp_path: str = if scope == "project" { "$project_dir/.mcp.json" } else { "$h/.claude.json" }
+        let settings_path: str = if scope == "project" { "$project_dir/.claude/settings.json" } else { "$h/.claude/settings.json" }
+        let skills_dir: str = if scope == "project" { "$project_dir/.claude/skills" } else { "$h/.claude/skills" }
+        let rule_path: str = if scope == "project" { "$project_dir/.claude/rules/bloodgrep.md" } else { "$h/.claude/rules/bloodgrep.md" }
+
+        let next_mcp: str = merge_mcp_servers_json(read_text_or_empty(mcp_path), bin_path)?
+        write_file(mcp_path, next_mcp, dry_run)?
+        record_cfg(mut entry.configs, mcp_path.clone(), "mcp_servers")
+        actions.push("claude: mcp -> $mcp_path")
+
+        let next_settings: str = merge_claude_hooks_json(read_text_or_empty(settings_path), bin_path)?
+        write_file(settings_path, next_settings, dry_run)?
+        record_cfg(mut entry.configs, settings_path.clone(), "claude_hooks")
+        actions.push("claude: hooks -> $settings_path")
+
+        write_skill(skills_dir, mut entry, dry_run)?
+        actions.push("claude: skill -> $skills_dir/bloodgrep")
+
+        write_file(rule_path, RULE_MD, dry_run)?
+        record_unique(mut entry.files, rule_path.clone())
+        actions.push("claude: rule -> $rule_path")
+    } else if agent == "antigravity" {
+        let plugin_dir: str = if scope == "project" { "$project_dir/.agents/plugins/bloodgrep" } else { "$h/.gemini/config/plugins/bloodgrep" }
+        let pjson: str = "$plugin_dir/plugin.json"
+        let mjson: str = "$plugin_dir/mcp_config.json"
+        let hjson: str = "$plugin_dir/hooks.json"
+        let rfile: str = "$plugin_dir/rules/AGENTS.md"
+        write_file(pjson, AGY_PLUGIN_JSON, dry_run)?
+        write_file(mjson, merge_mcp_servers_json("", bin_path)?, dry_run)?
+        write_file(hjson, make_agy_hooks_json(bin_path), dry_run)?
+        write_file(rfile, RULE_MD, dry_run)?
+        record_unique(mut entry.files, pjson)
+        record_unique(mut entry.files, mjson)
+        record_unique(mut entry.files, hjson)
+        record_unique(mut entry.files, rfile)
+        record_unique(mut entry.dirs, "$plugin_dir/rules")
+        write_skill("$plugin_dir/skills", mut entry, dry_run)?
+        record_unique(mut entry.dirs, "$plugin_dir/skills")
+        record_unique(mut entry.dirs, plugin_dir.clone())
+        actions.push("antigravity: plugin -> $plugin_dir")
+    } else if agent == "codex" {
+        let ch: str = if scope == "project" { "$project_dir/.codex" } else { codex_home() }
+        let toml_path: str = "$ch/config.toml"
+        let hooks_path: str = "$ch/hooks.json"
+        let skills_dir: str = if scope == "project" { "$project_dir/.agents/skills" } else { "$ch/skills" }
+        let agents_md: str = if scope == "project" { "$project_dir/AGENTS.md" } else { "$ch/AGENTS.md" }
+
+        write_file(toml_path, toml_upsert_mcp_bloodgrep(read_text_or_empty(toml_path), bin_path), dry_run)?
+        record_cfg(mut entry.configs, toml_path.clone(), "codex_toml")
+        actions.push("codex: mcp -> $toml_path")
+
+        write_file(hooks_path, merge_simple_hooks_json(read_text_or_empty(hooks_path), bin_path, "codex", "Bash")?, dry_run)?
+        record_cfg(mut entry.configs, hooks_path.clone(), "codex_hooks")
+        actions.push("codex: hooks -> $hooks_path")
+
+        write_skill(skills_dir, mut entry, dry_run)?
+        actions.push("codex: skill -> $skills_dir/bloodgrep")
+
+        write_file(agents_md, md_upsert_block(read_text_or_empty(agents_md), RULE_MD), dry_run)?
+        record_cfg(mut entry.configs, agents_md.clone(), "md_block")
+        actions.push("codex: rule block -> $agents_md")
+    } else if agent == "opencode" {
+        let cfg_dir: str = if scope == "project" { "$project_dir/.opencode" } else { opencode_config_dir() }
+        let cfg_path: str = if scope == "project" { "$project_dir/opencode.json" } else { opencode_config_path(cfg_dir) }
+        let plugin_dir: str = "$cfg_dir/plugins/bloodgrep"
+        let pkg_file: str = "$plugin_dir/package.json"
+        let js_file: str = "$plugin_dir/index.js"
+        let skills_dir: str = "$cfg_dir/skills"
+
+        write_file(pkg_file, OPENCODE_PKG_JSON, dry_run)?
+        write_file(js_file, opencode_js_with_bin(bin_path), dry_run)?
+        record_unique(mut entry.files, pkg_file)
+        record_unique(mut entry.files, js_file)
+        record_unique(mut entry.dirs, plugin_dir.clone())
+        actions.push("opencode: plugin -> $plugin_dir")
+
+        let next_cfg: str = merge_opencode_json(read_text_or_empty(cfg_path), bin_path, plugin_dir)?
+        write_file(cfg_path, next_cfg, dry_run)?
+        record_cfg(mut entry.configs, cfg_path.clone(), "opencode_json")
+        actions.push("opencode: config -> $cfg_path")
+
+        write_skill(skills_dir, mut entry, dry_run)?
+        actions.push("opencode: skill -> $skills_dir/bloodgrep")
+    } else if agent == "grok" {
+        let gh: str = if scope == "project" { "$project_dir/.grok" } else { grok_home() }
+        let toml_path: str = "$gh/config.toml"
+        let hooks_path: str = "$gh/hooks/bloodgrep.json"
+        let skills_dir: str = "$gh/skills"
+        let rule_path: str = "$gh/rules/bloodgrep.md"
+
+        write_file(toml_path, toml_upsert_mcp_bloodgrep(read_text_or_empty(toml_path), bin_path), dry_run)?
+        record_cfg(mut entry.configs, toml_path.clone(), "grok_toml")
+        actions.push("grok: mcp -> $toml_path")
+
+        write_file(hooks_path, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep")?, dry_run)?
+        record_unique(mut entry.files, hooks_path.clone())
+        actions.push("grok: hooks -> $hooks_path")
+
+        write_skill(skills_dir, mut entry, dry_run)?
+        actions.push("grok: skill -> $skills_dir/bloodgrep")
+
+        write_file(rule_path, RULE_MD, dry_run)?
+        record_unique(mut entry.files, rule_path.clone())
+        actions.push("grok: rule -> $rule_path")
+
+        // Grok Build Desktop App (formerly Cursor) when ~/.cursor exists.
+        if scope == "user" && is_dir("$h/.cursor") {
+            let cmcp: str = "$h/.cursor/mcp.json"
+            let chooks: str = "$h/.cursor/hooks.json"
+            let cplugin: str = "$h/.cursor/plugins/local/bloodgrep"
+            write_file(cmcp, merge_mcp_servers_json(read_text_or_empty(cmcp), bin_path)?, dry_run)?
+            record_cfg(mut entry.configs, cmcp.clone(), "mcp_servers")
+            write_file(chooks, merge_simple_hooks_json(read_text_or_empty(chooks), bin_path, "grok", "Bash|Grep")?, dry_run)?
+            record_cfg(mut entry.configs, chooks.clone(), "cursor_hooks")
+            let cmanifest: str = "$cplugin/.cursor-plugin/plugin.json"
+            let cmcp_p: str = "$cplugin/.mcp.json"
+            let chook_p: str = "$cplugin/hooks/hooks.json"
+            let cplugin_json: str = "{\n  \"name\": \"bloodgrep\",\n  \"version\": \"0.1.2\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
+            write_file(cmanifest, cplugin_json, dry_run)?
+            write_file(cmcp_p, merge_mcp_servers_json("", bin_path)?, dry_run)?
+            write_file(chook_p, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep")?, dry_run)?
+            record_unique(mut entry.files, cmanifest)
+            record_unique(mut entry.files, cmcp_p)
+            record_unique(mut entry.files, chook_p)
+            record_unique(mut entry.dirs, "$cplugin/.cursor-plugin")
+            record_unique(mut entry.dirs, "$cplugin/hooks")
+            write_skill("$cplugin/skills", mut entry, dry_run)?
+            record_unique(mut entry.dirs, "$cplugin/skills")
+            record_unique(mut entry.dirs, cplugin.clone())
+            actions.push("grok-desktop: mcp/hooks/plugin -> $h/.cursor")
+        } else if scope == "project" && is_dir("$project_dir/.cursor") {
+            let cmcp: str = "$project_dir/.cursor/mcp.json"
+            let crule: str = "$project_dir/.cursor/rules/bloodgrep.mdc"
+            write_file(cmcp, merge_mcp_servers_json(read_text_or_empty(cmcp), bin_path)?, dry_run)?
+            record_cfg(mut entry.configs, cmcp.clone(), "mcp_servers")
+            write_file(crule, "---\ndescription: Prefer bloodgrep for indexed or large repo code searches\nalwaysApply: true\n---\n\n$RULE_MD", dry_run)?
+            record_unique(mut entry.files, crule.clone())
+            actions.push("grok-desktop: project mcp/rule -> $project_dir/.cursor")
+        }
+    } else if agent == "hermes" {
+        let hh: str = if scope == "project" { "$project_dir/.hermes" } else { hermes_home() }
+        let yaml_path: str = "$hh/config.yaml"
+        let plugin_dir: str = "$hh/plugins/bloodgrep"
+        let pyaml: str = "$plugin_dir/plugin.yaml"
+        let pinit: str = "$plugin_dir/__init__.py"
+        let skills_dir: str = "$hh/skills"
+
+        write_file(pyaml, HERMES_PLUGIN_YAML, dry_run)?
+        write_file(pinit, hermes_py_with_bin(bin_path), dry_run)?
+        record_unique(mut entry.files, pyaml)
+        record_unique(mut entry.files, pinit)
+        record_unique(mut entry.dirs, plugin_dir.clone())
+        actions.push("hermes: plugin -> $plugin_dir")
+
+        write_file(yaml_path, yaml_upsert_hermes_bloodgrep(read_text_or_empty(yaml_path), bin_path), dry_run)?
+        record_cfg(mut entry.configs, yaml_path.clone(), "hermes_yaml")
+        actions.push("hermes: config -> $yaml_path")
+
+        write_skill(skills_dir, mut entry, dry_run)?
+        actions.push("hermes: skill -> $skills_dir/bloodgrep")
+
+        if scope == "project" {
+            let agents_md: str = "$project_dir/AGENTS.md"
+            write_file(agents_md, md_upsert_block(read_text_or_empty(agents_md), RULE_MD), dry_run)?
+            record_cfg(mut entry.configs, agents_md.clone(), "md_block")
+            actions.push("hermes: rule block -> $agents_md")
+        }
+    }
+    (entry, actions)
+}
+
+priv fn revert_config(cfg: ModifiedConfig, dry_run: bool) -> Option<str> needs { std.sys.Fs } {
+    if !file_exists(cfg.path) { return .None }
+    let raw: str = read_text_or_empty(cfg.path)
+    let updated_opt: Option<str> = match cfg.kind {
+        "mcp_servers" => {
+            match (try parse_json_obj(raw)) {
+                .Ok(root) => {
+                    if json_get(root, "mcpServers") is .Some(s) && s.is_object() {
+                        let ns: std.json.Value = json_obj_remove(s, "bloodgrep")
+                        let nr: std.json.Value = if json_is_empty_obj(ns) {
+                            json_obj_remove(root, "mcpServers")
+                        } else {
+                            json_obj_set(root, "mcpServers", ns)
+                        }
+                        .Some(if json_is_empty_obj(nr) { "" } else { pretty_json(nr) })
+                    } else { .None }
+                },
+                .Err(_) => .None,
+            }
+        },
+        "claude_hooks" | "codex_hooks" | "grok_hooks" | "cursor_hooks" => {
+            match (try parse_json_obj(raw)) {
+                .Ok(root) => {
+                    if json_get(root, "hooks") is .Some(h) && h.is_object() {
+                        let nh: std.json.Value = strip_bloodgrep_hook_groups(h)
+                        let nr: std.json.Value = if json_is_empty_obj(nh) {
+                            json_obj_remove(root, "hooks")
+                        } else {
+                            json_obj_set(root, "hooks", nh)
+                        }
+                        .Some(if json_is_empty_obj(nr) { "" } else { pretty_json(nr) })
+                    } else { .None }
+                },
+                .Err(_) => .None,
+            }
+        },
+        "opencode_json" => {
+            match (try remove_opencode_json(raw)) {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        },
+        "codex_toml" | "grok_toml" => .Some(toml_remove_mcp_bloodgrep(raw)),
+        "hermes_yaml" => .Some(yaml_remove_hermes_bloodgrep(raw)),
+        "md_block" => .Some(md_remove_block(raw)),
+        _ => .None,
+    }
+    let .Some(updated) = updated_opt else { return .None }
+    if updated == raw { return .None }
+    if updated.trim().len() == 0u64 {
+        if !dry_run { let _ = try std.sys.Fs.remove(cfg.path) }
+        return .Some("removed empty config: ${cfg.path}")
+    }
+    if !dry_run {
+        let _ = try std.sys.Fs.write_atomic(cfg.path, std.bytes.of_str(updated))
+    }
+    .Some("cleaned bloodgrep entry from: ${cfg.path}")
+}
+
+priv fn revert_entry(entry: StateEntry, dry_run: bool) -> CleanupSummary needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let failures: Vec<str> = []
+    for cfg in entry.configs {
+        if revert_config(cfg, dry_run) is .Some(msg) {
+            lines.push(msg)
+        }
+    }
+    for f in entry.files {
+        if file_exists(f) {
+            if !dry_run {
+                match (try std.sys.Fs.remove(f)) {
+                    .Ok(_) => lines.push("removed file: $f"),
+                    .Err(_) => failures.push("cannot remove file: $f"),
+                }
+            } else {
+                lines.push("would remove file: $f")
+            }
+        }
+    }
+    // Remove created directories only if empty (rmdir semantics via Fs.remove).
+    for d in entry.dirs {
+        if is_dir(d) {
+            if !dry_run {
+                if (try std.sys.Fs.remove(d)) is .Ok(_) {
+                    lines.push("removed dir: $d")
+                }
+            } else {
+                lines.push("would remove dir: $d")
+            }
+        }
+    }
+    CleanupSummary { lines: lines, failures: failures }
+}
+
+/// Preview or remove every integration recorded in `integrations.json`.
+pub fn remove_all_recorded(dry_run: bool) -> CleanupSummary needs { std.sys.Env, std.sys.Fs } {
+    let st: State = load_state()
+    let lines: Vec<str> = []
+    let failures: Vec<str> = []
+    for e in st.entries {
+        let s: CleanupSummary = revert_entry(e, dry_run)
+        for l in s.lines { lines.push(l.clone()) }
+        for f in s.failures { failures.push(f.clone()) }
+    }
+    if !dry_run && st.entries.len() > 0u64 && failures.len() == 0u64 {
+        let empty: State = State { entries: [] }
+        let _ = try save_state(empty)
+    }
+    CleanupSummary { lines: lines, failures: failures }
+}
+
+priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOptions> needs { std.sys.Stdio } {
+    let opts: SetupOptions = SetupOptions {
+        agents: [],
+        all_agents: false,
+        scope: "user",
+        dir: ".",
+        dry_run: false,
+        remove: false,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--dry-run" {
+            opts.dry_run = true
+        } else if allow_remove && a == "--remove" {
+            opts.remove = true
+        } else if a == "--agent" && i + 1u64 < args.len() {
+            let spec: str = args[i + 1u64]
+            for part in spec.split(",") {
+                let p: str = std.text.ascii_lower_str(part.trim())
+                if p.len() == 0u64 { continue }
+                if p == "all" {
+                    opts.all_agents = true
+                } else {
+                    let .Some(norm) = normalize_agent(p) else {
+                        std.sys.Stdio.eprintln("bloodgrep: unknown agent '$p' (expected claude, antigravity, codex, opencode, grok, hermes, or all)")
+                        return .None
+                    }
+                    record_unique(mut opts.agents, norm)
+                }
+            }
+            i += 1u64
+        } else if a == "--scope" && i + 1u64 < args.len() {
+            let sc: str = std.text.ascii_lower_str(args[i + 1u64].trim())
+            if sc != "user" && sc != "project" {
+                std.sys.Stdio.eprintln("bloodgrep: invalid --scope '$sc' (expected user or project)")
+                return .None
+            }
+            opts.scope = sc
+            i += 1u64
+        } else if a == "--dir" && i + 1u64 < args.len() {
+            opts.dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--help" || a == "-h" {
+            std.sys.Stdio.eprintln("usage: bloodgrep setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]")
+            return .None
+        } else {
+            std.sys.Stdio.eprintln("bloodgrep: unknown option '$a'")
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(opts)
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let clean: str = bloodgrep.budget.one_line(s)
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$clean\n"))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// CLI entrypoint: `bloodgrep setup ...`
+pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
+    let .Some(opts) = parse_setup_args(args, true) else { return 2u8 }
+    let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("bloodgrep setup: cannot determine running binary path")
+        return 1u8
+    } }
+    let targets: Vec<str> = if opts.all_agents {
+        all_agents()
+    } else if opts.agents.len() > 0u64 {
+        opts.agents.clone()
+    } else if opts.scope == "project" {
+        all_agents()
+    } else {
+        detect_agents()
+    }
+    let project_dir: str = if opts.scope == "project" {
+        bloodgrep.index.resolved(opts.dir) ?? opts.dir.clone()
+    } else {
+        home_dir()
+    }
+    let st: State = load_state()
+
+    if opts.remove {
+        let removed_any: bool = false
+        let failed: bool = false
+        let check_list: Vec<str> = if opts.all_agents || opts.agents.len() > 0u64 {
+            targets
+        } else {
+            let recorded: Vec<str> = []
+            for e in st.entries {
+                if e.scope == opts.scope && (opts.scope == "user" || e.scope_root == project_dir) {
+                    record_unique(mut recorded, e.agent.clone())
+                }
+            }
+            recorded
+        }
+        for agent in check_list {
+            if remove_entry(mut st, agent.clone(), opts.scope.clone(), project_dir.clone()) is .Some(entry) {
+                removed_any = true
+                let summary: CleanupSummary = revert_entry(entry, opts.dry_run)
+                for l in summary.lines { println(l) }
+                for f in summary.failures {
+                    std.sys.Stdio.eprintln("bloodgrep setup --remove: $f")
+                    failed = true
+                }
+            }
+        }
+        if !opts.dry_run && removed_any {
+            let _ = try save_state(st)
+        }
+        if !removed_any {
+            println("no recorded bloodgrep integrations to remove for scope ${opts.scope}")
+        }
+        return if failed { 1u8 } else { 0u8 }
+    }
+
+    if targets.len() == 0u64 {
+        println("no supported agents detected; pass --agent claude,antigravity,codex,opencode,grok,hermes or --agent all to configure explicitly")
+        return 0u8
+    }
+    if opts.scope == "user" && home_dir().len() == 0u64 {
+        std.sys.Stdio.eprintln("bloodgrep setup: HOME is not set")
+        return 1u8
+    }
+
+    let failed: bool = false
+    for agent in targets {
+        match (try install_agent_safe(agent.clone(), opts.scope.clone(), project_dir.clone(), self_bin.clone(), opts.dry_run)) {
+            .Ok((entry, actions)) => {
+                if !opts.dry_run { upsert_entry(mut st, entry) }
+                let prefix: str = if opts.dry_run { "would configure " } else { "configured " }
+                for a in actions { println("$prefix$a") }
+            },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bloodgrep setup: failed configuring $agent (check existing config syntax and permissions)")
+                failed = true
+            },
+        }
+    }
+    if !opts.dry_run {
+        match (try save_state(st)) {
+            .Ok(_) => {},
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bloodgrep setup: warning: could not persist ${state_path()}")
+            },
+        }
+    }
+    if failed { 1u8 } else { 0u8 }
+}
+
+/// CLI entrypoint: `bloodgrep doctor ...`
+pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let .Some(opts) = parse_setup_args(args, false) else { return 2u8 }
+    let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "bloodgrep" }
+    let detected: Vec<str> = detect_agents()
+    let st: State = load_state()
+    let targets: Vec<str> = if opts.all_agents || opts.agents.len() == 0u64 {
+        all_agents()
+    } else {
+        opts.agents.clone()
+    }
+    println("binary: $self_bin")
+    match bloodgrep.daemon.current_ping() {
+        .Some(p) => println("daemon: running (pid ${p.pid}, repos ${p.repos.len()})"),
+        .None => println("daemon: not running (starts automatically on indexed search)"),
+    }
+    match bloodgrep.index.find_index_root(opts.dir) {
+        .Some((root, _)) => println("index: active at $root"),
+        .None => println("index: none at ${opts.dir}"),
+    }
+    let resolved_dir: str = bloodgrep.index.resolved(opts.dir) ?? opts.dir.clone()
+    let issues: u64 = 0u64
+    for agent in targets {
+        let is_det: bool = false
+        for d in detected { if d == agent { is_det = true } }
+        let rec: Option<StateEntry> = .None
+        for e in st.entries {
+            if e.agent == agent && e.scope == opts.scope && (opts.scope != "project" || e.scope_root == resolved_dir) {
+                rec = .Some(e.clone())
+            }
+        }
+        match rec {
+            .None => {
+                let status: str = if is_det { "detected, not configured" } else { "not installed" }
+                println("$agent: $status")
+            },
+            .Some(entry) => {
+                let missing_files: u64 = 0u64
+                for f in entry.files {
+                    if !file_exists(f) { missing_files += 1u64 }
+                }
+                let missing_cfgs: u64 = 0u64
+                let stale_cfgs: u64 = 0u64
+                for c in entry.configs {
+                    if !file_exists(c.path) {
+                        missing_cfgs += 1u64
+                    } else if !read_text_or_empty(c.path).contains("bloodgrep") {
+                        stale_cfgs += 1u64
+                    }
+                }
+                let bin_ok: bool = entry.bin_path.len() == 0u64 || file_exists(entry.bin_path)
+                if !bin_ok || missing_files > 0u64 || missing_cfgs > 0u64 || stale_cfgs > 0u64 {
+                    issues += 1u64
+                    let reason: str = if !bin_ok {
+                        "binary missing at ${entry.bin_path}"
+                    } else if missing_files > 0u64 {
+                        "$missing_files missing file(s)"
+                    } else if missing_cfgs > 0u64 {
+                        "$missing_cfgs missing config(s)"
+                    } else {
+                        "$stale_cfgs config(s) missing bloodgrep entry"
+                    }
+                    println("$agent: ERROR ($reason) — re-run `bloodgrep setup --agent $agent`")
+                } else {
+                    println("$agent: ok (${entry.files.len()} files, ${entry.configs.len()} configs)")
+                }
+            },
+        }
+    }
+    if issues == 0u64 { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,81 @@
+namespace bloodgrep.integrate
+
+test "jsonc strip preserves strings and removes comments" {
+    let raw: str = "{\n  // line comment\n  \"url\": \"https://example.com//keep\",\n  /* block comment */ \"a\": 1,\n}\n"
+    let parsed: std.json.Value = parse_json_obj(raw)?
+    assert parsed.is_object()
+    let .Some(u) = json_get(parsed, "url") else { assert false }
+    assert u.as_str() == .Some("https://example.com//keep")
+    let .Some(a) = json_get(parsed, "a") else { assert false }
+    assert a.as_u64() == .Some(1u64)
+}
+
+test "toml upsert and remove preserves neighbors" {
+    let orig: str = "# user comment\nmodel = \"gpt\"\n\n[mcp_servers.other]\ncommand = \"other\"\n"
+    let added: str = toml_upsert_mcp_bloodgrep(orig, "/usr/local/bin/bloodgrep")
+    assert added.contains("# user comment")
+    assert added.contains("[mcp_servers.other]")
+    assert added.contains("[mcp_servers.bloodgrep]")
+    assert added.contains("/usr/local/bin/bloodgrep")
+    let again: str = toml_upsert_mcp_bloodgrep(added, "/opt/bin/bloodgrep")
+    assert again.contains("/opt/bin/bloodgrep")
+    assert !again.contains("/usr/local/bin/bloodgrep")
+    let removed: str = toml_remove_mcp_bloodgrep(again)
+    assert removed.contains("# user comment")
+    assert removed.contains("[mcp_servers.other]")
+    assert !removed.contains("[mcp_servers.bloodgrep]")
+}
+
+test "yaml upsert and remove preserves neighbors" {
+    let orig: str = "# hermes config\nmcp_servers:\n  other:\n    command: \"foo\"\nplugins:\n  enabled:\n    - existing\n"
+    let added: str = yaml_upsert_hermes_bloodgrep(orig, "/bin/bloodgrep")
+    assert added.contains("# hermes config")
+    assert added.contains("other:")
+    assert added.contains("bloodgrep:")
+    assert added.contains("- existing")
+    assert added.contains("- bloodgrep")
+    let again: str = yaml_upsert_hermes_bloodgrep(added, "/usr/bin/bloodgrep")
+    assert again.contains("/usr/bin/bloodgrep")
+    let removed: str = yaml_remove_hermes_bloodgrep(again)
+    assert removed.contains("# hermes config")
+    assert removed.contains("other:")
+    assert removed.contains("- existing")
+    assert !removed.contains("bloodgrep")
+}
+
+test "opencode v2 and v1 roundtrip" {
+    let v2_orig: str = "{\"theme\":\"dark\",\"mcp\":{\"servers\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}}}}"
+    let v2_added: str = merge_opencode_json(v2_orig, "/bin/bg", "/h/.config/opencode/plugins/bloodgrep")?
+    assert v2_added.contains("\"theme\": \"dark\"")
+    assert v2_added.contains("\"servers\"")
+    assert v2_added.contains("\"codemode\": false")
+    assert v2_added.contains("\"plugins\"")
+    let v2_removed: str = remove_opencode_json(v2_added)?
+    assert v2_removed.contains("\"other\"")
+    assert !v2_removed.contains("bloodgrep")
+
+    let v1_orig: str = "{\"plugin\":[\"other-plugin\"],\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}}}"
+    let v1_added: str = merge_opencode_json(v1_orig, "/bin/bg", "/h/.config/opencode/plugins/bloodgrep")?
+    assert v1_added.contains("\"other-plugin\"")
+    assert v1_added.contains("\"enabled\": true")
+    assert !v1_added.contains("\"servers\"")
+    let v1_removed: str = remove_opencode_json(v1_added)?
+    assert v1_removed.contains("\"other-plugin\"")
+    assert !v1_removed.contains("bloodgrep")
+}
+
+test "md managed block roundtrip" {
+    let orig: str = "# Project rules\nKeep things simple.\n"
+    let added: str = md_upsert_block(orig, "Use bloodgrep.")
+    assert added.contains("# Project rules")
+    assert added.contains(MD_START)
+    assert added.contains("Use bloodgrep.")
+    assert added.contains(MD_END)
+    let updated: str = md_upsert_block(added, "Updated rule.")
+    assert updated.contains("Updated rule.")
+    assert !updated.contains("Use bloodgrep.")
+    let removed: str = md_remove_block(updated)
+    assert removed.contains("# Project rules")
+    assert !removed.contains(MD_START)
+    assert !removed.contains("Updated rule.")
+}

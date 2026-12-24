@@ -26,9 +26,11 @@ when results arrive unbounded. bloodgrep attacks both:
   the formula used by Prometheus' core), so a search result is a
   bounded, predictable chunk of context — in text, plain `-l`, or
   stable JSON.
-- **An MCP server** (`bloodgrep mcp`, stdio) exposing one `search_code`
-  tool, so any MCP host discovers it with no configuration files,
-  hooks, or prompt instructions.
+- **An MCP server and full agent integration suite**: `bloodgrep mcp`
+  exposes `search_code` (full CLI parity), `index_repo`, `index_status`,
+  and `drop_index` with MCP tool annotations and `initialize.instructions`;
+  `bloodgrep setup`, `doctor`, and `hook` wire Claude Code, Antigravity,
+  Codex, OpenCode, Grok Build, and Hermes Agent offline from one binary.
 
 ## Install
 
@@ -40,14 +42,17 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/b
 ```
 
 This downloads the latest release for macOS arm64, Linux x86-64, or
-Linux arm64, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and
-installs `bloodgrep` to `~/.local/bin/bloodgrep`.
+Linux arm64, verifies its SHA-256 checksum against `SHA256SUMS.txt`,
+installs `bloodgrep` to `~/.local/bin/bloodgrep`, and automatically
+runs `bloodgrep setup` for any detected agents (pass `--no-setup` or
+`BLOODGREP_NO_SETUP=1` to install only the binary).
 
-Customize the version or destination with environment variables or flags:
+Customize the version, destination, or setup behavior with environment
+variables or flags:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.1.2 --dir /usr/local/bin
-# or: BLOODGREP_VERSION=0.1.2 BLOODGREP_INSTALL_DIR=/usr/local/bin
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/bloodgrep/main/install.sh | sh -s -- --version 0.1.2 --dir /usr/local/bin --no-setup
+# or: BLOODGREP_VERSION=0.1.2 BLOODGREP_INSTALL_DIR=/usr/local/bin BLOODGREP_NO_SETUP=1
 ```
 
 ### From source
@@ -77,8 +82,11 @@ bloodgrep search <pattern> <repo> --fresh         # force parallel walk+stat fre
 bloodgrep status <repo>                           # index state + pending changes + daemon status
 bloodgrep drop <repo>                             # detach from daemon and delete the index
 bloodgrep daemon start [--cache-mb N] | stop | status
-bloodgrep uninstall [--dry-run] [--yes]           # remove this binary and links to it
-bloodgrep mcp [--timeout 30]                      # MCP server on stdio (tool: search_code)
+bloodgrep setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]
+bloodgrep doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
+bloodgrep hook <pre-tool|session-start> [--agent NAME]
+bloodgrep uninstall [--keep-integrations] [--dry-run] [--yes]
+bloodgrep mcp [--timeout 30]                      # MCP server on stdio (4 tools)
 ```
 
 Whenever a valid index exists (including in a parent directory),
@@ -156,12 +164,13 @@ Environment variables: `BLOODGREP_CACHE_MB` (default `256`),
 `BLOODGREP_REPO_IDLE_S` (default `1800`), `BLOODGREP_DAEMON_IDLE_S`
 (default `900`).
 
-`bloodgrep uninstall` removes only the running binary and verified
-symlinks or hardlinks pointing to it found via `argv[0]`, `PATH`, or
-`~/.local/bin`. It asks for confirmation on a terminal (requiring
-`--yes` non-interactively), supports `--dry-run` to preview, and does
-not remove repository `.bloodgrep/` indexes, source files, or MCP host
-configurations.
+`bloodgrep uninstall` removes the running binary, verified symlinks or
+hardlinks pointing to it found via `argv[0]`, `PATH`, or `~/.local/bin`,
+and (unless `--keep-integrations` is passed) only the agent integration
+entries recorded by `bloodgrep setup`. It asks for confirmation on a
+terminal (requiring `--yes` non-interactively), supports `--dry-run` to
+preview, and leaves repository `.bloodgrep/` indexes and source files
+untouched.
 
 Add `.bloodgrep/` to your project's `.gitignore` — the index is a
 rebuildable cache, not source.
@@ -174,13 +183,25 @@ Point any MCP host at the binary:
 { "mcpServers": { "bloodgrep": { "command": "bloodgrep", "args": ["mcp"] } } }
 ```
 
-The `search_code` tool takes `pattern` (required), `path`, `fixed`,
-`ignore_case`, `word`, `budget` and `json`. Linear-time DFA queries run
-directly through the global daemon for low-latency RAM execution;
-potentially expensive PikeVM queries only nominate candidate paths from
-the daemon and verify inside the killable `mcp-worker` subprocess so
-`--timeout` always aborts cleanly. When a search could not use the
-index, a second text after the result says why.
+The server sets `initialize.instructions` and exposes four annotated
+tools:
+
+- **`search_code`** (read-only): full CLI parity (`pattern`, `path`,
+  `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`,
+  `max_line_chars`, `files_only`, `files_with_matches`, `hidden`,
+  `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`,
+  `json`). Linear-time DFA queries run directly through the global daemon
+  for low-latency RAM execution; potentially expensive PikeVM queries
+  only nominate candidate paths from the daemon and verify inside the
+  killable `mcp-worker` subprocess so `--timeout` always aborts cleanly.
+  When a search could not use the index, a second text after the result
+  says why.
+- **`index_repo`** (idempotent, minimum 60 s timeout): builds or updates
+  `<repo>/.bloodgrep/` and notifies the daemon.
+- **`index_status`** (read-only): inspects index state, pending changes,
+  and daemon status.
+- **`drop_index`** (destructive, idempotent): detaches from the daemon
+  and deletes `<repo>/.bloodgrep/`.
 
 A search that takes longer than 10 seconds is stopped and comes back as
 a tool error without results, so one slow pattern cannot block the
@@ -188,21 +209,33 @@ server. For very large repositories, raise the limit with
 `"args": ["mcp", "--timeout", "30"]` (whole seconds). `bloodgrep search`
 has no limit.
 
-### Agent skill
+### Agent integrations
 
-[`skills/bloodgrep`](skills/bloodgrep/SKILL.md) teaches an agent when to
-use bloodgrep and how to read its results. Install it for the agents you
-use (Claude Code, Codex, OpenCode, Cursor, Gemini CLI and others) with
-the [skills CLI](https://github.com/vercel-labs/skills):
+`bloodgrep` integrates natively with **Claude Code**, **Antigravity**,
+**Codex**, **OpenCode**, **Grok Build** (TUI + Desktop App), and
+**Hermes Agent** — with embedded offline templates, intelligent
+`PreToolUse` redirection (only in indexed or 2,000+ file repos), and
+non-mutating `SessionStart` daemon warm-up/index hints.
+
+- **[Capability matrix & overview](docs/integrations/README.md)**
+- **[Agent-delegated setup prompt](docs/integrations/agent-setup.md)**
+- **[Manual step-by-step setup guide](docs/integrations/manual-setup.md)**
+- **[ADR-0003: agent integrations architecture](docs/adr/0003-agent-integrations.md)**
+
+Install natively via your agent's marketplace/manager or the
+[skills CLI](https://github.com/vercel-labs/skills):
 
 ```sh
+bloodgrep setup                                 # auto-detect & configure installed agents
+bloodgrep doctor                                # verify binary, daemon, and configs
+claude plugin marketplace add Zozi96/bloodgrep && claude plugin install bloodgrep@bloodgrep
+codex plugin marketplace add Zozi96/bloodgrep && codex plugin add bloodgrep@bloodgrep
 npx skills add Zozi96/bloodgrep
 ```
 
-It holds one skill, a folder in the open `SKILL.md` format, so copying it
-into an agent's skills folder works too. For evaluation with Claude Code,
-the repo also ships a `.claude-plugin/plugin.json` manifest and a
-`claude plugin eval` suite under [`evals/`](evals/README.md).
+For evaluation with Claude Code, the repo ships a
+`.claude-plugin/plugin.json` manifest and a `claude plugin eval` suite
+under [`evals/`](evals/README.md).
 
 ## Benchmarks
 

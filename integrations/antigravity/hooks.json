@@ -1,0 +1,23 @@
+{
+  "bloodgrep": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bloodgrep hook session-start --agent antigravity",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|grep_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bloodgrep hook pre-tool --agent antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

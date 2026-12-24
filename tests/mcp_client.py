@@ -116,15 +116,34 @@ def main():
     r = recv()
     assert r["id"] == 1 and r["result"]["serverInfo"]["name"] == "bloodgrep", r
     assert r["result"]["protocolVersion"] == "2024-11-05", r
-    print("ok   initialize handshake")
+    assert "search_code" in r["result"].get("instructions", ""), r
+    print("ok   initialize handshake and instructions")
 
     send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     r = recv()
     tools = r["result"]["tools"]
-    assert len(tools) == 1 and tools[0]["name"] == "search_code", tools
-    assert "pattern" in tools[0]["inputSchema"]["required"], tools
-    print("ok   tools/list exposes search_code")
+    by_name = {t["name"]: t for t in tools}
+    assert set(by_name.keys()) == {"search_code", "index_repo", "index_status", "drop_index"}, tools
+    assert "pattern" in by_name["search_code"]["inputSchema"]["required"], tools
+    assert by_name["search_code"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["search_code"]
+    assert by_name["index_repo"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["index_repo"]
+    assert by_name["index_status"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["index_status"]
+    assert by_name["drop_index"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False
+    }, by_name["drop_index"]
+    sc_props = by_name["search_code"]["inputSchema"]["properties"]
+    for p in ("pattern", "path", "fixed", "ignore_case", "word", "budget", "max_per_file",
+              "max_files", "max_line_chars", "files_only", "files_with_matches",
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
+        assert p in sc_props, p
+    print("ok   tools/list exposes all 4 annotated tools with full search_code parity")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
@@ -136,6 +155,67 @@ def main():
     assert "main.rs" in content and "secret.rs" not in content, content
     assert len(r["result"]["content"]) == 1, r  # too small a repo for an index is no news
     print("ok   tools/call search_code finds needle, respects .gitignore")
+
+    # Expanded search_code options and conflict/missing-path errors.
+    send({"jsonrpc": "2.0", "id": 31, "method": "tools/call",
+          "params": {"name": "search_code",
+                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "files_with_matches": True}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "main.rs" in r["result"]["content"][0]["text"]
+    assert "matches" not in r["result"]["content"][0]["text"]
+
+    send({"jsonrpc": "2.0", "id": 32, "method": "tools/call",
+          "params": {"name": "search_code",
+                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "files_only": True, "no_ignore": True, "hidden": True, "include_noise": True, "max_per_file": 0, "max_files": 0, "max_line_chars": 0, "scan": True}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "main.rs" in r["result"]["content"][0]["text"]
+    assert "secret.rs" in r["result"]["content"][0]["text"], r
+
+    send({"jsonrpc": "2.0", "id": 33, "method": "tools/call",
+          "params": {"name": "search_code",
+                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "scan": True, "index": True}}})
+    r = recv()
+    assert r["result"]["isError"] is True and "conflict" in r["result"]["content"][0]["text"], r
+
+    send({"jsonrpc": "2.0", "id": 34, "method": "tools/call",
+          "params": {"name": "search_code",
+                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": os.path.join(fixture, "no-such-dir")}}})
+    r = recv()
+    assert r["result"]["isError"] is True and "no folder" in r["result"]["content"][0]["text"], r
+    print("ok   expanded search_code flags and error handling work")
+
+    # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
+    send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",
+          "params": {"name": "index_status", "arguments": {"path": fixture}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "no index" in r["result"]["content"][0]["text"], r
+
+    send({"jsonrpc": "2.0", "id": 42, "method": "tools/call",
+          "params": {"name": "index_repo", "arguments": {"path": fixture, "rebuild": True, "no_daemon": True}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "indexed" in r["result"]["content"][0]["text"], r
+
+    send({"jsonrpc": "2.0", "id": 43, "method": "tools/call",
+          "params": {"name": "search_code",
+                     "arguments": {"pattern": "BLOODGREP_NEEDLE", "path": fixture, "index": True, "no_daemon": True, "fresh": True}}})
+    r = recv()
+    assert r["result"]["isError"] is False and len(r["result"]["content"]) == 1, r
+
+    send({"jsonrpc": "2.0", "id": 44, "method": "tools/call",
+          "params": {"name": "index_status", "arguments": {"path": fixture}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "files:" in r["result"]["content"][0]["text"], r
+
+    send({"jsonrpc": "2.0", "id": 45, "method": "tools/call",
+          "params": {"name": "drop_index", "arguments": {"path": fixture}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "dropped index" in r["result"]["content"][0]["text"], r
+
+    send({"jsonrpc": "2.0", "id": 46, "method": "tools/call",
+          "params": {"name": "index_status", "arguments": {"path": fixture}}})
+    r = recv()
+    assert r["result"]["isError"] is False and "no index" in r["result"]["content"][0]["text"], r
+    print("ok   MCP index_status/index_repo/drop_index lifecycle works")
 
     send({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
           "params": {"name": "search_code", "arguments": {"path": fixture}}})

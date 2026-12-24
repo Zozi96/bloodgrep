@@ -1,0 +1,387 @@
+namespace bloodgrep.hook
+
+// Pure POSIX-ish tokenizer and analyzer for shell search commands
+// (`rg`, `grep`, `egrep`, `fgrep`, `git grep`, `ag`, `ack`).
+// Conservatively returns `.None` (pass-through) whenever a command uses
+// pipelines, redirections, command substitution, complex chains, or
+// flags/patterns that bloodgrep does not replicate.
+
+pub struct ParsedSearch {
+    pub pattern: str,
+    pub path: str,
+    pub fixed: bool,
+    pub icase: bool,
+    pub word: bool,
+    pub files_only: bool,
+    pub files_with_matches: bool,
+    pub hidden: bool,
+    pub no_ignore: bool,
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_env_assign(tok: str) -> bool {
+    let bs: [u8] = std.bytes.of_str(tok)
+    if bs.len == 0u64 { return false }
+    let c0: u8 = bs[0u64]
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+        return false
+    }
+    let eq: u64 = std.bytes.find_byte(bs, 0u64, bs.len, '=')
+    if eq == 0u64 || eq >= bs.len { return false }
+    for i in 1u64..eq {
+        let c: u8 = bs[i]
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Tokenize a simple single shell command (no unquoted pipes, redirects,
+/// semicolons, `||`, command substitution, or subshells).
+/// Returns `.None` if shell control syntax or unclosed quotes are found.
+priv fn tokenize_simple(cmd: str) -> Option<Vec<str>> {
+    let bs: [u8] = std.bytes.of_str(cmd)
+    let tokens: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        while i < n && is_space(bs[i]) { i += 1u64 }
+        if i >= n { break }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let in_single: bool = false
+        let in_double: bool = false
+        while i < n {
+            let b: u8 = bs[i]
+            if in_single {
+                if b == '\'' {
+                    in_single = false
+                } else {
+                    out.push_byte(b)
+                }
+                i += 1u64
+                continue
+            }
+            if in_double {
+                if b == '"' {
+                    in_double = false
+                    i += 1u64
+                    continue
+                }
+                if b == '`' || b == '$' {
+                    return .None
+                }
+                if b == '\\' && i + 1u64 < n {
+                    let next: u8 = bs[i + 1u64]
+                    if next == '"' || next == '\\' || next == '$' || next == '`' {
+                        out.push_byte(next)
+                        i += 2u64
+                        continue
+                    }
+                    if next == '\n' {
+                        i += 2u64
+                        continue
+                    }
+                }
+                out.push_byte(b)
+                i += 1u64
+                continue
+            }
+            if is_space(b) { break }
+            if b == '\'' {
+                in_single = true
+                i += 1u64
+                continue
+            }
+            if b == '"' {
+                in_double = true
+                i += 1u64
+                continue
+            }
+            if b == '|' || b == '>' || b == '<' || b == ';' || b == '`' || b == '(' || b == ')' || b == '&' || b == '$' {
+                return .None
+            }
+            if b == '\\' {
+                if i + 1u64 >= n { return .None }
+                let next: u8 = bs[i + 1u64]
+                if next != '\n' { out.push_byte(next) }
+                i += 2u64
+                continue
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        if in_single || in_double { return .None }
+        let tok: str = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+        tokens.push(tok)
+    }
+    .Some(move tokens)
+}
+
+/// Split an optional leading `cd <dir> && <rest>` prefix while rejecting
+/// any other `&&` chains outside quotes.
+priv fn split_leading_cd(cmd: str) -> (str, str) {
+    let bs: [u8] = std.bytes.of_str(cmd)
+    let in_single: bool = false
+    let in_double: bool = false
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        let b: u8 = bs[i]
+        if in_single {
+            if b == '\'' { in_single = false }
+            i += 1u64
+            continue
+        }
+        if in_double {
+            if b == '\\' && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == '"' { in_double = false }
+            i += 1u64
+            continue
+        }
+        if b == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == '\'' { in_single = true; i += 1u64; continue }
+        if b == '"' { in_double = true; i += 1u64; continue }
+        if b == '&' && i + 1u64 < n && bs[i + 1u64] == '&' {
+            let left: str = std.text.from_utf8_slice(bs[0u64..i]) ?? ""
+            let right: str = std.text.from_utf8_slice(bs[i + 2u64..n]) ?? ""
+            let ltoks: Vec<str> = tokenize_simple(left) ?? return ("", cmd.clone())
+            if ltoks.len() == 2u64 && ltoks[0u64] == "cd" && ltoks[1u64].len() > 0u64 && ltoks[1u64] != "-" {
+                return (ltoks[1u64].clone(), right)
+            }
+            return ("", cmd.clone())
+        }
+        i += 1u64
+    }
+    ("", cmd.clone())
+}
+
+/// Returns true if a regex pattern contains PCRE-only constructs that
+/// bloodgrep's linear-time regex engine does not support.
+pub fn has_pcre_feature(pattern: str) -> bool {
+    if pattern.contains("(?<=") || pattern.contains("(?<!") || pattern.contains("(?=") || pattern.contains("(?!") {
+        return true
+    }
+    let bs: [u8] = std.bytes.of_str(pattern)
+    let i: u64 = 0u64
+    while i + 1u64 < bs.len {
+        if bs[i] == '\\' {
+            let next: u8 = bs[i + 1u64]
+            if next == '\\' {
+                i += 2u64
+                continue
+            }
+            if next >= '1' && next <= '9' {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn base_name(cmd: str) -> str {
+    let bs: [u8] = std.bytes.of_str(cmd)
+    match std.bytes.rfind_byte(bs, '/') {
+        .Some(pos) => std.text.from_utf8_slice(bs[pos + 1u64..bs.len]) ?? cmd.clone(),
+        .None => cmd.clone(),
+    }
+}
+
+priv fn is_unsupported_long(flag: str) -> bool {
+    if flag == "--glob" || flag == "--iglob" || flag == "--type" || flag == "--type-not" || flag == "--type-add" { return true }
+    if flag == "--include" || flag == "--exclude" || flag == "--exclude-dir" || flag == "--exclude-from" { return true }
+    if flag == "--after-context" || flag == "--before-context" || flag == "--context" { return true }
+    if flag == "--multiline" || flag == "--multiline-dotall" || flag == "--pcre2" || flag == "--perl-regexp" { return true }
+    if flag == "--invert-match" || flag == "--only-matching" || flag == "--file" || flag == "--max-count" { return true }
+    if flag == "--files" || flag == "--replace" || flag == "--search-zip" || flag == "--null" || flag == "--null-data" { return true }
+    if flag == "--json" || flag == "--stats" || flag == "--sort" || flag == "--sortr" || flag == "--passthru" { return true }
+    if flag == "--max-depth" || flag == "--max-filesize" || flag == "--follow" || flag == "--unrestricted" { return true }
+    if flag == "--files-without-match" || flag == "--quiet" || flag == "--column" || flag == "--byte-offset" { return true }
+    if flag == "--vimgrep" || flag == "--heading" || flag == "--trim" || flag == "--pretty" || flag == "--context-separator" { return true }
+    if flag.starts_with("--glob=") || flag.starts_with("--iglob=") || flag.starts_with("--type=") || flag.starts_with("--type-not=") { return true }
+    if flag.starts_with("--include=") || flag.starts_with("--exclude=") || flag.starts_with("--exclude-dir=") || flag.starts_with("--exclude-from=") { return true }
+    if flag.starts_with("--after-context=") || flag.starts_with("--before-context=") || flag.starts_with("--context=") { return true }
+    if flag.starts_with("--file=") || flag.starts_with("--max-count=") || flag.starts_with("--replace=") || flag.starts_with("--max-depth=") { return true }
+    if flag.starts_with("--max-filesize=") || flag.starts_with("--sort=") || flag.starts_with("--sortr=") { return true }
+    false
+}
+
+priv fn is_benign_long(flag: str) -> bool {
+    flag == "--line-number" || flag == "--with-filename" || flag == "--no-filename" || flag == "--recursive"
+        || flag == "--extended-regexp" || flag == "--no-heading" || flag == "--no-messages"
+        || flag == "--smart-case" || flag == "--line-buffered" || flag == "--no-config"
+        || flag.starts_with("--color=") || flag.starts_with("--colors=")
+}
+
+/// Analyze a shell command string. Returns `Some(ParsedSearch)` only for
+/// standalone search commands that bloodgrep can faithfully replace.
+pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
+    let trimmed: str = raw_cmd.trim()
+    if trimmed.len() == 0u64 { return .None }
+    let (cd_dir, cmd) = split_leading_cd(trimmed)
+    let tokens: Vec<str> = tokenize_simple(cmd)?
+    let idx: u64 = 0u64
+    while idx < tokens.len() && is_env_assign(tokens[idx]) {
+        idx += 1u64
+    }
+    if idx >= tokens.len() { return .None }
+    let prog: str = base_name(tokens[idx])
+    if prog == "bloodgrep" { return .None }
+    let is_rg: bool = prog == "rg"
+    let is_grep: bool = prog == "grep" || prog == "egrep" || prog == "fgrep"
+    let is_ag_ack: bool = prog == "ag" || prog == "ack"
+    let is_git_grep: bool = prog == "git" && idx + 1u64 < tokens.len() && tokens[idx + 1u64] == "grep"
+    if !is_rg && !is_grep && !is_ag_ack && !is_git_grep { return .None }
+    let out: ParsedSearch = ParsedSearch {
+        pattern: "",
+        path: cd_dir.clone(),
+        fixed: prog == "fgrep",
+        icase: false,
+        word: false,
+        files_only: false,
+        files_with_matches: false,
+        hidden: false,
+        no_ignore: false,
+    }
+    let i: u64 = if is_git_grep { idx + 2u64 } else { idx + 1u64 }
+    let after_dd: bool = false
+    let have_pattern: bool = false
+    let have_path: bool = false
+    let e_count: u64 = 0u64
+    let is_smart_case: bool = false
+    let saw_recursive: bool = false
+    while i < tokens.len() {
+        let a: str = tokens[i].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if !after_dd && a.starts_with("--") && a.len() > 2u64 {
+            if is_unsupported_long(a) { return .None }
+            if a == "--ignore-case" { out.icase = true }
+            else if a == "--fixed-strings" { out.fixed = true }
+            else if a == "--word-regexp" { out.word = true }
+            else if a == "--files-with-matches" { out.files_with_matches = true }
+            else if a == "--count" { out.files_only = true }
+            else if a == "--hidden" { out.hidden = true }
+            else if a == "--no-ignore" || a == "--no-ignore-vcs" { out.no_ignore = true }
+            else if a == "--smart-case" { is_smart_case = true }
+            else if a == "--case-sensitive" { out.icase = false; is_smart_case = false }
+            else if a == "--recursive" { saw_recursive = true }
+            else if a == "--regexp" {
+                if i + 1u64 >= tokens.len() { return .None }
+                e_count += 1u64
+                if e_count > 1u64 { return .None }
+                out.pattern = tokens[i + 1u64].clone()
+                have_pattern = true
+                i += 1u64
+            } else if a.starts_with("--regexp=") {
+                e_count += 1u64
+                if e_count > 1u64 { return .None }
+                let bs: [u8] = std.bytes.of_str(a)
+                out.pattern = std.text.from_utf8_slice(bs[9u64..bs.len]) ?? return .None
+                have_pattern = true
+            } else if a == "--color" || a == "--colour" {
+                if i + 1u64 >= tokens.len() { return .None }
+                i += 1u64
+            } else if is_benign_long(a) {
+                // Allowed no-op display/mode flag.
+            } else {
+                // Unknown long flag: pass through conservatively.
+                return .None
+            }
+            i += 1u64
+            continue
+        }
+        if !after_dd && a.starts_with("-") && a.len() > 1u64 {
+            let bs: [u8] = std.bytes.of_str(a)
+            let j: u64 = 1u64
+            while j < bs.len {
+                let ch: u8 = bs[j]
+                if ch == 'i' { out.icase = true }
+                else if ch == 'F' { out.fixed = true }
+                else if ch == 'w' { out.word = true }
+                else if ch == 'l' { out.files_with_matches = true }
+                else if ch == 'c' { out.files_only = true }
+                else if ch == 'S' { is_smart_case = true }
+                else if ch == 's' {
+                    if is_rg { out.icase = false; is_smart_case = false }
+                }
+                else if ch == 'r' || ch == 'R' {
+                    saw_recursive = true
+                }
+                else if ch == 'n' || ch == 'H' || ch == 'h' || ch == 'E' || ch == 'I' {
+                    // Benign display/ERE flags.
+                }
+                else if ch == 'e' {
+                    e_count += 1u64
+                    if e_count > 1u64 { return .None }
+                    if j + 1u64 < bs.len {
+                        out.pattern = std.text.from_utf8_slice(bs[j + 1u64..bs.len]) ?? return .None
+                        have_pattern = true
+                        break
+                    } else {
+                        if i + 1u64 >= tokens.len() { return .None }
+                        out.pattern = tokens[i + 1u64].clone()
+                        have_pattern = true
+                        i += 1u64
+                        break
+                    }
+                }
+                else {
+                    // Unsupported short flag: -g, -t, -T, -A, -B, -C, -U, -P, -v, -o, -f, -m, -u, etc.
+                    return .None
+                }
+                j += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if !have_pattern {
+            out.pattern = a
+            have_pattern = true
+        } else if !have_path {
+            if a == "-" { return .None }
+            out.path = if cd_dir.len() > 0u64 && !a.starts_with("/") {
+                if a == "." { cd_dir.clone() } else { "$cd_dir/$a" }
+            } else {
+                a
+            }
+            have_path = true
+        } else {
+            // Multiple explicit paths: pass through conservatively.
+            return .None
+        }
+        i += 1u64
+    }
+    if !have_pattern || out.pattern.len() == 0u64 { return .None }
+    // Skip non-recursive bare grep/egrep/fgrep (reads stdin or single files).
+    if is_grep && !saw_recursive {
+        return .None
+    }
+    if is_smart_case && !out.icase && !has_uppercase(out.pattern) {
+        out.icase = true
+    }
+    if !out.fixed && has_pcre_feature(out.pattern) {
+        return .None
+    }
+    if out.path.len() == 0u64 { out.path = "." }
+    .Some(out)
+}
+
+priv fn has_uppercase(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "bloodgrep": {
+      "command": "bloodgrep",
+      "args": ["mcp"]
+    }
+  }
+}

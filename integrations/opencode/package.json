@@ -1,0 +1,13 @@
+{
+  "name": "opencode-bloodgrep",
+  "version": "0.1.2",
+  "description": "Zero-dependency OpenCode plugin integrating bloodgrep lifecycle and search redirection hooks",
+  "type": "module",
+  "main": "./index.js",
+  "exports": "./index.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zozi96/bloodgrep"
+  }
+}

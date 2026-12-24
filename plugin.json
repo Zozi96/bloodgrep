@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "bloodgrep",
+  "version": "0.1.2",
+  "description": "Indexed code search built for agents (MCP tools and skill) with token-budgeted output",
+  "author": {
+    "name": "Zozimo Fernandez",
+    "url": "https://github.com/Zozi96"
+  }
+}

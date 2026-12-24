@@ -34,6 +34,7 @@ usage: install.sh [options]
   --repo OWNER/REPO  GitHub repository (default: BLOODGREP_REPO or Zozi96/bloodgrep)
   --archive FILE     Install from a local .tar.gz archive instead of downloading
   --checksums FILE   Local SHA256SUMS.txt to verify --archive against
+  --no-setup         Install only the binary without auto-configuring agents
   -h, --help         Show this help
 EOF
 }
@@ -228,6 +229,7 @@ main() {
   REPO=${BLOODGREP_REPO:-Zozi96/bloodgrep}
   LOCAL_ARCHIVE=""
   LOCAL_CHECKSUMS=""
+  NO_SETUP=${BLOODGREP_NO_SETUP:-0}
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -274,6 +276,10 @@ main() {
         ;;
       --checksums=*)
         LOCAL_CHECKSUMS=${1#--checksums=}
+        shift
+        ;;
+      --no-setup)
+        NO_SETUP=1
         shift
         ;;
       -h|--help)
@@ -377,6 +383,15 @@ main() {
 
   installed_version=$("$DEST" --version 2>/dev/null) || die "installed binary failed to run: $DEST --version"
   say "Installed $installed_version to $DEST"
+
+  if [ "$NO_SETUP" != "1" ]; then
+    say ""
+    if "$DEST" setup; then
+      :
+    else
+      err "warning: agent auto-setup reported an issue; re-run '$DEST setup' or '$DEST doctor' to inspect"
+    fi
+  fi
 
   case ":${PATH:-}:" in
     *":$INSTALL_DIR:"*) ;;

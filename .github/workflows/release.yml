@@ -148,6 +148,7 @@ jobs:
           python3 tests/gen_fixture.py "$tmp/small" >/dev/null
           python3 tests/mcp_client.py ./bloodgrep "$tmp/small"
           sh tests/test_install.sh ./bloodgrep
+          python3 tests/test_integrations.py ./bloodgrep
 
       - name: Package and smoke-test release archive
         env:
@@ -167,7 +168,8 @@ jobs:
           else
             (cd dist && shasum -a 256 "$archive" > "$tmp/SHA256SUMS.txt")
           fi
-          sh ./install.sh --archive "dist/${archive}" --checksums "$tmp/SHA256SUMS.txt" --dir "$tmp/bin"
+          mkdir -p "$tmp/home"
+          HOME="$tmp/home" sh ./install.sh --archive "dist/${archive}" --checksums "$tmp/SHA256SUMS.txt" --dir "$tmp/bin"
           "$tmp/bin/bloodgrep" --version
           ls -lh dist/
 

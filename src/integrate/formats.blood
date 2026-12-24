@@ -1,0 +1,499 @@
+namespace bloodgrep.integrate
+
+// Safe, non-destructive, idempotent editors for JSON/JSONC, TOML, YAML, and
+// Markdown managed blocks. Unrelated user keys, comments, and sections are
+// preserved verbatim wherever the format allows.
+
+pub const MD_START: str = "<!-- bloodgrep:start -->"
+pub const MD_END: str = "<!-- bloodgrep:end -->"
+
+// ---------------- JSON / JSONC ----------------
+
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas
+/// before `}` or `]` outside quoted strings so JSONC files (such as
+/// `opencode.jsonc`) parse cleanly via `std.json.Value.parse`.
+pub fn strip_jsonc(raw: str) -> str {
+    let bs: [u8] = std.bytes.of_str(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    let in_str: bool = false
+    while i < n {
+        let b: u8 = bs[i]
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(bs[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && bs[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bs[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bs[i] == '*' && bs[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    let no_comments: Vec<u8> = out.view_of().to_vec()
+    let m: u64 = no_comments.len()
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m)
+    i = 0u64
+    in_str = false
+    while i < m {
+        let b: u8 = no_comments[i]
+        if in_str {
+            cleaned.push_byte(b)
+            if b == '\\' && i + 1u64 < m {
+                cleaned.push_byte(no_comments[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            cleaned.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == ',' {
+            let j: u64 = i + 1u64
+            while j < m && (no_comments[j] == ' ' || no_comments[j] == '\t' || no_comments[j] == '\r' || no_comments[j] == '\n') {
+                j += 1u64
+            }
+            if j < m && (no_comments[j] == '}' || no_comments[j] == ']') {
+                i += 1u64
+                continue
+            }
+        }
+        cleaned.push_byte(b)
+        i += 1u64
+    }
+    cleaned.to_str() ?? raw.clone()
+}
+
+pub fn parse_json_obj(raw: str) -> std.json.Value fails { std.json.Bad } {
+    let trimmed: str = strip_jsonc(raw).trim()
+    if trimmed.len() == 0u64 {
+        return std.json.object().finish()
+    }
+    let v: std.json.Value = std.json.Value.parse(trimmed)?
+    if !v.is_object() {
+        fail std.json.Bad { at: 0u64, expected: "object", found: .Other }
+    }
+    v
+}
+
+pub fn pretty_json(v: std.json.Value) -> str {
+    let raw: str = std.json.Value.encode(v)
+    let pretty: str = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+    "$pretty\n"
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { std.NotFound { .. } => .None }
+}
+
+pub fn json_obj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let replaced: bool = false
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            for i in 0u64..n {
+                let k: str = std.buf.get(keys, i).clone()
+                if k == key {
+                    ob.push(k, val.clone())
+                    replaced = true
+                } else {
+                    ob.push(k, std.buf.get(values, i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    if !replaced { ob.push(key.clone(), val.clone()) }
+    ob.finish()
+}
+
+pub fn json_obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            for i in 0u64..n {
+                let k: str = std.buf.get(keys, i).clone()
+                if k != key {
+                    ob.push(k, std.buf.get(values, i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    ob.finish()
+}
+
+pub fn json_list_from(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for it in items {
+        std.buf.push(mut b, it.clone())
+    }
+    std.json.Value.List { items: move b }
+}
+
+pub fn json_str_list(items: Vec<str>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items {
+        std.buf.push(mut b, std.json.Value.Str { value: s.clone() })
+    }
+    std.json.Value.List { items: move b }
+}
+
+pub fn json_is_empty_obj(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => std.buf.len(keys) == 0u64,
+        _ => false,
+    }
+}
+
+/// Remove any bloodgrep hook handlers from a Claude/Codex/Cursor `hooks` object
+/// (matcher groups whose handler `command` invokes `bloodgrep hook`).
+pub fn strip_bloodgrep_hook_groups(hooks_obj: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    match hooks_obj {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            for i in 0u64..n {
+                let ev: str = std.buf.get(keys, i).clone()
+                let val: std.json.Value = std.buf.get(values, i).clone()
+                match val {
+                    .List { items } => {
+                        let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        let m: u64 = std.buf.len(items)
+                        for j in 0u64..m {
+                            let group: std.json.Value = std.buf.get(items, j).clone()
+                            let filtered: Option<std.json.Value> = filter_hook_group(group)
+                            if move filtered is .Some(g) {
+                                std.buf.push(mut kept, move g)
+                            }
+                        }
+                        if std.buf.len(kept) > 0u64 {
+                            ob.push(ev, std.json.Value.List { items: move kept })
+                        }
+                    },
+                    _ => ob.push(ev, val),
+                }
+            }
+        },
+        _ => {},
+    }
+    ob.finish()
+}
+
+priv fn is_bloodgrep_hook_handler(h: std.json.Value) -> bool {
+    let cmd: str = match json_get(h, "command") {
+        .Some(v) => v.as_str() ?? "",
+        .None => return false,
+    }
+    cmd.contains("bloodgrep") && cmd.contains(" hook ")
+}
+
+priv fn filter_hook_group(group: std.json.Value) -> Option<std.json.Value> {
+    if !group.is_object() { return .Some(group.clone()) }
+    match json_get(group, "hooks") {
+        .Some(.List { items }) => {
+            let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let m: u64 = std.buf.len(items)
+            for j in 0u64..m {
+                let h: std.json.Value = std.buf.get(items, j).clone()
+                if !is_bloodgrep_hook_handler(h) {
+                    std.buf.push(mut kept, move h)
+                }
+            }
+            if std.buf.len(kept) == 0u64 { return .None }
+            .Some(json_obj_set(group, "hooks", std.json.Value.List { items: move kept }))
+        },
+        .None => {
+            if is_bloodgrep_hook_handler(group) { .None } else { .Some(group.clone()) }
+        },
+        _ => .Some(group.clone()),
+    }
+}
+
+/// Append `new_groups` into `hooks_obj[event]` after stripping prior bloodgrep groups.
+pub fn merge_hook_event(hooks_obj: std.json.Value, event: str, new_groups: Vec<std.json.Value>) -> std.json.Value {
+    let existing: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if json_get(hooks_obj, event) is .Some(.List { items }) {
+        let m: u64 = std.buf.len(items)
+        for j in 0u64..m {
+            let g: std.json.Value = std.buf.get(items, j).clone()
+            if filter_hook_group(g) is .Some(fg) {
+                std.buf.push(mut existing, move fg)
+            }
+        }
+    }
+    for ng in new_groups {
+        std.buf.push(mut existing, ng.clone())
+    }
+    json_obj_set(hooks_obj, event, std.json.Value.List { items: move existing })
+}
+
+// ---------------- TOML (`[mcp_servers.bloodgrep]`) ----------------
+
+priv fn toml_escape_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == '"' { out.push_str("\\\"") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn toml_remove_mcp_bloodgrep(raw: str) -> str {
+    let lines: Vec<str> = raw.split("\n")
+    let out: Vec<str> = []
+    let skipping: bool = false
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            if trimmed == "[mcp_servers.bloodgrep]" || trimmed.starts_with("[mcp_servers.bloodgrep.") {
+                skipping = true
+                continue
+            } else {
+                skipping = false
+            }
+        }
+        if !skipping {
+            out.push(line.clone())
+        }
+    }
+    // Trim excessive trailing blank lines while keeping a single trailing newline if non-empty.
+    while out.len() > 0u64 && out[out.len() - 1u64].trim().len() == 0u64 {
+        let _ = try out.pop()
+    }
+    if out.len() == 0u64 { return "" }
+    let res: str = ""
+    for i in 0u64..out.len() {
+        res.push(out[i])
+        res.push("\n")
+    }
+    res
+}
+
+pub fn toml_upsert_mcp_bloodgrep(raw: str, bin_path: str) -> str {
+    let base: str = toml_remove_mcp_bloodgrep(raw)
+    let esc: str = toml_escape_str(bin_path)
+    let block: str = "[mcp_servers.bloodgrep]\ncommand = \"$esc\"\nargs = [\"mcp\"]\n"
+    if base.len() == 0u64 { return block }
+    "$base\n$block"
+}
+
+// ---------------- YAML (Hermes `config.yaml`) ----------------
+
+priv fn count_indent(line: str) -> u64 {
+    let bs: [u8] = std.bytes.of_str(line)
+    let i: u64 = 0u64
+    while i < bs.len && bs[i] == ' ' { i += 1u64 }
+    i
+}
+
+priv fn yaml_quote(s: str) -> str {
+    let esc: str = toml_escape_str(s)
+    "\"$esc\""
+}
+
+pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str {
+    let lines: Vec<str> = raw.split("\n")
+    let out: Vec<str> = []
+    let section: str = ""
+    let sub: str = ""
+    let skipping_child: bool = false
+    let skip_indent: u64 = 0u64
+    for line in lines {
+        let trimmed: str = line.trim()
+        let indent: u64 = count_indent(line)
+        if skipping_child {
+            if trimmed.len() == 0u64 || indent > skip_indent {
+                continue
+            }
+            skipping_child = false
+        }
+        if trimmed.len() > 0u64 && !trimmed.starts_with("#") {
+            if indent == 0u64 {
+                if trimmed == "mcp_servers:" { section = "mcp_servers"; sub = "" }
+                else if trimmed == "plugins:" { section = "plugins"; sub = "" }
+                else { section = ""; sub = "" }
+            } else if section == "mcp_servers" && indent == 2u64 {
+                if trimmed == "bloodgrep:" {
+                    skipping_child = true
+                    skip_indent = 2u64
+                    continue
+                }
+            } else if section == "plugins" && indent == 2u64 {
+                if trimmed == "enabled:" { sub = "enabled" }
+                else { sub = "" }
+            } else if section == "plugins" && sub == "enabled" && indent >= 4u64 {
+                if trimmed == "- bloodgrep" || trimmed == "- \"bloodgrep\"" || trimmed == "- 'bloodgrep'" {
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    while out.len() > 0u64 && out[out.len() - 1u64].trim().len() == 0u64 {
+        let _ = try out.pop()
+    }
+    if out.len() == 0u64 { return "" }
+    let res: str = ""
+    for l in out {
+        res.push(l)
+        res.push("\n")
+    }
+    res
+}
+
+pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str {
+    let cleaned: str = yaml_remove_hermes_bloodgrep(raw)
+    let lines: Vec<str> = if cleaned.len() == 0u64 { [] } else { cleaned.split("\n") }
+    if lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try lines.pop()
+    }
+    let mcp_line: str = "  bloodgrep:\n    command: ${yaml_quote(bin_path)}\n    args:\n      - \"mcp\""
+    let has_mcp: bool = false
+    let has_plugins: bool = false
+    let has_enabled: bool = false
+    let out: Vec<str> = []
+    let section: str = ""
+    let inserted_mcp: bool = false
+    let inserted_enabled: bool = false
+
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].clone()
+        let trimmed: str = line.trim()
+        let indent: u64 = count_indent(line)
+        if trimmed.len() > 0u64 && !trimmed.starts_with("#") && indent == 0u64 {
+            if section == "plugins" && !inserted_enabled && !has_enabled {
+                out.push("  enabled:")
+                out.push("    - bloodgrep")
+                inserted_enabled = true
+            }
+            if trimmed == "mcp_servers:" {
+                has_mcp = true
+                section = "mcp_servers"
+                out.push(line)
+                out.push(mcp_line.clone())
+                inserted_mcp = true
+                continue
+            } else if trimmed == "plugins:" {
+                has_plugins = true
+                section = "plugins"
+                out.push(line)
+                continue
+            } else {
+                section = ""
+            }
+        }
+        if section == "plugins" && indent == 2u64 && trimmed == "enabled:" {
+            has_enabled = true
+            out.push(line)
+            out.push("    - bloodgrep")
+            inserted_enabled = true
+            continue
+        }
+        if section == "plugins" && indent == 2u64 && trimmed == "enabled: []" {
+            has_enabled = true
+            out.push("  enabled:")
+            out.push("    - bloodgrep")
+            inserted_enabled = true
+            continue
+        }
+        if indent == 0u64 && trimmed == "mcp_servers: {}" {
+            has_mcp = true
+            out.push("mcp_servers:")
+            out.push(mcp_line.clone())
+            inserted_mcp = true
+            continue
+        }
+        out.push(line)
+    }
+    if section == "plugins" && !inserted_enabled && !has_enabled {
+        out.push("  enabled:")
+        out.push("    - bloodgrep")
+        inserted_enabled = true
+    }
+    if !has_mcp && !inserted_mcp {
+        if out.len() > 0u64 { out.push("") }
+        out.push("mcp_servers:")
+        out.push(mcp_line)
+    }
+    if !has_plugins {
+        if out.len() > 0u64 { out.push("") }
+        out.push("plugins:")
+        out.push("  enabled:")
+        out.push("    - bloodgrep")
+    }
+    let res: str = ""
+    for l in out {
+        res.push(l)
+        res.push("\n")
+    }
+    res
+}
+
+// ---------------- Markdown managed block ----------------
+
+pub fn md_remove_block(raw: str) -> str {
+    let lines: Vec<str> = raw.split("\n")
+    let out: Vec<str> = []
+    let inside: bool = false
+    for line in lines {
+        let t: str = line.trim()
+        if t == MD_START {
+            inside = true
+            continue
+        }
+        if inside {
+            if t == MD_END { inside = false }
+            continue
+        }
+        out.push(line.clone())
+    }
+    while out.len() > 0u64 && out[out.len() - 1u64].trim().len() == 0u64 {
+        let _ = try out.pop()
+    }
+    if out.len() == 0u64 { return "" }
+    let res: str = ""
+    for l in out {
+        res.push(l)
+        res.push("\n")
+    }
+    res
+}
+
+pub fn md_upsert_block(raw: str, body: str) -> str {
+    let base: str = md_remove_block(raw)
+    let trimmed_body: str = body.trim()
+    let block: str = "$MD_START\n$trimmed_body\n$MD_END\n"
+    if base.len() == 0u64 { return block }
+    "$base\n$block"
+}

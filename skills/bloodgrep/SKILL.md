@@ -10,11 +10,17 @@ bloodgrep finds the lines that match a pattern and shows as many as fit a token 
 
 ## Pick the interface
 
-- **`search_code` MCP tool**, when you have it. Pass `path` as an absolute path: the default is the folder the server was started in, which may not be your project.
-- **`bloodgrep` CLI** otherwise, and whenever you need something the tool has no argument for: filters, file lists and caps.
+- **MCP tools**, when available (pass `path` as an absolute path: the default is the server's working directory, which may not be your project):
+  - `search_code` — full parity with `bloodgrep search` (including `files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `budget`, and `json`).
+  - `index_repo` — build or refresh `<repo>/.bloodgrep/` and notify the daemon.
+  - `index_status` — inspect index health, pending changes, and daemon status.
+  - `drop_index` — detach from the daemon and delete `<repo>/.bloodgrep/`.
+- **`bloodgrep` CLI** otherwise, or when running directly in the shell.
 - **Neither**: installing runs a script from the internet or builds from source, so ask the user first, then follow [references/setup.md](references/setup.md). Until then use your usual search tool.
 
-To connect or test the MCP server, or to uninstall bloodgrep (`bloodgrep uninstall`), follow [references/setup.md](references/setup.md).
+If a `PreToolUse` hook redirects a built-in grep or shell `rg`/`grep`/`git grep` call in an indexed or large repository, run the exact `search_code` call or `bloodgrep search` command suggested in the hook message.
+
+To connect or verify integrations across Claude Code, Antigravity, Codex, OpenCode, Grok Build, and Hermes Agent (`bloodgrep setup`, `bloodgrep doctor`), or to uninstall bloodgrep (`bloodgrep uninstall`), follow [references/setup.md](references/setup.md).
 
 ## Search
 
@@ -54,7 +60,7 @@ To find an example or a definition, make the pattern or the path more specific. 
 bloodgrep search old_name <path> --files-only --budget 0 --max-files 0
 ```
 
-`0` lifts a cap. Counts such as `(12 matches)` are matching lines and are exact even when lines are left out. A result is complete when there is no omitted notice. The MCP tool can only change `budget`; for a complete list use the CLI, or search one subfolder at a time.
+`0` lifts a cap. Counts such as `(12 matches)` are matching lines and are exact even when lines are left out. A result is complete when there is no omitted notice. The MCP `search_code` tool supports the same caps (`budget`, `max_files`, `max_per_file`, `max_line_chars`, `files_only`, `files_with_matches`).
 
 ### Before you say it does not exist
 
@@ -65,7 +71,7 @@ These are skipped by default (in normal text output, the `scope:` line shows whi
 - noise: lockfiles, minified and generated code, `node_modules/`, `target/`, `dist/`, `bin/` and similar (`--include-noise`)
 - binary files, always
 
-Repeat the search with all three options before you report that something is not in the repo. The MCP tool has no such options, but it does search a hidden or noise folder passed directly as `path`, such as `/repo/.github` or `/repo/bin` (a folder matched by a parent `.gitignore` can still be skipped). Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
+Repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). You can also pass a hidden or noise folder directly as `path`, such as `/repo/.github` or `/repo/bin` (a folder matched by a parent `.gitignore` can still be skipped). Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
 
 ## Index
 

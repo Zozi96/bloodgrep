@@ -1,0 +1,101 @@
+namespace bloodgrep.hook
+
+test "shell_parse handles basic rg and flags" {
+    let .Some(s) = parse_shell_search("rg -i -w -l 'fn main' src") else { assert false }
+    assert s.pattern == "fn main"
+    assert s.path == "src"
+    assert s.icase && s.word && s.files_with_matches && !s.fixed
+}
+
+test "shell_parse handles fgrep, grep -ir, and git grep" {
+    let .Some(f) = parse_shell_search("fgrep -r 'foo(' .") else { assert false }
+    assert f.fixed && f.pattern == "foo(" && f.path == "."
+    let .Some(ir) = parse_shell_search("grep -ir needle src") else { assert false }
+    assert ir.icase && ir.pattern == "needle" && ir.path == "src"
+    let .Some(g) = parse_shell_search("git grep -n -c needle") else { assert false }
+    assert g.files_only && g.pattern == "needle" && g.path == "."
+}
+
+test "shell_parse handles leading cd" {
+    let .Some(s) = parse_shell_search("cd /tmp/repo && rg -F foo sub") else { assert false }
+    assert s.fixed && s.pattern == "foo" && s.path == "/tmp/repo/sub"
+}
+
+test "shell_parse rejects unsupported flags, pipes, and non-recursive grep" {
+    assert parse_shell_search("rg foo src | head -n 5") is .None
+    assert parse_shell_search("rg -g '*.rs' foo src") is .None
+    assert parse_shell_search("rg -t py foo src") is .None
+    assert parse_shell_search("rg -A 3 foo src") is .None
+    assert parse_shell_search("rg -U 'a\\nb' src") is .None
+    assert parse_shell_search("rg -v foo src") is .None
+    assert parse_shell_search("rg -o foo src") is .None
+    assert parse_shell_search("rg '(?<=a)b' src") is .None
+    assert parse_shell_search("rg '(a)\\1' src") is .None
+    assert parse_shell_search("echo hi && rg foo src") is .None
+    assert parse_shell_search("grep foo file.txt") is .None
+    assert parse_shell_search("grep foo-r file.txt") is .None
+    assert parse_shell_search("bloodgrep search foo .") is .None
+}
+
+test "hook allows malformed json" {
+    provide { std.sys.Host } {
+        assert eval_pre_tool(.Claude, "{bad json") == ""
+        assert eval_pre_tool(.Antigravity, "{bad json") == "{}"
+        assert eval_pre_tool(.Hermes, "{bad json") == "{}"
+    }
+}
+
+test "hook redirects indexed repo per agent schema and skips incompatible args" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-test")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.write_text("$root/a.txt", "BLOODGREP_TEST_NEEDLE\n")?
+            let files: Vec<bloodgrep.files.WalkRow> = bloodgrep.files.walked(root, bloodgrep.files.Filters {})
+            let _ = bloodgrep.index.refresh(root, files, true)?
+
+            let claude_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let claude_out: str = eval_pre_tool(.Claude, claude_in)
+            assert claude_out.contains("\"permissionDecision\":\"deny\"")
+            assert claude_out.contains("search_code")
+
+            let agy_in: str = "{\"toolCall\":{\"name\":\"grep_search\",\"args\":{\"Query\":\"BLOODGREP_TEST_NEEDLE\",\"SearchPath\":\"$root\"}},\"cwd\":\"$root\"}"
+            let agy_out: str = eval_pre_tool(.Antigravity, agy_in)
+            assert agy_out.contains("\"decision\":\"deny\"")
+
+            let codex_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rg BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let codex_out: str = eval_pre_tool(.Codex, codex_in)
+            assert codex_out.contains("\"permissionDecision\":\"deny\"")
+
+            let grok_in: str = "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"rg BLOODGREP_TEST_NEEDLE\"},\"workspaceRoot\":\"$root\"}"
+            let grok_out: str = eval_pre_tool(.Grok, grok_in)
+            assert grok_out.contains("\"decision\":\"deny\"")
+
+            let hermes_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let hermes_out: str = eval_pre_tool(.Hermes, hermes_in)
+            assert hermes_out.contains("\"action\":\"block\"")
+
+            let hermes_files_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"*.txt\",\"target\":\"files\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Hermes, hermes_files_in) == "{}"
+
+            let oc_in: str = "{\"tool\":\"grep\",\"args\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
+            let oc_out: str = eval_pre_tool(.OpenCode, oc_in)
+            assert oc_out.contains("\"decision\":\"deny\"")
+
+            let glob_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"BLOODGREP_TEST_NEEDLE\",\"glob\":\"*.txt\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, glob_in) == ""
+        }
+    }
+}
+
+test "hook allows small unindexed repo" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-small")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "hello\n")?
+        let claude_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"hello\"},\"cwd\":\"$root\"}"
+        assert eval_pre_tool(.Claude, claude_in) == ""
+    }
+}

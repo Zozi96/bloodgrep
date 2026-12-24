@@ -60,6 +60,41 @@ pub fn walk_paths(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.F
     out
 }
 
+/// Returns true as soon as `limit` examinable (non-ignored, non-hidden, non-noise)
+/// files are found under `root`, or false if fewer exist or `timeout_ms` elapses.
+pub fn reaches_file_threshold(root: str, limit: u64, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if limit == 0u64 { return true }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    let is_dir: bool = match st {
+        .Some(s) => s.kind == std.sys.FileKind.Dir,
+        .None => return false,
+    }
+    if !is_dir { return limit <= 1u64 && !is_noise_path(root) }
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = start_ns + timeout_ms * 1_000_000u64
+    let opts: walk.Options = walk.Options.new([root.clone()])
+    opts.hidden = false
+    opts.no_ignore = false
+    opts.sorted = false
+    let w: walk.Walk = walk.Walk.new(opts)
+    let count: u64 = 0u64
+    loop {
+        if count >= limit { return true }
+        if (count & 63u64) == 0u64 && timeout_ms > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            return false
+        }
+        match w.next() {
+            .Some(e) => {
+                if e.kind != std.sys.FileKind.File { continue }
+                if is_noise_bytes(std.bytes.of_str(e.rel)) { continue }
+                count += 1u64
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
 /// Walk paths in walk order without `stat()` calls; uses `walk.Options { sorted: false }`
 /// inside `walk`? Wait: keeps deterministic order by sorting only when parallel walk is used.
 pub fn walk_paths_parallel(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.Fs, std.tasks.Tasks } {

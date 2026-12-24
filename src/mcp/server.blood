@@ -55,7 +55,7 @@ priv fn tool_result(id: std.json.Value, texts: Vec<str>, is_error: bool) -> str 
     sent(move w)
 }
 
-priv fn tool_error(id: std.json.Value, message: str) -> str { tool_result(id, ["search_code: $message"], true) }
+priv fn tool_error(id: std.json.Value, tool_name: str, message: str) -> str { tool_result(id, ["$tool_name: $message"], true) }
 
 priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     let w: std.json.Writer = reply(id)
@@ -73,33 +73,27 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "bloodgrep")
     w.field_str("version", version)
     w.end_object()
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
 
-priv fn tools(id: std.json.Value) -> str {
-    let w: std.json.Writer = reply(id)
-    w.key("result")
+priv fn write_annotations(mut w: std.json.Writer, read_only: bool, destructive: bool, idempotent: bool) {
+    w.key("annotations")
     w.begin_object()
-    w.key("tools")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("name", "search_code")
-    w.field_str("description", "Search code in a repository with bloodgrep: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. When the index cannot be used, every file is read instead and a second text says why.")
+    w.field_bool("readOnlyHint", read_only)
+    w.field_bool("destructiveHint", destructive)
+    w.field_bool("idempotentHint", idempotent)
+    w.field_bool("openWorldHint", false)
+    w.end_object()
+}
+
+priv fn write_props(mut w: std.json.Writer, properties: Vec<(str, str, str)>, required: Vec<str>) {
     w.key("inputSchema")
     w.begin_object()
     w.field_str("type", "object")
     w.key("properties")
     w.begin_object()
-    let properties: Vec<(str, str, str)> = [
-        ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
-        ("path", "string", "Repository root or file to search (default: current directory)"),
-        ("fixed", "boolean", "Treat pattern as a literal string"),
-        ("ignore_case", "boolean", ""),
-        ("word", "boolean", "Match whole words only"),
-        ("budget", "integer", "Token budget for the rendered output (default 2000, 0 = unlimited)"),
-        ("json", "boolean", "Emit the JSON result shape instead of text"),
-    ]
     for (name, kind, description) in properties {
         w.key(name)
         w.begin_object()
@@ -108,12 +102,86 @@ priv fn tools(id: std.json.Value) -> str {
         w.end_object()
     }
     w.end_object()
-    w.key("required")
+    if required.len() > 0 {
+        w.key("required")
+        w.begin_array()
+        for r in required { w.str(r) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn tools(id: std.json.Value) -> str {
+    let w: std.json.Writer = reply(id)
+    w.key("result")
+    w.begin_object()
+    w.key("tools")
     w.begin_array()
-    w.str("pattern")
-    w.end_array()
+
+    // 1. search_code
+    w.begin_object()
+    w.field_str("name", "search_code")
+    w.field_str("description", "Search code in a repository with bloodgrep: indexed trigram search with exact regex verification, output budgeted in tokens for agent context windows. When the index cannot be used, every file is read instead and a second text says why.")
+    write_annotations(mut w, true, false, true)
+    let search_props: Vec<(str, str, str)> = [
+        ("pattern", "string", "Regex pattern (linear-time engine), or a literal when fixed is true"),
+        ("path", "string", "Repository root or file to search (absolute path recommended; default: current directory)"),
+        ("fixed", "boolean", "Treat pattern as a literal string"),
+        ("ignore_case", "boolean", "Match without regard to case (Unicode-aware)"),
+        ("word", "boolean", "Match whole words only"),
+        ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
+        ("max_per_file", "integer", "Matching lines kept per file (default 5, 0 = all)"),
+        ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
+        ("max_line_chars", "integer", "Clip lines longer than this around the match (default 180, 0 = never)"),
+        ("files_only", "boolean", "Emit matching file paths with match counts only"),
+        ("files_with_matches", "boolean", "Emit plain matching file paths only (early exit per file)"),
+        ("hidden", "boolean", "Include hidden files and directories (forces scan when indexing scope is exceeded)"),
+        ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
+        ("include_noise", "boolean", "Include noise files such as lockfiles, node_modules, target, dist, bin (forces scan)"),
+        ("scan", "boolean", "Force a parallel scan without using the index"),
+        ("index", "boolean", "Use the index even below the 2,000-file threshold"),
+        ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
+        ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
+        ("json", "boolean", "Emit the JSON result shape instead of text"),
+    ]
+    write_props(mut w, search_props, ["pattern"])
     w.end_object()
+
+    // 2. index_repo
+    w.begin_object()
+    w.field_str("name", "index_repo")
+    w.field_str("description", "Build or incrementally update the bloodgrep trigram index (<repo>/.bloodgrep/) for a repository root and notify the global daemon.")
+    write_annotations(mut w, false, false, true)
+    let index_props: Vec<(str, str, str)> = [
+        ("path", "string", "Repository root to index (absolute path recommended; default: current directory)"),
+        ("rebuild", "boolean", "Rebuild the index from scratch instead of updating incrementally"),
+        ("no_daemon", "boolean", "Do not auto-start or attach the global daemon after indexing"),
+    ]
+    write_props(mut w, index_props, [])
     w.end_object()
+
+    // 3. index_status
+    w.begin_object()
+    w.field_str("name", "index_status")
+    w.field_str("description", "Inspect the bloodgrep index state, pending changes, and daemon attachment status for a repository.")
+    write_annotations(mut w, true, false, true)
+    let status_props: Vec<(str, str, str)> = [
+        ("path", "string", "Repository root to inspect (absolute path recommended; default: current directory)"),
+    ]
+    write_props(mut w, status_props, [])
+    w.end_object()
+
+    // 4. drop_index
+    w.begin_object()
+    w.field_str("name", "drop_index")
+    w.field_str("description", "Detach a repository from the global daemon and delete its <repo>/.bloodgrep/ index directory (idempotent).")
+    write_annotations(mut w, false, true, true)
+    let drop_props: Vec<(str, str, str)> = [
+        ("path", "string", "Repository root whose index should be deleted (absolute path recommended; default: current directory)"),
+    ]
+    write_props(mut w, drop_props, [])
+    w.end_object()
+
     w.end_array()
     w.end_object()
     sent(move w)
@@ -156,8 +224,14 @@ priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<st
     if method == "tools/list" { return .Some(tools(id)) }
     if method == "tools/call" {
         let name: str = member(params, "name").as_str() ?? ""
-        if name != "search_code" { return .Some(rpc_error(id, -32602, "unknown tool: $name")) }
-        return .Some(supervised_search(mut searcher, line, id))
+        if name == "search_code" || name == "index_status" || name == "drop_index" {
+            return .Some(supervised_call(mut searcher, line, id, name, searcher.limit_s))
+        }
+        if name == "index_repo" {
+            let index_limit: u64 = if searcher.limit_s > 60u64 { searcher.limit_s } else { 60u64 }
+            return .Some(supervised_call(mut searcher, line, id, name, index_limit))
+        }
+        return .Some(rpc_error(id, -32602, "unknown tool: $name"))
     }
     .Some(rpc_error(id, -32601, "method not found: $method"))
 }

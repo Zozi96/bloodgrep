@@ -25,6 +25,9 @@ pub struct Options {
     pub window: Window = Window {},
     /// Stop reading files at this time of `spoor.index.now_ms` (0 = never).
     pub deadline_ms: u64 = 0,
+    /// Only lines that define this name; every definition if it is empty.
+    /// The query then only picks the files to read (ADR-0005 §12).
+    pub definitions: Option<str> = .None,
 }
 
 @derive(Copy)
@@ -106,6 +109,8 @@ pub struct MatchRec {
     /// The session was sent this very line before, and the daemon can prove
     /// that it did not change since.
     pub in_context: bool = false,
+    /// What the line defines, if definitions were asked for.
+    pub symbol: Option<Symbol> = .None,
 }
 
 /// The text as it is shown, as a number to compare it by.
@@ -157,6 +162,8 @@ pub struct FileRec {
     /// file that changes gets another one. Only for one `Watched.watch`.
     pub version: u64 = 0,
     pub sent: Sent = .Never,
+    /// Set if definitions were asked for.
+    pub language: str = "",
 }
 
 pub struct Found {
@@ -184,6 +191,8 @@ pub struct Found {
     pub watched: Watched = Watched {},
     /// None if nobody was asked what the session has in context.
     pub memory: Option<Memory> = .None,
+    /// Only if definitions were asked for.
+    pub mentions: Mentions = Mentions {},
 }
 
 /// Precomputed buffer classification flags stored in daemon LRU cache.
@@ -478,6 +487,7 @@ pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query
         true
     } catch { std.sys.IoError { .. } => false }
     if !ok { return (.Unreadable, .None) }
+    if options.definitions is .Some(name) { return with_mtime(define_bytes(buf.view_of(), display, options, name), path) }
     let res: (Seen, Option<FileRec>) = search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
     if wants_mtime(options) { with_mtime(move res, path) } else { move res }
 }

@@ -189,12 +189,18 @@ priv fn look_up(a: Asked, listing: spoor.search.Listing, files: Vec<spoor.files.
     options.files_with_matches = false
     options.fresh = false
     options.max_per_file = 1
+    if options.definitions is .Some(_) { options.definitions = .Some(pattern.clone()) }
     let found: spoor.search.Found = match listing {
         .Daemon => {
             let .Some((repo, prefix)) = spoor.index.find_index_root(a.root) else { return .None }
-            match spoor.daemon.try_search(a.version, repo, prefix, a.root, pattern, a.rules, options) {
-                .Ok(f) => move f,
-                .Err(_) => return .None,
+            if options.definitions is .Some(_) {
+                let .Ok(n) = move spoor.daemon.try_nominate(a.version, repo, prefix, a.root, pattern, a.rules, options) else { return .None }
+                spoor.search.carry_out(spoor.search.plan_from_targets(a.root, n.targets, n.ruled_out, n.binary, n.route, .Daemon, options), q)
+            } else {
+                match spoor.daemon.try_search(a.version, repo, prefix, a.root, pattern, a.rules, options) {
+                    .Ok(f) => move f,
+                    .Err(_) => return .None,
+                }
             }
         },
         .Index => spoor.search.run(a.root, q, options),
@@ -206,6 +212,7 @@ priv fn look_up(a: Asked, listing: spoor.search.Listing, files: Vec<spoor.files.
     }
     if found.cut_short { return .None }
     spoor.search.keep_changed(mut found, options.window)
+    if options.definitions is .Some(_) { spoor.search.keep_defined(mut found) }
     .Some((found.total, found.files.len()))
 }
 
@@ -444,7 +451,10 @@ priv fn best_first(h: Harvest) -> Vec<Candidate> {
 
 /// The explanation as lines for a reader, naming the options of the CLI
 /// or of MCP. No line breaks inside, but names from files can be.
-pub fn notes(e: Explained, cli: bool) -> Vec<str> {
+pub fn notes(e: Explained, cli: bool) -> Vec<str> { notes_on(e, cli, "matches") }
+
+/// The same for what is not called matches.
+pub fn notes_on(e: Explained, cli: bool, what: str) -> Vec<str> {
     let out: Vec<str> = []
     if e.diagnostics is .Some(d) {
         let line: str = "nothing in ${d.examined} text files"
@@ -464,7 +474,7 @@ pub fn notes(e: Explained, cli: bool) -> Vec<str> {
     }
     if e.suggestions.len() > 0 {
         let names: Vec<str> = []
-        for s in e.suggestions { names.push("${s.pattern} (${s.matches} matches in ${s.files} files)") }
+        for s in e.suggestions { names.push("${s.pattern} (${s.matches} $what in ${s.files} files)") }
         out.push("did you mean: ${std.text.join(names, ", ")}")
     }
     out

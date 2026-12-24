@@ -1,0 +1,561 @@
+namespace spoor.symbols
+
+// The patterns of each tier 1 language. All of them get the word at
+// `from..to` and give the position to go on from.
+
+// ---------------- Python ----------------
+
+pub fn Scan.python(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    let (a, b) = s.next_word(to)
+    if b > a {
+        let after: u64 = s.beyond(b)
+        if s.is_word(from, to, "def") && s.has(after, "([") { return s.function(a, b) }
+        if s.is_word(from, to, "class") && s.has(after, "(:[") { return s.define(a, b, "class", .Some(.Members)) }
+        if first && s.is_word(from, to, "type") && (s.has(after, "[") || s.binds(after)) { return s.define(a, b, "type", .None) }
+        return to
+    }
+    if !first || s.scopes.len() > 0 || s.level > 0 { return to }
+    if !(s.binds(a) || s.byte(a) == ':' && !s.is_one(from, to, ["else", "try", "finally", "except"])) { return to }
+    if s.bound.insert(s.text(from, to)) { s.define(from, to, s.bound_kind(from, to), .None) } else { to }
+}
+
+/// Is there a `=` at `i` that gives a name a value?
+pub fn Scan.binds(s: Scan, i: u64) -> bool { s.byte(i) == '=' && !s.has(i + 1, "=>~") }
+
+// ---------------- Ruby ----------------
+
+pub fn Scan.ruby(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    let (a, b) = s.next_word(to)
+    if s.is_word(from, to, "def") {
+        // `def self.build` and `def Shop.build` define `build`.
+        while b > a && s.byte(b) == '.' {
+            a = b + 1
+            b = s.word_end(a)
+        }
+        if b == a { return to }
+        if s.has(b, "?!") || s.byte(b) == '=' && s.byte(b + 1) == '(' { b += 1 }
+        return s.function(a, b)
+    }
+    if (first || s.last == ';') && s.is_one(from, to, ["class", "module"]) {
+        while b > a && s.byte(b) == ':' && s.byte(b + 1) == ':' {
+            a = b + 2
+            b = s.word_end(a)
+        }
+        if b > a { return s.define(a, b, if s.is_word(from, to, "class") { "class" } else { "module" }, .Some(.Members)) }
+        // `class << self`: more members of the class around.
+        if s.byte(a) == '<' { s.opens(0, 0, .Some(.Members)) }
+        return to
+    }
+    if s.is_one(from, to, ["attr_reader", "attr_writer", "attr_accessor"]) { return s.ruby_names(to, "attribute", true) }
+    if s.is_one(from, to, ["define_method", "alias_method"]) { return s.ruby_names(to, "method", false) }
+    if first && s.is_word(from, to, "alias") {
+        if s.byte(a) == ':' { return s.ruby_names(to, "method", false) }
+        return if b > a { s.define(a, b, "method", .None) } else { to }
+    }
+    if first && s.c[from] >= 'A' && s.c[from] <= 'Z' && s.in_the_open() && s.binds(a) { return s.define(from, to, "constant", .None) }
+    to
+}
+
+/// The names in `:first, :second`, or just the first one.
+pub fn Scan.ruby_names(mut s: Scan, from: u64, kind: str, all: bool) -> u64 {
+    let i: u64 = s.beyond(from)
+    if s.byte(i) == '(' { i = s.beyond(i + 1) }
+    let end: u64 = from
+    while s.byte(i) == ':' {
+        let to: u64 = s.word_end(i + 1)
+        if to == i + 1 { break }
+        if s.has(to, "?!=") && !s.has(to + 1, ">=~") { to += 1 }
+        s.define(i + 1, to, kind, .None)
+        end = to
+        i = s.beyond(to)
+        if !all || s.byte(i) != ',' { break }
+        i = skip_space(s.c, i + 1)
+    }
+    end
+}
+
+// ---------------- Go ----------------
+
+pub fn Scan.go(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    let (a, b) = s.next_word(to)
+    if s.is_word(from, to, "func") && (from == 0 || s.c[from - 1] == '\n') {
+        // Only ever at the top: whatever seems to be open was misread.
+        s.scopes.clear()
+        s.level = 0
+        s.close_group()
+        if b > a { return if s.has(b, "([") { s.define(a, b, "function", .Some(.Code)) } else { to } }
+        if s.byte(a) != '(' { return to }
+        let end: u64 = s.past_group(a)
+        let (x, y) = s.receiver(a + 1, end)
+        let (m, n) = s.next_word(end)
+        return if n > m && s.byte(n) == '(' { s.define_in(m, n, "method", .Some(.Code), x, y) } else { to }
+    }
+    if s.group.len() > 0 && s.level == s.group_level && s.holds() == .Same && first { return s.go_spec(s.group.clone(), from, to) }
+    if s.is_one(from, to, ["type", "const", "var"]) && first {
+        let kind: str = if s.is_word(from, to, "type") { "type" } else if s.is_word(from, to, "const") { "constant" } else { "variable" }
+        if s.byte(a) == '(' && s.holds() == .Same {
+            s.group = kind
+            s.group_level = s.level + 1
+            return to
+        }
+        return if b > a { s.go_spec(kind, a, b) } else { to }
+    }
+    // A method of an interface.
+    if s.holds() == .Bare && s.level == s.floor() && (first || s.last == '{' || s.last == ';') && s.byte(to) == '(' { return s.define(from, to, "method", .None) }
+    to
+}
+
+/// The type in a receiver such as `(r *Tree[K])`.
+pub fn Scan.receiver(s: Scan, from: u64, end: u64) -> (u64, u64) {
+    let i: u64 = from
+    let best: (u64, u64) = (0, 0)
+    while i < end && s.c[i] != '[' {
+        if is_name(s.c[i]) {
+            best = (i, s.word_end(i))
+            i = best.1
+        } else {
+            i += 1
+        }
+    }
+    best
+}
+
+/// One line of a `type`, `const` or `var`, by itself or in a group.
+pub fn Scan.go_spec(mut s: Scan, kind: str, from: u64, to: u64) -> u64 {
+    if kind == "type" {
+        let i: u64 = s.beyond(to)
+        if s.byte(i) == '[' { i = s.beyond(s.past_group(i)) }
+        if s.byte(i) == '=' { i = s.beyond(i + 1) }
+        let e: u64 = s.word_end(i)
+        if s.is_word(i, e, "struct") { return s.define(from, to, "struct", .Some(.Other)) }
+        if s.is_word(i, e, "interface") { return s.define(from, to, "interface", .Some(.Bare)) }
+        return s.define(from, to, "type", .None)
+    }
+    if s.holds() != .Same { return to }
+    let a: u64 = from
+    let b: u64 = to
+    loop {
+        if !s.is_word(a, b, "_") { s.define(a, b, kind, .None) }
+        let i: u64 = s.beyond(b)
+        if s.byte(i) != ',' { return b }
+        let (x, y) = s.next_word(i + 1)
+        if y == x { return b }
+        a = x
+        b = y
+    }
+}
+
+// ---------------- Rust ----------------
+
+pub fn Scan.rust(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    // `r#type` is a name.
+    if s.last == '#' && s.c[from - 1] == '#' { return to }
+    let (a, b) = s.next_word(to)
+    if s.is_word(from, to, "impl") && (first || s.is_one(s.word_from, s.word_to, ["unsafe", "default"])) { return s.implements(to, false) }
+    if s.is_word(from, to, "macro_rules") && s.byte(to) == '!' {
+        let (x, y) = s.next_word(to + 1)
+        return if y > x { s.define(x, y, "macro", .None) } else { to }
+    }
+    if b == a { return to }
+    let after: u64 = s.beyond(b)
+    if s.is_word(from, to, "fn") { return if s.has(after, "(<") { s.function(a, b) } else { to } }
+    if s.is_one(from, to, ["struct", "enum"]) { return s.define(a, b, s.text(from, to), .Some(.Other)) }
+    if s.is_word(from, to, "union") && s.has(after, "{<") { return s.define(a, b, "union", .Some(.Other)) }
+    if s.is_word(from, to, "trait") { return s.define(a, b, "trait", .Some(.Members)) }
+    if s.is_word(from, to, "type") && s.has(after, "=<;:") { return s.define(a, b, "type", .None) }
+    if s.is_word(from, to, "mod") && s.has(after, "{;") { return s.define(a, b, "module", .Some(.Same)) }
+    // Neither `*const T` nor `<const N: usize>`.
+    if s.is_one(from, to, ["const", "static"]) && !(s.last == '*' || s.last == '<' || s.last == ',') && s.in_the_open() {
+        if s.is_word(a, b, "mut") {
+            let (x, y) = s.next_word(b)
+            a = x
+            b = y
+            after = s.beyond(b)
+        }
+        if b > a && s.byte(after) == ':' && !s.is_word(a, b, "_") { return s.define(a, b, if s.is_word(from, to, "const") { "constant" } else { "variable" }, .None) }
+    }
+    to
+}
+
+/// What follows holds the members of a type: `impl<T> Trait for Type<T>`.
+/// That is no definition of it. In Blood, paths have dots.
+pub fn Scan.implements(mut s: Scan, from: u64, dots: bool) -> u64 {
+    let i: u64 = skip_space(s.c, from)
+    if s.byte(i) == '<' { i = s.past_angles(i) }
+    let name: (u64, u64) = (0, 0)
+    let done: bool = false
+    while i < s.c.len() && i < from + REACH && s.c[i] != '{' && s.c[i] != ';' {
+        if s.c[i] == '<' {
+            i = std.num.max(s.past_angles(i), i + 1)
+            continue
+        }
+        if s.c[i] == '(' || s.c[i] == '[' {
+            i = std.num.max(s.past_group(i), i + 1)
+            continue
+        }
+        if !is_name(s.c[i]) {
+            i += 1
+            continue
+        }
+        let e: u64 = s.word_end(i)
+        if s.is_word(i, e, "for") {
+            name = (0, 0)
+        } else if s.is_word(i, e, "where") || dots && s.is_word(i, e, "needs") {
+            done = true
+        } else if !done && !s.is_one(i, e, ["dyn", "mut", "const"]) && s.c[i - 1] != '\'' {
+            name = (i, e)
+        }
+        i = e
+    }
+    s.opens(name.0, name.1, .Some(.Members))
+    i
+}
+
+// ---------------- PHP ----------------
+
+pub fn Scan.php(mut s: Scan, d: [u8], from: u64, to: u64) -> u64 {
+    // `$x->class`
+    if s.last == '>' && s.c[from - 1] == '>' { return to }
+    let (a, b) = s.next_word(to)
+    if s.is_word(from, to, "function") {
+        if s.byte(a) == '&' {
+            let (x, y) = s.next_word(a + 1)
+            a = x
+            b = y
+        }
+        return if b > a && s.byte(s.beyond(b)) == '(' { s.function(a, b) } else { to }
+    }
+    if s.is_one(from, to, ["class", "interface", "trait", "enum"]) && b > a && !s.is_one(a, b, ["extends", "implements"]) {
+        // On this line or the next: `enum` and others can be plain names.
+        let i: u64 = skip_space(s.c, b)
+        if s.has(i, "{:") || s.is_one(i, s.word_end(i), ["extends", "implements"]) { return s.define(a, b, s.text(from, to), .Some(.Members)) }
+        return to
+    }
+    if s.is_word(from, to, "const") && s.in_the_open() {
+        // `const int LIMIT = 3`: the name is what the value is given to.
+        let i: u64 = to
+        let name: (u64, u64) = (0, 0)
+        while i < s.c.len() && !s.has(i, "=;({") {
+            if is_name(s.c[i]) {
+                name = (i, s.word_end(i))
+                i = name.1
+            } else {
+                i += 1
+            }
+        }
+        return if name.1 > 0 && s.byte(i) == '=' { s.define(name.0, name.1, "constant", .None) } else { to }
+    }
+    if s.is_word(from, to, "define") && s.byte(a) == '(' {
+        // The name is in a string, so only the file itself has it.
+        let q: u64 = skip_space(d, a + 1)
+        if q >= d.len || d[q] != '\'' && d[q] != '"' { return to }
+        let e: u64 = q + 1
+        while e < d.len && is_name(d[e]) { e += 1 }
+        if e >= d.len || e == q + 1 || d[e] != d[q] { return to }
+        for k in q + 1..e { s.c[k] = d[k] }
+        let _ = s.define_in(q + 1, e, "constant", .None, 0, 0)
+        for k in q + 1..e { s.c[k] = ' ' }
+    }
+    to
+}
+
+// ---------------- JavaScript and TypeScript ----------------
+
+/// Words that a `(` can follow without a call or a definition.
+priv const SCRIPT_WORDS: [str; 14] = ["if", "for", "while", "switch", "catch", "with", "return", "function", "super", "import", "await", "typeof", "new", "do"]
+priv const SCRIPT_MODIFIERS: [str; 12] = ["static", "async", "get", "set", "public", "private", "protected", "readonly", "override", "abstract", "accessor", "declare"]
+
+pub fn Scan.script(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    let (a, b) = s.next_word(to)
+    if from > 0 && s.c[from - 1] == '.' {
+        // `Shop.prototype.pay = function` and `exports.pay = () =>`
+        return if s.binds(a) && s.callable(a + 1) { s.define_in(from, to, "function", .Some(.Code), 0, 0) } else { to }
+    }
+    if s.is_word(from, to, "function") {
+        if s.byte(a) == '*' {
+            let (x, y) = s.next_word(a + 1)
+            a = x
+            b = y
+        }
+        return if b > a && s.has(s.beyond(b), "(<") { s.define_in(a, b, "function", .Some(.Code), 0, 0) } else { to }
+    }
+    if b > a {
+        let i: u64 = skip_space(s.c, b)
+        let e: u64 = s.word_end(i)
+        if s.is_word(from, to, "class") {
+            if s.has(i, "{<") && !s.is_word(a, b, "extends") || s.is_one(i, e, ["extends", "implements"]) { return s.define(a, b, "class", .Some(.Members)) }
+            return to
+        }
+        if s.is_word(from, to, "interface") && (s.has(i, "{<") || s.is_word(i, e, "extends")) { return s.define(a, b, "interface", .Some(.Members)) }
+        if s.is_word(from, to, "enum") && s.byte(i) == '{' { return s.define(a, b, "enum", .Some(.Other)) }
+        if s.is_one(from, to, ["namespace", "module"]) && s.has(i, "{.") { return s.define(a, b, "module", .Some(.Same)) }
+        if s.is_word(from, to, "type") && (first || s.word_to > s.word_from || s.has_last(";{}")) && (s.binds(i) || s.byte(i) == '<') { return s.define(a, b, "type", .None) }
+        if s.is_one(from, to, ["const", "let", "var"]) && !s.is_word(a, b, "enum") {
+            let value: u64 = s.value_of(b)
+            if value > 0 && s.callable(value) { return s.define_in(a, b, "function", .Some(.Code), 0, 0) }
+            // Not the `x` of `for (const x of xs)`, which is in brackets.
+            if s.in_the_open() { return s.define(a, b, if s.is_word(from, to, "const") { "constant" } else { "variable" }, .None) }
+            s.pending = .None
+            return b
+        }
+    }
+    if s.is_one(from, to, SCRIPT_WORDS) { return to }
+    let member: bool = s.in_type() && s.level == s.floor()
+    // `var a, pay = function () {`
+    if s.last == ',' && s.level == s.floor() && s.binds(a) && s.callable(a + 1) { return s.define_in(from, to, "function", .Some(.Code), 0, 0) }
+    let modified: bool = s.word_to > s.word_from && s.is_one(s.word_from, s.word_to, SCRIPT_MODIFIERS)
+    let starts: bool = s.has_last("{,*") || modified || member && (s.has_last("};)#") || first && !s.has_last("=+-?:&|<(["))
+    if !starts { return to }
+    if s.has(to, "(<") {
+        let i: u64 = to
+        if s.byte(i) == '<' { i = s.past_angles(i) }
+        if s.byte(i) != '(' { return to }
+        let end: u64 = s.past_group(i)
+        if end == i { return to }
+        let after: u64 = s.beyond(end)
+        // `pay(order) {`. In a type, `pay(order): Receipt` and the like, too.
+        let body: bool = s.byte(after) == '{' || s.byte(after) == ':' && s.body_after_type(after + 1)
+        if !(body || member && (s.byte(after) == ':' || s.has(after, ";,\n}"))) { return to }
+        return if member { s.define(from, to, "method", .Some(.Code)) } else { s.define_in(from, to, "method", .Some(.Code), 0, 0) }
+    }
+    // `pay = (order) => ...` in a class
+    if member && s.has(a, "=:") {
+        let value: u64 = s.value_of(to)
+        if value > 0 && s.callable(value) { return s.define(from, to, "method", .Some(.Code)) }
+    }
+    // `pay: function (order) {` in an object
+    if s.byte(a) == ':' {
+        let (x, y) = s.next_word(a + 1)
+        if s.is_word(x, y, "async") {
+            let (p, q) = s.next_word(y)
+            x = p
+            y = q
+        }
+        if s.is_word(x, y, "function") { return s.define_in(from, to, "method", .Some(.Code), 0, 0) }
+    }
+    to
+}
+
+pub fn Scan.has_last(s: Scan, chars: str) -> bool {
+    for b in std.bytes.of_str(chars) { if b == s.last { return true } }
+    false
+}
+
+/// The position after the `=` that gives the name ending at `i` its value,
+/// past a type such as `: (n: number) => void`. 0 if there is none.
+pub fn Scan.value_of(s: Scan, from: u64) -> u64 {
+    let i: u64 = s.beyond(from)
+    if s.binds(i) { return i + 1 }
+    if s.byte(i) != ':' { return 0 }
+    i += 1
+    let end: u64 = i + 2000
+    while i < s.c.len() && i < end {
+        if s.binds(i) { return i + 1 }
+        if s.has(i, "([{") {
+            i = std.num.max(s.past_group(i), i + 1)
+        } else if s.has(i, ";,)}") {
+            return 0
+        } else if s.byte(i) == '=' {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    0
+}
+
+/// Is there a function at `i`: `function`, `(a, b) =>` or `a =>`, after `async`?
+pub fn Scan.callable(s: Scan, from: u64) -> bool {
+    let i: u64 = skip_space(s.c, from)
+    let e: u64 = s.word_end(i)
+    if s.is_word(i, e, "async") {
+        i = skip_space(s.c, e)
+        e = s.word_end(i)
+    }
+    if s.is_word(i, e, "function") { return true }
+    if e > i { return s.arrow(s.beyond(e)) }
+    if s.byte(i) == '<' { i = skip_space(s.c, s.past_angles(i)) }
+    if s.byte(i) != '(' { return false }
+    let after: u64 = s.beyond(s.past_group(i))
+    if s.arrow(after) { return true }
+    if s.byte(after) != ':' { return false }
+    // A type, up to the arrow.
+    i = after + 1
+    while i < s.c.len() && i < after + 2000 && !s.has(i, ";,)\n") {
+        if s.arrow(i) { return true }
+        i = if s.has(i, "([{") { std.num.max(s.past_group(i), i + 1) } else { i + 1 }
+    }
+    false
+}
+
+pub fn Scan.arrow(s: Scan, i: u64) -> bool { s.byte(i) == '=' && s.byte(i + 1) == '>' }
+
+/// Does a `{` come after the type at `i`, on the same line?
+pub fn Scan.body_after_type(s: Scan, from: u64) -> bool {
+    let i: u64 = skip_space(s.c, from)
+    // The type can be an object itself.
+    if s.byte(i) == '{' { i = s.past_group(i) }
+    while i < s.c.len() && !s.has(i, ";\n") {
+        if s.byte(i) == '{' { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------------- Kotlin and Swift ----------------
+
+/// A name that can be in backticks; without them.
+pub fn Scan.quoted(s: Scan, from: u64) -> (u64, u64) {
+    let i: u64 = s.beyond(from)
+    if s.byte(i) != '`' { return s.next_word(from) }
+    let end: u64 = std.bytes.find_byte(s.c, i + 1, s.c.len(), '`')
+    (i + 1, end)
+}
+
+/// The position after a name from `quoted`.
+pub fn Scan.unquoted(s: Scan, to: u64) -> u64 { if s.byte(to) == '`' { to + 1 } else { to } }
+
+pub fn Scan.kotlin(mut s: Scan, from: u64, to: u64) -> u64 {
+    if s.is_one(from, to, ["fun", "val", "var"]) {
+        let i: u64 = s.beyond(to)
+        if s.byte(i) == '<' { i = s.past_angles(i) }
+        let (a, b) = s.quoted(i)
+        if s.is_word(from, to, "fun") && s.is_word(a, b, "interface") { return to }
+        // `fun List<Item>.total()` defines `total` for a `List`.
+        let on: (u64, u64) = s.around()
+        loop {
+            if b <= a { return to }
+            i = s.unquoted(b)
+            let e: u64 = i
+            if s.byte(e) == '<' { e = s.past_angles(e) }
+            if s.byte(e) == '?' { e += 1 }
+            if s.byte(e) != '.' { break }
+            on = (a, b)
+            let (x, y) = s.quoted(e + 1)
+            a = x
+            b = y
+        }
+        if s.is_word(from, to, "fun") {
+            if s.byte(s.beyond(i)) != '(' { return to }
+            return std.num.max(s.define_in(a, b, if on.1 > 0 { "method" } else { "function" }, .Some(.Code), on.0, on.1), i)
+        }
+        if !s.in_the_open() { return to }
+        let kind: str = if s.is_word(s.word_from, s.word_to, "const") { "constant" } else if s.in_type() { "property" } else { "variable" }
+        return std.num.max(s.define_in(a, b, kind, .None, on.0, on.1), i)
+    }
+    if s.is_one(from, to, ["class", "interface", "object"]) {
+        let (a, b) = s.quoted(to)
+        // `companion object {` adds to the class around.
+        if b == a || s.is_word(a, b, "where") {
+            if s.is_word(from, to, "object") && s.is_word(s.word_from, s.word_to, "companion") { s.opens(0, 0, .Some(.Members)) }
+            return to
+        }
+        let kind: str = if s.is_word(s.word_from, s.word_to, "enum") { "enum" } else { s.text(from, to) }
+        return std.num.max(s.define(a, b, kind, .Some(.Members)), s.unquoted(b))
+    }
+    if s.is_word(from, to, "typealias") {
+        let (a, b) = s.quoted(to)
+        if b > a { return s.define(a, b, "type", .None) }
+    }
+    to
+}
+
+pub fn Scan.swift(mut s: Scan, from: u64, to: u64) -> u64 {
+    let (a, b) = s.quoted(to)
+    let after: u64 = s.beyond(s.unquoted(b))
+    if s.is_word(from, to, "init") && s.in_type() && s.level == s.floor() {
+        let i: u64 = if s.has(to, "?!") { to + 1 } else { to }
+        return if s.has(i, "(<") { s.define(from, to, "method", .Some(.Code)) } else { to }
+    }
+    if b <= a { return to }
+    if s.is_word(from, to, "func") { return if s.has(after, "(<") { std.num.max(s.function(a, b), after) } else { to } }
+    // `class func` and `class var` are members, not classes.
+    if s.is_one(from, to, ["class", "struct", "enum", "protocol", "actor"]) && s.has(after, "{:<\n") && !s.is_one(a, b, ["func", "var", "let", "subscript"]) {
+        return s.define(a, b, s.text(from, to), .Some(.Members))
+    }
+    if s.is_word(from, to, "extension") {
+        while s.byte(b) == '.' {
+            a = b + 1
+            b = s.word_end(a)
+        }
+        s.opens(a, b, .Some(.Members))
+        return b
+    }
+    if s.is_one(from, to, ["typealias", "associatedtype"]) { return s.define(a, b, "type", .None) }
+    if s.is_word(from, to, "macro") && s.has(after, "(<") { return s.define(a, b, "macro", .None) }
+    if s.is_one(from, to, ["let", "var"]) && s.in_the_open() { return s.define(a, b, if s.in_type() { "property" } else if s.is_word(from, to, "let") { "constant" } else { "variable" }, .None) }
+    to
+}
+
+// ---------------- Blood ----------------
+
+pub fn Scan.blood(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    if s.last == '#' && s.c[from - 1] == '#' { return to }
+    let leads: bool = first || s.has_last("){};") || s.is_one(s.word_from, s.word_to, ["pub", "priv", "linear", "extern"])
+    if !leads { return to }
+    if s.is_word(from, to, "impl") { return s.implements(to, true) }
+    let (a, b) = s.next_word(to)
+    if b == a { return to }
+    if s.is_word(from, to, "fn") {
+        // `fn Tally.add(` defines `add` for a `Tally`.
+        let on: (u64, u64) = s.around()
+        while s.byte(b) == '.' {
+            on = (a, b)
+            a = b + 1
+            b = s.word_end(a)
+        }
+        if s.byte(b) == '#' && s.is_word(a, b, "r") {
+            a = b + 1
+            b = s.word_end(a)
+        }
+        if b == a || !s.has(b, "(<") { return to }
+        return s.define_in(a, b, if on.1 > 0 { "method" } else { "function" }, .Some(.Code), on.0, on.1)
+    }
+    if s.is_one(from, to, ["struct", "enum"]) { return s.define(a, b, s.text(from, to), .Some(.Other)) }
+    if s.is_one(from, to, ["trait", "service"]) { return s.define(a, b, s.text(from, to), .Some(.Members)) }
+    if s.is_word(from, to, "type") && s.has(s.beyond(b), "=<") { return s.define(a, b, "type", .None) }
+    if s.is_word(from, to, "const") && s.in_the_open() && s.has(s.beyond(b), ":=") { return s.define(a, b, "constant", .None) }
+    to
+}
+
+// ---------------- tier 2 ----------------
+
+/// Words that declare a name in many languages, and as what.
+priv const GENERIC: [(str, str); 32] = [
+    ("class", "class"), ("struct", "struct"), ("enum", "enum"), ("union", "union"), ("interface", "interface"), ("trait", "trait"),
+    ("record", "record"), ("object", "object"), ("mixin", "class"), ("protocol", "protocol"), ("contract", "class"), ("library", "module"),
+    ("namespace", "module"), ("module", "module"), ("package", "module"), ("defmodule", "module"), ("service", "service"), ("message", "message"),
+    ("def", "function"), ("defp", "function"), ("defmacro", "macro"), ("fn", "function"), ("func", "function"), ("function", "function"),
+    ("fun", "function"), ("sub", "function"), ("proc", "function"), ("macro", "macro"), ("typedef", "type"), ("type", "type"), ("data", "type"), ("newtype", "type"),
+]
+
+priv const GENERIC_MODIFIERS: [str; 22] = [
+    "pub", "public", "private", "protected", "internal", "static", "final", "abstract", "sealed", "partial", "export", "default", "async",
+    "local", "inline", "extern", "case", "implicit", "override", "readonly", "typedef", "enum",
+]
+
+/// Words that can come between a name and its body.
+priv const GENERIC_AFTER: [str; 10] = ["extends", "implements", "with", "where", "permits", "is", "do", "final", "of", "begin"]
+
+pub fn Scan.generic(mut s: Scan, from: u64, to: u64, first: bool) -> u64 {
+    if !first && !s.is_one(s.word_from, s.word_to, GENERIC_MODIFIERS) { return to }
+    for (word, kind) in GENERIC {
+        if !s.is_word(from, to, word) { continue }
+        let (a, b) = s.next_word(to)
+        while b > a && (s.byte(b) == '.' || s.byte(b) == ':' && s.lang == .Dashes) && s.word_end(b + 1) > b + 1 {
+            a = b + 1
+            b = s.word_end(a)
+        }
+        // `enum class Color`
+        if b == a || word == "enum" && s.is_word(a, b, "class") { return to }
+        let after: u64 = s.beyond(b)
+        // `struct point *next;` uses one.
+        if s.has(after, "*&;,).") && word != "package" { return to }
+        let e: u64 = s.word_end(after)
+        if e > after && !s.is_one(after, e, GENERIC_AFTER) { return to }
+        return s.define_in(a, b, kind, .None, 0, 0)
+    }
+    // `deploy() {` in a shell
+    if first && s.lang == .Hashes && s.byte(to) == '(' && s.byte(to + 1) == ')' && s.byte(skip_space(s.c, to + 2)) == '{' { return s.define_in(from, to, "function", .None, 0, 0) }
+    to
+}

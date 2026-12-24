@@ -7,6 +7,9 @@ namespace spoor.contract
 /// The first key of every JSON document. Within v1, keys are only added.
 pub const SCHEMA: str = "spoor.search/v1"
 
+/// The first key of a document that lists definitions (ADR-0005 §12).
+pub const SYMBOLS_SCHEMA: str = "spoor.symbols/v1"
+
 /// Names one matching line: `src/a.rs#L42`. The path is spelled as in the
 /// result; split at the last `#L` to take it apart.
 pub fn handle(path: str, line: u64) -> str { "$path#L$line" }
@@ -113,6 +116,8 @@ pub struct Search {
     /// it begins later on the next page; what that moves is drift.
     pub since: str = "",
     pub session: bool = false,
+    /// Definitions instead of matching lines: `name` or `outline`.
+    pub symbols: str = "",
 }
 
 pub fn fingerprint(s: Search) -> u64 {
@@ -124,6 +129,7 @@ pub fn fingerprint(s: Search) -> u64 {
     h = hash_u64(hash_u64(h, s.max_per_file), s.max_line_chars)
     if s.recent { h = hash_text(h, "recent") }
     if s.session { h = hash_text(h, "session") }
+    if s.symbols.len() > 0 { h = hash_text(hash_text(h, "symbols"), s.symbols) }
     if s.since.len() > 0 { h = hash_text(hash_text(h, "since"), s.since) }
     h
 }

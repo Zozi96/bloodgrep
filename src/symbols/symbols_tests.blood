@@ -1,0 +1,383 @@
+namespace spoor.symbols
+
+/// Every definition as `line kind name` or `line kind type.name`.
+priv fn outline(path: str, text: str) -> str { listed(path, text, "") }
+
+priv fn listed(path: str, text: str, name: str) -> str {
+    let d: Vec<u8> = std.bytes.of_str(text)
+    let (lang, _) = language_of(path, d)
+    let out: Vec<str> = []
+    for def in definitions(d, lang, name) {
+        let full: str = std.text.from_utf8_lossy(d.view_of()[def.from..def.to])
+        out.push(if def.within.len() > 0 { "${def.line} ${def.kind} ${def.within}.$full" } else { "${def.line} ${def.kind} $full" })
+    }
+    std.text.join(out, "\n")
+}
+
+/// Line by line, so that a failure shows the line.
+priv fn same(got: str, wanted: str) {
+    let a: Vec<str> = got.split("\n")
+    let b: Vec<str> = wanted.split("\n")
+    for i in 0..std.num.min(a.len(), b.len()) { assert a[i] == b[i] }
+    assert a.len() == b.len()
+}
+
+/// Nothing in `text` defines `name`, although it is there.
+priv fn only_uses(path: str, name: str, text: str) -> bool { mentions(std.bytes.of_str(text), name) && listed(path, text, name) == "" }
+
+test "python: definitions, and what is none" {
+    let text: str = r#"import pay
+LIMIT = 3
+rate: float = 1.5
+LIMIT = 4
+class Shop(Base):
+    """
+    class Fake:
+        def fake(self): ...
+    """
+    field = 1
+    async def pay(self, order, *,
+            retry=True):
+        def inner(x): return x
+        total = 1
+        return pay(order)
+
+    class Meta: pass
+
+    @property
+    def name(self) -> str:
+        text = '''
+def fake():
+'''
+        return text
+def pay[T](x: T): return Shop.pay(x)
+type Order = dict[str, int]
+try:
+    import fast
+except ImportError:
+    fast = None
+else: pass
+def late(): ...
+class After: ...
+"#
+    same(outline("a.py", text), "2 constant LIMIT\n3 variable rate\n5 class Shop\n11 method Shop.pay\n13 function inner\n17 class Shop.Meta\n20 method Shop.name\n25 function pay\n26 type Order\n30 variable fast\n32 function late\n33 class After")
+    same(listed("a.py", text, "pay"), "11 method Shop.pay\n25 function pay")
+    assert only_uses("a.py", "pay", "import pay\npay(1)\n# def pay(): x\ns = \"def pay(): x\"\nx.pay = 3\nf(\npay=3)\nif pay == 1: pass\ndef other(pay): pay = 2\nprepay = 1\n")
+}
+
+test "go: definitions, and what is none" {
+    let text: str = r#"package shop
+const Limit, Max = 3, 4
+const (
+	Open Status = iota
+	Closed
+)
+var ErrGone = errors.New("func Fake() {")
+type (
+	Status int
+	Order struct {
+		Items []Item
+	}
+)
+type Payer interface {
+	fmt.Stringer
+	Pay(o Order) error
+}
+type Tree[K comparable] struct { root *K }
+/*
+func Fake() {
+*/
+func New[T any](x T) *T {
+	const local = 1
+	var other = 2
+	pay := func(o Order) error { return nil }
+	return Pay(x)
+}
+func (t *Tree[K]) Pay(o Order) error { return t.Pay(o) }
+func (Order) Total() int {
+	s := `
+func Fake() {
+`
+	return 0
+}
+"#
+    same(outline("a.go", text), "2 constant Limit\n2 constant Max\n4 constant Open\n5 constant Closed\n7 variable ErrGone\n9 type Status\n10 struct Order\n14 interface Payer\n16 method Payer.Pay\n18 struct Tree\n22 function New\n28 method Tree.Pay\n29 method Order.Total")
+    assert only_uses("a.go", "Pay", "func Other() {\n\tPay(1)\n\tx.Pay(2)\n\t// func Pay() {\n\tgo Pay()\n\tvar Pay = 3\n}\n")
+}
+
+test "rust: definitions, and what is none" {
+    let text: str = r##"use shop::pay;
+pub const LIMIT: usize = 3;
+static mut COUNT: &'static str = "fn fake() {";
+pub(crate) struct Order<'a> { pay: &'a str }
+struct Unit;
+enum Status { Open, Closed(char) }
+type Alias<T> = Vec<T>;
+pub trait Payer<const N: usize>: Send { const FEE: u8; type Out; fn pay(&self, by: [u8; 4]) -> Self::Out; }
+impl<'a, T: Into<String>> Payer<3> for Order<'a> where T: Copy {
+    pub async unsafe fn pay(&self, quote: char) -> impl Iterator<Item = u8> {
+        let c = '"'; let d = '\''; let e = 'x';
+        const LOCAL: u8 = 1;
+        fn helper() {}
+        self.pay(c)
+    }
+}
+impl shop::Status { fn is_open(&self) -> bool { true } }
+/* /* nested */ fn fake() {} */
+mod tests { fn check() { let s = r#"
+fn fake() { " "#; pay(); } }
+macro_rules! shop { ($x:ident) => { fn $x() {} } }
+fn cast(p: *const u8, f: fn(u8)) {}
+union Bits { a: u8 }
+"##
+    same(outline("a.rs", text), "2 constant LIMIT\n3 variable COUNT\n4 struct Order\n5 struct Unit\n6 enum Status\n7 type Alias\n8 trait Payer\n8 constant Payer.FEE\n8 type Payer.Out\n8 method Payer.pay\n10 method Order.pay\n13 function helper\n17 method Status.is_open\n19 module tests\n19 function check\n21 macro shop\n22 function cast\n23 union Bits")
+    assert only_uses("a.rs", "pay", "fn other(pay: u8) {\n    pay(1);\n    x.pay();\n    shop::pay();\n    // fn pay() {}\n    /// fn pay() {}\n    let pay = 1;\n    pay!(fn);\n}\n")
+}
+
+test "ruby: definitions, and what is none" {
+    let text: str = r#"require 'pay'
+LIMIT = 3
+module Billing
+  class Shop::Order < Base
+    attr_accessor :total, :tax,
+                  :fee
+    FEES = %w[a b].freeze
+    def self.build(x) = new(x)
+    def pay!(by: :card)
+      @pay = by
+      text = <<~SQL.strip
+        def fake
+        class Fake
+      SQL
+      pay(text)
+    end
+    def total=(x); end
+    def valid? = true
+    class << self
+      def find; end
+    end
+    alias_method :settle, :pay!
+    alias old_pay pay!
+    define_method(:late) { true }
+  end
+end
+=begin
+def fake
+=end
+def main
+  self.class
+end
+__END__
+def fake
+"#
+    same(outline("a.rb", text), "2 constant LIMIT\n3 module Billing\n4 class Billing.Order\n5 attribute Order.total\n5 attribute Order.tax\n6 attribute Order.fee\n7 constant Order.FEES\n8 method Order.build\n9 method Order.pay!\n17 method Order.total=\n18 method Order.valid?\n20 method Order.find\n22 method Order.settle\n23 method Order.old_pay\n24 method Order.late\n30 function main")
+    same(listed("a.rb", text, "total"), "5 attribute Order.total\n17 method Order.total=")
+    assert listed("a.rb", text, "valid?") == "18 method Order.valid?" && listed("a.rb", text, "pay") == "9 method Order.pay!"
+    assert only_uses("a.rb", "pay", "pay(1)\nx.pay\n# def pay\nputs \"def pay\"\nsend(:pay)\npay = 1\nx = { pay: 1 }\n")
+}
+
+test "php: definitions, and what is none" {
+    let text: str = r#"<p>Don't: function fake() {}</p>
+<?php
+namespace App;
+use Shop\Pay;
+const LIMIT = 3;
+define('RATE', 2);
+#[Attr] final class Shop extends Base implements Payer
+{
+    public const string FEE = 'x';
+    private $pay = 1;
+    public static function &pay(Order $o): bool {
+        $f = function ($x) { return $x; };
+        const FAKE = 1;
+        $s = <<<EOT
+        function fake() {}
+        EOT;
+        // function fake() {} ?><b>function fake() {}</b><?php
+        return $this->pay($o) && Shop::class;
+    }
+    abstract protected function late();
+}
+interface Payer { public function pay(Order $o); }
+trait Loud { }
+enum Suit: string { case Hearts = 'H'; }
+function pay() { new class { function inner() {} }; }
+"#
+    same(outline("a.php", text), "5 constant LIMIT\n6 constant RATE\n7 class Shop\n9 constant Shop.FEE\n11 method Shop.pay\n20 method Shop.late\n22 interface Payer\n22 method Payer.pay\n23 trait Loud\n24 enum Suit\n25 function pay\n25 function inner")
+    assert only_uses("a.php", "pay", "<?php\npay(1);\n$$x->pay();\nShop::pay();\n// function pay() {}\n/* function pay() {} */\n$$pay = 'function pay() {}';\n")
+}
+
+test "javascript and typescript: definitions, and what is none" {
+    let text: str = r#"import { pay } from './pay'
+export const LIMIT = 3
+let rate = LIMIT / 2, re = /['"`{]/g
+export default class Shop extends Base {
+  static #count = 0
+  pay = async (order) => { const local = 1; return pay(order) }
+  constructor(a) { super(a) }
+  static async settle(order, { by } = {}) {
+    if (order) { return this.pay(order) }
+    for (const x of order) { x() }
+    const inner = (y) => y
+  }
+  get total() { return `
+  function fake() { ${ this.sum({ a: `x` }) }
+  ` }
+  *each() {}
+}
+export async function pay(order) {
+  function helper() {}
+}
+function* gen() {}
+Shop.prototype.late = function (x) {}
+module.exports = {
+  open(door) { return 1 },
+  close: function () {},
+}
+/* function fake() {} */
+var one = 1, two = function () {}
+const View = ({ a, b }) => {
+  const [x, setX] = useState(0)
+  return <p>The class Fake is</p>
+}
+"#
+    same(outline("a.jsx", text), "2 constant LIMIT\n3 variable rate\n4 class Shop\n6 method Shop.pay\n7 method Shop.constructor\n8 method Shop.settle\n11 function inner\n13 method Shop.total\n16 method Shop.each\n18 function pay\n19 function helper\n21 function gen\n22 function late\n24 method open\n25 method close\n28 variable one\n28 function two\n29 function View")
+    let typed: str = r#"export interface Payer<T> extends Base {
+  pay(order: T): Promise<void>
+  onPaid: (order: T) => void
+}
+type Handler = (x: number) => void
+export const enum Status { Open }
+declare namespace Billing { const RATE: number; function fee(): number }
+abstract class Shop {
+  private readonly rate: number = 1
+  @Input() name: string
+  @HostListener('x') onX(e: Event): void { log(e) }
+  abstract late(x: number): void;
+  protected pay(
+    order: Order,
+  ): { ok: boolean } {
+    return check(order)
+  }
+}
+export const run: Handler = (x: number): void => { go(x) }
+function over(a: string): void
+function over(a: number): void {}
+let type = 3
+"#
+    same(outline("a.ts", typed), "1 interface Payer\n2 method Payer.pay\n5 type Handler\n6 enum Status\n7 module Billing\n7 constant RATE\n7 function fee\n8 class Shop\n11 method Shop.onX\n12 method Shop.late\n13 method Shop.pay\n19 function run\n20 function over\n21 function over\n22 variable type")
+    assert only_uses("a.js", "pay", "pay(1)\nx.pay(2)\nx = pay(3) + { a: pay }\n// function pay() {}\nif (pay(1)) { pay(2) }\nfoo(() => { const pay = 1; pay(2) })\nx.pay = 3\nreturn pay(function () {})\nconst { pay } = x\nconst s = 'function pay() {}'\n")
+}
+
+test "kotlin and swift: definitions, and what is none" {
+    let kotlin: str = r#"package shop
+import shop.pay
+const val LIMIT = 3
+val rate: Double by lazy { val local = 1; 2.0 }
+data class Order(val items: List<Item>, var total: Int)
+enum class Status { OPEN }
+sealed interface Payer { fun pay(o: Order): Boolean }
+fun interface Check { fun ok(): Boolean }
+class Shop : Payer {
+    private val fee = 1
+    override fun pay(o: Order): Boolean {
+        val local = pay(o)
+        fun nested() {}
+        return Shop::class != null
+    }
+    companion object {
+        fun build() = Shop()
+    }
+    /* /* */ fun fake() {} */
+}
+object Registry
+fun <T> List<T>.second(): T = this[1]
+fun String?.blank() = true
+fun `pays don't twice`() { val s = """
+fun fake() {}
+""" }
+typealias Orders = List<Order>
+"#
+    same(outline("a.kt", kotlin), "3 constant LIMIT\n4 variable rate\n5 class Order\n6 enum Status\n7 interface Payer\n7 method Payer.pay\n8 interface Check\n8 method Check.ok\n9 class Shop\n10 property Shop.fee\n11 method Shop.pay\n13 function nested\n17 method Shop.build\n21 object Registry\n22 method List.second\n23 method String.blank\n24 function pays don't twice\n27 type Orders")
+    assert only_uses("a.kt", "pay", "fun other(pay: Int) {\n    pay(1)\n    x.pay()\n    // fun pay()\n    val pay = 1\n    x.map { pay(it) }\n}\n")
+    let swift: str = r#"import Shop
+let limit = 3
+public final class Shop: Payer {
+    static let fee = 1
+    var total: Int { let local = 1; return local }
+    init?(by card: String) { self.init() }
+    override class func pay(_ o: Order) -> Bool {
+        if let x = o { return pay(x) }
+        return true
+    }
+    enum Status: String { case open }
+}
+struct Order<T> where T: Payer { }
+protocol Payer: class { associatedtype Out; func pay(_ o: Order) }
+extension Shop.Status: Payer { func late() {} }
+actor Queue {}
+typealias Orders = [Order]
+func pay<T>(_ x: T) {}
+/* func fake() {} */
+let text = """
+func fake() {}
+"""
+"#
+    same(outline("a.swift", swift), "2 constant limit\n3 class Shop\n4 property Shop.fee\n5 property Shop.total\n6 method Shop.init\n7 method Shop.pay\n11 enum Shop.Status\n13 struct Order\n14 protocol Payer\n14 type Payer.Out\n14 method Payer.pay\n15 method Status.late\n16 actor Queue\n17 type Orders\n18 function pay\n20 constant text")
+    assert only_uses("a.swift", "pay", "func other(pay: Int) {\n    pay(1)\n    x.pay()\n    // func pay()\n    let pay = 1\n}\n")
+}
+
+test "blood: definitions, and what is none" {
+    let text: str = r##"namespace shop
+pub const LIMIT: u64 = 3
+@derive(Copy) pub struct Order { pub total: u64 = 1 }
+priv enum Status { Open, Paid { at: u64 } }
+type Percent = u64 where self <= 100
+pub trait Payer { fn pay(o: Order) -> bool }
+impl Payer for Order { fn pay(o: Order) -> bool { true } }
+extern service Bank { fn wire(n: u64) }
+/// fn fake() {}
+pub fn Order.late<T>(mut o: Order, f: fn(T)) -> str {
+    let s: str = r#"
+fn fake() {}
+"#
+    pay(o)
+    "fn fake() {} ${o.pay()}"
+}
+priv fn pay(o: Order) { }
+test "fn fake()" { assert pay(1) }
+"##
+    same(outline("a.blood", text), "2 constant LIMIT\n3 struct Order\n4 enum Status\n5 type Percent\n6 trait Payer\n6 method Payer.pay\n7 method Order.pay\n8 service Bank\n8 method Bank.wire\n10 method Order.late\n17 function pay")
+    assert only_uses("a.blood", "pay", "pub fn other(pay: u64) {\n    pay(1)\n    x.pay()\n    // fn pay()\n    let pay = 1\n}\n")
+}
+
+test "tier 2 knows declaring words only, and data has no definitions" {
+    same(outline("A.java", "public final class Shop extends Base {\n  // class Fake\n  void pay() {}\n  enum Status { OPEN }\n}\ninterface Payer {}\n"), "1 class Shop\n4 enum Status\n6 interface Payer")
+    same(outline("a.cpp", "struct point;\nstruct point *next;\nenum class Color { Red };\nnamespace shop {\nclass Shop : public Base {\n/* class Fake {} */\n"), "3 class Color\n4 module shop\n5 class Shop")
+    same(outline("a.sh", "deploy() {\n  echo deploy # function fake\n}\nfunction build {\n"), "1 function deploy\n4 function build")
+    same(outline("a.lua", "function M.open(x)\nlocal function shut()\n-- function fake()\n"), "1 function open\n2 function shut")
+    same(outline("a.ex", "defmodule Shop.Order do\n  def pay(x), do: x\nend\n"), "1 module Order\n2 function pay")
+    for path in ["a.md", "a.json", "a.yml", "a.txt", "Makefile", "a.html"] { assert outline(path, "class Shop {\ndef pay():\nname = 1\n") == "" }
+    let (lang, name) = language_of("bin/run", std.bytes.of_str("#!/usr/bin/env python3\n"))
+    assert lang == .Python && name == "python" && lang.solid()
+    let (other, _) = language_of(".py/b", [])
+    assert other == .None && !other.solid()
+}
+
+test "broken files are read to their end" {
+    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '"] {
+        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.sh", "a.lua"] {
+            let _ = outline(path, text)
+            let _ = outline(path, "<?php $text")
+            let _ = outline(path, "class A { $text")
+            let _ = outline(path, "$text\nfn a() {}")
+        }
+    }
+    // One stray quote costs its line, not the file.
+    same(outline("a.js", "const a = <p>Don't</p>\nfunction b() {}\n"), "1 constant a\n2 function b")
+}
+
+test "names that can be asked for" {
+    for name in ["pay", "_x", "$$el", "valid?", "total=", "año"] { assert is_symbol(name) }
+    for name in ["", "a.b", "A::b", "a b", "def pay", "3d", "?", "a|b", "pay("] { assert !is_symbol(name) }
+}

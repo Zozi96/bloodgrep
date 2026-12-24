@@ -1,0 +1,357 @@
+namespace spoor.symbols
+
+// Where names are defined in one file, told from its words (ADR-0005 §12).
+// `code_of` has removed comments and strings before. A definition is a
+// declaring word with a name after it, such as `def save(`, or one of the
+// few forms without such a word, such as a method in a JavaScript class.
+// What it is in is told by braces, or by indentation in Python and Ruby.
+//
+// What a definition is here: classes and other types, functions, methods,
+// modules, macros, and constants or variables outside of functions. Fields,
+// enum members, parameters and local variables are none, except where a
+// language declares them with a word of their own.
+
+pub struct Definition {
+    /// The name, as positions in the file.
+    pub from: u64,
+    pub to: u64,
+    /// Counted from 1.
+    pub line: u64,
+    pub kind: str,
+    /// The type it is a member of. Empty if it is not in one.
+    pub within: str = "",
+}
+
+/// The definitions of `name` in a file, or all of them if it is empty, in
+/// the order of the file.
+pub fn definitions(d: [u8], lang: Language, name: str) -> Vec<Definition> {
+    if lang == .None { return [] }
+    let s: Scan = Scan { c: code_of(d, lang), lang: lang, want: std.bytes.of_str(name) }
+    s.run(d)
+    let line: u64 = 1
+    let counted: u64 = 0
+    for def in mut s.found {
+        if def.from < counted {
+            line = 1
+            counted = 0
+        }
+        line += std.bytes.count_byte(d[counted..def.from], '\n')
+        counted = def.from
+        def.line = line
+    }
+    s.found
+}
+
+/// Whether `name` is in `d` as a whole word.
+pub fn mentions(d: [u8], name: str) -> bool {
+    let needle: Vec<u8> = std.bytes.of_str(name)
+    if needle.len() == 0 { return true }
+    let i: u64 = 0
+    while i < d.len {
+        i = std.bytes.find(d, i, d.len, needle)
+        if i >= d.len { return false }
+        let end: u64 = i + needle.len()
+        if (i == 0 || !is_name(d[i - 1])) && (end == d.len || !is_name(d[end]) || !is_name(d[end - 1])) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Can `name` be the name of a definition? `valid?` and `name=` are, in Ruby.
+pub fn is_symbol(name: str) -> bool {
+    let d: Vec<u8> = std.bytes.of_str(name)
+    let n: u64 = d.len()
+    if n > 1 && (d[n - 1] == '?' || d[n - 1] == '!' || d[n - 1] == '=') { n -= 1 }
+    if n == 0 || d[0] >= '0' && d[0] <= '9' { return false }
+    for i in 0..n { if !is_name(d[i]) && d[i] != '$' { return false } }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Holds {
+    /// Members: a class, a trait, an `impl`.
+    Members
+    /// A Go interface, whose members have no declaring word.
+    Bare
+    /// More of the same, such as a namespace.
+    Same
+    /// Code: a function.
+    Code
+    /// Whatever other braces hold.
+    Other
+}
+
+@derive(Copy)
+pub struct Scope {
+    holds: Holds,
+    /// Its name in `c`. Empty if it has none to tell.
+    from: u64 = 0,
+    to: u64 = 0,
+    /// Brackets open around it. For a language without braces, how far it is
+    /// indented.
+    level: u64 = 0,
+}
+
+pub struct Scan {
+    c: Vec<u8>,
+    lang: Language,
+    want: Vec<u8>,
+    found: Vec<Definition> = [],
+    scopes: Vec<Scope> = [],
+    /// Belongs to the next `{` at its level.
+    pending: Option<Scope> = .None,
+    /// Open `(` and `[`.
+    level: u64 = 0,
+    indent: u64 = 0,
+    /// The character before the word, blanks aside; 0 at the start.
+    last: u8 = 0,
+    /// The word before, if nothing else is between.
+    word_from: u64 = 0,
+    word_to: u64 = 0,
+    /// A Go `const (`, `var (` or `type (`: its kind and the level in it.
+    group: str = "",
+    group_level: u64 = 0,
+    /// Python names bound already. The first time is the definition.
+    bound: Set<str> = Set.new(),
+}
+
+pub fn Scan.run(mut s: Scan, d: [u8]) {
+    let i: u64 = 0
+    let n: u64 = s.c.len()
+    let line: u64 = 0
+    let fresh: bool = true
+    let indented: bool = s.lang == .Python || s.lang == .Ruby
+    while i < n {
+        let ch: u8 = s.c[i]
+        if ch == '\n' {
+            i += 1
+            line = i
+            fresh = true
+            continue
+        }
+        if ch <= ' ' {
+            i += 1
+            continue
+        }
+        let first: bool = fresh
+        fresh = false
+        if first && indented { s.dedent(i, i - line) }
+        if is_name(ch) || ch == '$' && s.lang == .Script {
+            let to: u64 = s.word_end(i)
+            let next: u64 = if ch >= '0' && ch <= '9' { to } else { s.word(d, i, to, first) }
+            s.last = 'a'
+            s.word_from = i
+            s.word_to = to
+            i = std.num.max(next, to)
+            continue
+        }
+        s.punctuation(ch)
+        s.last = ch
+        s.word_to = s.word_from
+        i += 1
+    }
+}
+
+pub fn Scan.punctuation(mut s: Scan, ch: u8) {
+    match ch {
+        '(' | '[' => { s.level += 1 },
+        ')' | ']' => {
+            if s.level > s.floor() { s.level -= 1 }
+            if s.level < s.group_level { s.close_group() }
+        },
+        '{' => {
+            if s.lang == .Python || s.lang == .Ruby { return }
+            let scope: Scope = Scope { holds: .Other, level: s.level }
+            if s.pending is .Some(p) && p.level == s.level {
+                scope = p
+                s.pending = .None
+            }
+            s.scopes.push(scope)
+        },
+        '}' => {
+            if s.lang == .Python || s.lang == .Ruby { return }
+            s.pending = .None
+            // Whatever was left open in the braces ends with them.
+            if (try s.scopes.pop()) is .Ok(scope) { s.level = scope.level }
+        },
+        ';' => { if s.pending is .Some(p) && p.level == s.level { s.pending = .None } },
+        _ => (),
+    }
+}
+
+/// The level right inside the innermost braces.
+pub fn Scan.floor(s: Scan) -> u64 { if s.scopes.len() > 0 && s.lang != .Python && s.lang != .Ruby { s.scopes[s.scopes.len() - 1].level } else { 0 } }
+
+pub fn Scan.close_group(mut s: Scan) {
+    s.group = ""
+    s.group_level = 0
+}
+
+/// A line of Python or Ruby begins at `i`: leave what it is not in.
+pub fn Scan.dedent(mut s: Scan, i: u64, indent: u64) {
+    if s.lang == .Python && s.level > 0 {
+        // Inside brackets, unless one was misread: no statement is.
+        let word: [u8] = s.c.view_of()[i..s.word_end(i)]
+        if !std.bytes.eq(word, "def") && !std.bytes.eq(word, "class") { return }
+        s.level = 0
+    }
+    s.indent = indent
+    while s.scopes.len() > 0 && s.scopes[s.scopes.len() - 1].level >= indent { let _ = try s.scopes.pop() }
+}
+
+// ---------------- what is around ----------------
+
+pub fn Scan.holds(s: Scan) -> Holds { if s.scopes.len() > 0 { s.scopes[s.scopes.len() - 1].holds } else { .Same } }
+
+pub fn Scan.in_type(s: Scan) -> bool { s.holds() is .Members | .Bare }
+
+/// Neither in code nor in brackets: a name bound here can be seen elsewhere.
+pub fn Scan.in_the_open(s: Scan) -> bool { s.holds() is .Members | .Same && (s.lang == .Ruby || s.level == s.floor()) }
+
+/// The type around, for a member of it.
+pub fn Scan.around(s: Scan) -> (u64, u64) {
+    let i: u64 = s.scopes.len()
+    while i > 0 {
+        i -= 1
+        if !(s.scopes[i].holds is .Members | .Bare) { break }
+        // `companion object` has no name; what it is in has.
+        if s.scopes[i].to > s.scopes[i].from { return (s.scopes[i].from, s.scopes[i].to) }
+    }
+    (0, 0)
+}
+
+pub fn Scan.is_word(s: Scan, from: u64, to: u64, text: str) -> bool { std.bytes.eq(s.c.view_of()[from..to], text) }
+
+pub fn Scan.is_one(s: Scan, from: u64, to: u64, words: [str]) -> bool { one_of(s.c.view_of()[from..to], words) }
+
+pub fn Scan.byte(s: Scan, i: u64) -> u8 { if i < s.c.len() { s.c[i] } else { 0 } }
+
+pub fn Scan.has(s: Scan, i: u64, chars: str) -> bool {
+    let c: u8 = s.byte(i)
+    for b in std.bytes.of_str(chars) { if b == c { return true } }
+    false
+}
+
+pub fn Scan.word_end(s: Scan, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.c.len() && (is_name(s.c[i]) || s.c[i] == '$' && s.lang == .Script) { i += 1 }
+    i
+}
+
+/// The next word on the same line, empty if something else comes next.
+pub fn Scan.next_word(s: Scan, from: u64) -> (u64, u64) {
+    let i: u64 = skip_blanks(s.c, from)
+    if s.byte(i) >= '0' && s.byte(i) <= '9' { return (i, i) }
+    (i, s.word_end(i))
+}
+
+/// The position of the next character on the same line that is no blank.
+pub fn Scan.beyond(s: Scan, from: u64) -> u64 { skip_blanks(s.c, from) }
+
+/// The position after the `>` that closes the `<` at `i`.
+pub fn Scan.past_angles(s: Scan, from: u64) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = from
+    while i < s.c.len() && i < from + REACH {
+        let c: u8 = s.c[i]
+        if c == '<' { depth += 1 }
+        if c == '>' && s.c[i - 1] != '-' && s.c[i - 1] != '=' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        if c == ';' || c == '{' && s.lang != .Script { break }
+        i += 1
+    }
+    from
+}
+
+/// The position after the bracket that closes the one at `i`, of any kind.
+pub fn Scan.past_group(s: Scan, from: u64) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = from
+    while i < s.c.len() && i < from + REACH {
+        let c: u8 = s.c[i]
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' {
+            if depth <= 1 { return i + 1 }
+            depth -= 1
+        }
+        i += 1
+    }
+    from
+}
+
+/// How far to look ahead for the end of a list of parameters.
+priv const REACH: u64 = 20000
+
+// ---------------- what was found ----------------
+
+/// A definition with its name at `from..to`. `holds` is what the braces or
+/// the indented lines after it have in them, if any come.
+pub fn Scan.define(mut s: Scan, from: u64, to: u64, kind: str, holds: Option<Holds>) -> u64 {
+    let (a, b) = s.around()
+    s.define_in(from, to, kind, holds, a, b)
+}
+
+pub fn Scan.define_in(mut s: Scan, from: u64, to: u64, kind: str, holds: Option<Holds>, in_from: u64, in_to: u64) -> u64 {
+    if s.wanted(from, to) {
+        s.found.push(Definition { from: from, to: to, line: 0, kind: kind.clone(), within: s.text(in_from, in_to) })
+    }
+    s.opens(from, to, holds)
+    to
+}
+
+pub fn Scan.text(s: Scan, from: u64, to: u64) -> str { std.text.from_utf8_lossy(s.c.view_of()[from..to]) }
+
+/// `save` also asks for the `save!` and `save=` of Ruby.
+pub fn Scan.wanted(s: Scan, from: u64, to: u64) -> bool {
+    if s.want.len() == 0 { return true }
+    let end: u64 = if to - from == s.want.len() + 1 && !is_name(s.c[to - 1]) && s.c[to - 1] != '$' { to - 1 } else { to }
+    std.bytes.eq(s.c.view_of()[from..end], s.want)
+}
+
+pub fn Scan.opens(mut s: Scan, from: u64, to: u64, holds: Option<Holds>) {
+    s.pending = .None
+    let .Some(h) = holds else { return }
+    if s.lang == .Python || s.lang == .Ruby {
+        s.scopes.push(Scope { holds: h, from: from, to: to, level: s.indent })
+    } else {
+        s.pending = .Some(Scope { holds: h, from: from, to: to, level: s.level })
+    }
+}
+
+pub fn Scan.function(mut s: Scan, from: u64, to: u64) -> u64 {
+    s.define(from, to, if s.in_type() { "method" } else { "function" }, .Some(.Code))
+}
+
+/// A constant if it is written like one.
+pub fn Scan.bound_kind(s: Scan, from: u64, to: u64) -> str {
+    let upper: bool = false
+    for c in s.c.view_of()[from..to] {
+        if c >= 'a' && c <= 'z' { return "variable" }
+        if c >= 'A' && c <= 'Z' { upper = true }
+    }
+    if upper { "constant" } else { "variable" }
+}
+
+/// Look at the word `from..to`; `first` on its line. Gives where to go on.
+pub fn Scan.word(mut s: Scan, d: [u8], from: u64, to: u64, first: bool) -> u64 {
+    if s.lang != .Script {
+        // `x.class`, `Foo::class` and `$class` declare nothing.
+        if from > 0 && (s.c[from - 1] == '.' || s.c[from - 1] == '$' || s.c[from - 1] == '\'') { return to }
+        if from > 1 && s.c[from - 1] == ':' && s.c[from - 2] == ':' { return to }
+    }
+    match s.lang {
+        .Python => s.python(from, to, first),
+        .Ruby => s.ruby(from, to, first),
+        .Go => s.go(from, to, first),
+        .Rust => s.rust(from, to, first),
+        .Php => s.php(d, from, to),
+        .Script => s.script(from, to, first),
+        .Kotlin => s.kotlin(from, to),
+        .Swift => s.swift(from, to),
+        .Blood => s.blood(from, to, first),
+        .Slashes | .Hashes | .Dashes => s.generic(from, to, first),
+        .None => to,
+    }
+}

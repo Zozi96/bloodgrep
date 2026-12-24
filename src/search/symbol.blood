@@ -1,0 +1,81 @@
+namespace spoor.search
+
+// A search for definitions instead of matching lines (ADR-0005 §12). The
+// files are picked as for any search, and read as they are now; which of
+// their lines define the name is for `spoor.symbols` to say.
+
+/// What a line of a result defines.
+pub struct Symbol {
+    pub name: str,
+    /// `class`, `function`, `method` and so on, as the language calls it.
+    pub kind: str,
+    /// The type it is a member of, or empty.
+    pub within: str,
+    /// Found with patterns made for its language. Otherwise it is a guess.
+    pub sure: bool,
+}
+
+/// Files that have the name but no definition of it that was recognized.
+@derive(Copy)
+pub struct Mentions {
+    pub files: u64 = 0,
+    /// Those in languages without patterns of their own, where there can be
+    /// one all the same.
+    pub unsure: u64 = 0,
+}
+
+/// The definitions in one file. A file that only mentions the name comes
+/// back without any; `keep_defined` counts it.
+priv fn define_bytes(d: [u8], display: str, options: Options, name: str) -> (Seen, Option<FileRec>) {
+    if spoor.files.is_binary(d) { return (.Binary, .None) }
+    if !spoor.symbols.mentions(d, name) { return (.Text, .None) }
+    let (lang, language) = spoor.symbols.language_of(display, d)
+    let rec: FileRec = FileRec { path: display.clone(), total: 0, shown: [], language: language }
+    // Prose and data say nothing about definitions.
+    if lang == .None && name.len() > 0 { return (.Text, .Some(move rec)) }
+    for def in spoor.symbols.definitions(d, lang, name) {
+        rec.total += 1
+        let from: u64 = find_line_begin(d, def.from)
+        let to: u64 = find_nl(d, def.from, d.len)
+        if to > from && d[to - 1] == '\r' { to -= 1 }
+        let line: str = std.text.from_utf8_lossy(d[from..to])
+        // The start of the line says the most, unless the name is far off.
+        let at: u64 = std.num.min(def.from - from, line.len())
+        let end: u64 = std.num.min(def.to - from, line.len())
+        let m: MatchRec = match_rec(def.line, line, at, end, display, options)
+        m.defines = if lang.solid() { DEFINES_NAME } else { DEFINES_LONGER }
+        m.symbol = .Some(Symbol { name: std.text.from_utf8_lossy(d[def.from..def.to]), kind: def.kind.clone(), within: def.within.clone(), sure: lang.solid() })
+        rec.shown.push(move m)
+    }
+    (.Text, .Some(move rec))
+}
+
+/// Count the files without a definition and take them out.
+pub fn keep_defined(mut found: Found) {
+    let kept: Vec<FileRec> = []
+    for f in move std.mem.take(mut found.files) {
+        if f.total > 0 {
+            kept.push(move f)
+            continue
+        }
+        found.mentions.files += 1
+        if !spoor.symbols.solid(f.language) { found.mentions.unsure += 1 }
+    }
+    found.files = move kept
+}
+
+/// How many definitions there are of each kind, most first.
+pub fn kinds(found: Found) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for f in found.files {
+        for m in f.shown {
+            let .Some(s) = m.symbol else { continue }
+            let i: u64 = 0
+            while i < out.len() && out[i].0 != s.kind { i += 1 }
+            if i == out.len() { out.push((s.kind.clone(), 0)) }
+            out[i].1 += 1
+        }
+    }
+    out.sort_by_key({ (k: (str, u64)) -> (u64, str) => (std.u64.MAX - k.1, k.0.clone()) })
+    out
+}

@@ -1,9 +1,10 @@
 namespace spoor.mcp
 
 // Minimal MCP server over stdio (newline-delimited JSON-RPC).
-// Implements initialize, ping, tools/list and tools/call for the
-// single tool `search_code`. This is the discovery path for agents:
-// any MCP host that launches `spoor mcp` sees the tool on its own,
+// Implements initialize, ping, tools/list and tools/call for
+// `search_code`, `find_symbol` and the tools that manage the index. This
+// is the discovery path for agents:
+// any MCP host that launches `spoor mcp` sees the tools on its own,
 // no role files or hooks required. Deliberately austere: no resources,
 // no prompts, no sampling.
 //
@@ -73,7 +74,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use find_symbol to find where a class, function, method or other name is defined; use search_code for its uses. Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
@@ -177,7 +178,33 @@ priv fn tools(id: std.json.Value) -> str {
     write_props(mut w, search_props, ["pattern"])
     w.end_object()
 
-    // 2. index_repo
+    // 2. find_symbol
+    w.begin_object()
+    w.field_str("name", "find_symbol")
+    w.field_str("description", "Find where a name is defined: classes, functions, methods, types, modules, and constants or variables outside of functions. Definitions are recognized in the files as they are now, in Python, Go, Rust, Ruby, PHP, JavaScript, TypeScript, Kotlin, Swift and Blood; in other languages they are marked as low confidence. When a name has several, it says how many of each kind, and which type each is in. Use search_code to find uses.")
+    write_annotations(mut w, true, false, true)
+    let symbol_props: Vec<(str, str, str)> = [
+        ("name", "string", "The plain name, case-sensitive: QuerySet, save. Not a pattern, and without what it is in: filter, not QuerySet.filter"),
+        ("path", "string", "Repository root, folder or file to look in (absolute path recommended; default: current directory)"),
+        ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
+        ("max_per_file", "integer", "Definitions shown per file and page (default 5, 0 = all)"),
+        ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
+        ("max_line_chars", "integer", "Clip lines longer than this around the name (default 180, 0 = never)"),
+        ("hidden", "boolean", "Include hidden files and directories (forces scan)"),
+        ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
+        ("include_noise", "boolean", "Include noise files such as node_modules, target, dist (forces scan)"),
+        ("scan", "boolean", "Read every file without using the index"),
+        ("index", "boolean", "Use the index even below the 2,000-file threshold"),
+        ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
+        ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
+        ("json", "boolean", "Emit the versioned JSON result (spoor.symbols/v1) instead of text"),
+        ("cursor", "string", "Continue a result, or open one group of its rollup: pass the cursor from the output and repeat every other argument except budget, max_files and json"),
+        ("overview", "string", "Count definitions by folder, extension and top files: auto (default, when most files are left out), on, off"),
+    ]
+    write_props(mut w, symbol_props, ["name"])
+    w.end_object()
+
+    // 3. index_repo
     w.begin_object()
     w.field_str("name", "index_repo")
     w.field_str("description", "Build or incrementally update the spoor trigram index (<repo>/.spoor/) for a repository root and notify the global daemon.")
@@ -190,7 +217,7 @@ priv fn tools(id: std.json.Value) -> str {
     write_props(mut w, index_props, [])
     w.end_object()
 
-    // 3. index_status
+    // 4. index_status
     w.begin_object()
     w.field_str("name", "index_status")
     w.field_str("description", "Inspect the spoor index state, pending changes, and daemon attachment status for a repository.")
@@ -201,7 +228,7 @@ priv fn tools(id: std.json.Value) -> str {
     write_props(mut w, status_props, [])
     w.end_object()
 
-    // 4. drop_index
+    // 5. drop_index
     w.begin_object()
     w.field_str("name", "drop_index")
     w.field_str("description", "Detach a repository from the global daemon and delete its <repo>/.spoor/ index directory (idempotent).")
@@ -259,7 +286,7 @@ priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<st
     if method == "tools/list" { return .Some(tools(id)) }
     if method == "tools/call" {
         let name: str = member(params, "name").as_str() ?? ""
-        if name == "search_code" || name == "index_status" || name == "drop_index" {
+        if name == "search_code" || name == "find_symbol" || name == "index_status" || name == "drop_index" {
             return .Some(supervised_call(mut searcher, line, id, name, searcher.limit_s))
         }
         if name == "index_repo" {

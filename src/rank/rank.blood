@@ -80,7 +80,8 @@ pub fn rank(found: spoor.search.Found, required: Vec<str>, order: Order, max_per
     let repeated: Vec<bool> = Vec.with_capacity(hits.len())
     for h in hits {
         let text: str = found.files[h.file].shown[h.at].text.trim()
-        let before: Option<u64> = seen.lookup(text)
+        // Definitions that read the same still define different things.
+        let before: Option<u64> = if found.files[h.file].shown[h.at].symbol is .Some(_) { .None } else { seen.lookup(text) }
         repeated.push(before.is_some())
         match before {
             .Some(b) => { repeats[b] += 1 },

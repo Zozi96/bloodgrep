@@ -29,6 +29,7 @@ pub fn find(w: Wanted, q: spoor.query.Query) -> spoor.search.Found needs { std.s
         spoor.search.run(w.root, q, w.options)
     }
     spoor.search.keep_changed(mut found, w.options.window)
+    if w.options.definitions is .Some(_) { spoor.search.keep_defined(mut found) }
     found
 }
 
@@ -43,7 +44,8 @@ pub fn daemon_can(w: Wanted) -> bool {
 priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     if !daemon_can(w) { return .None }
     let .Some((repo, prefix)) = spoor.index.find_index_root(w.root) else { return .None }
-    if !(w.killable && spoor.query.uses_pike(q)) {
+    // Definitions are told apart here, from the files the daemon names.
+    if w.options.definitions is .None && !(w.killable && spoor.query.uses_pike(q)) {
         return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
             .Ok(f) => {
                 spoor.daemon.recall(repo, w.session, mut f, w.options)

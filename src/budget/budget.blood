@@ -312,30 +312,33 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
     if has_groups(x.rollup) {
         w.key("rollup")
         w.begin_object()
-        json_groups(mut w, "by_dir", "dir", x.rollup.dirs, x)
-        json_groups(mut w, "by_ext", "ext", x.rollup.exts, x)
-        json_groups(mut w, "top_files", "path", x.rollup.files, x)
+        json_groups(mut w, "by_dir", "dir", x.rollup.dirs, x, "matches")
+        json_groups(mut w, "by_ext", "ext", x.rollup.exts, x, "matches")
+        json_groups(mut w, "top_files", "path", x.rollup.files, x, "matches")
         w.end_object()
     }
     if x.explained.diagnostics is .Some(d) { json_diagnostics(mut w, d) }
-    if x.explained.suggestions.len() > 0 {
-        w.key("suggestions")
-        w.begin_array()
-        for s in x.explained.suggestions {
-            w.begin_object()
-            w.field_str("pattern", s.pattern)
-            w.field_str("kind", s.kind.name())
-            w.field_u64("matches", s.matches)
-            w.field_u64("files", s.files)
-            w.end_object()
-        }
-        w.end_array()
-    }
+    json_suggestions(mut w, x.explained.suggestions, "pattern", "matches")
     if x.context.tells(x.shape) { json_context(mut w, x.context, x.shape) }
     if x.next.len() > 0 { w.field_str("next", x.next) }
     w.end_object()
     w.newline()
     std.json.Writer.finish(move w)
+}
+
+priv fn json_suggestions(mut w: std.json.Writer, suggestions: Vec<spoor.explain.Suggestion>, name: str, what: str) {
+    if suggestions.len() == 0 { return }
+    w.key("suggestions")
+    w.begin_array()
+    for s in suggestions {
+        w.begin_object()
+        w.field_str(name, s.pattern)
+        w.field_str("kind", s.kind.name())
+        w.field_u64(what, s.matches)
+        w.field_u64("files", s.files)
+        w.end_object()
+    }
+    w.end_array()
 }
 
 priv fn json_scope(mut w: std.json.Writer, root: str, filters: spoor.files.Filters) {
@@ -396,14 +399,14 @@ priv fn json_diagnostics(mut w: std.json.Writer, d: spoor.explain.Diagnostics) {
     w.end_object()
 }
 
-priv fn json_groups(mut w: std.json.Writer, key: str, label: str, groups: Vec<spoor.rank.Group>, x: Extras) {
+priv fn json_groups(mut w: std.json.Writer, key: str, label: str, groups: Vec<spoor.rank.Group>, x: Extras, what: str) {
     w.key(key)
     w.begin_array()
     for g in groups {
         w.begin_object()
         w.field_str(label, g.label)
         w.field_u64("files", g.files)
-        w.field_u64("matches", g.matches)
+        w.field_u64(what, g.matches)
         let cursor: str = group_cursor(g, x)
         if cursor.len() > 0 { w.field_str("cursor", cursor) }
         w.end_object()

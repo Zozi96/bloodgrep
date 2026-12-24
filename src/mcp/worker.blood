@@ -105,6 +105,7 @@ priv fn dispatch_tool_call(request: str, version: str, limit_s: u64, session_ms:
     let name: str = member(params, "name").as_str() ?? ""
     let args: std.json.Value = member(params, "arguments")
     if name == "search_code" { return search_reply(id, args, version, limit_s, session_ms, session, mut sent) }
+    if name == "find_symbol" { return symbol_reply(id, args, version, limit_s) }
     if name == "index_repo" { return index_reply(id, args, version) }
     if name == "index_status" { return status_reply(id, args) }
     if name == "drop_index" { return drop_reply(id, args) }
@@ -234,6 +235,48 @@ priv fn search_reply(id: std.json.Value, args: std.json.Value, version: str, lim
     for n in notes { texts.push(n.clone()) }
     // A list of paths has no line for it.
     if shown.stats.len() > 0 { texts.push("note: ${shown.stats}") }
+    tool_result(id, texts, false)
+}
+
+/// Run one tools/call find_symbol request, in the worker. It neither asks
+/// nor tells what the session has in context: what it sends is short.
+priv fn symbol_reply(id: std.json.Value, args: std.json.Value, version: str, limit_s: u64) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let name: str = member(args, "name").as_str() ?? ""
+    if name.len() == 0 { return tool_error(id, "find_symbol", "argument 'name' is required") }
+    let scan: bool = member(args, "scan").as_bool() ?? false
+    let index: bool = member(args, "index").as_bool() ?? false
+    if scan && index { return tool_error(id, "find_symbol", "'scan' and 'index' conflict; pass only one") }
+    let path: str = member(args, "path").as_str() ?? ""
+    let w: spoor.define.Wanted = spoor.define.Wanted {
+        version: version.clone(), name: name, root: if path.len() > 0 { path } else { "." },
+        options: spoor.search.Options {
+            filters: spoor.files.Filters {
+                include_noise: member(args, "include_noise").as_bool() ?? false,
+                hidden: member(args, "hidden").as_bool() ?? false,
+                no_ignore: member(args, "no_ignore").as_bool() ?? false,
+            },
+            fresh: member(args, "fresh").as_bool() ?? false,
+            use_index: if scan { .Never } else if index { .Always } else { .WhenWorthIt },
+        },
+        shape: spoor.budget.Shape { json: member(args, "json").as_bool() ?? false },
+        no_daemon: member(args, "no_daemon").as_bool() ?? false, mcp: true, limit_ms: limit_s * 1000,
+    }
+    w.shape.max_tokens = member(args, "budget").as_u64() ?? w.shape.max_tokens
+    w.shape.max_files = member(args, "max_files").as_u64() ?? w.shape.max_files
+    w.options.max_per_file = member(args, "max_per_file").as_u64() ?? w.options.max_per_file
+    w.options.max_line_chars = member(args, "max_line_chars").as_u64() ?? w.options.max_line_chars
+    w.overview = match member(args, "overview").as_str() ?? "auto" {
+        "auto" => .Auto,
+        "on" => .On,
+        "off" => .Off,
+        other => return tool_error(id, "find_symbol", spoor.budget.one_line("'overview' is auto, on or off, not $other")),
+    }
+    let token: str = member(args, "cursor").as_str() ?? ""
+    if token.len() > 0 { w.cursor = .Some(token) }
+    let a: spoor.define.Answer = try { spoor.define.run(w)? } catch { spoor.define.Refused { why } => return tool_error(id, "find_symbol", spoor.budget.one_line(why)) }
+    let texts: Vec<str> = [a.page.text.clone()]
+    for n in a.notes { texts.push(n.clone()) }
+    if a.page.stats.len() > 0 { texts.push("note: ${a.page.stats}") }
     tool_result(id, texts, false)
 }
 

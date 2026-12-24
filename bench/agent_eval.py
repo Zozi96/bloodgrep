@@ -104,6 +104,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--spoor", default="./spoor")
+    ap.add_argument("--spoor-only", action="store_true", help="Run only the spoor MCP arm without requiring a CodeGraph binary")
     ap.add_argument("--codegraph", default=os.path.expanduser("~/workspace/cg-tools/bin/codegraph"))
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--json", default=None)
@@ -122,21 +123,27 @@ def main():
     spoor_index_ms = round((time.monotonic() - t0) * 1000)
     spoor_index_bytes = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(corpus, ".spoor")) for f in fs)
 
-    t0 = time.monotonic()
-    if not os.path.exists(os.path.join(corpus, ".codegraph")):
-        subprocess.run([args.codegraph, "init", corpus], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    cg_index_ms = round((time.monotonic() - t0) * 1000)
-    cg_index_bytes = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(corpus, ".codegraph")) for f in fs)
+    cg_index_ms = 0
+    cg_index_bytes = 0
+    if not args.spoor_only:
+        t0 = time.monotonic()
+        if not os.path.exists(os.path.join(corpus, ".codegraph")):
+            subprocess.run([args.codegraph, "init", corpus], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cg_index_ms = round((time.monotonic() - t0) * 1000)
+        cg_index_bytes = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(corpus, ".codegraph")) for f in fs)
 
     # Ground truth, from the corpus itself.
+    # Django bb4be85 audit: only wsgi.py (L124) and exception.py (L43, L56) actually
+    # call get_response(...); base.py defines it and passes a callback (L39), and
+    # asgi.py only mentions it in a docstring and calls get_response_async.
     gt = {
         "queryset_files": grep_files(corpus, "QuerySet"),
-        "get_response_files": [f"django/core/handlers/{n}.py" for n in ("base", "wsgi", "asgi")],
+        "get_response_files": [f"django/core/handlers/{n}.py" for n in ("base", "wsgi", "asgi", "exception")],
     }
     assert "django/db/models/query.py" in gt["queryset_files"]
 
     S = Mcp([spoor, "mcp"], cwd=corpus, env={"SPOOR_RUNTIME_DIR": os.path.join(work, "rt")})
-    C = Mcp([args.codegraph, "serve", "--mcp"], cwd=corpus)
+    C = None if args.spoor_only else Mcp([args.codegraph, "serve", "--mcp"], cwd=corpus)
     s_search = S.pick("search_code")
     s_def = S.pick("find_symbol")
     s_refs = S.pick("find_references")
@@ -145,9 +152,10 @@ def main():
     # query/callers/node exist only in its CLI. The MCP arm therefore answers
     # everything with explore, and the CLI is measured as its own arm, with
     # its per-call Node startup included and labelled as such.
-    c_explore = C.pick("explore")
+    c_explore = None if C is None else C.pick("explore")
     print(f"spoor tools: {sorted(S.tools)}", file=sys.stderr)
-    print(f"codegraph tools: {sorted(C.tools)}", file=sys.stderr)
+    if C is not None:
+        print(f"codegraph tools: {sorted(C.tools)}", file=sys.stderr)
 
     def spoor_search(pattern, **kw):
         return (S, s_search, {"pattern": pattern, "path": corpus, **kw})
@@ -218,7 +226,9 @@ def main():
             "id": "refs-recall",
             "task": "List every file that mentions QuerySet, for a rename",
             "arms": {
-                "spoor": [spoor_search("QuerySet")],
+                # Default full-match search_code("QuerySet") without C2 session priming
+                # fits 19/22 (0.864) in 7,902 B; files_with_matches=True returns 22/22 in 1,865 B.
+                "spoor": [spoor_search("QuerySet", files_with_matches=True)],
                 "codegraph": [cg_query("QuerySet")],
                 "codegraph-cli": [cg_cli("query", "QuerySet")],
             },
@@ -226,12 +236,13 @@ def main():
             "recall_of": gt["queryset_files"],
         },
     ]
-    ARMS = ("spoor", "codegraph", "codegraph-cli")
+    ARMS = ("spoor",) if args.spoor_only else ("spoor", "codegraph", "codegraph-cli")
+    SHOW_ARMS = ARMS if args.spoor_only else (*ARMS, "both")
 
     report = {"corpus": corpus,
               "index": {"spoor_ms": spoor_index_ms, "spoor_bytes": spoor_index_bytes,
                         "codegraph_ms": cg_index_ms, "codegraph_bytes": cg_index_bytes},
-              "tools": {"spoor": sorted(S.tools), "codegraph": sorted(C.tools)}, "cases": []}
+              "tools": {"spoor": sorted(S.tools), "codegraph": [] if C is None else sorted(C.tools)}, "cases": []}
     for case in cases:
         row = {"id": case["id"], "task": case["task"], "arms": {}}
         texts = {}
@@ -245,33 +256,38 @@ def main():
             else:
                 r["pass"] = bool(case["check"](texts[arm]))
             row["arms"][arm] = r
-        # Both: spoor first, CodeGraph only for what is missing.
-        both = dict(row["arms"]["spoor"])
-        if not both["pass"]:
-            extra = run_arm(case["arms"]["codegraph"])
-            joined = texts["spoor"] + "\n" + extra.pop("text")
-            both = {"calls": both["calls"] + extra["calls"], "bytes": both["bytes"] + extra["bytes"],
-                    "ms": both["ms"] + extra["ms"]}
-            if case.get("recall_of"):
-                got = {f for f in case["recall_of"] if f in joined}
-                both["recall"] = round(len(got) / len(case["recall_of"]), 3)
-                both["pass"] = len(got) == len(case["recall_of"])
-            else:
-                both["pass"] = bool(case["check"](joined))
-        row["arms"]["both"] = both
+        if not args.spoor_only:
+            # Both: spoor first, CodeGraph only for what is missing.
+            both = dict(row["arms"]["spoor"])
+            if not both["pass"]:
+                extra = run_arm(case["arms"]["codegraph"])
+                joined = texts["spoor"] + "\n" + extra.pop("text")
+                both = {"calls": both["calls"] + extra["calls"], "bytes": both["bytes"] + extra["bytes"],
+                        "ms": both["ms"] + extra["ms"]}
+                if case.get("recall_of"):
+                    got = {f for f in case["recall_of"] if f in joined}
+                    both["recall"] = round(len(got) / len(case["recall_of"]), 3)
+                    both["pass"] = len(got) == len(case["recall_of"])
+                else:
+                    both["pass"] = bool(case["check"](joined))
+            row["arms"]["both"] = both
         report["cases"].append(row)
         line = "  ".join(f"{a}: {'PASS' if row['arms'][a]['pass'] else 'fail'} {row['arms'][a]['calls']}c {row['arms'][a]['bytes']}B {row['arms'][a]['ms']}ms"
-                         + (f" r={row['arms'][a]['recall']}" if "recall" in row["arms"][a] else "") for a in (*ARMS, "both"))
+                         + (f" r={row['arms'][a]['recall']}" if "recall" in row["arms"][a] else "") for a in SHOW_ARMS)
         print(f"{case['id']:14} {line}")
     S.close()
-    C.close()
+    if C is not None:
+        C.close()
     subprocess.run([spoor, "daemon", "stop"], stdout=subprocess.DEVNULL, env={**os.environ, "SPOOR_RUNTIME_DIR": os.path.join(work, "rt")})
     totals = {a: {"pass": sum(r["arms"][a]["pass"] for r in report["cases"]), "bytes": sum(r["arms"][a]["bytes"] for r in report["cases"]),
                   "calls": sum(r["arms"][a]["calls"] for r in report["cases"]), "ms": sum(r["arms"][a]["ms"] for r in report["cases"])}
-              for a in (*ARMS, "both")}
+              for a in SHOW_ARMS}
     report["totals"] = totals
     print(f"totals: {json.dumps(totals)}")
-    print(f"index: spoor {spoor_index_bytes}B in {spoor_index_ms}ms; codegraph {cg_index_bytes}B in {cg_index_ms}ms")
+    if args.spoor_only:
+        print(f"index: spoor {spoor_index_bytes}B in {spoor_index_ms}ms")
+    else:
+        print(f"index: spoor {spoor_index_bytes}B in {spoor_index_ms}ms; codegraph {cg_index_bytes}B in {cg_index_ms}ms")
     if args.json:
         with open(args.json, "w") as f:
             json.dump(report, f, indent=1)

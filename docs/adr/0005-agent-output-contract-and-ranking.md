@@ -1,6 +1,6 @@
 # 0005: Agent output contract, ranked pages, and rollups
 
-- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2), §8–§10 (Wave 3) and §11 (session memory), implemented. §6 is a constraint on later work. §7 is direction, not decided.
+- **Status:** Accepted for §1–§4 (v0.2 Wave 1), §5 (Wave 2), §8–§10 (Wave 3), §11 (session memory), §12–§14 (N2–N4 query-time symbols, refs, explore), and §15 (C7 sidecar declined for v0.2.0), implemented. §6 is a constraint on later work. §7 is direction, not decided.
 - **Date:** 2026-12-24
 - **Extends:** [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md)
 - **Replaces:** the first draft of this ADR (commit `6791993`). See "What changed from the draft".
@@ -270,5 +270,19 @@ New: `src/symbols/refs.blood`, `src/symbols/refs_tests.blood`, `src/refs/refs.bl
 
 New: `src/explore/explore.blood` and `src/cli/explore.blood`.
 
+## 15. No symbol sidecar in v0.2.0 (C7 decision)
 
+Candidate C7 / H1 asked whether to add an indexed symbol sidecar (`sym.bgi`) to speed up `find_symbol`, `find_references`, and `explore`. The anti-CodeGraph plan (`docs/differentiation/11-CODEGRAPH-ACTION-PLAN.md`) allows `sym.bgi` only if query-time computation proves to be a bottleneck.
 
+### Measurements (Blood 0.0.22 `--release`, warm daemon)
+
+- **Index size delta:** Django `bb4be85` (7,109 files): `7,184,930 B` (+0 B vs N1). `synth51k` (51,006 `.rs` files): `6,081,959 B` (+6 B vs historical `6,081,953 B`). Post-query sizes unchanged.
+- **Cold build / no-change re-index:** Django `567.8 ms` / `248.0 ms`; `synth51k` `1,029.8 ms` / `272.4 ms`.
+- **Django CLI medians (7 runs):** `def get_wsgi_application` `5.16 ms` (`285 B`), `def --outline django/db/models/query.py` `6.29 ms` (`7,977 B`), `callees parse_datetime` `10.60 ms` (`649 B`), `callers parse_datetime` `10.74 ms` (`1,097 B`), `explore parse_datetime` `10.76 ms` (`2,598 B`), `callers get_response` `15.33 ms` (`4,159 B`), `explore get_response` `15.67 ms` (`3,994 B`), `def QuerySet` `22.23 ms` (`275 B`), `explore QuerySet` `29.27 ms` (`2,012 B`), `refs QuerySet` `33.65 ms` (`7,996 B`), `def save` `36.88 ms` (`4,182 B`), `def Model` `40.87 ms` (`3,125 B`), `callers save` `46.96 ms` (`6,184 B`), `explore save` `48.71 ms` (`3,911 B`).
+- **`synth51k` CLI medians (5 runs):** selective `refs ZQX_NEEDLE_SYMBOL` `4.46 ms`, `explore ZQX_NEEDLE_SYMBOL` `4.87 ms`; worst-case 100%-corpus-wide `compute_total` (every single one of 51,006 files matches) `649.58 ms` (`def`) / `619.24 ms` (`explore`).
+- **MCP 6-task eval (`bench/agent_eval.py --spoor-only`):** 6/6 PASS in 6 calls, `10,717 B` total (`explore QuerySet`: 1 call, `2,113 B`, `33 ms`, ≤ 4,065 B bar; warm MCP `find_symbol QuerySet` `23 ms`).
+- **Idle daemon RSS (`v0.2.0` vs `v0.1.0`, same Blood 0.0.22 VM):** `VmRSS` `5,132 kB` vs `4,316 kB` (`+816 kB`), `RssAnon` `1,284 kB` vs `1,220 kB` (`+64 kB`), within the `+1 MB` guardrail.
+
+### Decision and re-open criteria
+
+**Do not build `sym.bgi` in v0.2.0.** Computing symbols, references, callers, callees, and `explore` at query time on top of `nominate_only` keeps `.spoor/` at +0 bytes, avoids any sidecar invalidation/staleness bugs across edits or daemon restarts, avoids adding cold-indexing cost, and already runs in 5–49 ms on Django (4–5 ms on selective queries in a 51k-file repo). Re-open C7 only if real multi-100k-file repositories show frequent symbol queries with >2,000 post-trigram candidates pushing median latency past ~200 ms.

@@ -310,6 +310,8 @@ pub fn toml_upsert_mcp_bloodgrep(raw: str, bin_path: str) -> str {
 
 // ---------------- YAML (Hermes `config.yaml`) ----------------
 
+pub struct YamlError { pub why: str }
+
 priv fn count_indent(line: str) -> u64 {
     let bs: [u8] = std.bytes.of_str(line)
     let i: u64 = 0u64
@@ -317,18 +319,307 @@ priv fn count_indent(line: str) -> u64 {
     i
 }
 
+priv fn yaml_spaces(n: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n { out.push_byte(' ') }
+    out.to_str() ?? ""
+}
+
 priv fn yaml_quote(s: str) -> str {
     let esc: str = toml_escape_str(s)
     "\"$esc\""
 }
 
-pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str {
+priv fn yaml_slice_str(s: str, start: u64, end: u64) -> str {
+    let bs: [u8] = std.bytes.of_str(s)
+    if start >= end || start >= bs.len { return "" }
+    let e: u64 = if end > bs.len { bs.len } else { end }
+    std.text.from_utf8_slice(bs[start..e]) ?? ""
+}
+
+/// Split trailing `# ...` comment outside quotes (only when `#` starts at 0 or follows space/tab).
+priv fn yaml_split_comment(s: str) -> (str, str) {
+    let bs: [u8] = std.bytes.of_str(s)
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    let in_squote: bool = false
+    let in_dquote: bool = false
+    while i < n {
+        let b: u8 = bs[i]
+        if in_squote {
+            if b == '\'' {
+                if i + 1u64 < n && bs[i + 1u64] == '\'' {
+                    i += 2u64
+                    continue
+                }
+                in_squote = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_dquote {
+            if b == '\\' && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == '"' { in_dquote = false }
+            i += 1u64
+            continue
+        }
+        if b == '\'' {
+            in_squote = true
+        } else if b == '"' {
+            in_dquote = true
+        } else if b == '#' && (i == 0u64 || bs[i - 1u64] == ' ' || bs[i - 1u64] == '\t') {
+            return (yaml_slice_str(s, 0u64, i).trim(), yaml_slice_str(s, i, n))
+        }
+        i += 1u64
+    }
+    (s.trim(), "")
+}
+
+/// Return substring after `key_colon` if `trimmed` is exact key or followed by space/tab.
+priv fn yaml_after_key(trimmed: str, key_colon: str) -> Option<str> {
+    if trimmed == key_colon { return .Some("") }
+    let kb: [u8] = std.bytes.of_str(key_colon)
+    let tb: [u8] = std.bytes.of_str(trimmed)
+    if tb.len > kb.len && std.bytes.eq(tb[0u64..kb.len], kb) {
+        let next: u8 = tb[kb.len]
+        if next == ' ' || next == '\t' {
+            return .Some(yaml_slice_str(trimmed, kb.len, tb.len))
+        }
+    }
+    .None
+}
+
+/// Return item text after a YAML block sequence `-` indicator if present.
+priv fn yaml_strip_seq_item_dash(trimmed: str) -> Option<str> {
+    if trimmed == "-" { return .Some("") }
+    let tb: [u8] = std.bytes.of_str(trimmed)
+    if tb.len >= 2u64 && tb[0u64] == '-' && (tb[1u64] == ' ' || tb[1u64] == '\t') {
+        return .Some(yaml_slice_str(trimmed, 1u64, tb.len).trim())
+    }
+    .None
+}
+
+/// Unquote a single YAML scalar token (plain, single-quoted, or double-quoted).
+priv fn yaml_unquote_scalar(raw_tok: str) -> Option<str> {
+    let t: str = raw_tok.trim()
+    let bs: [u8] = std.bytes.of_str(t)
+    let n: u64 = bs.len
+    if n == 0u64 { return .None }
+    if bs[0u64] == '\'' {
+        if n < 2u64 || bs[n - 1u64] != '\'' { return .None }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 1u64
+        while i < n - 1u64 {
+            if bs[i] == '\'' {
+                if i + 1u64 < n - 1u64 && bs[i + 1u64] == '\'' {
+                    out.push_byte('\'')
+                    i += 2u64
+                    continue
+                }
+                return .None
+            }
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+        return try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    }
+    if bs[0u64] == '"' {
+        if n < 2u64 || bs[n - 1u64] != '"' { return .None }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 1u64
+        while i < n - 1u64 {
+            if bs[i] == '\\' && i + 1u64 < n - 1u64 {
+                let nxt: u8 = bs[i + 1u64]
+                if nxt == '\\' || nxt == '"' {
+                    out.push_byte(nxt)
+                    i += 2u64
+                    continue
+                }
+                return .None
+            }
+            if bs[i] == '"' { return .None }
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+        return try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    }
+    .Some(t)
+}
+
+priv fn yaml_is_plain_flow_invalid(tok: str) -> bool {
+    let bs: [u8] = std.bytes.of_str(tok)
+    if bs.len == 0u64 { return true }
+    let first: u8 = bs[0u64]
+    if first == '&' || first == '*' || first == '!' || first == '?' { return true }
+    if bs[bs.len - 1u64] == ':' { return true }
+    for i in 0u64..bs.len {
+        if bs[i] == ':' && i + 1u64 < bs.len && (bs[i + 1u64] == ' ' || bs[i + 1u64] == '\t') {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a single-line YAML flow list (`[...]`), preserving each item's raw token and unquoted text.
+priv fn yaml_parse_flow_list(val: str) -> Vec<(str, str)> fails { YamlError } {
+    let bs: [u8] = std.bytes.of_str(val)
+    if bs.len < 2u64 || bs[0u64] != '[' || bs[bs.len - 1u64] != ']' {
+        fail YamlError { why: "unsupported 'plugins.enabled' format in config.yaml (expected block list or single-line [...] list)" }
+    }
+    let inner: [u8] = bs[1u64..bs.len - 1u64]
+    let m: u64 = inner.len
+    let items: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    loop {
+        while i < m && (inner[i] == ' ' || inner[i] == '\t') { i += 1u64 }
+        if i >= m { break }
+        if inner[i] == ',' {
+            fail YamlError { why: "invalid empty item in 'plugins.enabled' flow list in config.yaml" }
+        }
+        let start: u64 = i
+        if inner[i] == '\'' {
+            i += 1u64
+            let closed: bool = false
+            while i < m {
+                if inner[i] == '\'' {
+                    if i + 1u64 < m && inner[i + 1u64] == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail YamlError { why: "unterminated single-quoted item in 'plugins.enabled' list in config.yaml" }
+            }
+            let raw_tok: str = std.text.from_utf8_slice(inner[start..i]) ?? ""
+            while i < m && (inner[i] == ' ' || inner[i] == '\t') { i += 1u64 }
+            if i < m && inner[i] != ',' {
+                fail YamlError { why: "unexpected trailing text in 'plugins.enabled' flow list in config.yaml" }
+            }
+            let .Some(unq) = yaml_unquote_scalar(raw_tok) else {
+                fail YamlError { why: "unsupported quoted item in 'plugins.enabled' flow list in config.yaml" }
+            }
+            items.push((raw_tok, unq))
+        } else if inner[i] == '"' {
+            i += 1u64
+            let closed: bool = false
+            while i < m {
+                if inner[i] == '\\' && i + 1u64 < m {
+                    i += 2u64
+                    continue
+                }
+                if inner[i] == '"' {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail YamlError { why: "unterminated double-quoted item in 'plugins.enabled' list in config.yaml" }
+            }
+            let raw_tok: str = std.text.from_utf8_slice(inner[start..i]) ?? ""
+            while i < m && (inner[i] == ' ' || inner[i] == '\t') { i += 1u64 }
+            if i < m && inner[i] != ',' {
+                fail YamlError { why: "unexpected trailing text in 'plugins.enabled' flow list in config.yaml" }
+            }
+            let .Some(unq) = yaml_unquote_scalar(raw_tok) else {
+                fail YamlError { why: "unsupported escape in 'plugins.enabled' flow list in config.yaml" }
+            }
+            items.push((raw_tok, unq))
+        } else {
+            while i < m && inner[i] != ',' {
+                let c: u8 = inner[i]
+                if c == '[' || c == ']' || c == '{' || c == '}' || c == '\'' || c == '"' {
+                    fail YamlError { why: "unsupported nested or special syntax in 'plugins.enabled' flow list in config.yaml" }
+                }
+                i += 1u64
+            }
+            let raw_tok: str = (std.text.from_utf8_slice(inner[start..i]) ?? "").trim()
+            if yaml_is_plain_flow_invalid(raw_tok) {
+                fail YamlError { why: "unsupported YAML syntax in 'plugins.enabled' flow list in config.yaml" }
+            }
+            items.push((raw_tok.clone(), raw_tok))
+        }
+        if i < m && inner[i] == ',' {
+            i += 1u64
+            while i < m && (inner[i] == ' ' || inner[i] == '\t') { i += 1u64 }
+            if i >= m { break }
+            if inner[i] == ',' {
+                fail YamlError { why: "invalid empty item in 'plugins.enabled' flow list in config.yaml" }
+            }
+        }
+    }
+    items
+}
+
+priv fn yaml_format_flow_list(items: Vec<(str, str)>) -> str {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(items[i].0)
+    }
+    out.push("]")
+    out
+}
+
+priv fn yaml_comment_suffix(comment: str) -> str {
+    if comment.len() > 0u64 { " $comment" } else { "" }
+}
+
+priv fn yaml_finalize_enabled_block(
+    mut out: Vec<str>,
+    hdr_idx: u64,
+    child_indent: u64,
+    comment_suffix: str,
+    removed: bool,
+    kept_items: u64,
+) {
+    if removed && kept_items == 0u64 && hdr_idx < out.len() {
+        out[hdr_idx] = "${yaml_spaces(child_indent)}enabled: []$comment_suffix"
+    }
+}
+
+priv fn yaml_finalize_mcp_block(
+    mut out: Vec<str>,
+    hdr_idx: u64,
+    comment_suffix: str,
+    removed: bool,
+    kept_children: u64,
+) {
+    if removed && kept_children == 0u64 && hdr_idx < out.len() {
+        out[hdr_idx] = "mcp_servers: {}$comment_suffix"
+    }
+}
+
+pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str fails { YamlError } {
     let lines: Vec<str> = raw.split("\n")
     let out: Vec<str> = []
     let section: str = ""
     let sub: str = ""
     let skipping_child: bool = false
     let skip_indent: u64 = 0u64
+
+    let mcp_hdr_idx: u64 = 0u64
+    let mcp_comment_suffix: str = ""
+    let mcp_child_indent: u64 = 0u64
+    let mcp_removed: bool = false
+    let mcp_kept_children: u64 = 0u64
+
+    let plugins_child_indent: u64 = 0u64
+    let seen_enabled: bool = false
+    let enabled_hdr_idx: u64 = 0u64
+    let enabled_comment_suffix: str = ""
+    let enabled_removed: bool = false
+    let enabled_kept_items: u64 = 0u64
+
     for line in lines {
         let trimmed: str = line.trim()
         let indent: u64 = count_indent(line)
@@ -340,25 +631,129 @@ pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str {
         }
         if trimmed.len() > 0u64 && !trimmed.starts_with("#") {
             if indent == 0u64 {
-                if trimmed == "mcp_servers:" { section = "mcp_servers"; sub = "" }
-                else if trimmed == "plugins:" { section = "plugins"; sub = "" }
-                else { section = ""; sub = "" }
-            } else if section == "mcp_servers" && indent == 2u64 {
-                if trimmed == "bloodgrep:" {
-                    skipping_child = true
-                    skip_indent = 2u64
-                    continue
+                if sub == "enabled" {
+                    yaml_finalize_enabled_block(mut out, enabled_hdr_idx, plugins_child_indent, enabled_comment_suffix, enabled_removed, enabled_kept_items)
+                    sub = ""
+                    enabled_removed = false
+                    enabled_kept_items = 0u64
                 }
-            } else if section == "plugins" && indent == 2u64 {
-                if trimmed == "enabled:" { sub = "enabled" }
-                else { sub = "" }
-            } else if section == "plugins" && sub == "enabled" && indent >= 4u64 {
-                if trimmed == "- bloodgrep" || trimmed == "- \"bloodgrep\"" || trimmed == "- 'bloodgrep'" {
-                    continue
+                if section == "mcp_servers" {
+                    yaml_finalize_mcp_block(mut out, mcp_hdr_idx, mcp_comment_suffix, mcp_removed, mcp_kept_children)
+                    mcp_removed = false
+                    mcp_kept_children = 0u64
+                }
+                if yaml_after_key(trimmed, "mcp_servers:") is .Some(after) {
+                    let (val, comment) = yaml_split_comment(after)
+                    if val.len() == 0u64 {
+                        section = "mcp_servers"
+                        sub = ""
+                        mcp_hdr_idx = out.len()
+                        mcp_comment_suffix = yaml_comment_suffix(comment)
+                        mcp_child_indent = 0u64
+                        mcp_removed = false
+                        mcp_kept_children = 0u64
+                    } else if val == "{}" {
+                        section = ""
+                        sub = ""
+                    } else {
+                        fail YamlError { why: "unsupported non-block 'mcp_servers:' value in config.yaml" }
+                    }
+                } else if yaml_after_key(trimmed, "plugins:") is .Some(after) {
+                    let (val, _comment) = yaml_split_comment(after)
+                    if val.len() == 0u64 {
+                        section = "plugins"
+                        sub = ""
+                        plugins_child_indent = 0u64
+                        seen_enabled = false
+                    } else if val == "{}" {
+                        section = ""
+                        sub = ""
+                    } else {
+                        fail YamlError { why: "unsupported non-block 'plugins:' value in config.yaml" }
+                    }
+                } else {
+                    section = ""
+                    sub = ""
+                }
+            } else if section == "mcp_servers" {
+                if mcp_child_indent == 0u64 {
+                    mcp_child_indent = indent
+                }
+                if indent == mcp_child_indent {
+                    if yaml_after_key(trimmed, "bloodgrep:") is .Some(_) {
+                        skipping_child = true
+                        skip_indent = indent
+                        mcp_removed = true
+                        continue
+                    }
+                    mcp_kept_children += 1u64
+                }
+            } else if section == "plugins" {
+                if plugins_child_indent == 0u64 {
+                    plugins_child_indent = indent
+                }
+                if sub == "enabled" {
+                    let is_dash: bool = yaml_strip_seq_item_dash(trimmed) is .Some(_)
+                    if indent > plugins_child_indent || (indent == plugins_child_indent && is_dash) {
+                        let .Some(item_raw) = yaml_strip_seq_item_dash(trimmed) else {
+                            fail YamlError { why: "'plugins.enabled' is not a YAML list" }
+                        }
+                        let (item_val, _item_comment) = yaml_split_comment(item_raw)
+                        if yaml_unquote_scalar(item_val) == .Some("bloodgrep") {
+                            enabled_removed = true
+                            continue
+                        }
+                        enabled_kept_items += 1u64
+                        out.push(line.clone())
+                        continue
+                    } else {
+                        yaml_finalize_enabled_block(mut out, enabled_hdr_idx, plugins_child_indent, enabled_comment_suffix, enabled_removed, enabled_kept_items)
+                        sub = ""
+                        enabled_removed = false
+                        enabled_kept_items = 0u64
+                    }
+                }
+                if indent == plugins_child_indent {
+                    if yaml_after_key(trimmed, "enabled:") is .Some(after) {
+                        if seen_enabled {
+                            fail YamlError { why: "duplicate 'plugins.enabled' key in config.yaml" }
+                        }
+                        seen_enabled = true
+                        let (val, comment) = yaml_split_comment(after)
+                        let csuf: str = yaml_comment_suffix(comment)
+                        if val.len() == 0u64 {
+                            sub = "enabled"
+                            enabled_hdr_idx = out.len()
+                            enabled_comment_suffix = csuf
+                            enabled_removed = false
+                            enabled_kept_items = 0u64
+                        } else if val.starts_with("[") && val.ends_with("]") {
+                            let items: Vec<(str, str)> = yaml_parse_flow_list(val)?
+                            let kept: Vec<(str, str)> = []
+                            for it in items {
+                                if it.1 != "bloodgrep" { kept.push(it.clone()) }
+                            }
+                            sub = ""
+                            if kept.len() == items.len() {
+                                out.push(line.clone())
+                            } else {
+                                out.push("${yaml_spaces(indent)}enabled: ${yaml_format_flow_list(kept)}$csuf")
+                            }
+                            continue
+                        } else {
+                            fail YamlError { why: "unsupported 'plugins.enabled' format in config.yaml (expected block list or single-line [...] list)" }
+                        }
+                    }
                 }
             }
         }
         out.push(line.clone())
+    }
+    if sub == "enabled" {
+        yaml_finalize_enabled_block(mut out, enabled_hdr_idx, plugins_child_indent, enabled_comment_suffix, enabled_removed, enabled_kept_items)
+    }
+    if section == "mcp_servers" {
+        yaml_finalize_mcp_block(mut out, mcp_hdr_idx, mcp_comment_suffix, mcp_removed, mcp_kept_children)
     }
     while out.len() > 0u64 && out[out.len() - 1u64].trim().len() == 0u64 {
         let _ = try out.pop()
@@ -372,8 +767,21 @@ pub fn yaml_remove_hermes_bloodgrep(raw: str) -> str {
     res
 }
 
-pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str {
-    let cleaned: str = yaml_remove_hermes_bloodgrep(raw)
+priv fn yaml_next_seq_indent(lines: Vec<str>, from_idx: u64, min_indent: u64) -> u64 {
+    for j in from_idx..lines.len() {
+        let t: str = lines[j].trim()
+        if t.len() == 0u64 || t.starts_with("#") { continue }
+        let ind: u64 = count_indent(lines[j])
+        if ind >= min_indent && yaml_strip_seq_item_dash(t) is .Some(_) {
+            return ind
+        }
+        break
+    }
+    min_indent + 2u64
+}
+
+pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str fails { YamlError } {
+    let cleaned: str = yaml_remove_hermes_bloodgrep(raw)?
     let lines: Vec<str> = if cleaned.len() == 0u64 { [] } else { cleaned.split("\n") }
     if lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
         let _ = try lines.pop()
@@ -384,6 +792,7 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str {
     let has_enabled: bool = false
     let out: Vec<str> = []
     let section: str = ""
+    let plugins_child_indent: u64 = 0u64
     let inserted_mcp: bool = false
     let inserted_enabled: bool = false
 
@@ -393,52 +802,79 @@ pub fn yaml_upsert_hermes_bloodgrep(raw: str, bin_path: str) -> str {
         let indent: u64 = count_indent(line)
         if trimmed.len() > 0u64 && !trimmed.starts_with("#") && indent == 0u64 {
             if section == "plugins" && !inserted_enabled && !has_enabled {
-                out.push("  enabled:")
-                out.push("    - bloodgrep")
+                let ci: u64 = if plugins_child_indent > 0u64 { plugins_child_indent } else { 2u64 }
+                out.push("${yaml_spaces(ci)}enabled:")
+                out.push("${yaml_spaces(ci + 2u64)}- bloodgrep")
                 inserted_enabled = true
             }
-            if trimmed == "mcp_servers:" {
+            if yaml_after_key(trimmed, "mcp_servers:") is .Some(after) {
+                let (val, comment) = yaml_split_comment(after)
+                let csuf: str = yaml_comment_suffix(comment)
                 has_mcp = true
+                inserted_mcp = true
+                if val == "{}" {
+                    section = ""
+                    out.push("mcp_servers:$csuf")
+                    out.push(mcp_line.clone())
+                    continue
+                }
                 section = "mcp_servers"
                 out.push(line)
                 out.push(mcp_line.clone())
-                inserted_mcp = true
                 continue
-            } else if trimmed == "plugins:" {
+            } else if yaml_after_key(trimmed, "plugins:") is .Some(after) {
+                let (val, comment) = yaml_split_comment(after)
+                let csuf: str = yaml_comment_suffix(comment)
                 has_plugins = true
+                if val == "{}" {
+                    section = ""
+                    has_enabled = true
+                    inserted_enabled = true
+                    out.push("plugins:$csuf")
+                    out.push("  enabled:")
+                    out.push("    - bloodgrep")
+                    continue
+                }
                 section = "plugins"
+                plugins_child_indent = 0u64
                 out.push(line)
                 continue
             } else {
                 section = ""
             }
         }
-        if section == "plugins" && indent == 2u64 && trimmed == "enabled:" {
-            has_enabled = true
-            out.push(line)
-            out.push("    - bloodgrep")
-            inserted_enabled = true
-            continue
-        }
-        if section == "plugins" && indent == 2u64 && trimmed == "enabled: []" {
-            has_enabled = true
-            out.push("  enabled:")
-            out.push("    - bloodgrep")
-            inserted_enabled = true
-            continue
-        }
-        if indent == 0u64 && trimmed == "mcp_servers: {}" {
-            has_mcp = true
-            out.push("mcp_servers:")
-            out.push(mcp_line.clone())
-            inserted_mcp = true
-            continue
+        if section == "plugins" && trimmed.len() > 0u64 && !trimmed.starts_with("#") && indent > 0u64 {
+            if plugins_child_indent == 0u64 {
+                plugins_child_indent = indent
+            }
+            if indent == plugins_child_indent {
+                if yaml_after_key(trimmed, "enabled:") is .Some(after) {
+                    let (val, comment) = yaml_split_comment(after)
+                    let csuf: str = yaml_comment_suffix(comment)
+                    has_enabled = true
+                    inserted_enabled = true
+                    if val.len() == 0u64 {
+                        let item_ind: u64 = yaml_next_seq_indent(lines, i + 1u64, plugins_child_indent)
+                        out.push(line)
+                        out.push("${yaml_spaces(item_ind)}- bloodgrep")
+                        continue
+                    } else if val.starts_with("[") && val.ends_with("]") {
+                        let items: Vec<(str, str)> = yaml_parse_flow_list(val)?
+                        items.push(("bloodgrep", "bloodgrep"))
+                        out.push("${yaml_spaces(indent)}enabled: ${yaml_format_flow_list(items)}$csuf")
+                        continue
+                    } else {
+                        fail YamlError { why: "unsupported 'plugins.enabled' format in config.yaml (expected block list or single-line [...] list)" }
+                    }
+                }
+            }
         }
         out.push(line)
     }
     if section == "plugins" && !inserted_enabled && !has_enabled {
-        out.push("  enabled:")
-        out.push("    - bloodgrep")
+        let ci: u64 = if plugins_child_indent > 0u64 { plugins_child_indent } else { 2u64 }
+        out.push("${yaml_spaces(ci)}enabled:")
+        out.push("${yaml_spaces(ci + 2u64)}- bloodgrep")
         inserted_enabled = true
     }
     if !has_mcp && !inserted_mcp {

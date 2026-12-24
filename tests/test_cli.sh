@@ -487,4 +487,86 @@ def run(extra):
 assert run([])==run(["--no-daemon"])==run(["--scan"])
 PYEOF
 
+# daemon idle-connection flood + slowloris + oversized header hardening (issue #4)
+python3 - "$TRI" "$WORK/live" "$BLOODGREP_RUNTIME_DIR/daemon.info" <<'PYEOF' && say "ok   daemon resists idle/slowloris/oversized flood (issue #4)" || { say "FAIL daemon idle/slowloris/oversized flood"; FAIL=1; }
+import socket,struct,subprocess,sys,time
+tri,repo,info_path=sys.argv[1],sys.argv[2],sys.argv[3]
+parts=open(info_path).read().strip().split("\t")
+port=int(parts[2])
+hostile=[]
+try:
+    for _ in range(12):
+        s=socket.create_connection(("127.0.0.1",port),timeout=2)
+        hostile.append(s)
+    for _ in range(2):
+        s=socket.create_connection(("127.0.0.1",port),timeout=2)
+        s.sendall(b"\x21\x00")
+        hostile.append(s)
+    s_big=socket.create_connection(("127.0.0.1",port),timeout=2)
+    s_big.sendall(struct.pack("<I",128*1024*1024))
+    hostile.append(s_big)
+
+    t0=time.monotonic()
+    p1=subprocess.run([tri,"daemon","status"],capture_output=True,text=True,timeout=5)
+    assert p1.returncode==0, (p1.returncode,p1.stdout,p1.stderr)
+    assert (time.monotonic()-t0)<4.0
+
+    t1=time.monotonic()
+    p2=subprocess.run([tri,"search","LIVE_KEEP_TOK",repo,"-l"],capture_output=True,text=True,timeout=5)
+    assert p2.returncode==0 and "keep.txt" in p2.stdout, (p2.returncode,p2.stdout,p2.stderr)
+    assert (time.monotonic()-t1)<4.0
+finally:
+    for s in hostile:
+        try: s.close()
+        except OSError: pass
+PYEOF
+
+# wedged daemon client deadline + session-start recovery (issue #4)
+python3 - "$TRI" "$WORK/live" "$WORK/rt_wedged" <<'PYEOF' && say "ok   client deadlines recover from wedged daemon (issue #4)" || { say "FAIL client deadlines against wedged daemon"; FAIL=1; }
+import json,os,socket,subprocess,sys,threading,time
+tri,repo,rt=sys.argv[1],sys.argv[2],sys.argv[3]
+os.makedirs(rt,exist_ok=True)
+ver=subprocess.run([tri,"--version"],capture_output=True,text=True,check=True).stdout.strip().split()[-1]
+srv=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+srv.bind(("127.0.0.1",0))
+srv.listen(16)
+srv.settimeout(0.2)
+port=srv.getsockname()[1]
+stop=threading.Event()
+held=[]
+def accept_loop():
+    while not stop.is_set():
+        try:
+            c,_=srv.accept()
+            held.append(c)
+        except socket.timeout:
+            pass
+        except OSError:
+            break
+th=threading.Thread(target=accept_loop,daemon=True)
+th.start()
+env=os.environ.copy()
+env["BLOODGREP_RUNTIME_DIR"]=rt
+try:
+    with open(os.path.join(rt,"daemon.info"),"w") as f:
+        f.write(f"{ver}\t999999\t{port}\t{'00'*32}\t256\n")
+    t0=time.monotonic()
+    p1=subprocess.run([tri,"daemon","status"],capture_output=True,text=True,env=env,timeout=5)
+    assert p1.returncode==1 and "not running" in p1.stdout, (p1.returncode,p1.stdout,p1.stderr)
+    assert (time.monotonic()-t0)<5.0
+
+    t1=time.monotonic()
+    p2=subprocess.run([tri,"hook","session-start","--agent","claude"],input=json.dumps({"cwd":repo}),capture_output=True,text=True,env=env,timeout=8)
+    assert p2.returncode==0, (p2.returncode,p2.stdout,p2.stderr)
+    assert (time.monotonic()-t1)<8.0
+finally:
+    subprocess.run([tri,"daemon","stop"],capture_output=True,env=env,timeout=5)
+    stop.set()
+    srv.close()
+    for c in held:
+        try: c.close()
+        except OSError: pass
+    th.join(timeout=2)
+PYEOF
+
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

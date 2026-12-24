@@ -123,7 +123,7 @@ test "discovery write_info read_info remove_info round trip" {
 
 test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and detach" {
     provide { std.sys.Host } {
-        provide { std.os.Libc } {
+        provide { std.os.Libc, SockTimeoutSys } {
             provide { std.tasks.PoolTasks } {
             let base: str = "/tmp/bloodgrep-daemon-e2e-${std.sys.Process.pid()}"
             let rt: str = "$base/rt"
@@ -151,7 +151,7 @@ test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and de
     }
 }
 
-priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc } {
+priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
     let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
     let maybe_info: Option<DaemonInfo> = .None
     while bloodgrep.index.now_ms() < deadline {
@@ -250,4 +250,153 @@ priv fn run_e2e_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
 
     // Shutdown removes daemon.info cleanly.
     let _ = send_rpc(info, encode_shutdown_req(info.token))
+}
+
+test "daemon resists idle connection flood and rejects oversized or unauthenticated frames before reading body" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, SockTimeoutSys } {
+            provide { std.tasks.PoolTasks } {
+                let base: str = "/tmp/bloodgrep-daemon-dos-${std.sys.Process.pid()}"
+                let rt: str = "$base/rt"
+                let repo: str = "$base/repo"
+                let _ = try std.sys.Fs.remove_tree(base)
+                defer { let _ = try std.sys.Fs.remove_tree(base) }
+                std.sys.Fs.make_dir_all(repo)?
+                std.sys.write_text("$repo/a.txt", "alpha DOS_NEEDLE_OK\n")?
+                let _ = try bloodgrep.index.refresh(repo, bloodgrep.files.walked_parallel(repo, bloodgrep.files.Filters {}), true)
+
+                scope {
+                    let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        run_dos_client(rt, repo)
+                    }
+                    let _ = try run_server_cfg(rt, 16u64, "test-dos", 60_000u64, 60_000u64)
+                    std.tasks.Task.join_ok(move cli)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_dos_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
+    let deadline: u64 = bloodgrep.index.now_ms() + 3000u64
+    let maybe_info: Option<DaemonInfo> = .None
+    while bloodgrep.index.now_ms() < deadline {
+        if read_info(rt) is .Some(i) {
+            if probe_ping(i) is .Some(_) {
+                maybe_info = .Some(i)
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let .Some(info) = maybe_info else { assert false; return }
+
+    // Open 12 idle connections (> CONN_WORKERS = 8) without sending any bytes.
+    let idle: Vec<std.os.Fd> = std.Vec.new_linear()
+    let ts: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 })
+    for _i in 0u64..12u64 {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) is .Ok(fd) {
+            std.Vec.push_linear(mut idle, move fd)
+        }
+    }
+    assert std.Vec.len_linear(idle) == 12u64
+
+    // While all 12 idle sockets stay open, ping and search must still complete within 3s.
+    let t0: u64 = bloodgrep.index.now_ms()
+    assert probe_ping_timeout(info, 3000u64) is .Some(_)
+    let req: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "DOS_NEEDLE_OK",
+        rules: bloodgrep.query.Rules {}, files_with_matches: true, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    assert send_rpc_timeout(info, encode_search_req(info.token, req), 3000u64) is .Ok(_)
+    assert (bloodgrep.index.now_ms() - t0) < 3000u64
+
+    // Oversized header (128 MiB, no body sent) must be refused immediately (< 500 ms).
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) is .Ok(fd_big) {
+        let t_big: u64 = bloodgrep.index.now_ms()
+        let hdr_big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+        hdr_big.push_u32_le((128u64 * 1024u64 * 1024u64).to_u32())
+        let _ = try std.sys.Net.send_from(fd_big, hdr_big, 0u64)
+        let resp_big: std.Result<Vec<u8>, std.sys.IoError> = try read_frame_deadline(fd_big, MAX_FRAME_BYTES, t_big + 500u64)
+        std.sys.Net.close_quiet(move fd_big)
+        match resp_big {
+            .Ok(b) => assert b.len() > 0u64 && b[0u64] == STATUS_REFUSED,
+            .Err(_) => assert false,
+        }
+        assert (bloodgrep.index.now_ms() - t_big) < 500u64
+    } else {
+        assert false
+    }
+
+    // Wrong token with declared 1 MiB body (no payload sent) must be refused immediately (< 500 ms).
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(info.port), ts)) is .Ok(fd_bad) {
+        let t_bad: u64 = bloodgrep.index.now_ms()
+        let hdr_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(37u64)
+        hdr_bad.push_u32_le((1024u64 * 1024u64).to_u32())
+        for _j in 0u64..32u64 { hdr_bad.push_byte(0xAAu8) }
+        hdr_bad.push_byte(OP_SEARCH)
+        let _ = try std.sys.Net.send_from(fd_bad, hdr_bad, 0u64)
+        let resp_bad: std.Result<Vec<u8>, std.sys.IoError> = try read_frame_deadline(fd_bad, MAX_FRAME_BYTES, t_bad + 500u64)
+        std.sys.Net.close_quiet(move fd_bad)
+        match resp_bad {
+            .Ok(b) => assert b.len() > 0u64 && b[0u64] == STATUS_REFUSED,
+            .Err(_) => assert false,
+        }
+        assert (bloodgrep.index.now_ms() - t_bad) < 500u64
+    } else {
+        assert false
+    }
+
+    std.Vec.drain_with(move idle, { move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) })
+    let _ = send_rpc_timeout(info, encode_shutdown_req(info.token), 2000u64)
+}
+
+test "client RPC times out cleanly against a wedged server" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, SockTimeoutSys } {
+            provide { std.tasks.PoolTasks } {
+                let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+                let port: u16 = match (try std.sys.Net.local_port(listener)) {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move listener)
+                        fail e
+                    },
+                }
+                let tok: Vec<u8> = []
+                for _i in 0u64..32u64 { tok.push(1u8) }
+                let info: DaemonInfo = DaemonInfo {
+                    version: "test-wedge",
+                    pid: 1u32,
+                    port: port,
+                    token: tok.clone(),
+                    cache_mb: 16u64,
+                }
+                let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1u64)
+                match move std.sync.Channel.send(lch, move listener) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                }
+                scope {
+                    let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        if move (try lch.recv()) is .Ok(srv_listener) {
+                            if (try std.sys.Net.accept(srv_listener)) is .Ok(conn) {
+                                std.sys.Clock.sleep(std.time.nanos(2_000_000_000u64))
+                                std.sys.Net.close_quiet(move conn)
+                            }
+                            std.sys.Net.close_quiet(move srv_listener)
+                        }
+                    }
+                    let t0: u64 = bloodgrep.index.now_ms()
+                    let res: std.Result<Vec<u8>, str> = send_rpc_timeout(info, encode_ping_req(tok), 250u64)
+                    let elapsed: u64 = bloodgrep.index.now_ms() - t0
+                    assert res is .Err(_)
+                    assert elapsed < 1500u64
+                    std.tasks.Task.join_ok(move srv)
+                }
+                std.sync.Channel.close_drain(move lch, { move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) })
+            }
+        }
+    }
 }

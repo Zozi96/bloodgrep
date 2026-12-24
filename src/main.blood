@@ -27,23 +27,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
         rest.push(args[i].clone())
         i += 1
     }
-    if cmd == "search" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return cli.search(rest, VERSION) } } }
-    if cmd == "index" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
-    if cmd == "status" { provide { std.os.Libc } { return cli.status(rest) } }
-    if cmd == "drop" { provide { std.os.Libc } { return cli.drop(rest) } }
-    if cmd == "daemon" { provide { std.os.Libc } { return cli.daemon_cmd(rest, VERSION) } }
+    if cmd == "search" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.search(rest, VERSION) } } }
+    if cmd == "index" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
+    if cmd == "status" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.status(rest) } }
+    if cmd == "drop" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.drop(rest) } }
+    if cmd == "daemon" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.daemon_cmd(rest, VERSION) } }
     // Not in usage: detached global daemon process.
-    if cmd == "daemon-run" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return daemon.run_daemon_args(rest, VERSION) } } }
+    if cmd == "daemon-run" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return daemon.run_daemon_args(rest, VERSION) } } }
     if cmd == "setup" { return integrate.run_setup(rest, VERSION) }
-    if cmd == "doctor" { provide { std.os.Libc } { return integrate.run_doctor(rest, VERSION) } }
-    if cmd == "hook" { provide { std.os.Libc } { return hook.run_cli(rest, VERSION) } }
-    if cmd == "uninstall" { provide { std.os.Libc } { return cli.uninstall(rest) } }
+    if cmd == "doctor" { provide { std.os.Libc, daemon.SockTimeoutSys } { return integrate.run_doctor(rest, VERSION) } }
+    if cmd == "hook" { provide { std.os.Libc, daemon.SockTimeoutSys } { return hook.run_cli(rest, VERSION) } }
+    if cmd == "uninstall" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.uninstall(rest) } }
     if cmd == "mcp" {
         let .Some(limit_s) = cli.parse_mcp_timeout(rest) else { return 2 }
         return mcp.run(limit_s, VERSION)
     }
     // Not in usage: only the MCP server starts it.
-    if cmd == "mcp-worker" { provide { std.os.Libc } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION) } } }
+    if cmd == "mcp-worker" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return mcp.run_worker(VERSION) } } }
     if cmd == "--version" || cmd == "version" {
         cli.say("bloodgrep $VERSION")
         return 0

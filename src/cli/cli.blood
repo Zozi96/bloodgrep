@@ -29,7 +29,7 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
 }
 
-pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let options: bloodgrep.search.Options = bloodgrep.search.Options {}
     let shape: bloodgrep.budget.Shape = bloodgrep.budget.Shape {}
     let rules: bloodgrep.query.Rules = bloodgrep.query.Rules {}
@@ -163,7 +163,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
     if found.total > 0 { 0 } else { 1 }
 }
 
-pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let root: str = "."
     let have_root: bool = false
     let rebuild: bool = false
@@ -215,7 +215,7 @@ priv fn println(s: str) needs { std.sys.Stdio } {
 pub fn say(line: str) needs { std.sys.Stdio } { println(bloodgrep.budget.one_line(line)) }
 pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(bloodgrep.budget.one_line(line)) }
 
-pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let root: str = "."
     let have_root: bool = false
     for a in args {
@@ -255,7 +255,7 @@ pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
     0
 }
 
-pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let root: str = "."
     let have_root: bool = false
     for a in args {
@@ -279,7 +279,7 @@ pub fn drop(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
     0
 }
 
-pub fn daemon_cmd(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn daemon_cmd(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     if args.len() == 0u64 {
         complain("bloodgrep daemon: expected start, stop, or status")
         return 2
@@ -375,7 +375,7 @@ priv fn parse_uninstall_args(args: Vec<str>) -> Option<UninstallArgs> needs { st
     .Some(opts)
 }
 
-pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let .Some(opts) = parse_uninstall_args(args) else { return 2 }
     let self_path: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => {
         complain("bloodgrep uninstall: cannot determine running binary path")
@@ -404,7 +404,7 @@ pub fn uninstall(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
 
 priv const CONFIRM_MAX_BYTES: u64 = 256
 
-priv fn uninstall_run(dry_run: bool, yes: bool, keep_integrations: bool, self_path: str, path_env: Option<str>, home_dir: Option<str>, invoked_as: Option<str>, expected_self_id: Option<std.sys.FileId>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } {
+priv fn uninstall_run(dry_run: bool, yes: bool, keep_integrations: bool, self_path: str, path_env: Option<str>, home_dir: Option<str>, invoked_as: Option<str>, expected_self_id: Option<std.sys.FileId>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, bloodgrep.daemon.SockTimeoutSys } {
     let p: bloodgrep.uninstall.Plan = try {
         bloodgrep.uninstall.plan(self_path, path_env, home_dir, invoked_as, expected_self_id)?
     } catch { bloodgrep.uninstall.Error { why } => {

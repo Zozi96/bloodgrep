@@ -28,7 +28,58 @@ pub const ROUTE_SCAN: u8 = 1u8
 pub const ROUTE_FEW_FILES: u8 = 2u8
 pub const ROUTE_NO_INDEX: u8 = 3u8
 
-priv const MAX_FRAME_BYTES: u64 = 128u64 * 1024u64 * 1024u64 // 128 MiB
+pub const MAX_REQ_FRAME_BYTES: u64 = 4u64 * 1024u64 * 1024u64 // 4 MiB
+pub const MAX_FRAME_BYTES: u64 = 128u64 * 1024u64 * 1024u64 // 128 MiB
+
+priv const SO_RCVTIMEO: i32 = match std.os.target() { .Linux => 20i32, .MacOs | .Windows => 4102i32, .Wasm => 0i32 }
+priv const SO_SNDTIMEO: i32 = match std.os.target() { .Linux => 21i32, .MacOs | .Windows => 4101i32, .Wasm => 0i32 }
+
+@derive(Copy)
+@repr(C)
+priv struct SockTimeval {
+    sec: i64,
+    usec: i64,
+}
+
+@target(os: "linux", os: "macos")
+pub shareable extern service SockTimeoutSys {
+    fn setsockopt_tv(fd: i32, level: i32, name: i32, value: SockTimeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+}
+
+priv fn set_sock_timeout_ms(fd: std.os.Fd, opt: i32, ms: u64) needs { std.os.Libc, SockTimeoutSys } {
+    if opt == 0i32 || std.os.target() is .Wasm { return }
+    let eff_ms: u64 = if ms == 0u64 { 1u64 } else { ms }
+    if std.os.target() is .Windows {
+        let clamped: i32 = if eff_ms > 2_147_483_647u64 { 2_147_483_647i32 } else { eff_ms.to_i32() }
+        let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, opt, clamped)
+        return
+    }
+    let tv: SockTimeval = SockTimeval {
+        sec: (eff_ms / 1000u64).to_i64(),
+        usec: ((eff_ms % 1000u64) * 1000u64).to_i64(),
+    }
+    let raw: i32 = fd.borrow().raw_fd()
+    loop {
+        let got: std.os.Attempt<()> = try {
+            let _ = SockTimeoutSys.setsockopt_tv(raw, std.os.SOL_SOCKET, opt, tv, 16u32)?
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        match got {
+            .Again => continue,
+            _ => break,
+        }
+    }
+}
+
+pub fn set_recv_timeout_ms(fd: std.os.Fd, ms: u64) needs { std.os.Libc, SockTimeoutSys } {
+    set_sock_timeout_ms(fd, SO_RCVTIMEO, ms)
+}
+
+pub fn set_send_timeout_ms(fd: std.os.Fd, ms: u64) needs { std.os.Libc, SockTimeoutSys } {
+    set_sock_timeout_ms(fd, SO_SNDTIMEO, ms)
+}
 
 pub struct ProtoError { pub why: str }
 
@@ -89,6 +140,30 @@ pub fn write_frame(fd: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.
     }
 }
 
+/// Framed send bounded by monotonic `deadline_ms` (shrinking `SO_SNDTIMEO` as the deadline approaches).
+pub fn write_frame_deadline(fd: std.os.Fd, body: [u8], deadline_ms: u64) needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } fails { std.sys.IoError } {
+    let total: u64 = 4u64 + body.len
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    frame.push_u32_le(body.len.to_u32())
+    frame.push_bytes(body)
+    let sent: u64 = 0u64
+    let have_set: bool = false
+    let last_set_ms: u64 = 0u64
+    while sent < total {
+        let now: u64 = bloodgrep.index.now_ms()
+        if now >= deadline_ms { fail std.sys.IoError { kind: .TimedOut, path: "daemon-ipc" } }
+        let left_ms: u64 = deadline_ms - now
+        if !have_set || left_ms + 50u64 < last_set_ms {
+            set_send_timeout_ms(fd, left_ms)
+            last_set_ms = left_ms
+            have_set = true
+        }
+        let n: u64 = std.sys.Net.send_from(fd, frame, sent)?
+        if n == 0u64 { fail std.sys.IoError { kind: .UnexpectedEof, path: "daemon-ipc" } }
+        sent += n
+    }
+}
+
 pub fn read_frame(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
     let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
     read_exact(fd, mut hdr, 4u64)?
@@ -99,6 +174,38 @@ pub fn read_frame(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sy
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
     read_exact(fd, mut body, body_len)?
     std.bytes.Bytes.into_vec(move body)
+}
+
+/// Framed receive enforcing `max_bytes` and bounded by monotonic `deadline_ms`.
+pub fn read_frame_deadline(fd: std.os.Fd, max_bytes: u64, deadline_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } fails { std.sys.IoError } {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    read_exact_deadline(fd, mut hdr, 4u64, deadline_ms)?
+    let body_len: u64 = std.bytes.load_u32_le(hdr.view_of(), 0u64).to_u64()
+    if body_len > max_bytes {
+        fail std.sys.IoError { kind: .Invalid, path: "daemon-ipc" }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    read_exact_deadline(fd, mut body, body_len, deadline_ms)?
+    std.bytes.Bytes.into_vec(move body)
+}
+
+/// Read until `out.len() == want`, shrinking `SO_RCVTIMEO` toward `deadline_ms` to stop slowloris clients.
+pub fn read_exact_deadline(fd: std.os.Fd, mut out: std.bytes.Bytes, want: u64, deadline_ms: u64) needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } fails { std.sys.IoError } {
+    let have_set: bool = false
+    let last_set_ms: u64 = 0u64
+    while out.len() < want {
+        let now: u64 = bloodgrep.index.now_ms()
+        if now >= deadline_ms { fail std.sys.IoError { kind: .TimedOut, path: "daemon-ipc" } }
+        let left_ms: u64 = deadline_ms - now
+        if !have_set || left_ms + 50u64 < last_set_ms {
+            set_recv_timeout_ms(fd, left_ms)
+            last_set_ms = left_ms
+            have_set = true
+        }
+        let rem: u64 = want - out.len()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut out, rem)?
+        if n == 0u64 { fail std.sys.IoError { kind: .UnexpectedEof, path: "daemon-ipc" } }
+    }
 }
 
 priv fn read_exact(fd: std.os.Fd, mut out: std.bytes.Bytes, want: u64) needs { std.sys.Net } fails { std.sys.IoError } {

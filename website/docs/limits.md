@@ -8,10 +8,10 @@ description: "bloodgrep's current limits, stated upfront: Blood pre-alpha pin, n
 Read this before adopting. These limits are also stated in the repo
 README, upfront, on purpose.
 
-- **Blood 0.0.21 is pre-alpha.** bloodgrep is written 100% in
+- **Blood 0.0.22 is pre-alpha.** bloodgrep is written 100% in
   [Blood](https://github.com/anomalyco/blood), a young pre-alpha language
   whose compiler and standard library evolve rapidly. bloodgrep pins
-  Blood **0.0.21** strictly; newer Blood releases may break source builds
+  Blood **0.0.22** strictly; newer Blood releases may break source builds
   until updated. Use the prebuilt binary installer if you do not plan to
   build from source.
 - **Platform and CI coverage.** Prebuilt binaries and CI cover Linux

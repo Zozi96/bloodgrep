@@ -13,7 +13,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/b
 command -v bloodgrep && bloodgrep --version
 ```
 
-Or build from source with Clang 16+ and **Blood 0.0.21** (exact pin):
+Or build from source with Clang 16+ and **Blood 0.0.22** (exact pin):
 
 ```sh
 git clone https://github.com/Zozi96/bloodgrep && cd bloodgrep

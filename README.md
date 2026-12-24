@@ -6,7 +6,7 @@
 
 <p>
   <a href="#install"><img src="https://img.shields.io/badge/version-0.2.1-dc1f3a?style=flat-square" alt="version 0.2.1"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.21%20pre--alpha-d97706?style=flat-square" alt="Blood 0.0.21 pre-alpha"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.22%20pre--alpha-d97706?style=flat-square" alt="Blood 0.0.22 pre-alpha"></a>
   <a href="#mcp"><img src="https://img.shields.io/badge/MCP-4%20tools-06b6d4?style=flat-square" alt="MCP 4 tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/Agents-6%20native-8b5cf6?style=flat-square" alt="6 native coding agents"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/vs%20tgrep-1.5x%E2%80%9315.3x-10b981?style=flat-square" alt="1.5x to 15.3x faster than tgrep-serve"></a>
@@ -33,8 +33,8 @@
 > [!WARNING]
 > **Read before adopting — Blood status & current limits**
 >
-> - **Blood `0.0.21` is pre-alpha:** `bloodgrep` is written 100% in [Blood](https://github.com/anomalyco/blood), a young pre-alpha language whose compiler and standard library evolve rapidly. `bloodgrep` pins Blood **0.0.21** strictly; newer Blood releases may break source builds until updated. Use the prebuilt binary installer below if you do not plan to build from source.
-> - **Platform & CI coverage:** Prebuilt binaries and CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.21` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
+> - **Blood `0.0.22` is pre-alpha:** `bloodgrep` is written 100% in [Blood](https://github.com/anomalyco/blood), a young pre-alpha language whose compiler and standard library evolve rapidly. `bloodgrep` pins Blood **0.0.22** strictly; newer Blood releases may break source builds until updated. Use the prebuilt binary installer below if you do not plan to build from source.
+> - **Platform & CI coverage:** Prebuilt binaries and CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.22` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
 > - **Line-based text search (not AST or a full `rg` replacement):** No `--symbols` annotations yet, no context lines (`-A`/`-B`/`-C`), no glob/type filters (`-g`/`--glob`, `-t`/`--type`), no multiline (`-U`), and no PCRE lookaround/backreferences (regex cap `4,096 B`, `-F` literal cap `1 MiB`). Agent hooks automatically pass unsupported `grep`/`rg` commands through untouched.
 > - **Index, freshness & cache boundaries:** Unindexed repos below **2,000 examinable files** **Scan** directly (once indexed, the **Index** is always used). Freshness relies on `mtime + size` — an edit that preserves both needs `bloodgrep index --rebuild`. Broadened filters (`--hidden`, `--no-ignore`, `--include-noise`) and queries without **Required Text** degrade explicitly on `stderr`. The daemon's LRU RAM cache skips individual files larger than **4 MiB**.
 > - **Fast-moving agent schemas:** External coding-agent hook and plugin formats change quickly; run `bloodgrep doctor` anytime to verify installed integrations.
@@ -91,7 +91,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/b
 ```
 
 <details>
-<summary><strong>Build from source (requires pinned Blood 0.0.21 + Clang 16+)</strong></summary>
+<summary><strong>Build from source (requires pinned Blood 0.0.22 + Clang 16+)</strong></summary>
 
 <br>
 
@@ -293,7 +293,7 @@ Text output that leaves something out says how much in its last line (also with 
 
 ## Built with Blood
 
-bloodgrep is a personal project by [Zozi](https://github.com/Zozi96), designed and written by one person, and it is implemented **100% in [Blood](https://github.com/anomalyco/blood)**, the pre-alpha systems language from Anomaly ([blood-lang.org](https://blood-lang.org)): the index, the daemon, the MCP server, and all six agent integrations are Blood code, with no custom C or Rust. Blood is **pre-alpha** and changes fast, so bloodgrep pins Blood **0.0.21** exactly; if you build from source, expect the pin to matter. The full documentation site lives at **[zozi96.github.io/bloodgrep](https://zozi96.github.io/bloodgrep/)**.
+bloodgrep is a personal project by [Zozi](https://github.com/Zozi96), designed and written by one person, and it is implemented **100% in [Blood](https://github.com/anomalyco/blood)**, the pre-alpha systems language from Anomaly ([blood-lang.org](https://blood-lang.org)): the index, the daemon, the MCP server, and all six agent integrations are Blood code, with no custom C or Rust. Blood is **pre-alpha** and changes fast, so bloodgrep pins Blood **0.0.22** exactly; if you build from source, expect the pin to matter. The full documentation site lives at **[zozi96.github.io/bloodgrep](https://zozi96.github.io/bloodgrep/)**.
 
 **Contributions and feedback are welcome.** Try it with your agent, open an [issue](https://github.com/Zozi96/bloodgrep/issues) when something confuses it (or you), or send a PR: [CONTRIBUTING.md](CONTRIBUTING.md) covers building with the pinned Blood and running the test harnesses.
 

@@ -6,7 +6,7 @@ description: "bloodgrep is indexed code search built for coding agents, written 
 # Introduction
 
 :::warning[Pre-alpha foundations, stated upfront]
-bloodgrep is written in Blood 0.0.21 (pre-alpha) and is a line-based
+bloodgrep is written in Blood 0.0.22 (pre-alpha) and is a line-based
 search tool, not a full ripgrep replacement: no context lines, no glob
 filters, no PCRE lookaround. The complete list is on the
 [Status and limits](./limits.md) page.

@@ -12,7 +12,7 @@ bloodgrep doctor
 
 Pass `sh -s -- --no-setup` to install only the binary without configuring agents. Pass `--version X.Y.Z --dir DIR` to pick a specific version and directory.
 
-If no release is published yet, build from source. That needs Clang 16+ and [Blood](https://github.com/anomalyco/blood) **0.0.21 exactly**: Blood is pre-alpha and another version may not build bloodgrep. If `blood --version` reports another version, tell the user instead of changing it.
+If no release is published yet, build from source. That needs Clang 16+ and [Blood](https://github.com/anomalyco/blood) **0.0.22 exactly**: Blood is pre-alpha and another version may not build bloodgrep. If `blood --version` reports another version, tell the user instead of changing it.
 
 ```sh
 git clone https://github.com/Zozi96/bloodgrep && cd bloodgrep

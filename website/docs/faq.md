@@ -40,7 +40,7 @@ the same portable Blood APIs but has no prebuilt binary yet and is
 untested in CI.
 
 ## Blood is pre-alpha. Does that make bloodgrep risky?
-bloodgrep pins Blood 0.0.21 exactly, ships as a single prebuilt binary
+bloodgrep pins Blood 0.0.22 exactly, ships as a single prebuilt binary
 (nothing to compile for end users), and its entire behavior is covered by
 unit, CLI, MCP, installer, integration, and parity suites that run on
 three OS targets for every release.

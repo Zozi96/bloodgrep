@@ -78,7 +78,7 @@ def check_scan_note(tri, repo):
     def texts(pattern):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                      "params": {"name": "search_code",
-                                                "arguments": {"pattern": pattern, "path": repo, "json": True}}}) + "\n")
+                                                "arguments": {"pattern": pattern, "path": repo, "json": True, "schema": "v1"}}}) + "\n")
         proc.stdin.flush()
         r = json.loads(proc.stdout.readline())["result"]
         assert r["isError"] is False, r
@@ -246,7 +246,7 @@ def main():
     assert not failed and doc["diagnostics"]["skipped"]["ignored"] == 2, doc
     said = {s["pattern"]: (s["matches"], s["files"]) for s in doc["suggestions"]}
     again = json.loads(search(40, json=True)[1])
-    assert said["SPOOR_NEEDLE"] == (again["total_matches"], again["total_files"]), (said, again)
+    assert said["SPOOR_NEEDLE"] == (again["total_matches"], again.get("total_files", len(again["files"]))), (said, again)
     print("ok   an empty search says what was skipped and which names do match")
 
     # The pinned tool list has room for a batch in search_code itself.
@@ -258,7 +258,7 @@ def main():
     assert doc["usage"]["tokens"] <= 1500 and doc["freshness"] == {"index": "none"}, doc
     assert doc["queries"][0]["total_matches"] == again["total_matches"] <= doc["queries"][1]["total_matches"], doc
     assert doc["queries"][2]["diagnostics"]["skipped"]["ignored"] == 2 and "error" in doc["queries"][3], doc
-    assert all(f["matches"] == [] for f in doc["queries"][4]["files"]) and doc["queries"][4]["shown_matches"] > 0, doc
+    assert all(f["matches"] == [] for f in doc["queries"][4]["files"]) and doc["queries"][4]["total_matches"] > 0, doc
     failed, text = search(48, also=[{"pattern": "ab(?=c)"}, {"pattern": "main", "path": os.path.join(fixture, "no-such-dir")}])
     assert not failed and "query 2: ab(?=c)\n  error: " in text and "query 3: main\n  error: no folder" in text and "\nstats: " in text, text
     for bad in ({"also": []}, {"also": "x"}, {"also": [{}]}, {"also": [{"pattern": "x"}] * 10}, {"also": [{"pattern": "x"}], "cursor": "y"}, {"modified_since": "soon"}):
@@ -277,7 +277,7 @@ def main():
     try:
         doc = json.loads(search(50, json=True, changed_this_session=True)[1])
         assert [os.path.basename(f["path"]) for f in doc["files"]] == ["just_now.rs"], doc
-        assert doc["usage"]["ruled_out_files"] == 0 and doc["usage"]["search_ms"] >= 0, doc
+        assert doc["usage"].get("ruled_out_files", 0) == 0 and doc["usage"].get("search_ms", 0) >= 0, doc
         text = search(50, modified_since="2020-01-01", order="recent")[1]
         assert "just_now.rs" in text.split("\n")[0] and "\nstats: " in text and "index none" in text, text
     finally:

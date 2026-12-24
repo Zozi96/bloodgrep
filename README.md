@@ -164,7 +164,9 @@ npx skills add Zozi96/bloodgrep
 ```
 
 It holds one skill, a folder in the open `SKILL.md` format, so copying it
-into an agent's skills folder works too.
+into an agent's skills folder works too. For evaluation with Claude Code,
+the repo also ships a `.claude-plugin/plugin.json` manifest and a
+`claude plugin eval` suite under [`evals/`](evals/README.md).
 
 ## Benchmarks
 

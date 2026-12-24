@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: handles-refused-pattern-and-leading-dash
+expected_outcome: |
+  answer.md lists the two files that literally contain --dry-run (excluding no--dry-run) and explains why bloodgrep refused lookbehind and parsed the leading dash as an option.
+context:
+  scaffold_script: place-files.sh

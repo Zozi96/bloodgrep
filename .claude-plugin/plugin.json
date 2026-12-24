@@ -1,0 +1,13 @@
+{
+  "name": "bloodgrep",
+  "version": "0.1.0",
+  "description": "Agent skill for searching code with bloodgrep (CLI and search_code MCP tool) within token budgets",
+  "author": {
+    "name": "Zozimo Fernandez",
+    "url": "https://github.com/Zozi96"
+  },
+  "homepage": "https://github.com/Zozi96/bloodgrep",
+  "repository": "https://github.com/Zozi96/bloodgrep",
+  "license": "MIT",
+  "keywords": ["bloodgrep", "code-search", "grep", "mcp", "trigram-index"]
+}

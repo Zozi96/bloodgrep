@@ -1,0 +1,879 @@
+namespace spoor.edit
+
+// Structured Edit operations (`rename_symbol`, `batch_replace`, `edit_symbol`,
+// `insert_after_symbol`), execution wrapper with post-edit Dangling Reference
+// check, and text / `spoor.edit/v1` JSON rendering (ADR-0006 §6).
+// Zero external dependencies, zero LLM tokens.
+
+// ---------------- identifier & keyword validation ----------------
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128u8
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128u8
+}
+
+priv fn is_valid_ident(name: str, allow_dash: bool) -> bool {
+    let b: [u8] = std.bytes.of_str(name)
+    if b.len == 0u64 || !is_ident_start(b[0u64]) { return false }
+    let prev_dash: bool = false
+    for i in 1u64..b.len {
+        let c: u8 = b[i]
+        if is_ident_byte(c) {
+            prev_dash = false
+        } else if allow_dash && c == '-' && !prev_dash && i + 1u64 < b.len {
+            prev_dash = true
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_reserved_keyword(name: str) -> bool {
+    let kws: [str; 31] = [
+        "if", "else", "elif", "for", "while", "loop", "return", "break", "continue",
+        "fn", "def", "func", "function", "fun", "class", "struct", "enum", "trait",
+        "interface", "let", "const", "var", "import", "from", "use", "true", "false",
+        "null", "None", "nil", "self",
+    ]
+    for kw in kws {
+        if name == kw { return true }
+    }
+    false
+}
+
+priv fn is_whole_word(d: [u8], from: u64, to: u64, dashes: bool) -> bool {
+    if from > 0u64 && is_ident_byte(d[from - 1u64]) { return false }
+    if to < d.len && is_ident_byte(d[to]) { return false }
+    if !dashes { return true }
+    if from > 0u64 && d[from - 1u64] == '-' {
+        if from >= 2u64 && is_ident_byte(d[from - 2u64]) { return false }
+    }
+    if to < d.len && d[to] == '-' {
+        if to + 1u64 < d.len && is_ident_byte(d[to + 1u64]) { return false }
+    }
+    true
+}
+
+// ---------------- GraphSnapshot Edge Confidence lookup ----------------
+
+priv fn file_rename_confidence(
+    snap: spoor.graph.GraphSnapshot,
+    rel: str,
+    old_name: str,
+    old_defs: Vec<u32>,
+) -> u8 {
+    let .Some(fid) = snap.file_id_of_path(rel) else {
+        return spoor.graph.CONF_NAME_MATCH
+    }
+    let old_def_set: Set<u32> = Set.new()
+    let def_file_set: Set<u32> = Set.new()
+    for did in old_defs {
+        let _ = old_def_set.insert(did)
+        if snap.def_at(did) is .Some(d) {
+            let _ = def_file_set.insert(d.file_id)
+        }
+    }
+    let best: u8 = 0u8
+    let file_defs: Vec<u32> = snap.defs_in_file(fid)
+    for fdid in file_defs {
+        if old_def_set.contains(fdid) {
+            best = spoor.graph.CONF_SCOPE_RESOLVED
+        }
+        for ce in snap.callees_of(fdid) {
+            if old_def_set.contains(ce.to_def) {
+                best = if best == 0u8 { ce.confidence } else { spoor.graph.conf_weakest(best, ce.confidence) }
+            }
+        }
+        for ce in snap.callers_of(fdid) {
+            if old_def_set.contains(ce.from_def) {
+                best = if best == 0u8 { ce.confidence } else { spoor.graph.conf_weakest(best, ce.confidence) }
+            }
+        }
+        for ie in snap.parents_of(fdid) {
+            if old_def_set.contains(ie.parent_def) {
+                best = if best == 0u8 { ie.confidence } else { spoor.graph.conf_weakest(best, ie.confidence) }
+            }
+        }
+        for ie in snap.children_of(fdid) {
+            if old_def_set.contains(ie.child_def) {
+                best = if best == 0u8 { ie.confidence } else { spoor.graph.conf_weakest(best, ie.confidence) }
+            }
+        }
+    }
+    if best == 0u8 {
+        for dep in snap.dependencies_of(fid) {
+            if def_file_set.contains(dep.to_file) {
+                best = if best == 0u8 { dep.confidence } else { spoor.graph.conf_weakest(best, dep.confidence) }
+            }
+        }
+    }
+    // Check if the file directly imports a module defining `old_name`.
+    if best == 0u8 && def_file_set.contains(fid) && old_defs.len() > 0u64 {
+        best = spoor.graph.CONF_SCOPE_RESOLVED
+    }
+    if best == 0u8 {
+        let _ = old_name
+        spoor.graph.CONF_NAME_MATCH
+    } else {
+        best
+    }
+}
+
+// ---------------- rename_symbol ----------------
+
+/// Build a language-aware `rename_symbol` Edit Plan across `files`
+/// (`(rel, abspath, bytes)`). Uses `spoor.symbols.lex_of` to separate code and
+/// import tokens from comments and string literals, skipping comments/strings
+/// unless opted in and counting them honestly in `skipped_comments_strings`.
+/// Enforces multi-file default `dry_run = true` when `expected_hashes` is empty.
+pub fn plan_rename_symbol(
+    repo_root: str,
+    old_name: str,
+    new_name: str,
+    files: Vec<(str, str, Vec<u8>)>,
+    snap_opt: Option<spoor.graph.GraphSnapshot>,
+    include_strings: bool,
+    include_comments: bool,
+    dry_run: bool,
+    expected_hashes: Map<str, str>,
+) -> EditPlan {
+    let _ = repo_root
+    if old_name.len() == 0u64 || new_name.len() == 0u64 {
+        return error_plan("rename_symbol", dry_run, "old_name and new_name must be non-empty")
+    }
+    if old_name == new_name {
+        return error_plan("rename_symbol", dry_run, "old_name and new_name are identical ('$old_name')")
+    }
+    let allow_dash: bool = old_name.contains("-")
+    if !is_valid_ident(old_name, allow_dash) {
+        return error_plan("rename_symbol", dry_run, "invalid old identifier name '$old_name'")
+    }
+    if !is_valid_ident(new_name, allow_dash) {
+        return error_plan("rename_symbol", dry_run, "invalid new identifier name '$new_name'")
+    }
+    if is_reserved_keyword(new_name) {
+        return error_plan("rename_symbol", dry_run, "cannot rename '$old_name' to reserved keyword '$new_name'")
+    }
+
+    let warnings: Vec<str> = []
+    let old_defs: Vec<u32> = []
+    match snap_opt {
+        .Some(snap) => {
+            if snap.valid {
+                let collisions: Vec<u32> = snap.defs_named(new_name)
+                if collisions.len() > 0u64 {
+                    let where_s: str = match snap.def_at(collisions[0u64]) {
+                        .Some(d) => "${snap.file_path(d.file_id)}:${d.line}",
+                        .None => "Code Graph",
+                    }
+                    return error_plan("rename_symbol", dry_run, "collision: Definition '$new_name' already exists at $where_s")
+                }
+                old_defs = snap.defs_named(old_name)
+                if old_defs.len() > 1u64 {
+                    warnings.push("multiple Definitions named '$old_name' found in Code Graph (${old_defs.len()}); verify every hunk before applying")
+                }
+            }
+        },
+        .None => {},
+    }
+
+    // Check scanned files for Definition collisions with `new_name` (even without a Code Graph).
+    for (rel, _abspath, bytes) in files {
+        let data: [u8] = bytes.view_of()
+        if data.len == 0u64 || spoor.files.is_binary(data) { continue }
+        if !spoor.symbols.mentions(data, new_name) { continue }
+        let (lang, _) = spoor.symbols.language_of(rel, data)
+        if lang == .None { continue }
+        let defs: Vec<spoor.symbols.Definition> = spoor.symbols.definitions(data, lang, new_name)
+        if defs.len() > 0u64 {
+            return error_plan("rename_symbol", dry_run, "collision: Definition '$new_name' already exists in $rel:${defs[0u64].line}")
+        }
+    }
+
+    let needle: Vec<u8> = std.bytes.of_str(old_name)
+    let repl_bytes: Vec<u8> = std.bytes.of_str(new_name)
+    let file_plans: Vec<FileEditPlan> = []
+    let total_repl: u64 = 0u64
+    let skipped_cs: u64 = 0u64
+
+    for (raw_rel, abspath, bytes) in files {
+        let rel: str = spoor.files.normalize_sep(raw_rel)
+        let data: [u8] = bytes.view_of()
+        if data.len == 0u64 || spoor.files.is_binary(data) { continue }
+        if !spoor.symbols.mentions(data, old_name) { continue }
+        let (lang, _) = spoor.symbols.language_of(rel, data)
+        if lang == .None {
+            warnings.push("$rel: skipped non-code/unsupported file containing '$old_name'")
+            continue
+        }
+        let dashes: bool = (lang is .Powershell | .Shell) || allow_dash
+        let (_code, tags_vec) = spoor.symbols.lex_of(data, lang)
+        let tags: [u8] = tags_vec.view_of()
+        let has_tags: bool = tags.len == data.len
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+        let cursor: u64 = 0u64
+        let search_at: u64 = 0u64
+        let file_repl: u64 = 0u64
+        while search_at < data.len {
+            let pos: u64 = std.bytes.find(data, search_at, data.len, needle.view_of())
+            if pos >= data.len { break }
+            let end: u64 = pos + needle.len()
+            if !is_whole_word(data, pos, end, dashes) {
+                search_at = pos + 1u64
+                continue
+            }
+            let tag: u8 = if has_tags { tags[pos] } else { spoor.symbols.LEX_CODE }
+            let should_rename: bool = if tag == spoor.symbols.LEX_CODE {
+                true
+            } else if tag == spoor.symbols.LEX_COMMENT {
+                if include_comments { true } else { skipped_cs += 1u64; false }
+            } else {
+                if include_strings { true } else { skipped_cs += 1u64; false }
+            }
+            if should_rename {
+                out.push_bytes(data[cursor..pos])
+                out.push_bytes(repl_bytes.view_of())
+                cursor = end
+                file_repl += 1u64
+            }
+            search_at = end
+        }
+        if file_repl == 0u64 { continue }
+        out.push_bytes(data[cursor..data.len])
+        let new_bytes: Vec<u8> = out.view_of().to_vec()
+        let old_text: str = std.text.from_utf8_lossy(data)
+        let new_text: str = std.text.from_utf8_lossy(new_bytes.view_of())
+        let diff: str = make_unified_diff(rel, old_text, new_text, 3u64)
+        let conf_u8: u8 = match snap_opt {
+            .Some(snap) => {
+                if snap.valid {
+                    file_rename_confidence(snap, rel, old_name, old_defs)
+                } else {
+                    spoor.graph.CONF_NAME_MATCH
+                }
+            },
+            .None => spoor.graph.CONF_NAME_MATCH,
+        }
+        let conf_name: str = spoor.graph.confidence_name(conf_u8)
+        if conf_u8 == spoor.graph.CONF_NAME_MATCH {
+            warnings.push("$rel: renamed via name_match (verify no unrelated symbol named '$old_name')")
+        }
+        let file_hash: str = spoor.read.format_hash_hex(spoor.read.content_hash(data))
+        file_plans.push(FileEditPlan {
+            rel: rel.clone(),
+            abspath: abspath.clone(),
+            ident: FileIdent {
+                rel: rel,
+                file_hash: file_hash,
+                mtime_ns: 0i64,
+                size: data.len.to_i64(),
+            },
+            old_bytes: bytes.clone(),
+            new_bytes: move new_bytes,
+            replacements: file_repl,
+            diff: diff,
+            confidence: conf_name,
+        })
+        total_repl += file_repl
+    }
+
+    let eff_dry_run: bool = dry_run
+    let err_msg: str = ""
+    if !dry_run {
+        if file_plans.len() > 1u64 && expected_hashes.len() == 0u64 {
+            eff_dry_run = true
+            err_msg = "multi-file rename_symbol defaults to dry_run=true; pass expected_hashes for all ${file_plans.len()} target files to apply"
+        } else if expected_hashes.len() > 0u64 {
+            for fp in file_plans {
+                let got_opt: Option<str> = match expected_hashes.lookup(fp.rel) {
+                    .Some(h) => .Some(h),
+                    .None => expected_hashes.lookup(fp.abspath),
+                }
+                match got_opt {
+                    .Some(h) => {
+                        if h != fp.ident.file_hash {
+                            eff_dry_run = true
+                            err_msg = "expected_hash mismatch for ${fp.rel} (expected $h, found ${fp.ident.file_hash})"
+                            break
+                        }
+                    },
+                    .None => {
+                        eff_dry_run = true
+                        err_msg = "missing expected_hash for target file ${fp.rel}"
+                        break
+                    },
+                }
+            }
+        }
+    }
+
+    EditPlan {
+        op: "rename_symbol",
+        dry_run: eff_dry_run,
+        applied: false,
+        files: move file_plans,
+        skipped_comments_strings: skipped_cs,
+        total_replacements: total_repl,
+        warnings: move warnings,
+        error: err_msg,
+    }
+}
+
+// ---------------- batch_replace ----------------
+
+priv fn replace_fixed_bytes(data: [u8], needle: [u8], repl: [u8]) -> (Vec<u8>, u64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    let cursor: u64 = 0u64
+    let count: u64 = 0u64
+    while cursor < data.len {
+        let pos: u64 = std.bytes.find(data, cursor, data.len, needle)
+        if pos >= data.len { break }
+        out.push_bytes(data[cursor..pos])
+        out.push_bytes(repl)
+        cursor = pos + needle.len
+        count += 1u64
+    }
+    if count == 0u64 { return (data.to_vec(), 0u64) }
+    out.push_bytes(data[cursor..data.len])
+    (out.view_of().to_vec(), count)
+}
+
+priv fn has_capture_ref(repl: str) -> bool {
+    let b: [u8] = std.bytes.of_str(repl)
+    if b.len < 2u64 { return false }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == '$' {
+            let nxt: u8 = b[i + 1u64]
+            if nxt == '$' || (nxt >= '0' && nxt <= '9') { return true }
+        }
+    }
+    false
+}
+
+priv fn expand_capture_repl(mut out: std.bytes.Bytes, repl: str, cap: regex.Captures, hay: str) {
+    let b: [u8] = std.bytes.of_str(repl)
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == '$' && i + 1u64 < b.len {
+            let nxt: u8 = b[i + 1u64]
+            if nxt == '$' {
+                out.push_byte('$')
+                i += 2u64
+                continue
+            }
+            if nxt >= '0' && nxt <= '9' {
+                let g: u64 = (nxt - '0').to_u64()
+                if cap.text(hay, g) is .Some(seg) {
+                    out.push_str(seg)
+                }
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+}
+
+priv fn replace_regex_bytes(
+    matcher: regex.Matcher,
+    data: [u8],
+    replacement: str,
+    use_caps: bool,
+    mut sc: regex.Scratch,
+) -> (Vec<u8>, u64) {
+    if use_caps {
+        match (try std.text.from_utf8_slice(data)) {
+            .Ok(hay) => {
+                let caps: Vec<regex.Captures> = matcher.captures_all(hay)
+                if caps.len() == 0u64 { return (data.to_vec(), 0u64) }
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+                let cursor: u64 = 0u64
+                for cap in caps {
+                    let sp: regex.Span = match cap.get(0u64) {
+                        .Some(s) => s,
+                        .None => continue,
+                    }
+                    out.push_bytes(data[cursor..sp.lo])
+                    expand_capture_repl(mut out, replacement, cap, hay)
+                    cursor = sp.hi
+                }
+                out.push_bytes(data[cursor..data.len])
+                return (out.view_of().to_vec(), caps.len())
+            },
+            .Err(_) => {},
+        }
+    }
+    let spans: buf<regex.Span> = std.buf.new()
+    matcher.find_all_bytes_into_scratch(data, mut sc, mut spans)
+    if spans.len() == 0u64 { return (data.to_vec(), 0u64) }
+    let repl_bytes: Vec<u8> = std.bytes.of_str(replacement)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    let cursor: u64 = 0u64
+    let n_spans: u64 = spans.len()
+    for si in 0u64..n_spans {
+        let sp: regex.Span = spans[si]
+        out.push_bytes(data[cursor..sp.lo])
+        out.push_bytes(repl_bytes.view_of())
+        cursor = sp.hi
+    }
+    out.push_bytes(data[cursor..data.len])
+    (out.view_of().to_vec(), n_spans)
+}
+
+/// Build a glob/type-scoped literal or regex `batch_replace` Edit Plan.
+pub fn plan_batch_replace(
+    repo_root: str,
+    pattern: str,
+    replacement: str,
+    fixed: bool,
+    globs: Vec<str>,
+    types: Vec<str>,
+    types_not: Vec<str>,
+    files: Vec<(str, str, Vec<u8>)>,
+    dry_run: bool,
+) -> EditPlan {
+    let _ = repo_root
+    if pattern.len() == 0u64 {
+        return error_plan("batch_replace", dry_run, "pattern must be non-empty")
+    }
+    let matcher_opt: Option<regex.Matcher> = if fixed {
+        .None
+    } else {
+        let parsed: regex.Parsed = match (try regex.parse_runtime(pattern)) {
+            .Ok(p) => move p,
+            .Err(e) => return error_plan("batch_replace", dry_run, "invalid regex '$pattern': ${e.why}"),
+        }
+        let opts: regex.CompileOptions = regex.CompileOptions { word: false, budget: regex.BudgetMode.ConstBounded }
+        let m: regex.Matcher = match (try regex.Matcher.from_parsed(parsed, opts)) {
+            .Ok(mm) => move mm,
+            .Err(e) => return error_plan("batch_replace", dry_run, "refused regex '$pattern': ${e.why}"),
+        }
+        .Some(move m)
+    }
+
+    let needle: Vec<u8> = std.bytes.of_str(pattern)
+    let repl_bytes: Vec<u8> = std.bytes.of_str(replacement)
+    let use_caps: bool = !fixed && has_capture_ref(replacement)
+    let sc: regex.Scratch = match matcher_opt {
+        .Some(m) => m.scratch(),
+        .None => regex.Scratch.new(),
+    }
+
+    let file_plans: Vec<FileEditPlan> = []
+    let total_repl: u64 = 0u64
+    let warnings: Vec<str> = []
+
+    for (raw_rel, abspath, bytes) in files {
+        let rel: str = spoor.files.normalize_sep(raw_rel)
+        if !spoor.files.matches_path_filters(rel, globs.clone(), types.clone(), types_not.clone()) {
+            continue
+        }
+        let data: [u8] = bytes.view_of()
+        if data.len == 0u64 || spoor.files.is_binary(data) { continue }
+        let (new_bytes, count) = match matcher_opt {
+            .Some(m) => replace_regex_bytes(m, data, replacement, use_caps, mut sc),
+            .None => replace_fixed_bytes(data, needle.view_of(), repl_bytes.view_of()),
+        }
+        if count == 0u64 { continue }
+        if std.bytes.eq(data, new_bytes.view_of()) { continue }
+        let old_text: str = std.text.from_utf8_lossy(data)
+        let new_text: str = std.text.from_utf8_lossy(new_bytes.view_of())
+        let diff: str = make_unified_diff(rel, old_text, new_text, 3u64)
+        let file_hash: str = spoor.read.format_hash_hex(spoor.read.content_hash(data))
+        file_plans.push(FileEditPlan {
+            rel: rel.clone(),
+            abspath: abspath.clone(),
+            ident: FileIdent {
+                rel: rel,
+                file_hash: file_hash,
+                mtime_ns: 0i64,
+                size: data.len.to_i64(),
+            },
+            old_bytes: bytes.clone(),
+            new_bytes: move new_bytes,
+            replacements: count,
+            diff: diff,
+            confidence: "name_match",
+        })
+        total_repl += count
+    }
+
+    if !dry_run && file_plans.len() > 1u64 {
+        warnings.push("multi-file batch_replace applying directly to ${file_plans.len()} files")
+    }
+
+    EditPlan {
+        op: "batch_replace",
+        dry_run: dry_run,
+        applied: false,
+        files: move file_plans,
+        skipped_comments_strings: 0u64,
+        total_replacements: total_repl,
+        warnings: move warnings,
+        error: "",
+    }
+}
+
+// ---------------- edit_symbol & insert_after_symbol ----------------
+
+priv struct RawLineBounds {
+    start: u64,
+    end: u64,
+    raw_end: u64,
+}
+
+priv fn raw_line_bounds(data: [u8]) -> Vec<RawLineBounds> {
+    let out: Vec<RawLineBounds> = []
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let nl: u64 = std.bytes.find_byte(data, pos, data.len, '\n')
+        let raw_end: u64 = if nl < data.len { nl + 1u64 } else { data.len }
+        let end: u64 = if nl > pos && data[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        out.push(RawLineBounds { start: pos, end: end, raw_end: raw_end })
+        pos = raw_end
+    }
+    out
+}
+
+priv fn detect_newline_bytes(data: [u8], span_start: u64, span_raw_end: u64) -> str {
+    if span_raw_end > span_start && data[span_raw_end - 1u64] == '\n' {
+        if span_raw_end >= span_start + 2u64 && data[span_raw_end - 2u64] == '\r' {
+            return "\r\n"
+        }
+        return "\n"
+    }
+    // Fall back to the file's dominant first line ending.
+    let nl: u64 = std.bytes.find_byte(data, 0u64, data.len, '\n')
+    if nl < data.len && nl > 0u64 && data[nl - 1u64] == '\r' { "\r\n" } else { "\n" }
+}
+
+priv fn validate_symbol_hash(
+    op: str,
+    rel: str,
+    symbol_name: str,
+    expected_hash: str,
+    slice_hash: str,
+    file_hash: str,
+    dry_run: bool,
+) -> str {
+    if !dry_run && expected_hash.len() == 0u64 {
+        return "$op requires expected_hash (Definition content_hash '$slice_hash' or file_hash '$file_hash') when dry_run=false"
+    }
+    if expected_hash.len() > 0u64 && expected_hash != slice_hash && expected_hash != file_hash {
+        return "expected_hash mismatch for '$symbol_name' in $rel (got $expected_hash; slice=$slice_hash, file=$file_hash)"
+    }
+    ""
+}
+
+/// Build an `edit_symbol` Edit Plan replacing a single Definition body matched
+/// via `spoor.read.slice_bytes`. When `!dry_run`, requires `expected_hash` to
+/// match either the Definition slice `content_hash` or the full `file_hash`.
+pub fn plan_edit_symbol(
+    repo_root: str,
+    rel: str,
+    abspath: str,
+    data: [u8],
+    symbol_name: str,
+    new_body: str,
+    expected_hash: str,
+    dry_run: bool,
+) -> EditPlan {
+    let _ = repo_root
+    let norm_rel: str = spoor.files.normalize_sep(rel)
+    let sr: spoor.read.ReadResult = spoor.read.slice_bytes(
+        .Symbol { path: norm_rel.clone(), name: symbol_name.clone() },
+        norm_rel.clone(),
+        data,
+        0u64,
+        0u64,
+        "edit",
+    )
+    if !sr.ok {
+        return error_plan("edit_symbol", dry_run, sr.note)
+    }
+    if sr.note.contains("definitions of") {
+        return error_plan("edit_symbol", dry_run, "ambiguous symbol '$symbol_name' in $norm_rel (${sr.note}); qualify as Type.method")
+    }
+    let hash_err: str = validate_symbol_hash("edit_symbol", norm_rel, symbol_name, expected_hash, sr.content_hash, sr.file_hash, dry_run)
+    if hash_err.len() > 0u64 {
+        return error_plan("edit_symbol", dry_run, hash_err)
+    }
+    let lines: Vec<RawLineBounds> = raw_line_bounds(data)
+    if sr.start_line == 0u64 || sr.end_line == 0u64 || sr.end_line > lines.len() {
+        return error_plan("edit_symbol", dry_run, "invalid Definition span for '$symbol_name' in $norm_rel")
+    }
+    let span_start: u64 = lines[sr.start_line - 1u64].start
+    let span_end: u64 = lines[sr.end_line - 1u64].raw_end
+    let had_nl: bool = span_end > span_start && data[span_end - 1u64] == '\n'
+    let nl_str: str = detect_newline_bytes(data, span_start, span_end)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + new_body.len())
+    out.push_bytes(data[0u64..span_start])
+    out.push_str(new_body)
+    if had_nl && new_body.len() > 0u64 && !new_body.ends_with("\n") {
+        out.push_str(nl_str)
+    }
+    out.push_bytes(data[span_end..data.len])
+    let new_bytes: Vec<u8> = out.view_of().to_vec()
+    if std.bytes.eq(data, new_bytes.view_of()) {
+        return EditPlan {
+            op: "edit_symbol",
+            dry_run: dry_run,
+            applied: false,
+            files: [],
+            skipped_comments_strings: 0u64,
+            total_replacements: 0u64,
+            warnings: [],
+            error: "",
+            slice_hash: sr.content_hash,
+        }
+    }
+    let old_text: str = std.text.from_utf8_lossy(data)
+    let new_text: str = std.text.from_utf8_lossy(new_bytes.view_of())
+    let diff: str = make_unified_diff(norm_rel, old_text, new_text, 3u64)
+    EditPlan {
+        op: "edit_symbol",
+        dry_run: dry_run,
+        applied: false,
+        files: [FileEditPlan {
+            rel: norm_rel.clone(),
+            abspath: abspath.clone(),
+            ident: FileIdent {
+                rel: norm_rel,
+                file_hash: sr.file_hash,
+                mtime_ns: 0i64,
+                size: data.len.to_i64(),
+            },
+            old_bytes: data.to_vec(),
+            new_bytes: move new_bytes,
+            replacements: 1u64,
+            diff: diff,
+            confidence: "scope_resolved",
+        }],
+        skipped_comments_strings: 0u64,
+        total_replacements: 1u64,
+        warnings: [],
+        error: "",
+        slice_hash: sr.content_hash,
+    }
+}
+
+/// Build an `insert_after_symbol` Edit Plan inserting `code_to_insert` cleanly
+/// after the Definition's closing line while preserving trailing newline style.
+pub fn plan_insert_after_symbol(
+    repo_root: str,
+    rel: str,
+    abspath: str,
+    data: [u8],
+    symbol_name: str,
+    code_to_insert: str,
+    expected_hash: str,
+    dry_run: bool,
+) -> EditPlan {
+    let _ = repo_root
+    let norm_rel: str = spoor.files.normalize_sep(rel)
+    if code_to_insert.len() == 0u64 {
+        return error_plan("insert_after_symbol", dry_run, "code_to_insert must be non-empty")
+    }
+    let sr: spoor.read.ReadResult = spoor.read.slice_bytes(
+        .Symbol { path: norm_rel.clone(), name: symbol_name.clone() },
+        norm_rel.clone(),
+        data,
+        0u64,
+        0u64,
+        "edit",
+    )
+    if !sr.ok {
+        return error_plan("insert_after_symbol", dry_run, sr.note)
+    }
+    if sr.note.contains("definitions of") {
+        return error_plan("insert_after_symbol", dry_run, "ambiguous symbol '$symbol_name' in $norm_rel (${sr.note}); qualify as Type.method")
+    }
+    let hash_err: str = validate_symbol_hash("insert_after_symbol", norm_rel, symbol_name, expected_hash, sr.content_hash, sr.file_hash, dry_run)
+    if hash_err.len() > 0u64 {
+        return error_plan("insert_after_symbol", dry_run, hash_err)
+    }
+    let lines: Vec<RawLineBounds> = raw_line_bounds(data)
+    if sr.start_line == 0u64 || sr.end_line == 0u64 || sr.end_line > lines.len() {
+        return error_plan("insert_after_symbol", dry_run, "invalid Definition span for '$symbol_name' in $norm_rel")
+    }
+    let span_start: u64 = lines[sr.start_line - 1u64].start
+    let insert_at: u64 = lines[sr.end_line - 1u64].raw_end
+    let had_nl: bool = insert_at > span_start && data[insert_at - 1u64] == '\n'
+    let nl_str: str = detect_newline_bytes(data, span_start, insert_at)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + code_to_insert.len() + 4u64)
+    out.push_bytes(data[0u64..insert_at])
+    if !had_nl && !code_to_insert.starts_with("\n") && !code_to_insert.starts_with("\r\n") {
+        out.push_str(nl_str)
+    }
+    out.push_str(code_to_insert)
+    if !code_to_insert.ends_with("\n") {
+        out.push_str(nl_str)
+    }
+    out.push_bytes(data[insert_at..data.len])
+    let new_bytes: Vec<u8> = out.view_of().to_vec()
+    let old_text: str = std.text.from_utf8_lossy(data)
+    let new_text: str = std.text.from_utf8_lossy(new_bytes.view_of())
+    let diff: str = make_unified_diff(norm_rel, old_text, new_text, 3u64)
+    EditPlan {
+        op: "insert_after_symbol",
+        dry_run: dry_run,
+        applied: false,
+        files: [FileEditPlan {
+            rel: norm_rel.clone(),
+            abspath: abspath.clone(),
+            ident: FileIdent {
+                rel: norm_rel,
+                file_hash: sr.file_hash,
+                mtime_ns: 0i64,
+                size: data.len.to_i64(),
+            },
+            old_bytes: data.to_vec(),
+            new_bytes: move new_bytes,
+            replacements: 1u64,
+            diff: diff,
+            confidence: "scope_resolved",
+        }],
+        skipped_comments_strings: 0u64,
+        total_replacements: 1u64,
+        warnings: [],
+        error: "",
+        slice_hash: sr.content_hash,
+    }
+}
+
+// ---------------- execution & rendering ----------------
+
+/// Execute an `EditPlan`: when `plan.dry_run` is true, returns the Edit Plan
+/// without touching disk; otherwise applies atomically and immediately checks
+/// `post_dangling_candidates` for Dangling References to `removed_defs`.
+pub fn execute_edit(
+    move plan: EditPlan,
+    require_expected_hash: bool,
+    expected_hash: str,
+    post_dangling_candidates: Vec<(str, Vec<u8>)>,
+    removed_defs: Vec<str>,
+) -> EditResult needs { std.sys.Fs, std.sys.Process } {
+    if plan.error.len() > 0u64 {
+        return EditResult {
+            schema: EDIT_SCHEMA,
+            op: plan.op.clone(),
+            dry_run: plan.dry_run,
+            applied: false,
+            rolled_back: false,
+            changed_files: [],
+            replacements: 0u64,
+            skipped_comments_strings: plan.skipped_comments_strings,
+            diff: combine_diffs(plan.files),
+            dangling: [],
+            warnings: plan.warnings.clone(),
+            error: plan.error.clone(),
+        }
+    }
+    if plan.dry_run {
+        let planned_files: Vec<str> = []
+        for fp in plan.files { planned_files.push(fp.rel.clone()) }
+        return EditResult {
+            schema: EDIT_SCHEMA,
+            op: plan.op.clone(),
+            dry_run: true,
+            applied: false,
+            rolled_back: false,
+            changed_files: move planned_files,
+            replacements: plan.total_replacements,
+            skipped_comments_strings: plan.skipped_comments_strings,
+            diff: combine_diffs(plan.files),
+            dangling: [],
+            warnings: plan.warnings.clone(),
+            error: "",
+        }
+    }
+    // When `execute_edit` receives a Definition slice hash produced by
+    // `plan_edit_symbol` / `plan_insert_after_symbol`, verify against the
+    // plan's stored `file_hash` during `apply_plan_atomic` so live disk state
+    // is still strictly checked without rejecting valid slice hashes.
+    let eff_expected: str = if require_expected_hash && plan.files.len() == 1u64 && plan.slice_hash.len() > 0u64 && expected_hash == plan.slice_hash {
+        plan.files[0u64].ident.file_hash.clone()
+    } else {
+        expected_hash.clone()
+    }
+    let res: EditResult = apply_plan_atomic(plan, eff_expected, require_expected_hash)
+    if res.applied && removed_defs.len() > 0u64 && post_dangling_candidates.len() > 0u64 {
+        let dr: spoor.changes.ChangesResult = spoor.changes.find_dangling_refs("", [], removed_defs, post_dangling_candidates, 0u64)
+        res.dangling = move dr.dangling
+    }
+    res
+}
+
+/// Render an `EditResult` as compact text or `"schema":"spoor.edit/v1"` JSON.
+pub fn render_edit(res: EditResult, json: bool) -> str {
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", EDIT_SCHEMA)
+        w.field_str("op", res.op)
+        w.field_bool("dry_run", res.dry_run)
+        w.field_bool("applied", res.applied)
+        w.field_bool("rolled_back", res.rolled_back)
+        w.key("changed_files")
+        w.begin_array()
+        for f in res.changed_files { w.str(f) }
+        w.end_array()
+        w.field_u64("replacements", res.replacements)
+        w.field_u64("skipped_comments_strings", res.skipped_comments_strings)
+        if res.diff.len() > 0u64 { w.field_str("diff", res.diff) }
+        w.key("dangling")
+        w.begin_array()
+        for dr in res.dangling {
+            w.begin_object()
+            w.field_str("file", dr.file)
+            w.field_u64("line", dr.line)
+            w.field_str("target", dr.target)
+            w.field_str("target_kind", dr.target_kind)
+            w.field_str("snippet", dr.snippet)
+            w.field_str("confidence", dr.confidence)
+            w.end_object()
+        }
+        w.end_array()
+        if res.warnings.len() > 0u64 {
+            w.key("warnings")
+            w.begin_array()
+            for warn in res.warnings { w.str(warn) }
+            w.end_array()
+        }
+        if res.error.len() > 0u64 { w.field_str("error", res.error) }
+        w.end_object()
+        w.newline()
+        return std.json.Writer.finish(move w)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("edit (${res.op}, dry_run=${res.dry_run}, applied=${res.applied}, rolled_back=${res.rolled_back}, files=${res.changed_files.len()}, replacements=${res.replacements}")
+    if res.skipped_comments_strings > 0u64 {
+        out.push_str(", skipped_comments_strings=${res.skipped_comments_strings}")
+    }
+    out.push_str(")\n")
+    if res.error.len() > 0u64 {
+        out.push_str("error: ${spoor.budget.one_line(res.error)}\n")
+    }
+    for f in res.changed_files {
+        out.push_str("  file ${spoor.budget.one_line(f)}\n")
+    }
+    for warn in res.warnings {
+        out.push_str("warning: ${spoor.budget.one_line(warn)}\n")
+    }
+    if res.diff.len() > 0u64 {
+        out.push_str(res.diff)
+        if !res.diff.ends_with("\n") { out.push_byte('\n') }
+    }
+    for dr in res.dangling {
+        out.push_str("dangling: ${spoor.budget.one_line(dr.file)}:${dr.line} [${dr.confidence}] ${dr.target_kind} ${spoor.budget.one_line(dr.target)}: ${spoor.budget.one_line(dr.snippet)}\n")
+    }
+    out.to_str() ?? ""
+}

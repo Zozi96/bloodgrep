@@ -1,0 +1,335 @@
+namespace spoor.edit
+
+// Tiered optimistic precondition checks and atomic multi-file apply with
+// same-filesystem temp+sync+rename and rollback (ADR-0006 §6).
+// Zero external dependencies, zero LLM tokens.
+
+/// Build an optimistic `FileIdent` from live `lstat` metadata and `data` hash.
+pub fn compute_ident(abspath: str, rel: str, data: [u8]) -> FileIdent needs { std.sys.Fs } {
+    let file_hash: str = spoor.read.format_hash_hex(spoor.read.content_hash(data))
+    let (mtime_ns, size) = match (try std.sys.Fs.lstat(abspath)) {
+        .Ok(st) => (st.modified.ns, st.len.to_i64()),
+        .Err(_) => (0i64, data.len.to_i64()),
+    }
+    FileIdent {
+        rel: rel.clone(),
+        file_hash: file_hash,
+        mtime_ns: mtime_ns,
+        size: size,
+    }
+}
+
+/// Stamp live `lstat` `mtime_ns` and `size` onto every `FileEditPlan.ident`
+/// produced by the pure `plan_*` constructors so `apply_plan_atomic` verifies
+/// `mtime_ns`, `size`, and `file_hash` before touching disk.
+pub fn refresh_plan_idents(mut plan: EditPlan) needs { std.sys.Fs } {
+    for fp in mut plan.files {
+        fp.ident = compute_ident(fp.abspath, fp.rel, fp.old_bytes.view_of())
+    }
+}
+
+/// Apply an `EditPlan` atomically:
+/// 1. Optimistic verification of every target file on disk (ZERO bytes written
+///    if any `lstat`, `mtime_ns`, `size`, `file_hash`, or `expected_hash` check fails).
+/// 2. Write each temp file in the target's parent directory, sync, and rename
+///    while saving original bytes for rollback.
+/// 3. If any write or rename fails mid-batch, roll back all already-renamed
+///    files to `old_bytes` atomically.
+pub fn apply_plan_atomic(plan: EditPlan, expected_hash: str, require_expected_hash: bool) -> EditResult needs { std.sys.Fs, std.sys.Process } {
+    apply_plan_atomic_fail_at(plan, expected_hash, require_expected_hash, .None)
+}
+
+/// Fault-injectable variant of `apply_plan_atomic` for unit testing multi-file
+/// atomic rollback. When `fail_idx` is `.Some(i)`, target `i` fails after its
+/// temp file is synced and right before renaming over the destination.
+pub fn apply_plan_atomic_fail_at(
+    plan: EditPlan,
+    expected_hash: str,
+    require_expected_hash: bool,
+    fail_idx: Option<u64>,
+) -> EditResult needs { std.sys.Fs, std.sys.Process } {
+    if plan.error.len() > 0u64 {
+        return EditResult {
+            schema: EDIT_SCHEMA,
+            op: plan.op.clone(),
+            dry_run: plan.dry_run,
+            applied: false,
+            rolled_back: false,
+            changed_files: [],
+            replacements: 0u64,
+            skipped_comments_strings: plan.skipped_comments_strings,
+            diff: combine_diffs(plan.files),
+            dangling: [],
+            warnings: plan.warnings.clone(),
+            error: plan.error.clone(),
+        }
+    }
+    if plan.files.len() == 0u64 {
+        return EditResult {
+            schema: EDIT_SCHEMA,
+            op: plan.op.clone(),
+            dry_run: false,
+            applied: false,
+            rolled_back: false,
+            changed_files: [],
+            replacements: 0u64,
+            skipped_comments_strings: plan.skipped_comments_strings,
+            diff: "",
+            dangling: [],
+            warnings: plan.warnings.clone(),
+            error: "",
+        }
+    }
+    if require_expected_hash {
+        if plan.files.len() != 1u64 {
+            return EditResult {
+                schema: EDIT_SCHEMA,
+                op: plan.op.clone(),
+                dry_run: false,
+                applied: false,
+                rolled_back: false,
+                changed_files: [],
+                replacements: 0u64,
+                skipped_comments_strings: plan.skipped_comments_strings,
+                diff: combine_diffs(plan.files),
+                dangling: [],
+                warnings: plan.warnings.clone(),
+                error: "expected_hash verification requires exactly one target file (got ${plan.files.len()})",
+            }
+        }
+        if expected_hash.len() == 0u64 {
+            return EditResult {
+                schema: EDIT_SCHEMA,
+                op: plan.op.clone(),
+                dry_run: false,
+                applied: false,
+                rolled_back: false,
+                changed_files: [],
+                replacements: 0u64,
+                skipped_comments_strings: plan.skipped_comments_strings,
+                diff: combine_diffs(plan.files),
+                dangling: [],
+                warnings: plan.warnings.clone(),
+                error: "expected_hash is required to apply ${plan.op}",
+            }
+        }
+    }
+
+    // Phase 1: Optimistic verification of every target before touching any file.
+    for fp in plan.files {
+        let st_before: std.sys.Stat = match (try std.sys.Fs.lstat(fp.abspath)) {
+            .Ok(s) => s,
+            .Err(e) => return abort_result(plan, "cannot stat ${fp.rel}: ${io_err_str(e)}"),
+        }
+        if st_before.kind != std.sys.FileKind.File {
+            return abort_result(plan, "refusing to edit non-regular file ${fp.rel}")
+        }
+        if fp.ident.mtime_ns != 0i64 && st_before.modified.ns != fp.ident.mtime_ns {
+            return abort_result(plan, "concurrent modification detected on ${fp.rel} (mtime mismatch)")
+        }
+        if st_before.len.to_i64() != fp.ident.size {
+            return abort_result(plan, "concurrent modification detected on ${fp.rel} (size mismatch: expected ${fp.ident.size}, found ${st_before.len})")
+        }
+        let disk_bytes: Vec<u8> = match (try std.sys.Fs.read(fp.abspath)) {
+            .Ok(b) => move b,
+            .Err(e) => return abort_result(plan, "cannot read ${fp.rel}: ${io_err_str(e)}"),
+        }
+        let disk_hash: str = spoor.read.format_hash_hex(spoor.read.content_hash(disk_bytes.view_of()))
+        if disk_hash != fp.ident.file_hash {
+            return abort_result(plan, "concurrent modification detected on ${fp.rel} (hash mismatch: expected ${fp.ident.file_hash}, found ${disk_hash})")
+        }
+        if require_expected_hash && expected_hash != disk_hash {
+            return abort_result(plan, "expected_hash mismatch on ${fp.rel} (expected $expected_hash, found $disk_hash)")
+        }
+        let st_after: std.sys.Stat = match (try std.sys.Fs.lstat(fp.abspath)) {
+            .Ok(s) => s,
+            .Err(e) => return abort_result(plan, "cannot re-stat ${fp.rel}: ${io_err_str(e)}"),
+        }
+        if st_after.kind != std.sys.FileKind.File || st_after.modified.ns != st_before.modified.ns || st_after.len != st_before.len {
+            return abort_result(plan, "concurrent modification detected on ${fp.rel} during verification")
+        }
+    }
+
+    // Phase 2: Atomic temp-in-parent -> sync -> rename with rollback tracking.
+    let pid: u32 = std.sys.Process.pid()
+    let applied_backups: Vec<(str, str, Vec<u8>)> = []
+    let changed: Vec<str> = []
+    let total_repl: u64 = 0u64
+
+    for i in 0u64..plan.files.len() {
+        let fp: FileEditPlan = plan.files[i]
+        let tmp_path: str = make_temp_path(fp.abspath, pid, "edit", i)
+        match write_and_sync_temp(tmp_path, fp.new_bytes.view_of()) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                return rollback_and_fail(plan, applied_backups, pid, "write failed for ${fp.rel}: $msg")
+            },
+        }
+        if fail_idx is .Some(fi) && fi == i {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+            return rollback_and_fail(plan, applied_backups, pid, "injected failure before rename on ${fp.rel}")
+        }
+        match (try std.sys.Fs.rename(tmp_path, fp.abspath)) {
+            .Ok(_) => {
+                applied_backups.push((fp.rel.clone(), fp.abspath.clone(), fp.old_bytes.clone()))
+                changed.push(fp.rel.clone())
+                total_repl += fp.replacements
+            },
+            .Err(e) => {
+                let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+                return rollback_and_fail(plan, applied_backups, pid, "rename failed for ${fp.rel}: ${io_err_str(e)}")
+            },
+        }
+    }
+
+    EditResult {
+        schema: EDIT_SCHEMA,
+        op: plan.op.clone(),
+        dry_run: false,
+        applied: true,
+        rolled_back: false,
+        changed_files: move changed,
+        replacements: total_repl,
+        skipped_comments_strings: plan.skipped_comments_strings,
+        diff: combine_diffs(plan.files),
+        dangling: [],
+        warnings: plan.warnings.clone(),
+        error: "",
+    }
+}
+
+priv fn io_err_str(e: std.sys.IoError) -> str {
+    if e.path.len() > 0u64 {
+        "${e.kind} (${e.path})"
+    } else {
+        "${e.kind}"
+    }
+}
+
+priv fn abort_result(plan: EditPlan, msg: str) -> EditResult {
+    EditResult {
+        schema: EDIT_SCHEMA,
+        op: plan.op.clone(),
+        dry_run: false,
+        applied: false,
+        rolled_back: false,
+        changed_files: [],
+        replacements: 0u64,
+        skipped_comments_strings: plan.skipped_comments_strings,
+        diff: combine_diffs(plan.files),
+        dangling: [],
+        warnings: plan.warnings.clone(),
+        error: msg.clone(),
+    }
+}
+
+priv fn rollback_and_fail(
+    plan: EditPlan,
+    backups: Vec<(str, str, Vec<u8>)>,
+    pid: u32,
+    cause: str,
+) -> EditResult needs { std.sys.Fs } {
+    let warnings: Vec<str> = plan.warnings.clone()
+    let rolled_back: bool = false
+    let n: u64 = backups.len()
+    let rb_errors: u64 = 0u64
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let (rel, abspath, old_bytes) = backups[idx]
+        let rb_tmp: str = make_temp_path(abspath, pid, "rb", idx)
+        match write_and_sync_temp(rb_tmp, old_bytes.view_of()) {
+            .Ok(_) => {
+                match (try std.sys.Fs.rename(rb_tmp, abspath)) {
+                    .Ok(_) => { rolled_back = true },
+                    .Err(e) => {
+                        rb_errors += 1u64
+                        let _ = try { std.sys.Fs.remove(rb_tmp)? } catch { std.sys.IoError { .. } => {} }
+                        warnings.push("rollback rename failed for $rel: ${io_err_str(e)}")
+                    },
+                }
+            },
+            .Err(msg) => {
+                rb_errors += 1u64
+                warnings.push("rollback write failed for $rel: $msg")
+            },
+        }
+    }
+    let err_msg: str = if n == 0u64 {
+        "$cause (no files were renamed)"
+    } else if rb_errors == 0u64 {
+        "$cause (rolled back $n file(s) to original bytes)"
+    } else {
+        "$cause (rollback encountered $rb_errors error(s) across $n file(s))"
+    }
+    EditResult {
+        schema: EDIT_SCHEMA,
+        op: plan.op.clone(),
+        dry_run: false,
+        applied: false,
+        rolled_back: rolled_back,
+        changed_files: [],
+        replacements: 0u64,
+        skipped_comments_strings: plan.skipped_comments_strings,
+        diff: combine_diffs(plan.files),
+        dangling: [],
+        warnings: move warnings,
+        error: err_msg,
+    }
+}
+
+priv fn write_and_sync_temp(tmp_path: str, bytes: [u8]) -> std.Result<(), str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = match (try std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+            match (try std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)) {
+                .Ok(f2) => f2,
+                .Err(e) => return .Err("open temp failed: ${io_err_str(e)}"),
+            }
+        },
+    }
+    let write_res: std.Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    let close_res: std.Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("write/sync temp failed: ${io_err_str(e)}")
+        },
+    }
+    match close_res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => {} }
+            .Err("close temp failed: ${io_err_str(e)}")
+        },
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bytes: [u8] = std.bytes.of_str(path)
+    let i: u64 = bytes.len
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            if i == 0u64 { return "/" }
+            return path[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn make_temp_path(dest: str, pid: u32, tag: str, idx: u64) -> str {
+    let parent: str = parent_dir_of(dest)
+    if parent == "/" {
+        "/.spoor-$tag-$pid-$idx.tmp"
+    } else if std.os.target() is .Windows {
+        "$parent\\.spoor-$tag-$pid-$idx.tmp"
+    } else {
+        "$parent/.spoor-$tag-$pid-$idx.tmp"
+    }
+}

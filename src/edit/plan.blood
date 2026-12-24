@@ -1,0 +1,404 @@
+namespace spoor.edit
+
+// Types, schema marker, and pure-Blood unified diff generator for Structured
+// Edits (`edit_code`, `spoor rename`, `spoor replace`, `spoor edit`, ADR-0006 §6).
+// Zero external dependencies, zero LLM tokens.
+
+pub const EDIT_SCHEMA: str = "spoor.edit/v1"
+
+/// Optimistic precondition identity for a single target file before applying
+/// a Structured Edit.
+pub struct FileIdent {
+    pub rel: str,
+    pub file_hash: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+}
+
+/// Planned byte-level transformation for one target file inside an Edit Plan.
+pub struct FileEditPlan {
+    pub rel: str,
+    pub abspath: str,
+    pub ident: FileIdent,
+    pub old_bytes: Vec<u8>,
+    pub new_bytes: Vec<u8>,
+    pub replacements: u64,
+    pub diff: str,
+    pub confidence: str,
+}
+
+/// Unified-diff preview and precondition bundle produced by a Structured Edit.
+pub struct EditPlan {
+    pub op: str,
+    pub dry_run: bool,
+    pub applied: bool,
+    pub files: Vec<FileEditPlan>,
+    pub skipped_comments_strings: u64,
+    pub total_replacements: u64,
+    pub warnings: Vec<str>,
+    pub error: str,
+    /// Optional Definition slice hash (from `spoor.read.slice_bytes`) matched
+    /// during `edit_symbol` or `insert_after_symbol` planning.
+    pub slice_hash: str = "",
+}
+
+/// Outcome of previewing or applying a Structured Edit, including rollback
+/// status and post-edit Dangling References.
+pub struct EditResult {
+    pub schema: str,
+    pub op: str,
+    pub dry_run: bool,
+    pub applied: bool,
+    pub rolled_back: bool,
+    pub changed_files: Vec<str>,
+    pub replacements: u64,
+    pub skipped_comments_strings: u64,
+    pub diff: str,
+    pub dangling: Vec<spoor.changes.DanglingRef>,
+    pub warnings: Vec<str>,
+    pub error: str,
+}
+
+pub fn error_plan(op: str, dry_run: bool, msg: str) -> EditPlan {
+    EditPlan {
+        op: op.clone(),
+        dry_run: dry_run,
+        applied: false,
+        files: [],
+        skipped_comments_strings: 0u64,
+        total_replacements: 0u64,
+        warnings: [],
+        error: msg.clone(),
+    }
+}
+
+pub fn error_result(op: str, dry_run: bool, msg: str) -> EditResult {
+    EditResult {
+        schema: EDIT_SCHEMA,
+        op: op.clone(),
+        dry_run: dry_run,
+        applied: false,
+        rolled_back: false,
+        changed_files: [],
+        replacements: 0u64,
+        skipped_comments_strings: 0u64,
+        diff: "",
+        dangling: [],
+        warnings: [],
+        error: msg.clone(),
+    }
+}
+
+/// Concatenate per-file unified diffs in plan order.
+pub fn combine_diffs(files: Vec<FileEditPlan>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for fp in files {
+        if fp.diff.len() > 0u64 {
+            out.push_str(fp.diff)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------- unified diff generator ----------------
+
+priv const DIFF_OP_EQ: u8 = 0u8
+priv const DIFF_OP_DEL: u8 = 1u8
+priv const DIFF_OP_INS: u8 = 2u8
+priv const MAX_LCS_CELLS: u64 = 65536u64
+priv const RESYNC_WINDOW: u64 = 64u64
+
+priv struct DiffLines {
+    lines: Vec<str>,
+    trailing_nl: bool,
+}
+
+priv struct DiffOp {
+    kind: u8,
+    old_idx: u64,
+    new_idx: u64,
+}
+
+priv struct HunkRange {
+    start_op: u64,
+    end_op: u64,
+}
+
+priv fn split_diff_lines(text: str) -> DiffLines {
+    if text.len() == 0u64 {
+        return DiffLines { lines: [], trailing_nl: false }
+    }
+    let bytes: [u8] = std.bytes.of_str(text)
+    let trailing_nl: bool = bytes[bytes.len - 1u64] == '\n'
+    let lines: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < bytes.len {
+        let nl: u64 = std.bytes.find_byte(bytes, pos, bytes.len, '\n')
+        let end: u64 = if nl > pos && bytes[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        lines.push(std.text.from_utf8_lossy(bytes[pos..end]))
+        pos = if nl < bytes.len { nl + 1u64 } else { bytes.len }
+    }
+    DiffLines { lines: move lines, trailing_nl: trailing_nl }
+}
+
+priv fn push_equal_ops(mut ops: Vec<DiffOp>, old_base: u64, new_base: u64, count: u64) {
+    for i in 0u64..count {
+        ops.push(DiffOp { kind: DIFF_OP_EQ, old_idx: old_base + i, new_idx: new_base + i })
+    }
+}
+
+priv fn push_range_ops(mut ops: Vec<DiffOp>, kind: u8, old_base: u64, new_base: u64, count: u64) {
+    for i in 0u64..count {
+        if kind == DIFF_OP_DEL {
+            ops.push(DiffOp { kind: DIFF_OP_DEL, old_idx: old_base + i, new_idx: new_base })
+        } else {
+            ops.push(DiffOp { kind: DIFF_OP_INS, old_idx: old_base, new_idx: new_base + i })
+        }
+    }
+}
+
+/// Exact DP LCS diff over small changed spans (`om * nm <= MAX_LCS_CELLS`).
+priv fn diff_middle_lcs(
+    old_lines: Vec<str>,
+    new_lines: Vec<str>,
+    old_off: u64,
+    new_off: u64,
+    om: u64,
+    nm: u64,
+    mut ops: Vec<DiffOp>,
+) {
+    let cols: u64 = nm + 1u64
+    let dp: Vec<u32> = Vec.with_capacity((om + 1u64) * cols)
+    for _i in 0u64..((om + 1u64) * cols) { dp.push(0u32) }
+
+    let i: u64 = om
+    while i > 0u64 {
+        i -= 1u64
+        let j: u64 = nm
+        while j > 0u64 {
+            j -= 1u64
+            let idx: u64 = i * cols + j
+            if old_lines[old_off + i] == new_lines[new_off + j] {
+                dp[idx] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+            } else {
+                let down: u32 = dp[(i + 1u64) * cols + j]
+                let right: u32 = dp[i * cols + (j + 1u64)]
+                dp[idx] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    let oi: u64 = 0u64
+    let ni: u64 = 0u64
+    while oi < om || ni < nm {
+        if oi < om && ni < nm && old_lines[old_off + oi] == new_lines[new_off + ni] {
+            ops.push(DiffOp { kind: DIFF_OP_EQ, old_idx: old_off + oi, new_idx: new_off + ni })
+            oi += 1u64
+            ni += 1u64
+        } else if oi < om && (ni == nm || dp[(oi + 1u64) * cols + ni] >= dp[oi * cols + (ni + 1u64)]) {
+            ops.push(DiffOp { kind: DIFF_OP_DEL, old_idx: old_off + oi, new_idx: new_off + ni })
+            oi += 1u64
+        } else {
+            ops.push(DiffOp { kind: DIFF_OP_INS, old_idx: old_off + oi, new_idx: new_off + ni })
+            ni += 1u64
+        }
+    }
+}
+
+/// Bounded lookahead anchor resync fallback for large changed spans so
+/// scattered edits stay grouped into compact hunks without O(M*N) memory.
+priv fn diff_middle_resync(
+    old_lines: Vec<str>,
+    new_lines: Vec<str>,
+    old_off: u64,
+    new_off: u64,
+    om: u64,
+    nm: u64,
+    mut ops: Vec<DiffOp>,
+) {
+    let oi: u64 = 0u64
+    let ni: u64 = 0u64
+    while oi < om && ni < nm {
+        if old_lines[old_off + oi] == new_lines[new_off + ni] {
+            ops.push(DiffOp { kind: DIFF_OP_EQ, old_idx: old_off + oi, new_idx: new_off + ni })
+            oi += 1u64
+            ni += 1u64
+            continue
+        }
+        let found: bool = false
+        let best_di: u64 = 0u64
+        let best_dj: u64 = 0u64
+        let best_sum: u64 = std.u64.MAX
+        let max_di: u64 = std.num.min(RESYNC_WINDOW, om - oi)
+        let max_dj: u64 = std.num.min(RESYNC_WINDOW, nm - ni)
+        for di in 0u64..max_di {
+            if di >= best_sum { break }
+            let o_line: str = old_lines[old_off + oi + di]
+            for dj in 0u64..max_dj {
+                if di + dj >= best_sum { break }
+                if di == 0u64 && dj == 0u64 { continue }
+                if o_line == new_lines[new_off + ni + dj] {
+                    best_di = di
+                    best_dj = dj
+                    best_sum = di + dj
+                    found = true
+                    break
+                }
+            }
+        }
+        if found {
+            push_range_ops(mut ops, DIFF_OP_DEL, old_off + oi, new_off + ni, best_di)
+            push_range_ops(mut ops, DIFF_OP_INS, old_off + oi + best_di, new_off + ni, best_dj)
+            oi += best_di
+            ni += best_dj
+        } else {
+            ops.push(DiffOp { kind: DIFF_OP_DEL, old_idx: old_off + oi, new_idx: new_off + ni })
+            ops.push(DiffOp { kind: DIFF_OP_INS, old_idx: old_off + oi + 1u64, new_idx: new_off + ni })
+            oi += 1u64
+            ni += 1u64
+        }
+    }
+    if oi < om {
+        push_range_ops(mut ops, DIFF_OP_DEL, old_off + oi, new_off + ni, om - oi)
+    }
+    if ni < nm {
+        push_range_ops(mut ops, DIFF_OP_INS, old_off + oi, new_off + ni, nm - ni)
+    }
+}
+
+/// Produce a standard unified diff for `rel` comparing `old_text` to `new_text`
+/// with `context_lines` unchanged lines surrounding each hunk. Returns `""`
+/// when `old_text == new_text`.
+pub fn make_unified_diff(rel: str, old_text: str, new_text: str, context_lines: u64) -> str {
+    if old_text == new_text { return "" }
+    let old_dl: DiffLines = split_diff_lines(old_text)
+    let new_dl: DiffLines = split_diff_lines(new_text)
+    let old_n: u64 = old_dl.lines.len()
+    let new_n: u64 = new_dl.lines.len()
+
+    let prefix: u64 = 0u64
+    let min_n: u64 = std.num.min(old_n, new_n)
+    while prefix < min_n && old_dl.lines[prefix] == new_dl.lines[prefix] {
+        prefix += 1u64
+    }
+    let suffix: u64 = 0u64
+    while suffix < (old_n - prefix) && suffix < (new_n - prefix) {
+        if old_dl.lines[old_n - 1u64 - suffix] != new_dl.lines[new_n - 1u64 - suffix] { break }
+        suffix += 1u64
+    }
+
+    let ops: Vec<DiffOp> = []
+    push_equal_ops(mut ops, 0u64, 0u64, prefix)
+    let om: u64 = old_n - prefix - suffix
+    let nm: u64 = new_n - prefix - suffix
+    if om == 0u64 {
+        push_range_ops(mut ops, DIFF_OP_INS, prefix, prefix, nm)
+    } else if nm == 0u64 {
+        push_range_ops(mut ops, DIFF_OP_DEL, prefix, prefix, om)
+    } else if om <= MAX_LCS_CELLS / nm {
+        diff_middle_lcs(old_dl.lines, new_dl.lines, prefix, prefix, om, nm, mut ops)
+    } else {
+        diff_middle_resync(old_dl.lines, new_dl.lines, prefix, prefix, om, nm, mut ops)
+    }
+    push_equal_ops(mut ops, old_n - suffix, new_n - suffix, suffix)
+
+    // Group non-equal ops whose context windows touch or overlap into hunks.
+    let hunks: Vec<HunkRange> = []
+    let op_len: u64 = ops.len()
+    let k: u64 = 0u64
+    while k < op_len {
+        if ops[k].kind == DIFF_OP_EQ {
+            k += 1u64
+            continue
+        }
+        let hs: u64 = if k > context_lines { k - context_lines } else { 0u64 }
+        let he: u64 = std.num.min(op_len, k + 1u64 + context_lines)
+        if hunks.len() > 0u64 && hs <= hunks[hunks.len() - 1u64].end_op {
+            let last_i: u64 = hunks.len() - 1u64
+            if he > hunks[last_i].end_op {
+                hunks[last_i].end_op = he
+            }
+        } else {
+            hunks.push(HunkRange { start_op: hs, end_op: he })
+        }
+        k += 1u64
+    }
+
+    // Handle trailing-newline-only difference when all lines matched.
+    if hunks.len() == 0u64 {
+        if old_dl.trailing_nl != new_dl.trailing_nl && old_n > 0u64 {
+            let last: u64 = old_n - 1u64
+            let hs: u64 = if last > context_lines { last - context_lines } else { 0u64 }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let norm_rel: str = spoor.files.normalize_sep(rel)
+            out.push_str("--- a/$norm_rel\n+++ b/$norm_rel\n")
+            let count: u64 = old_n - hs
+            let start_1: u64 = hs + 1u64
+            out.push_str("@@ -$start_1,$count +$start_1,$count @@\n")
+            for idx in hs..last {
+                out.push_byte(' ')
+                out.push_str(old_dl.lines[idx])
+                out.push_byte('\n')
+            }
+            out.push_byte('-')
+            out.push_str(old_dl.lines[last])
+            out.push_byte('\n')
+            if !old_dl.trailing_nl { out.push_str("\\ No newline at end of file\n") }
+            out.push_byte('+')
+            out.push_str(new_dl.lines[last])
+            out.push_byte('\n')
+            if !new_dl.trailing_nl { out.push_str("\\ No newline at end of file\n") }
+            return out.to_str() ?? ""
+        }
+        return ""
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let norm_rel: str = spoor.files.normalize_sep(rel)
+    out.push_str("--- a/$norm_rel\n+++ b/$norm_rel\n")
+    for h in hunks {
+        let old_count: u64 = 0u64
+        let new_count: u64 = 0u64
+        let first_op: DiffOp = ops[h.start_op]
+        for idx in h.start_op..h.end_op {
+            let op: DiffOp = ops[idx]
+            if op.kind == DIFF_OP_EQ {
+                old_count += 1u64
+                new_count += 1u64
+            } else if op.kind == DIFF_OP_DEL {
+                old_count += 1u64
+            } else {
+                new_count += 1u64
+            }
+        }
+        let old_start: u64 = if old_count == 0u64 { first_op.old_idx } else { first_op.old_idx + 1u64 }
+        let new_start: u64 = if new_count == 0u64 { first_op.new_idx } else { first_op.new_idx + 1u64 }
+        out.push_str("@@ -$old_start,$old_count +$new_start,$new_count @@\n")
+        for idx in h.start_op..h.end_op {
+            let op: DiffOp = ops[idx]
+            if op.kind == DIFF_OP_EQ {
+                out.push_byte(' ')
+                out.push_str(old_dl.lines[op.old_idx])
+                out.push_byte('\n')
+                if !old_dl.trailing_nl && !new_dl.trailing_nl && op.old_idx + 1u64 == old_n && op.new_idx + 1u64 == new_n {
+                    out.push_str("\\ No newline at end of file\n")
+                }
+            } else if op.kind == DIFF_OP_DEL {
+                out.push_byte('-')
+                out.push_str(old_dl.lines[op.old_idx])
+                out.push_byte('\n')
+                if !old_dl.trailing_nl && op.old_idx + 1u64 == old_n {
+                    out.push_str("\\ No newline at end of file\n")
+                }
+            } else {
+                out.push_byte('+')
+                out.push_str(new_dl.lines[op.new_idx])
+                out.push_byte('\n')
+                if !new_dl.trailing_nl && op.new_idx + 1u64 == new_n {
+                    out.push_str("\\ No newline at end of file\n")
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}

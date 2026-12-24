@@ -1,6 +1,7 @@
 ---
 name: bloodgrep
-description: Search code with bloodgrep, an indexed code search for agents that keeps results within a token budget (`bloodgrep` CLI and `search_code` MCP tool). Use it whenever you are about to grep a codebase and `bloodgrep` is installed, a `search_code` tool is available or the repo has a `.bloodgrep/` folder. Also use it when a bloodgrep search finds nothing, leaves matches out, refuses a pattern or says it is scanning, and when someone wants to install bloodgrep, connect its MCP server or index a repo.
+description: Search code with bloodgrep, an indexed code search for agents that keeps results within a token budget (`bloodgrep` CLI and `search_code` MCP tool). Use it whenever you are about to grep a codebase and `bloodgrep` is installed, a `search_code` tool is available or the repo has a `.bloodgrep/` folder. Also use it when a bloodgrep search finds nothing, leaves matches out, refuses a pattern or says it is scanning, and when someone wants to install, uninstall, or index with bloodgrep or connect its MCP server.
+license: MIT
 ---
 
 # bloodgrep
@@ -12,6 +13,8 @@ bloodgrep finds the lines that match a pattern and shows as many as fit a token 
 - **`search_code` MCP tool**, when you have it. Pass `path` as an absolute path: the default is the folder the server was started in, which may not be your project.
 - **`bloodgrep` CLI** otherwise, and whenever you need something the tool has no argument for: filters, file lists and caps.
 - **Neither**: installing runs a script from the internet or builds from source, so ask the user first, then follow [references/setup.md](references/setup.md). Until then use your usual search tool.
+
+To connect or test the MCP server, or to uninstall bloodgrep (`bloodgrep uninstall`), follow [references/setup.md](references/setup.md).
 
 ## Search
 
@@ -28,7 +31,7 @@ Patterns are close to ripgrep's, with these differences from what you may expect
 - Alternation is `a|b`. The grep spelling `a\|b` looks for a literal `|` and quietly finds nothing.
 - A match stays within one line.
 - Lookbehind, backreferences and nearly all lookahead are refused. Search for the simpler pattern and filter the results yourself.
-- A pattern that starts with `-` is taken for an option, and there is no `--` or `-e` to prevent it. Put the dash in brackets: `'[-]-dry-run'`.
+- A pattern that starts with `-` is taken for an option, and there is no `--` or `-e` to prevent it. In regex mode (not `-F`), put the dash in brackets: `'[-]-dry-run'` (or use the `search_code` MCP tool, which does not parse CLI options).
 - Options take their value after a space. `--budget=4000` is refused.
 
 ## Read the result before you conclude
@@ -55,14 +58,14 @@ bloodgrep search old_name <path> --files-only --budget 0 --max-files 0
 
 ### Before you say it does not exist
 
-These are skipped by default, and the `scope:` line shows which filters were on:
+These are skipped by default (in normal text output, the `scope:` line shows which filters were on; `--files-only` omits those flags):
 
 - files ignored by `.gitignore` (`--no-ignore` searches them)
 - files and folders whose name starts with a dot, such as `.github/` and `.env` (`--hidden`)
 - noise: lockfiles, minified and generated code, `node_modules/`, `target/`, `dist/`, `bin/` and similar (`--include-noise`)
 - binary files, always
 
-Repeat the search with all three options before you report that something is not in the repo. The MCP tool has no such options, but it does search a skipped folder that you pass as `path`, such as `/repo/.github`. Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
+Repeat the search with all three options before you report that something is not in the repo. The MCP tool has no such options, but it does search a hidden or noise folder passed directly as `path`, such as `/repo/.github` or `/repo/bin` (a folder matched by a parent `.gitignore` can still be skipped). Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
 
 ## Index
 

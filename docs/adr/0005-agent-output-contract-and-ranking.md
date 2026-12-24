@@ -233,3 +233,22 @@ A definition query uses the same routing as `search_code` except that when the d
 
 New: `src/symbols/` (`language.blood`, `code.blood`, `scan.blood`, `families.blood`, `symbols_tests.blood`), `src/define/define.blood`, `src/cli/def.blood`, `src/search/symbol.blood`, and `src/budget/symbols.blood`.
 
+## 13. Ranked references and approximate callers/callees (v0.2, N3)
+
+`spoor refs`, `spoor callers`, `spoor callees`, and the MCP `find_references` tool (`mode`: `refs`, `callers`, `callees`) classify whole-word occurrences of a plain symbol name at query time without adding anything to `<repo>/.spoor/`.
+
+### How it works
+
+1. `spoor.ask.nominate` picks candidate files through the daemon (`try_nominate`), the disk index, or a parallel scan — never bypassing freshness and never writing a symbol index.
+2. `spoor.symbols.lex_of` returns stripped code bytes together with per-byte tags (`LEX_CODE`, `LEX_COMMENT`, `LEX_STRING`) of the same length as the file (`code_of` keeps an empty tag buffer with zero overhead for `find_symbol`).
+3. `spoor.symbols.layout` runs the existing `Scan` with `record_spans: true` to capture body spans for matching definitions (`body_from..body_to`, including single-expression `=>` / `=` bodies) and `ScopeSpan` entries for enclosing functions and types (excluding Python/Ruby parameter lists from function body spans).
+4. `spoor.symbols.analyze_file` classifies each line containing the whole-word symbol into the highest-priority kind present: `definition`, `call`, `reference`, `import` (including multi-line Python/Go import parens), `comment`, `string`, or `text` (for prose/data files), and attributes each non-definition hit to its innermost enclosing scope. In `callees` mode, it scans each matching definition body for non-keyword call sites (`receiver.method` when qualified by something other than `self`/`this`/`cls`/`super`/`Self`).
+
+### Honesty and budget
+
+- Every output (`refs`, `callers`, `callees`) in text and JSON (`spoor.refs/v1`, `approximate: true`) explicitly states how many definitions of the name exist across how many files and notes that matching is by name without type resolution.
+- Output respects `--budget` (default 2,000 tokens), `--max-files`, `--max-per-file`, and `--max-line-chars`, reserving room for the freshness/usage stamp and always counting omitted references/callers/definitions/files.
+
+New: `src/symbols/refs.blood`, `src/symbols/refs_tests.blood`, `src/refs/refs.blood` (`gather` is shared directly with N4 `explore`), and `src/cli/refs.blood`.
+
+

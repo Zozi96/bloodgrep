@@ -20,6 +20,26 @@ pub struct Definition {
     pub kind: str,
     /// The type it is a member of. Empty if it is not in one.
     pub within: str = "",
+    /// Body byte span inside the file (0..0 if not recorded or none).
+    pub body_from: u64 = 0,
+    pub body_to: u64 = 0,
+}
+
+pub struct ScopeSpan {
+    pub name: str,
+    pub within: str,
+    pub kind: str,
+    pub is_code: bool,
+    pub line: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct FileLayout {
+    pub defs: Vec<Definition>,
+    pub scopes: Vec<ScopeSpan>,
+    pub code: Vec<u8>,
+    pub tags: Vec<u8>,
 }
 
 /// The definitions of `name` in a file, or all of them if it is empty, in
@@ -28,9 +48,30 @@ pub fn definitions(d: [u8], lang: Language, name: str) -> Vec<Definition> {
     if lang == .None { return [] }
     let s: Scan = Scan { c: code_of(d, lang), lang: lang, want: std.bytes.of_str(name) }
     s.run(d)
+    fill_def_lines(d, mut s.found)
+    s.found
+}
+
+/// Definitions matching `name` (or all if empty) together with enclosing
+/// scope spans, stripped code, and per-byte lexical tags (ADR-0005 §13).
+pub fn layout(d: [u8], lang: Language, name: str) -> FileLayout {
+    if lang == .None {
+        return FileLayout { defs: [], scopes: [], code: [], tags: [] }
+    }
+    let (c, tags) = lex_of(d, lang)
+    let s: Scan = Scan { c: c.clone(), lang: lang, want: std.bytes.of_str(name), record_spans: true }
+    s.run(d)
+    s.close_all(s.c.len())
+    fill_def_lines(d, mut s.found)
+    fill_span_lines(d, mut s.spans)
+    fill_expr_bodies(c.view_of(), mut s.found)
+    FileLayout { defs: move s.found, scopes: move s.spans, code: move c, tags: move tags }
+}
+
+priv fn fill_def_lines(d: [u8], mut defs: Vec<Definition>) {
     let line: u64 = 1
     let counted: u64 = 0
-    for def in mut s.found {
+    for def in mut defs {
         if def.from < counted {
             line = 1
             counted = 0
@@ -39,7 +80,117 @@ pub fn definitions(d: [u8], lang: Language, name: str) -> Vec<Definition> {
         counted = def.from
         def.line = line
     }
-    s.found
+}
+
+priv fn fill_span_lines(d: [u8], mut spans: Vec<ScopeSpan>) {
+    spans.sort_by_key({ (sp: ScopeSpan) -> (u64, u64) => (sp.start, sp.end) })
+    let line: u64 = 1
+    let counted: u64 = 0
+    for sp in mut spans {
+        if sp.start < counted {
+            line = 1
+            counted = 0
+        }
+        line += std.bytes.count_byte(d[counted..sp.start], '\n')
+        counted = sp.start
+        sp.line = line
+    }
+}
+
+/// For single-expression functions without braced/indented scopes (e.g.
+/// `const f = (x) => g(x)` or `fun f(x: Int) = g(x)`), capture the RHS.
+priv fn fill_expr_bodies(c: [u8], mut defs: Vec<Definition>) {
+    let n: u64 = c.len()
+    for def in mut defs {
+        if def.body_to > def.body_from { continue }
+        if def.kind != "function" && def.kind != "method" { continue }
+        let i: u64 = skip_blanks(c, def.to)
+        if i < n && c[i] == '=' && (i + 1 >= n || (c[i + 1] != '=' && c[i + 1] != '>')) {
+            i = skip_blanks(c, i + 1)
+            let wend: u64 = word_end_in(c, i)
+            if wend > i && std.bytes.eq(c[i..wend], "async") {
+                i = skip_blanks(c, wend)
+            }
+        }
+        if i < n && c[i] == '<' { i = skip_blanks(c, past_angles_in(c, i)) }
+        if i < n && c[i] == '(' {
+            let p: u64 = past_group_in(c, i)
+            if p > i { i = skip_blanks(c, p) }
+        }
+        let body_start: u64 = 0
+        let limit: u64 = std.num.min(n, i + 500)
+        let k: u64 = i
+        while k < limit {
+            let ch: u8 = c[k]
+            if ch == '=' && k + 1 < n && c[k + 1] == '>' {
+                body_start = k + 2
+                break
+            }
+            if ch == '=' && (k == 0 || (c[k - 1] != '!' && c[k - 1] != '<' && c[k - 1] != '>' && c[k - 1] != '=')) && (k + 1 >= n || c[k + 1] != '=') {
+                body_start = k + 1
+                break
+            }
+            if ch == ';' || ch == '\n' || ch == '{' { break }
+            if ch == '(' || ch == '[' {
+                let p: u64 = past_group_in(c, k)
+                if p > k {
+                    k = p
+                    continue
+                }
+            }
+            k += 1
+        }
+        if body_start > 0 {
+            let j: u64 = skip_blanks(c, body_start)
+            if j < n && c[j] != '{' {
+                let end: u64 = j
+                while end < n && c[end] != '\n' && c[end] != ';' { end += 1 }
+                if end > j {
+                    def.body_from = j
+                    def.body_to = end
+                }
+            }
+        }
+    }
+}
+
+priv fn word_end_in(c: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < c.len() && is_name(c[i]) { i += 1 }
+    i
+}
+
+priv fn past_angles_in(c: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = from
+    let end: u64 = std.num.min(c.len(), from + REACH)
+    while i < end {
+        let ch: u8 = c[i]
+        if ch == '<' { depth += 1 }
+        if ch == '>' && i > 0 && c[i - 1] != '-' && c[i - 1] != '=' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        if ch == ';' || ch == '\n' { break }
+        i += 1
+    }
+    from
+}
+
+priv fn past_group_in(c: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = from
+    let end: u64 = std.num.min(c.len(), from + REACH)
+    while i < end {
+        let ch: u8 = c[i]
+        if ch == '(' || ch == '[' || ch == '{' { depth += 1 }
+        if ch == ')' || ch == ']' || ch == '}' {
+            if depth <= 1 { return i + 1 }
+            depth -= 1
+        }
+        i += 1
+    }
+    from
 }
 
 /// Whether `name` is in `d` as a whole word.
@@ -90,6 +241,14 @@ pub struct Scope {
     /// Brackets open around it. For a language without braces, how far it is
     /// indented.
     level: u64 = 0,
+    /// Enclosing type name in `c`, if any.
+    in_from: u64 = 0,
+    in_to: u64 = 0,
+    /// Index into `Scan.found` if this scope belongs to a recorded definition.
+    def_idx: Option<u64> = .None,
+    /// Byte where the declaration name starts, and byte where the body begins.
+    header_from: u64 = 0,
+    open_at: u64 = 0,
 }
 
 pub struct Scan {
@@ -113,6 +272,9 @@ pub struct Scan {
     group_level: u64 = 0,
     /// Python names bound already. The first time is the definition.
     bound: Set<str> = Set.new(),
+    /// Record `ScopeSpan` entries as scopes close (used by `layout`).
+    record_spans: bool = false,
+    spans: Vec<ScopeSpan> = [],
 }
 
 pub fn Scan.run(mut s: Scan, d: [u8]) {
@@ -145,14 +307,14 @@ pub fn Scan.run(mut s: Scan, d: [u8]) {
             i = std.num.max(next, to)
             continue
         }
-        s.punctuation(ch)
+        s.punctuation(ch, i)
         s.last = ch
         s.word_to = s.word_from
         i += 1
     }
 }
 
-pub fn Scan.punctuation(mut s: Scan, ch: u8) {
+pub fn Scan.punctuation(mut s: Scan, ch: u8, pos: u64) {
     match ch {
         '(' | '[' => { s.level += 1 },
         ')' | ']' => {
@@ -161,9 +323,10 @@ pub fn Scan.punctuation(mut s: Scan, ch: u8) {
         },
         '{' => {
             if s.lang == .Python || s.lang == .Ruby { return }
-            let scope: Scope = Scope { holds: .Other, level: s.level }
+            let scope: Scope = Scope { holds: .Other, level: s.level, header_from: pos, open_at: pos + 1 }
             if s.pending is .Some(p) && p.level == s.level {
                 scope = p
+                scope.open_at = pos + 1
                 s.pending = .None
             }
             s.scopes.push(scope)
@@ -172,10 +335,44 @@ pub fn Scan.punctuation(mut s: Scan, ch: u8) {
             if s.lang == .Python || s.lang == .Ruby { return }
             s.pending = .None
             // Whatever was left open in the braces ends with them.
-            if (try s.scopes.pop()) is .Ok(scope) { s.level = scope.level }
+            if (try s.scopes.pop()) is .Ok(scope) {
+                s.finish_scope(scope, pos)
+                s.level = scope.level
+            }
         },
         ';' => { if s.pending is .Some(p) && p.level == s.level { s.pending = .None } },
         _ => (),
+    }
+}
+
+priv fn Scan.finish_scope(mut s: Scan, scope: Scope, end_pos: u64) {
+    if scope.def_idx is .Some(idx) && idx < s.found.len() && scope.open_at > 0 && end_pos >= scope.open_at {
+        s.found[idx].body_from = scope.open_at
+        s.found[idx].body_to = end_pos
+    }
+    if s.record_spans && scope.to > scope.from && (scope.holds is .Code | .Members | .Bare) && end_pos >= scope.header_from {
+        let name: str = s.text(scope.from, scope.to)
+        let within: str = if scope.in_to > scope.in_from { s.text(scope.in_from, scope.in_to) } else { "" }
+        let kind: str = if scope.holds == .Code {
+            if within.len() > 0 { "method" } else { "function" }
+        } else {
+            "type"
+        }
+        s.spans.push(ScopeSpan {
+            name: name,
+            within: within,
+            kind: kind,
+            is_code: scope.holds == .Code,
+            line: 0,
+            start: scope.header_from,
+            end: end_pos,
+        })
+    }
+}
+
+priv fn Scan.close_all(mut s: Scan, end_pos: u64) {
+    while s.scopes.len() > 0 {
+        if (try s.scopes.pop()) is .Ok(scope) { s.finish_scope(scope, end_pos) }
     }
 }
 
@@ -196,7 +393,47 @@ pub fn Scan.dedent(mut s: Scan, i: u64, indent: u64) {
         s.level = 0
     }
     s.indent = indent
-    while s.scopes.len() > 0 && s.scopes[s.scopes.len() - 1].level >= indent { let _ = try s.scopes.pop() }
+    while s.scopes.len() > 0 && s.scopes[s.scopes.len() - 1].level >= indent {
+        if (try s.scopes.pop()) is .Ok(scope) { s.finish_scope(scope, i) }
+    }
+}
+
+/// Start of the body of a Python or Ruby definition whose name ends at `to`,
+/// skipping parameter lists and return annotations so params are not callees.
+priv fn Scan.indented_body_start(s: Scan, to: u64) -> u64 {
+    let n: u64 = s.c.len()
+    let i: u64 = skip_blanks(s.c, to)
+    if s.lang == .Python {
+        if i < n && s.c[i] == '[' {
+            let p: u64 = s.past_group(i)
+            if p > i { i = skip_blanks(s.c, p) }
+        }
+        if i < n && s.c[i] == '(' {
+            let p: u64 = s.past_group(i)
+            if p > i { i = p }
+        }
+        let end: u64 = std.num.min(n, i + REACH)
+        while i < end {
+            let ch: u8 = s.c[i]
+            if ch == '(' || ch == '[' || ch == '{' {
+                let p: u64 = s.past_group(i)
+                if p > i {
+                    i = p
+                    continue
+                }
+            }
+            if ch == ':' { return i + 1 }
+            i += 1
+        }
+        return std.num.min(to, n)
+    }
+    // Ruby: skip optional `(params)`, then start after `;` or `\n`.
+    if i < n && s.c[i] == '(' {
+        let p: u64 = s.past_group(i)
+        if p > i { i = p }
+    }
+    while i < n && s.c[i] != '\n' && s.c[i] != ';' { i += 1 }
+    if i < n { i + 1 } else { n }
 }
 
 // ---------------- what is around ----------------
@@ -249,37 +486,10 @@ pub fn Scan.next_word(s: Scan, from: u64) -> (u64, u64) {
 pub fn Scan.beyond(s: Scan, from: u64) -> u64 { skip_blanks(s.c, from) }
 
 /// The position after the `>` that closes the `<` at `i`.
-pub fn Scan.past_angles(s: Scan, from: u64) -> u64 {
-    let depth: u64 = 0
-    let i: u64 = from
-    while i < s.c.len() && i < from + REACH {
-        let c: u8 = s.c[i]
-        if c == '<' { depth += 1 }
-        if c == '>' && s.c[i - 1] != '-' && s.c[i - 1] != '=' {
-            depth -= 1
-            if depth == 0 { return i + 1 }
-        }
-        if c == ';' || c == '{' && s.lang != .Script { break }
-        i += 1
-    }
-    from
-}
+pub fn Scan.past_angles(s: Scan, from: u64) -> u64 { past_angles_in(s.c.view_of(), from) }
 
 /// The position after the bracket that closes the one at `i`, of any kind.
-pub fn Scan.past_group(s: Scan, from: u64) -> u64 {
-    let depth: u64 = 0
-    let i: u64 = from
-    while i < s.c.len() && i < from + REACH {
-        let c: u8 = s.c[i]
-        if c == '(' || c == '[' || c == '{' { depth += 1 }
-        if c == ')' || c == ']' || c == '}' {
-            if depth <= 1 { return i + 1 }
-            depth -= 1
-        }
-        i += 1
-    }
-    from
-}
+pub fn Scan.past_group(s: Scan, from: u64) -> u64 { past_group_in(s.c.view_of(), from) }
 
 /// How far to look ahead for the end of a list of parameters.
 priv const REACH: u64 = 20000
@@ -294,10 +504,12 @@ pub fn Scan.define(mut s: Scan, from: u64, to: u64, kind: str, holds: Option<Hol
 }
 
 pub fn Scan.define_in(mut s: Scan, from: u64, to: u64, kind: str, holds: Option<Holds>, in_from: u64, in_to: u64) -> u64 {
+    let def_idx: Option<u64> = .None
     if s.wanted(from, to) {
+        def_idx = .Some(s.found.len())
         s.found.push(Definition { from: from, to: to, line: 0, kind: kind.clone(), within: s.text(in_from, in_to) })
     }
-    s.opens(from, to, holds)
+    s.opens_def(from, to, holds, in_from, in_to, def_idx)
     to
 }
 
@@ -311,12 +523,17 @@ pub fn Scan.wanted(s: Scan, from: u64, to: u64) -> bool {
 }
 
 pub fn Scan.opens(mut s: Scan, from: u64, to: u64, holds: Option<Holds>) {
+    s.opens_def(from, to, holds, 0, 0, .None)
+}
+
+priv fn Scan.opens_def(mut s: Scan, from: u64, to: u64, holds: Option<Holds>, in_from: u64, in_to: u64, def_idx: Option<u64>) {
     s.pending = .None
     let .Some(h) = holds else { return }
     if s.lang == .Python || s.lang == .Ruby {
-        s.scopes.push(Scope { holds: h, from: from, to: to, level: s.indent })
+        let open_at: u64 = if h == .Code { s.indented_body_start(to) } else { to }
+        s.scopes.push(Scope { holds: h, from: from, to: to, level: s.indent, in_from: in_from, in_to: in_to, def_idx: def_idx, header_from: from, open_at: open_at })
     } else {
-        s.pending = .Some(Scope { holds: h, from: from, to: to, level: s.level })
+        s.pending = .Some(Scope { holds: h, from: from, to: to, level: s.level, in_from: in_from, in_to: in_to, def_idx: def_idx, header_from: from, open_at: 0 })
     }
 }
 

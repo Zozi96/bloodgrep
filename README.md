@@ -7,7 +7,7 @@
 <p>
   <a href="#install"><img src="https://img.shields.io/badge/version-0.2.0-dc1f3a?style=flat-square" alt="version 0.2.0"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.22%20pre--alpha-d97706?style=flat-square" alt="Blood 0.0.22 pre-alpha"></a>
-  <a href="#mcp"><img src="https://img.shields.io/badge/MCP-5%20tools-06b6d4?style=flat-square" alt="MCP 5 tools"></a>
+  <a href="#mcp"><img src="https://img.shields.io/badge/MCP-6%20tools-06b6d4?style=flat-square" alt="MCP 6 tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/Agents-6%20native-8b5cf6?style=flat-square" alt="6 native coding agents"></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/vs%20tgrep-1.5x%E2%80%9315.3x-10b981?style=flat-square" alt="1.5x to 15.3x faster than tgrep-serve"></a>
   <a href="#status--current-limits"><img src="https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x64%2Farm64-334155?style=flat-square" alt="Supported platforms"></a>
@@ -63,7 +63,7 @@ Agents search code constantly and pay twice: in wall-clock time when every **Que
     </td>
     <td width="50%" valign="top">
       <strong>MCP + 6-Agent Native Suite</strong><br><br>
-      <code>spoor mcp</code> exposes 5 annotated tools with <code>initialize.instructions</code> and a killable worker timeout. <code>setup</code>, <code>doctor</code>, and <code>hook</code> wire 6 coding agents offline from one binary with reversible state tracking.
+      <code>spoor mcp</code> exposes 6 annotated tools with <code>initialize.instructions</code> and a killable worker timeout. <code>setup</code>, <code>doctor</code>, and <code>hook</code> wire 6 coding agents offline from one binary with reversible state tracking.
     </td>
   </tr>
 </table>
@@ -110,7 +110,7 @@ There are no custom C or Rust files: the regex engine, directory walker, and cro
 
 `spoor` ships embedded offline templates, intelligent `PreToolUse` redirection (only in indexed repos or repos with ≥2,000 examinable files), and non-mutating `SessionStart` daemon warm-up / index hints.
 
-| Agent | MCP (5 tools) | Skill | Rules | `PreToolUse` Redirect | `SessionStart` | Native Bundle |
+| Agent | MCP (6 tools) | Skill | Rules | `PreToolUse` Redirect | `SessionStart` | Native Bundle |
 |---|:---:|:---:|:---:|---|---|---|
 | **Claude Code** | `~/.claude.json` (`.mcp.json`) | `~/.claude/skills/spoor/` | `~/.claude/rules/spoor.md` | `Grep` + `Bash` | Warm / hint | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json` |
 | **Antigravity** | `mcp_config.json` | Plugin skill | `rules/AGENTS.md` | `run_command` + `grep_search` | `injectSteps` | `integrations/antigravity/` (root `hooks.json`) |
@@ -206,6 +206,7 @@ spoor search -F 'fn main(' <repo> --scan      # force a plain parallel scan
 spoor search <pattern> <repo> --no-daemon     # read mmap base.bgi + delta.bgi directly
 spoor search <pattern> <repo> --fresh         # force parallel walk+stat freshness check
 spoor def <name> [path] | --outline <file>    # definitions at query time (0 index bytes)
+spoor refs|callers|callees <name> [path]      # classified refs & approx callers/callees
 spoor status <repo>                           # index state + pending changes + daemon status
 spoor drop <repo>                             # detach from daemon and delete the index
 spoor daemon start [--cache-mb N] | stop | status
@@ -213,7 +214,7 @@ spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
-spoor mcp [--timeout 30]                      # MCP server on stdio (5 tools)
+spoor mcp [--timeout 30]                      # MCP server on stdio (6 tools)
 ```
 
 <a id="mcp"></a>
@@ -226,12 +227,13 @@ Point any MCP host at the binary:
 { "mcpServers": { "spoor": { "command": "spoor", "args": ["mcp"] } } }
 ```
 
-The server sets `initialize.instructions` and exposes five annotated tools:
+The server sets `initialize.instructions` and exposes six annotated tools:
 
 | Tool | Annotations | Description |
 |---|---|---|
 | **`search_code`** | `read-only` | Full CLI parity (`pattern`, `path`, `fixed`, `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`, `max_line_chars`, `files_only`, `files_with_matches`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`), plus `cursor`, `order` and `overview`. Results are ranked, and an empty one is explained (see [Empty results](#empty-results)). Linear-time DFA queries run through the global daemon for low-latency RAM execution; potentially expensive PikeVM queries only nominate candidate paths from the daemon and verify inside the killable `mcp-worker` subprocess so `--timeout` aborts cleanly. When a search cannot use the index, a second text block explains why. |
 | **`find_symbol`** | `read-only` | Finds where a plain name is defined at query time (0 index bytes; Tier 1: Python, Go, Rust, Ruby, PHP, JS/TS, Kotlin, Swift, Blood; Tier 2 marked low confidence), or lists every definition in one file with `outline: true`. Emits `spoor.symbols/v1` with `json: true`. |
+| **`find_references`** | `read-only` | Classified references (`mode: "refs"`), approximate callers grouped by enclosing function (`"callers"`), or approximate body callees (`"callees"`) at query time (0 index bytes), always disclosing name ambiguity. Emits `spoor.refs/v1` with `json: true`. |
 | **`index_repo`** | `idempotent` | Builds or updates `<repo>/.spoor/` and notifies the daemon (minimum `60 s` timeout). |
 | **`index_status`** | `read-only` | Inspects **Index** state, pending changes, and daemon status. |
 | **`drop_index`** | `destructive`, `idempotent` | Detaches from the daemon and deletes `<repo>/.spoor/`. |

@@ -8,7 +8,7 @@ namespace spoor
 // windows: per-file limits and a token budget with the Prometheus
 // core's rendered-output formula.
 //
-// Exit codes: search and def 0 = matches found, 1 = no matches, 2 = error.
+// Exit codes: search, def, refs, callers, callees 0 = matches found, 1 = no matches, 2 = error.
 // index/status/drop/uninstall/daemon/mcp: 0 = ok, 1 = failed, cancelled,
 // or no index/daemon running, 2 = usage error. See README.md.
 
@@ -29,6 +29,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     if cmd == "search" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.search(rest, VERSION) } } }
     if cmd == "def" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.def(rest, VERSION) } } }
+    if cmd == "refs" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.refs(rest, .Refs, VERSION) } } }
+    if cmd == "callers" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.refs(rest, .Callers, VERSION) } } }
+    if cmd == "callees" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.refs(rest, .Callees, VERSION) } } }
     if cmd == "index" { provide { std.os.Libc, daemon.SockTimeoutSys } { provide { std.tasks.PoolTasks } { return cli.index(rest, VERSION) } } }
     if cmd == "status" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.status(rest) } }
     if cmd == "drop" { provide { std.os.Libc, daemon.SockTimeoutSys } { return cli.drop(rest) } }

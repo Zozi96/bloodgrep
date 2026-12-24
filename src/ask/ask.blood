@@ -73,3 +73,33 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found>
         .Err(_) => .None,
     }
 }
+
+/// Targets nominated for a query without reading file bodies yet.
+pub struct Nominated {
+    pub targets: Vec<(str, str)>,
+    pub ruled_out: u64,
+    pub binary: u64,
+    pub route: spoor.search.Route,
+    pub listing: spoor.search.Listing,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+}
+
+pub fn nominate(w: Wanted, q: spoor.query.Query) -> Nominated needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    if daemon_can(w) {
+        if spoor.index.find_index_root(w.root) is .Some((repo, prefix)) {
+            if spoor.daemon.try_nominate(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) is .Ok(n) {
+                return Nominated {
+                    targets: move n.targets,
+                    ruled_out: n.ruled_out,
+                    binary: n.binary,
+                    route: move n.route,
+                    listing: .Daemon,
+                    watched: n.watched,
+                }
+            }
+        }
+    }
+    let (targets, ruled_out, binary, route, listing) = spoor.search.plan(w.root, q, w.options).into_targets()
+    Nominated { targets: move targets, ruled_out: ruled_out, binary: binary, route: move route, listing: listing }
+}
+

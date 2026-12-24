@@ -28,18 +28,18 @@ priv const STAMP_BYTES: u64 = 200
 /// A text budget below this many stamps has none, for want of room.
 priv const STAMP_SHARE: u64 = 5
 
-priv fn stamp_room(t: Option<Telemetry>, json: bool, budget: u64) -> u64 {
+pub fn stamp_room(t: Option<Telemetry>, json: bool, budget: u64) -> u64 {
     let .Some(x) = t else { return 0 }
     if budget == std.u64.MAX || !(json || x.inline) || (!json && budget < STAMP_BYTES * STAMP_SHARE) { return 0 }
     STAMP_BYTES
 }
 
 /// Tokens as the budget counts them.
-priv fn tokens(bytes: u64) -> u64 { (bytes + 3) / 4 }
+pub fn tokens(bytes: u64) -> u64 { (bytes + 3) / 4 }
 
 /// `page`, a JSON document or a text, with its stamp. Only here is it known
 /// how long the page is, and the stamp counts itself.
-priv fn stamped(page: str, notice: str, t: Telemetry, json: bool, extra: str) -> str {
+pub fn stamped(page: str, notice: str, t: Telemetry, json: bool, extra: str) -> str {
     let guess: u64 = tokens(page.len() + t.beside)
     let out: str = page.clone()
     // The number of tokens can only grow by a digit or so.

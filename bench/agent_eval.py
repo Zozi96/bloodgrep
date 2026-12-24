@@ -139,6 +139,7 @@ def main():
     C = Mcp([args.codegraph, "serve", "--mcp"], cwd=corpus)
     s_search = S.pick("search_code")
     s_def = S.pick("find_symbol")
+    s_refs = S.pick("find_references")
     s_explore = S.pick("explore")
     # CodeGraph's MCP server (1.6.7) exposes a single tool, codegraph_explore;
     # query/callers/node exist only in its CLI. The MCP arm therefore answers
@@ -186,7 +187,7 @@ def main():
             "id": "callers",
             "task": "Which handler files call get_response?",
             "arms": {
-                "spoor": [spoor_search("get_response")],
+                "spoor": [spoor_search("get_response")] if not s_refs else [(S, s_refs, {"name": "get_response", "path": corpus, "mode": "callers"})],
                 "codegraph": [cg_query("get_response callers")],
                 "codegraph-cli": [cg_cli("callers", "get_response")],
             },

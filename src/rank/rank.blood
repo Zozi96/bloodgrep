@@ -300,7 +300,7 @@ priv const VENDORED_TOP_DIRS: [str; 4] = ["build", "dist", "out", "target"]
 priv const TEST_DIRS: [str; 8] = ["test", "tests", "__tests__", "spec", "specs", "testdata", "fixtures", "e2e"]
 
 /// VENDORED, TEST or CODE, from a path relative to the search root.
-priv fn path_class(rel: str) -> i64 {
+pub fn path_class(rel: str) -> i64 {
     let parts: Vec<str> = rel.split("/")
     let dirs: u64 = parts.len() - 1
     let name: str = parts[dirs].clone()

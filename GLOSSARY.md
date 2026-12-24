@@ -59,3 +59,7 @@ _Avoid_: Fuzzy match, typo
 **Definition**:
 A line recognized at query time as declaring a named class, type, function, method, module, macro, or top-level constant or variable, found in live file contents without adding anything to the **Index**.
 _Avoid_: Symbol table, AST node
+
+**Reference**:
+A whole-word occurrence of a plain symbol name classified at query time (`definition`, `call`, `reference`, `import`, `comment`, `string`, or `text`) and grouped by enclosing scope, always matched by name without type resolution.
+_Avoid_: Call graph edge, semantic usage

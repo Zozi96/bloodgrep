@@ -74,7 +74,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use find_symbol to find where a class, function, method or other name is defined (or with outline=true on a file path to list everything that file defines); use search_code for its uses. Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Use find_symbol to find where a class, function, method or other name is defined (or with outline=true on a file path to list everything that file defines). Use find_references (mode refs, callers, or callees) for classified references and approximate call relationships by name; use search_code for arbitrary text or regex. Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
@@ -205,7 +205,32 @@ priv fn tools(id: std.json.Value) -> str {
     write_props(mut w, symbol_props, [])
     w.end_object()
 
-    // 3. index_repo
+    // 3. find_references
+    w.begin_object()
+    w.field_str("name", "find_references")
+    w.field_str("description", "Find classified references (definition, call, reference, import, comment, string, text), approximate callers grouped by enclosing function, or approximate callees inside a symbol's definitions. Always computed at query time (0 index bytes) and always reports name ambiguity without type resolution.")
+    write_annotations(mut w, true, false, true)
+    let refs_props: Vec<(str, str, str)> = [
+        ("name", "string", "Plain case-sensitive symbol name: parse_datetime, save. Not a pattern or path"),
+        ("path", "string", "Repository root, folder or file to look in (absolute path recommended; default: current directory)"),
+        ("mode", "string", "refs (default): all classified references ranked and grouped by enclosing function; callers: call sites grouped by caller; callees: calls inside matching definitions"),
+        ("budget", "integer", "Token budget for rendered output (default 2000, 0 = unlimited)"),
+        ("max_per_file", "integer", "References, callers, or definitions shown per file (default 5, 0 = all)"),
+        ("max_files", "integer", "Maximum files shown (default 30, 0 = unlimited)"),
+        ("max_line_chars", "integer", "Clip lines longer than this around the match (default 180, 0 = never)"),
+        ("hidden", "boolean", "Include hidden files and directories (forces scan)"),
+        ("no_ignore", "boolean", "Do not apply .gitignore rules (forces scan)"),
+        ("include_noise", "boolean", "Include noise files such as node_modules, target, dist (forces scan)"),
+        ("scan", "boolean", "Read every file without using the index"),
+        ("index", "boolean", "Use the index even below the 2,000-file threshold"),
+        ("no_daemon", "boolean", "Bypass the global daemon and read mmap index segments directly"),
+        ("fresh", "boolean", "Force a parallel walk+stat freshness check against disk"),
+        ("json", "boolean", "Emit the versioned JSON result (spoor.refs/v1) instead of text"),
+    ]
+    write_props(mut w, refs_props, ["name"])
+    w.end_object()
+
+    // 4. index_repo
     w.begin_object()
     w.field_str("name", "index_repo")
     w.field_str("description", "Build or incrementally update the spoor trigram index (<repo>/.spoor/) for a repository root and notify the global daemon.")
@@ -287,7 +312,7 @@ priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<st
     if method == "tools/list" { return .Some(tools(id)) }
     if method == "tools/call" {
         let name: str = member(params, "name").as_str() ?? ""
-        if name == "search_code" || name == "find_symbol" || name == "index_status" || name == "drop_index" {
+        if name == "search_code" || name == "find_symbol" || name == "find_references" || name == "index_status" || name == "drop_index" {
             return .Some(supervised_call(mut searcher, line, id, name, searcher.limit_s))
         }
         if name == "index_repo" {

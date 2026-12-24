@@ -61,7 +61,7 @@ pub fn present(found: spoor.search.Found, shape: Shape) -> str {
     finish_text(best.text, budget, best.notice)
 }
 
-priv fn budget_bytes(max_tokens: u64) -> u64 {
+pub fn budget_bytes(max_tokens: u64) -> u64 {
     if max_tokens == 0 || max_tokens > std.u64.MAX / 4 { std.u64.MAX } else { max_tokens * 4 }
 }
 
@@ -107,7 +107,7 @@ priv fn trim_step(mut work: Vec<spoor.search.FileRec>, files_only: bool) -> bool
 /// budget, keep whole lines from the top while they fit alongside the
 /// reserved notice; the notice always survives (alone if the budget
 /// cannot even hold it plus one line).
-priv fn finish_text(rendered: str, budget: u64, notice: str) -> str {
+pub fn finish_text(rendered: str, budget: u64, notice: str) -> str {
     if rendered.len() <= budget { return rendered.clone() }
     let last: str = if notice.len() > 0 { "$notice\n" } else { "" }
     let out: str = ""
@@ -341,7 +341,7 @@ priv fn json_suggestions(mut w: std.json.Writer, suggestions: Vec<spoor.explain.
     w.end_array()
 }
 
-priv fn json_scope(mut w: std.json.Writer, root: str, filters: spoor.files.Filters) {
+pub fn json_scope(mut w: std.json.Writer, root: str, filters: spoor.files.Filters) {
     w.key("roots")
     w.begin_array()
     w.str(root)

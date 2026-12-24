@@ -261,6 +261,15 @@ pub fn plan_from_targets(
     }
 }
 
+/// Extract `(abspath, display)` targets and nomination counts from a `Plan`.
+pub fn Plan.into_targets(move p: Plan) -> (Vec<(str, str)>, u64, u64, Route, Listing) {
+    let targets: Vec<(str, str)> = Vec.with_capacity(p.files.read.len())
+    for row in p.files.read {
+        targets.push((row.abspath.clone(), row.display.clone()))
+    }
+    (move targets, p.files.ruled_out, p.files.binary, p.route, p.listing)
+}
+
 /// Read the files of a plan made for the same query, using parallel workers when worthwhile.
 pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let n: u64 = p.files.read.len()
@@ -768,7 +777,7 @@ priv fn char_count(d: [u8]) -> u64 {
     n
 }
 
-priv fn clip_centered(line: str, m_start: u64, m_end: u64, max_chars: u64) -> (str, bool) {
+pub fn clip_centered(line: str, m_start: u64, m_end: u64, max_chars: u64) -> (str, bool) {
     if max_chars == 0 { return (line.clone(), false) }
     let d: [u8] = std.bytes.of_str(line)
     let total: u64 = char_count(d)

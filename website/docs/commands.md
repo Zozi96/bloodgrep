@@ -12,6 +12,8 @@ spoor search <pattern> <repo> [options]
     search (indexed, via daemon by default)
 spoor def <name> [path] [options] | --outline <file>
     where a name is defined, or what one file defines (computed at query time)
+spoor refs|callers|callees <name> [path] [options]
+    classified references and approximate callers/callees by name (ambiguity noted)
 spoor status <repo>
     index state + pending changes + daemon status
 spoor drop <repo>
@@ -22,7 +24,7 @@ spoor setup [--agent LIST|all] [--scope user|project]
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
 spoor mcp [--timeout 30]
-    MCP server on stdio (5 tools)
+    MCP server on stdio (6 tools)
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 ```
 

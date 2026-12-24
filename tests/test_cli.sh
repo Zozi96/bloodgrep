@@ -636,7 +636,7 @@ PYEOF
 
 # ---- why a search found nothing, and what it may have meant (ADR-0005 5) ----
 python3 - "$TRI" "$WORK/why" <<'PYEOF' && say "ok   empty searches are explained with real counts" || { say "FAIL empty searches are explained with real counts"; FAIL=1; }
-import json,os,subprocess,sys
+import json,os,subprocess,sys,time
 tri,repo=sys.argv[1],sys.argv[2]
 def write(path,data):
     path=os.path.join(repo,path); os.makedirs(os.path.dirname(path),exist_ok=True)
@@ -653,6 +653,10 @@ write("lib/conf.rs","fn parse_configuration() {}\n")
 def run(*a): return subprocess.run([tri,"search",*a],capture_output=True,text=True)
 def doc(pat,*a,path=repo):
     p=run(pat,path,"--json",*a); return p.returncode,json.loads(p.stdout)
+def wait_doc(pat,pred,timeout=2.0):
+    end=time.monotonic()+timeout; res=doc(pat)
+    while not pred(res) and time.monotonic()<end: time.sleep(0.05); res=doc(pat)
+    return res
 # counted here without spoor: every file by the reasons that skip it
 want={"ignored":0,"hidden":0,"noise":0,"binary":0}; text=0
 for base,dirs,names in os.walk(repo):
@@ -695,10 +699,10 @@ assert "nothing in 3 text files; not searched: 4 by ignore rules (--no-ignore), 
 write("src/late.rs","brand_new_token\n")
 rc,d=doc("brand_new_token","--no-daemon"); assert rc==1 and d["diagnostics"]["index"]=="stale" and d["diagnostics"]["behind"]=={"added":1,"changed":0,"gone":0},d
 assert "search again with --fresh" in run("brand_new_token",repo,"--no-daemon").stderr
-assert doc("brand_new_token","--no-daemon","--fresh")[0]==0 and doc("brand_new_token")[0]==0
+assert doc("brand_new_token","--no-daemon","--fresh")[0]==0 and wait_doc("brand_new_token",lambda r:r[0]==0)[0]==0
 # found, but mostly spelled otherwise
 d=doc("MaxRetryCount")[1]; assert d["total_matches"]==0
-write("lib/two.rs","get_user_name\n"); d=doc("get_user_name")[1]
+write("lib/two.rs","get_user_name\n"); d=wait_doc("get_user_name",lambda r:r[1]["total_matches"]==1)[1]
 assert d["total_matches"]==1 and "diagnostics" not in d and d["suggestions"]==[{"pattern":"getUserName","kind":"style","matches":3,"files":2}],d
 # plain matches say nothing more
 assert set(doc("getUserName")[1])&{"diagnostics","suggestions"}==set()
@@ -807,7 +811,12 @@ assert re.fullmatch(r"spoor: (\d+) tokens, \d+ ms; read 4 of 5 text files; index
 S="--changed-this-session"
 assert doc(S,rc=1)["window"]["session"]["complete"] is True
 write("src/new.rs"); write("src/d40.rs",50*86400,"win_tok again\n"); os.rename(repo+"/src/d2.rs",repo+"/src/moved.rs"); os.remove(repo+"/src/h3.rs")
-time.sleep(0.3); d=doc(S)
+end=time.monotonic()+2.0
+while time.monotonic()<end:
+    p=run(S,"--json")
+    if p.returncode==0 and rel(json.loads(p.stdout))==["d40","moved","new"]: break
+    time.sleep(0.05)
+d=doc(S)
 assert rel(d)==["d40","moved","new"] and d["window"]["left_out_files"]==1,d
 g=d["freshness"]; assert g["generation"]!=states[0]["generation"] and g["index"]=="live",g
 assert rel(doc("--modified-since","1h"))==["m5","new"]

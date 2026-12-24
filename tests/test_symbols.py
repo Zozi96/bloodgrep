@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SPOOR = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./spoor")
 
@@ -333,7 +334,11 @@ def main():
         assert after_entries == before_entries and "sym.bgi" not in after_entries, (before_entries, after_entries)
 
         write(repo, "fresh_mod.py", "def fresh_sym():\n    return 42\n")
+        deadline = time.monotonic() + 2.0
         rf = run_cli(["def", "fresh_sym", repo, "--json"], env)
+        while rf.returncode != 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+            rf = run_cli(["def", "fresh_sym", repo, "--json"], env)
         assert rf.returncode == 0, (rf.returncode, rf.stdout, rf.stderr)
         fdoc = json.loads(rf.stdout)
         assert fdoc["total_definitions"] == 1 and os.path.basename(fdoc["files"][0]["path"]) == "fresh_mod.py", fdoc

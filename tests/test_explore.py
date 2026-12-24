@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SPOOR = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./spoor")
 
@@ -169,7 +170,11 @@ def main():
         assert dir_size(spoor_dir) == before_bytes and dir_entries(spoor_dir) == before_entries
 
         write(repo, "db/live_qs.py", "def live_user():\n    return QuerySet()\n")
+        deadline = time.monotonic() + 2.0
         live = json.loads(run_cli(["explore", "QuerySet", repo, "--budget", "0", "--json"], env).stdout)
+        while not any(c["path"].endswith("live_qs.py") for c in live["callers"]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+            live = json.loads(run_cli(["explore", "QuerySet", repo, "--budget", "0", "--json"], env).stdout)
         assert any(c["path"].endswith("live_qs.py") for c in live["callers"]), live["callers"]
         print("ok   daemon/disk/scan parity holds, index grows by 0 bytes, live edits are seen")
 

@@ -22,6 +22,7 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
   - `search_code` — full parity with `spoor search` (including `files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `budget`, and `json`), plus `cursor`, `order`, `overview`, `also`, `modified_since`, `changed_this_session`, `seen` and `session`.
   - `find_symbol` — where a plain name is defined (`name`, case-sensitive) or every definition in one file (`outline: true` with a file `path`), computed at query time with 0 index bytes (`"schema":"spoor.symbols/v1"` with `json: true`).
   - `find_references` — classified references (`mode: "refs"`), approximate callers grouped by enclosing function (`mode: "callers"`), or approximate callees inside matching definitions (`mode: "callees"`), with ambiguity disclosed (`"schema":"spoor.refs/v1"` with `json: true`).
+  - `explore` — understand a symbol before editing it in one budgeted call (default 1,000 tokens / 4,000 bytes): definitions, callable callees, approximate callers, and key references (`"schema":"spoor.explore/v1"` with `json: true`).
   - `index_repo` — build or refresh `<repo>/.spoor/` and notify the daemon.
   - `index_status` — inspect index health, pending changes, and daemon status.
   - `drop_index` — detach from the daemon and delete `<repo>/.spoor/`.
@@ -43,6 +44,7 @@ spoor def --outline <file>                        # all definitions in one file,
 spoor refs parse_datetime <path>                  # classified references, grouped by scope
 spoor callers parse_datetime <path>               # approximate callers by name (ambiguity noted)
 spoor callees parse_datetime <path>               # approximate body callees (ambiguity noted)
+spoor explore QuerySet <path>                     # defs + callers + callees + refs (1,000 tok default)
 ```
 
 `-i` ignores case, `-w` matches whole words, `--json` gives a stable, versioned format (`"schema":"spoor.search/v1"`) in which every match has an `id` such as `src/a.rs#L42`. `<path>` is one folder or one file. There is no glob or file-type filter, so narrow by naming a subfolder. `spoor def` accepts `--json` (`"schema":"spoor.symbols/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, `--cursor`, `--overview`/`--no-overview`, and the same index/filter flags; Tier 2 languages are labeled low confidence, and prose/data yield none. `spoor refs`, `spoor callers`, and `spoor callees` accept `--json` (`"schema":"spoor.refs/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, and the same index/filter flags; results match by name without type resolution and always state how many definitions exist.
@@ -169,7 +171,7 @@ For agent-delegated setup prompts, the full capability matrix, and manual step-b
 
 ## Connect the MCP server
 
-`spoor mcp` is a stdio server exposing six tools with MCP annotations: `search_code` (full CLI parity), `find_symbol` (definitions and file outlines at query time), `find_references` (classified references and approximate callers/callees by name), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
+`spoor mcp` is a stdio server exposing seven tools with MCP annotations: `search_code` (full CLI parity), `find_symbol` (definitions and file outlines at query time), `find_references` (classified references and approximate callers/callees by name), `explore` (combined definitions, callers, callees, and references in a 1,000-token budget), `index_repo`, `index_status`, and `drop_index`. Most hosts take this shape:
 
 ```json
 { "mcpServers": { "spoor": { "command": "/absolute/path/to/spoor", "args": ["mcp"] } } }

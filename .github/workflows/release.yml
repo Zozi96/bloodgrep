@@ -149,6 +149,7 @@ jobs:
           python3 tests/mcp_client.py ./spoor "$tmp/small"
           python3 tests/test_symbols.py ./spoor
           python3 tests/test_refs.py ./spoor
+          python3 tests/test_explore.py ./spoor
           # Not tried on macOS yet, where file events arrive in another way.
           if [ "$(uname)" = Linux ]; then python3 tests/test_session.py ./spoor; fi
           sh tests/test_install.sh ./spoor

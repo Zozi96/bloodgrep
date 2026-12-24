@@ -13,6 +13,9 @@ pub const SYMBOLS_SCHEMA: str = "spoor.symbols/v1"
 /// The first key of a document that lists references or callers/callees (ADR-0005 §13).
 pub const REFS_SCHEMA: str = "spoor.refs/v1"
 
+/// The first key of a document returned by `explore` (ADR-0005 §14).
+pub const EXPLORE_SCHEMA: str = "spoor.explore/v1"
+
 /// Names one matching line: `src/a.rs#L42`. The path is spelled as in the
 /// result; split at the last `#L` to take it apart.
 pub fn handle(path: str, line: u64) -> str { "$path#L$line" }

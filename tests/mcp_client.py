@@ -124,7 +124,7 @@ def main():
     r = recv()
     tools = r["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert set(by_name.keys()) == {"search_code", "find_symbol", "find_references", "index_repo", "index_status", "drop_index"}, tools
+    assert set(by_name.keys()) == {"search_code", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
     assert "pattern" in by_name["search_code"]["inputSchema"]["required"], tools
     assert by_name["search_code"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
@@ -135,6 +135,9 @@ def main():
     assert by_name["find_references"]["annotations"] == {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["find_references"]
+    assert by_name["explore"]["annotations"] == {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+    }, by_name["explore"]
     assert by_name["index_repo"]["annotations"] == {
         "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
     }, by_name["index_repo"]
@@ -158,7 +161,11 @@ def main():
     for p in ("name", "path", "mode", "budget", "max_per_file", "max_files", "max_line_chars",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
         assert p in fr_props, p
-    print("ok   tools/list exposes all 6 annotated tools with full search_code parity")
+    ex_props = by_name["explore"]["inputSchema"]["properties"]
+    for p in ("name", "path", "budget", "max_files", "max_line_chars",
+              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
+        assert p in ex_props, p
+    print("ok   tools/list exposes all 7 annotated tools with full search_code parity")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
@@ -307,6 +314,22 @@ def main():
     r = recv()["result"]
     assert r["isError"] is True and r["content"][0]["text"].startswith("find_references: "), r
     print("ok   find_references handles refs, callers, callees, and rejects bad arguments")
+
+    # explore: single-call definitions + callers + callees + refs within 1,000 tokens.
+    send({"jsonrpc": "2.0", "id": 58, "method": "tools/call",
+          "params": {"name": "explore", "arguments": {"name": "helper", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is False and "explore helper:" in r["content"][0]["text"] and len(r["content"][0]["text"].encode()) <= 4000, r
+    send({"jsonrpc": "2.0", "id": 59, "method": "tools/call",
+          "params": {"name": "explore", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+    r = recv()["result"]
+    edoc = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and edoc["schema"] == "spoor.explore/v1" and edoc["usage"]["tokens"] <= 1000, edoc
+    send({"jsonrpc": "2.0", "id": 60, "method": "tools/call",
+          "params": {"name": "explore", "arguments": {"path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is True and r["content"][0]["text"].startswith("explore: "), r
+    print("ok   explore combines symbol context within 1000 tokens and rejects missing name")
 
     # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",

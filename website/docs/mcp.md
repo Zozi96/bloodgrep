@@ -1,11 +1,11 @@
 ---
-description: "The spoor MCP server: search_code, find_symbol, find_references, index_repo, index_status, drop_index, host config, and timeout behavior."
+description: "The spoor MCP server: search_code, find_symbol, find_references, explore, index_repo, index_status, drop_index, host config, and timeout behavior."
 sidebar_position: 6
 ---
 
 # MCP server
 
-`spoor mcp` runs a Model Context Protocol server on stdio with six
+`spoor mcp` runs a Model Context Protocol server on stdio with seven
 annotated tools:
 
 | Tool | Annotations | Purpose |
@@ -13,6 +13,7 @@ annotated tools:
 | `search_code` | read-only, idempotent | Full CLI parity: pattern, path, and every search flag (`files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`) |
 | `find_symbol` | read-only, idempotent | Where a plain name is defined at query time (0 index bytes), or `outline: true` with a file `path` to list all definitions in order (`spoor.symbols/v1` with `json: true`) |
 | `find_references` | read-only, idempotent | Classified references (`mode: "refs"`), approximate callers (`"callers"`), or approximate callees (`"callees"`) by name with ambiguity disclosed (`spoor.refs/v1` with `json: true`) |
+| `explore` | read-only, idempotent | One-call symbol exploration (default 1,000 tokens / 4,000 B): definitions, callable callees, approximate callers, and key references (`spoor.explore/v1` with `json: true`) |
 | `index_repo` | read-write, idempotent | Build or update `<repo>/.spoor/` and notify the daemon (60 s minimum timeout) |
 | `index_status` | read-only | Index state, pending changes, daemon attachment |
 | `drop_index` | destructive, idempotent | Detach from the daemon and delete `<repo>/.spoor/` |

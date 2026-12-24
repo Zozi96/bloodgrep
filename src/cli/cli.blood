@@ -14,6 +14,7 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  spoor search <pattern> [path] [options]")
     std.sys.Stdio.eprintln("  spoor def <name> [path] [options] | --outline <file>")
     std.sys.Stdio.eprintln("  spoor refs|callers|callees <name> [path] [options]")
+    std.sys.Stdio.eprintln("  spoor explore <name> [path] [options]")
     std.sys.Stdio.eprintln("  spoor index [path] [--rebuild] [--no-daemon]")
     std.sys.Stdio.eprintln("  spoor status [path]")
     std.sys.Stdio.eprintln("  spoor drop [path]")
@@ -37,6 +38,8 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --overview --no-overview --hidden --no-ignore --include-noise")
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
     std.sys.Stdio.eprintln("refs options:   --json --budget N --max-per-file N --max-files N --max-line-chars N")
+    std.sys.Stdio.eprintln("                --hidden --no-ignore --include-noise --scan --index --no-daemon --fresh --stats")
+    std.sys.Stdio.eprintln("explore opts:   --json --budget N (default 1000) --max-files N --max-line-chars N")
     std.sys.Stdio.eprintln("                --hidden --no-ignore --include-noise --scan --index --no-daemon --fresh --stats")
 }
 

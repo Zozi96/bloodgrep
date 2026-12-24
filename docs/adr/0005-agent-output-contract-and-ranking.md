@@ -251,4 +251,24 @@ New: `src/symbols/` (`language.blood`, `code.blood`, `scan.blood`, `families.blo
 
 New: `src/symbols/refs.blood`, `src/symbols/refs_tests.blood`, `src/refs/refs.blood` (`gather` is shared directly with N4 `explore`), and `src/cli/refs.blood`.
 
+## 14. Budgeted symbol exploration (v0.2, N4)
+
+`spoor explore <name> [path]` and the MCP `explore` tool answer "understand X before editing it" in a single budgeted call (default **1,000 tokens / 4,000 bytes**, half of CodeGraph's 8,130 B `explore` output).
+
+### Single-pass design
+
+`src/explore/explore.blood` invokes `spoor.refs.gather(rw, true)` once — one daemon nomination (0 bytes added to `<repo>/.spoor/`) and one file-read pass — and packs three sections from the gathered result:
+
+1. **Definitions** (N2), attaching body callees only to callable kinds (`function`, `method`, `macro`) so large class bodies do not exhaust the budget.
+2. **Callers** (N3), grouped by enclosing function in production-first order.
+3. **Key references** (N3), up to 2 non-definition, non-call lines per file (imports, subclasses, references, comments, strings, docs) ordered by `(file_tier, kind.rank(), path, line)` for broad coverage across files.
+
+### Budget and contract
+
+- Output reserves `stamp_room` (200 B) for the freshness and usage stamp, trims lower-priority sections iteratively (`references` → `callers` → `callees` → `calls_per_caller` → `definitions`) until rendered output fits within the budget, and finishes text with `finish_text`.
+- Text and JSON (`spoor.explore/v1`, `approximate: true`) always include the ambiguity note and exact counts for omitted definitions, callers, references, and distinct files (`shown_files + omitted.files == summary.total_files`).
+
+New: `src/explore/explore.blood` and `src/cli/explore.blood`.
+
+
 

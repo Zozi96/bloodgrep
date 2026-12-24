@@ -164,15 +164,22 @@ pub fn ident_of(st: std.sys.Stat) -> Ident {
 /// Put what the daemon remembers into a result. `reply` is from after the
 /// files were read, so a change in between is in it.
 pub fn mark(mut found: spoor.search.Found, session: str, repo: str, reply: RecallReply) {
-    // Versions of another watch say nothing about the files of this result.
-    let watch: u64 = if reply.watch == found.watched.watch { reply.watch } else { 0 }
+    // The daemon judged what it remembers against the watch of now, which
+    // can be one later than the watch of this result: the track can be lost
+    // while a search runs, in the drain that the question itself makes.
+    // What was judged still counts — a file of an older watch is never the
+    // same, so what the reply calls the same across the gap is read as
+    // unproven — but a page that straddles the loss is not itself
+    // remembered, so the watch it carries is 0.
+    let straddled: bool = reply.watch != found.watched.watch
+    let watch: u64 = if straddled { 0 } else { reply.watch }
     found.memory = .Some(spoor.search.Memory { session: session.clone(), repo: repo.clone(), era: reply.era, watch: watch })
-    if watch == 0 { return }
     let by_version: Map<u64, u64> = Map.new()
     for i in 0..reply.files.len() { by_version.insert(reply.files[i].version, i) }
     for f in mut found.files {
         let .Some(i) = by_version.lookup(f.version) else { continue }
         f.sent = reply.files[i].state
+        if straddled && f.sent == .Same { f.sent = .Unproven }
         if f.sent != .Same { continue }
         let known: Set<(u64, u64)> = Set.new()
         for l in reply.files[i].lines { let _ = known.insert(l) }

@@ -197,6 +197,7 @@ The memory is in the daemon only and is never written to disk. It holds at most 
 
 ### Known limits
 
+- The track can be lost while a search runs — a journal overflow is only seen in the drain that the recall itself makes, after the search was planned under the older watch. A page that straddles the loss still counts what the daemon judged: nothing of the older watch is called the same (a `Same` verdict across the gap is read as unproven), the files are sent again and counted under `unverified_files`, and the page itself is not remembered, so the next search is what proves things again.
 - Of a compaction, spoor only knows what a `SessionStart` hook tells it with the source `compact` or `clear`. An agent without such a hook, or one that drops old tool results in silence, can get references to text it no longer has. The MCP instructions tell it to pass `seen=full` then, and `SPOOR_SEEN=full` turns this off for a host.
 - Lines that the agent read with other tools are not known.
 - `tests/test_session.py` has only been run on Linux.

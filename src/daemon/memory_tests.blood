@@ -91,11 +91,17 @@ test "a line is in context only if it reads as it did" {
     mark(mut f, "s", "/r", reply)
     assert f.files[0].shown[0].in_context && !f.files[0].shown[1].in_context && f.files[0].sent == .Same
     assert f.memory is .Some(m) && m.watch == 7 && m.era == 1
-    // A gap between the search and the question: nothing counts.
+    // A gap between the search and the question: what was judged counts as
+    // unproven, never as the same, and the page itself is not remembered.
     reply.watch = 8
     let g: spoor.search.Found = found()
     mark(mut g, "s", "/r", reply)
-    assert !g.files[0].shown[0].in_context && g.files[0].sent == .Never && g.memory is .Some(n) && n.watch == 0
+    assert !g.files[0].shown[0].in_context && g.files[0].sent == .Unproven && g.memory is .Some(n) && n.watch == 0
+    // And what the daemon could not prove across the gap is told as such.
+    let h: spoor.search.Found = found()
+    let unproven: RecallReply = RecallReply { era: 1, watch: 8, files: [Recalled { version: 5, state: .Unproven, lines: [] }] }
+    mark(mut h, "s", "/r", unproven)
+    assert h.files[0].sent == .Unproven && !h.files[0].shown[0].in_context
 }
 
 test "what is asked and told about the memory arrives as it was sent" {

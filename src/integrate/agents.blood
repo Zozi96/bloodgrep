@@ -212,7 +212,7 @@ priv fn make_agy_hooks_json(bin_path: str) -> str {
     let bg: std.json.ObjectBuilder = std.json.object()
     bg.push("SessionStart", json_list_from([make_cmd_handler(cmd_hook(bin_path, "session-start", "antigravity"), 10u64, "")]))
     bg.push("PreToolUse", json_list_from([
-        make_matcher_group("run_command|grep_search|replace_file_content|multi_replace_file_content", [make_cmd_handler(cmd_hook(bin_path, "pre-tool", "antigravity"), 5u64, "")]),
+        make_matcher_group("run_command|grep_search|find_by_name|replace_file_content|multi_replace_file_content|write_to_file", [make_cmd_handler(cmd_hook(bin_path, "pre-tool", "antigravity"), 5u64, "")]),
     ]))
     ob.push("spoor", bg.finish())
     pretty_json(ob.finish())
@@ -227,15 +227,20 @@ priv fn merge_claude_hooks_json(raw: str, bin_path: str) -> str fails { std.json
     let pre_cmd: str = cmd_hook(bin_path, "pre-tool", "claude")
     let sess_cmd: str = cmd_hook(bin_path, "session-start", "claude")
     hooks = merge_hook_event(hooks, "PreToolUse", [
-        make_matcher_group("Grep", [make_cmd_handler(pre_cmd.clone(), 5u64, "")]),
+        make_matcher_group("Grep|Glob", [make_cmd_handler(pre_cmd.clone(), 5u64, "")]),
         make_matcher_group("Bash", [
             make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(rg *)"),
             make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(grep *)"),
             make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(egrep *)"),
             make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(fgrep *)"),
             make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(git grep *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(find *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(fd *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(fdfind *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(rm *)"),
+            make_cmd_handler(pre_cmd.clone(), 5u64, "Bash(git rm *)"),
         ]),
-        make_matcher_group("Edit|MultiEdit", [make_cmd_handler(pre_cmd, 5u64, "")]),
+        make_matcher_group("Edit|MultiEdit|Write", [make_cmd_handler(pre_cmd, 5u64, "")]),
     ])
     hooks = merge_hook_event(hooks, "SessionStart", [
         make_matcher_group("", [make_cmd_handler(sess_cmd, 10u64, "")]),
@@ -564,7 +569,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
         record_cfg(mut entry.configs, toml_path.clone(), "grok_toml")
         actions.push("grok: mcp -> $toml_path")
 
-        write_file(hooks_path, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep|Edit|edit_file")?, dry_run)?
+        write_file(hooks_path, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep|Glob|glob_file_search|Edit|edit_file|Write")?, dry_run)?
         record_unique(mut entry.files, hooks_path.clone())
         actions.push("grok: hooks -> $hooks_path")
 
@@ -582,7 +587,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             let cplugin: str = "$h/.cursor/plugins/local/spoor"
             write_file(cmcp, merge_mcp_servers_json(read_text_strict(cmcp)?, bin_path)?, dry_run)?
             record_cfg(mut entry.configs, cmcp.clone(), "mcp_servers")
-            write_file(chooks, merge_simple_hooks_json(read_text_strict(chooks)?, bin_path, "grok", "Bash|Grep|Edit|edit_file")?, dry_run)?
+            write_file(chooks, merge_simple_hooks_json(read_text_strict(chooks)?, bin_path, "grok", "Bash|Grep|Glob|glob_file_search|Edit|edit_file|Write")?, dry_run)?
             record_cfg(mut entry.configs, chooks.clone(), "cursor_hooks")
             let cmanifest: str = "$cplugin/.cursor-plugin/plugin.json"
             let cmcp_p: str = "$cplugin/.mcp.json"
@@ -590,7 +595,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             let cplugin_json: str = "{\n  \"name\": \"spoor\",\n  \"version\": \"0.2.0\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
             write_file(cmanifest, cplugin_json, dry_run)?
             write_file(cmcp_p, merge_mcp_servers_json("", bin_path)?, dry_run)?
-            write_file(chook_p, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep|Edit|edit_file")?, dry_run)?
+            write_file(chook_p, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep|Glob|glob_file_search|Edit|edit_file|Write")?, dry_run)?
             record_unique(mut entry.files, cmanifest)
             record_unique(mut entry.files, cmcp_p)
             record_unique(mut entry.files, chook_p)

@@ -7,6 +7,25 @@ test "shell_parse handles basic rg and flags" {
     assert s.icase && s.word && s.files_with_matches && !s.fixed
 }
 
+test "shell_parse captures glob, type, type-not, context, multiline, and hidden flags" {
+    let .Some(s) = parse_shell_search("rg -g '*.rs' --glob='!*_test.rs' -t rust -T json -B 1 -A2 -U --hidden foo src") else { assert false }
+    assert s.pattern == "foo" && s.path == "src"
+    assert s.multiline && s.hidden
+    assert s.globs.len() == 2u64 && s.globs[0u64] == "*.rs" && s.globs[1u64] == "!*_test.rs"
+    assert s.types.len() == 1u64 && s.types[0u64] == "rust"
+    assert s.types_not.len() == 1u64 && s.types_not[0u64] == "json"
+    assert s.before_ctx == 1u64 && s.after_ctx == 2u64
+
+    let .Some(c) = parse_shell_search("grep -r -C 3 --include='*.py' needle lib") else { assert false }
+    assert c.before_ctx == 3u64 && c.after_ctx == 3u64
+    assert c.globs.len() == 1u64 && c.globs[0u64] == "*.py"
+    assert c.pattern == "needle" && c.path == "lib"
+
+    let .Some(g) = parse_shell_search("git grep --context=2 --type=py foo") else { assert false }
+    assert g.before_ctx == 2u64 && g.after_ctx == 2u64
+    assert g.types.len() == 1u64 && g.types[0u64] == "py"
+}
+
 test "shell_parse handles fgrep, grep -ir, and git grep" {
     let .Some(f) = parse_shell_search("fgrep -r 'foo(' .") else { assert false }
     assert f.fixed && f.pattern == "foo(" && f.path == "."
@@ -21,20 +40,59 @@ test "shell_parse handles leading cd" {
     assert s.fixed && s.pattern == "foo" && s.path == "/tmp/repo/sub"
 }
 
-test "shell_parse rejects unsupported flags, pipes, and non-recursive grep" {
+test "shell_parse rejects truly unsupported flags, pipes, and non-recursive grep" {
     assert parse_shell_search("rg foo src | head -n 5") is .None
-    assert parse_shell_search("rg -g '*.rs' foo src") is .None
-    assert parse_shell_search("rg -t py foo src") is .None
-    assert parse_shell_search("rg -A 3 foo src") is .None
-    assert parse_shell_search("rg -U 'a\\nb' src") is .None
+    assert parse_shell_search("rg -z foo src") is .None
+    assert parse_shell_search("rg --search-zip foo src") is .None
+    assert parse_shell_search("rg -P foo src") is .None
     assert parse_shell_search("rg -v foo src") is .None
     assert parse_shell_search("rg -o foo src") is .None
+    assert parse_shell_search("rg --iglob '*.rs' foo src") is .None
+    assert parse_shell_search("rg --multiline-dotall foo src") is .None
+    assert parse_shell_search("rg -t unknownlang foo src") is .None
+    assert parse_shell_search("rg -A nope foo src") is .None
     assert parse_shell_search("rg '(?<=a)b' src") is .None
     assert parse_shell_search("rg '(a)\\1' src") is .None
     assert parse_shell_search("echo hi && rg foo src") is .None
     assert parse_shell_search("grep foo file.txt") is .None
     assert parse_shell_search("grep foo-r file.txt") is .None
     assert parse_shell_search("spoor search foo .") is .None
+}
+
+test "parse_shell_files handles find, fd, fdfind and skips side effects" {
+    let .Some(f1) = parse_shell_files("find src -type f -name '*.ts'") else { assert false }
+    assert f1.path == "src" && f1.globs.len() == 1u64 && f1.globs[0u64] == "*.ts"
+
+    let .Some(f2) = parse_shell_files("find . -iname '*handler*'") else { assert false }
+    assert f2.path == "." && f2.query == "handler"
+
+    let .Some(f3) = parse_shell_files("fd -H -I -e rs -E target foo src") else { assert false }
+    assert f3.hidden && f3.no_ignore && f3.query == "foo" && f3.path == "src"
+    assert f3.globs.len() == 2u64 && f3.globs[0u64] == "*.rs" && f3.globs[1u64] == "!target"
+
+    let .Some(f4) = parse_shell_files("cd /tmp/repo && fdfind -g '*.md' docs") else { assert false }
+    assert f4.path == "/tmp/repo/docs" && f4.globs.len() == 1u64 && f4.globs[0u64] == "*.md"
+
+    // Side-effectful, piped, dir-only, depth-limited, multi-primary, or regex commands pass through.
+    assert parse_shell_files("find . -name '*.py' -exec rm {} +") is .None
+    assert parse_shell_files("find . -name '*.tmp' -delete") is .None
+    assert parse_shell_files("find . -name '*.py' | xargs rm") is .None
+    assert parse_shell_files("find . -type d") is .None
+    assert parse_shell_files("find . -maxdepth 2 -name '*.py'") is .None
+    assert parse_shell_files("find . -name '*.py' -path '*/src/*'") is .None
+    assert parse_shell_files("find . -name '*.py' -o -name '*.ts'") is .None
+    assert parse_shell_files("fd -x rm") is .None
+    assert parse_shell_files("fd -t d src") is .None
+    assert parse_shell_files("fd '^test_.*\\.py$'") is .None
+}
+
+test "parse_shell_deletes extracts rm and git rm paths safely" {
+    let d1: Vec<str> = parse_shell_deletes("rm -rf src/a.py src/b.py")
+    assert d1.len() == 2u64 && d1[0u64] == "src/a.py" && d1[1u64] == "src/b.py"
+    let d2: Vec<str> = parse_shell_deletes("cd /tmp/r && git rm --cached src/mod.ts")
+    assert d2.len() == 1u64 && d2[0u64] == "/tmp/r/src/mod.ts"
+    assert parse_shell_deletes("rm *.tmp").len() == 0u64
+    assert parse_shell_deletes("rm src/a.py | cat").len() == 0u64
 }
 
 test "hook allows malformed json" {
@@ -45,7 +103,7 @@ test "hook allows malformed json" {
     }
 }
 
-test "hook redirects indexed repo per agent schema and skips incompatible args" {
+test "hook redirects indexed repo Grep/Glob/find/fd and grep flags per agent schema" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
             let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-test")?
@@ -76,27 +134,69 @@ test "hook redirects indexed repo per agent schema and skips incompatible args" 
             let hermes_out: str = eval_pre_tool(.Hermes, hermes_in)
             assert hermes_out.contains("\"action\":\"block\"")
 
+            // Hermes target="files" now redirects to find_files / spoor files!
             let hermes_files_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"*.txt\",\"target\":\"files\"},\"cwd\":\"$root\"}"
-            assert eval_pre_tool(.Hermes, hermes_files_in) == "{}"
+            let hermes_files_out: str = eval_pre_tool(.Hermes, hermes_files_in)
+            assert hermes_files_out.contains("\"action\":\"block\"") && hermes_files_out.contains("find_files") && hermes_files_out.contains("spoor files")
 
             let oc_in: str = "{\"tool\":\"grep\",\"args\":{\"pattern\":\"SPOOR_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
             let oc_out: str = eval_pre_tool(.OpenCode, oc_in)
             assert oc_out.contains("\"decision\":\"deny\"")
 
-            let glob_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\",\"glob\":\"*.txt\"},\"cwd\":\"$root\"}"
-            assert eval_pre_tool(.Claude, glob_in) == ""
+            // Built-in Grep with glob/type/-C/multiline now redirects with exact flags!
+            let flags_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\",\"glob\":\"*.txt\",\"type\":\"py\",\"-C\":2,\"multiline\":true,\"hidden\":true},\"cwd\":\"$root\"}"
+            let flags_out: str = eval_pre_tool(.Claude, flags_in)
+            assert flags_out.contains("\"permissionDecision\":\"deny\"")
+            assert flags_out.contains("-U") && flags_out.contains("-g '*.txt'") && flags_out.contains("-t 'py'") && flags_out.contains("-C 2") && flags_out.contains("--hidden")
+            assert flags_out.contains("multiline") && flags_out.contains("globs") && flags_out.contains("types")
+
+            // Built-in Glob and find_by_name and shell find/fd redirect to find_files!
+            let glob_in: str = "{\"tool_name\":\"Glob\",\"tool_input\":{\"pattern\":\"**/*.txt\",\"path\":\"$root\"},\"cwd\":\"$root\"}"
+            let glob_out: str = eval_pre_tool(.Claude, glob_in)
+            assert glob_out.contains("\"permissionDecision\":\"deny\"") && glob_out.contains("find_files") && glob_out.contains("spoor files")
+
+            let agy_find_in: str = "{\"toolCall\":{\"name\":\"find_by_name\",\"args\":{\"SearchDirectory\":\"$root\",\"Extensions\":[\"txt\"],\"Excludes\":[\"*.log\"]}},\"cwd\":\"$root\"}"
+            let agy_find_out: str = eval_pre_tool(.Antigravity, agy_find_in)
+            assert agy_find_out.contains("\"decision\":\"deny\"") && agy_find_out.contains("find_files") && agy_find_out.contains("*.txt") && agy_find_out.contains("!*.log")
+
+            let find_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"find . -type f -name '*.txt'\"},\"cwd\":\"$root\"}"
+            let find_out: str = eval_pre_tool(.Claude, find_in)
+            assert find_out.contains("\"permissionDecision\":\"deny\"") && find_out.contains("find_files")
+
+            let fd_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"fd -e txt needle\"},\"cwd\":\"$root\"}"
+            let fd_out: str = eval_pre_tool(.Claude, fd_in)
+            assert fd_out.contains("\"permissionDecision\":\"deny\"") && fd_out.contains("find_files")
+
+            // Destructive find passes through!
+            let find_rm: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"find . -name '*.txt' -exec rm {} +\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, find_rm) == ""
+
+            // Head-limit / PCRE2 still pass through.
+            let limit_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\",\"head_limit\":5},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, limit_in) == ""
         }
     }
 }
 
-test "hook allows small unindexed repo" {
+test "hook enforces 500-file unindexed threshold without creating index" {
     provide { std.sys.Host } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-small")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-500")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
-        std.sys.write_text("$root/a.txt", "hello\n")?
+        for i in 0u64..499u64 {
+            std.sys.write_text("$root/f$i.txt", "hello\n")?
+        }
         let claude_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"hello\"},\"cwd\":\"$root\"}"
         assert eval_pre_tool(.Claude, claude_in) == ""
+
+        std.sys.write_text("$root/f499.txt", "hello\n")?
+        let out: str = eval_pre_tool(.Claude, claude_in)
+        assert out.contains("\"permissionDecision\":\"deny\"") && out.contains("500+ searchable files")
+        let glob_in: str = "{\"tool_name\":\"Glob\",\"tool_input\":{\"pattern\":\"*.txt\"},\"cwd\":\"$root\"}"
+        let gout: str = eval_pre_tool(.Claude, glob_in)
+        assert gout.contains("\"permissionDecision\":\"deny\"") && gout.contains("find_files")
+        let has_dot_spoor: bool = try { std.sys.Fs.exists("$root/.spoor")? } catch { std.sys.IoError { .. } => false }
+        assert !has_dot_spoor
     }
 }
 
@@ -145,12 +245,14 @@ test "C6 pre-edit fan-out guardrail warns without blocking and respects strict g
             let root: str = tmp.path()
             std.sys.Fs.make_dir_all("$root/src")?
             std.sys.Fs.make_dir_all("$root/tests")?
-            std.sys.write_text("$root/src/core.py", "def render_widget(x):\n    return x\n\ndef rare_helper(y):\n    return y\n")?
+            std.sys.write_text("$root/src/core.py", "def render_widget(x):\n    return x\n\ndef rare_helper(y):\n    return y\n\ndef solo_fn(z):\n    return z\n")?
             std.sys.write_text("$root/tests/test_core.py", "def test_helper(z):\n    return z\n")?
             std.sys.write_text("$root/src/notes.md", "def render_widget(x):\n")?
-            // 16 other files reference render_widget; only 3 reference rare_helper.
+            std.sys.write_text("$root/src/orphan.py", "def orphan_only():\n    return 1\n")?
+            std.sys.write_text("$root/src/widget_svc.py", "def helper_svc():\n    return 2\n")?
+            // 16 other files reference render_widget; only 3 reference rare_helper / widget_svc.
             for i in 0u64..16u64 {
-                let extra: str = if i < 3u64 { "rare_helper($i)\n" } else { "" }
+                let extra: str = if i < 3u64 { "import widget_svc\nrare_helper($i)\n" } else { "" }
                 std.sys.write_text("$root/src/u$i.py", "render_widget($i)\n$extra")?
             }
             // Unindexed: silent.
@@ -163,9 +265,48 @@ test "C6 pre-edit fan-out guardrail warns without blocking and respects strict g
             let body_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\\n    return x\",\"new_string\":\"def render_widget(x):\\n    return x + 1\"},\"cwd\":\"$root\"}"
             assert eval_pre_tool(.Claude, body_edit) == ""
 
-            // Below fan-out threshold (<15 files): silent.
+            // Signature-only tweak below fan-out threshold (<15 files): silent.
             let rare_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def rare_helper(y):\",\"new_string\":\"def rare_helper(y, z=0):\"},\"cwd\":\"$root\"}"
             assert eval_pre_tool(.Claude, rare_edit) == ""
+
+            // Removing/renaming a referenced Definition (<15 files): advisory Dangling Reference warning (NEVER blocks!).
+            let rename_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def rare_helper(y):\",\"new_string\":\"def renamed_helper(y):\"},\"cwd\":\"$root\"}"
+            let rn_out: str = eval_pre_tool(.Claude, rename_edit)
+            assert rn_out.contains("\"permissionDecision\":\"allow\"") && !rn_out.contains("deny")
+            assert rn_out.contains("Dangling Reference") && rn_out.contains("rare_helper") && rn_out.contains("3 other file(s)")
+
+            let rm_def_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def rare_helper(y):\",\"new_string\":\"\"},\"cwd\":\"$root\"}"
+            let rd_out: str = eval_pre_tool(.Claude, rm_def_edit)
+            assert rd_out.contains("\"permissionDecision\":\"allow\"") && rd_out.contains("Dangling Reference") && rd_out.contains("rare_helper")
+
+            // Removing an unreferenced Definition: silent.
+            let solo_rm: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def solo_fn(z):\",\"new_string\":\"\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, solo_rm) == ""
+
+            // Write tool dropping a referenced Definition: advisory allow.
+            let write_drop: str = "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"content\":\"def render_widget(x):\\n    return x\\n\"},\"cwd\":\"$root\"}"
+            let wd_out: str = eval_pre_tool(.Claude, write_drop)
+            assert wd_out.contains("\"permissionDecision\":\"allow\"") && wd_out.contains("Dangling Reference") && wd_out.contains("rare_helper")
+
+            // Shell rm & git rm & apply_patch delete on referenced source file: advisory allow (NEVER blocks!).
+            let rm_cmd: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm src/widget_svc.py\"},\"cwd\":\"$root\"}"
+            let rm_out: str = eval_pre_tool(.Claude, rm_cmd)
+            assert rm_out.contains("\"permissionDecision\":\"allow\"") && !rm_out.contains("deny")
+            assert rm_out.contains("Dangling Reference") && rm_out.contains("src/widget_svc.py") && rm_out.contains("src/u0.py")
+
+            let grm_cmd: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git rm --cached src/widget_svc.py\"},\"cwd\":\"$root\"}"
+            let grm_out: str = eval_pre_tool(.Claude, grm_cmd)
+            assert grm_out.contains("\"permissionDecision\":\"allow\"") && grm_out.contains("Dangling Reference")
+
+            let patch_del: str = "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":\"*** Begin Patch\\n*** Delete File: src/widget_svc.py\\n*** End Patch\"},\"cwd\":\"$root\"}"
+            let pd_out: str = eval_pre_tool(.Codex, patch_del)
+            assert pd_out.contains("\"permissionDecision\":\"allow\"") && pd_out.contains("Dangling Reference") && pd_out.contains("src/widget_svc.py")
+
+            // Deleting an unreferenced source file or non-code file: silent.
+            let rm_orphan: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm src/orphan.py\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, rm_orphan) == ""
+            let rm_md: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm src/notes.md\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Claude, rm_md) == ""
 
             // Test file & prose file: silent.
             let test_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/tests/test_core.py\",\"old_string\":\"def test_helper(z):\",\"new_string\":\"def test_helper(z, w=1):\"},\"cwd\":\"$root\"}"

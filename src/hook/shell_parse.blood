@@ -1,10 +1,11 @@
 namespace spoor.hook
 
-// Pure POSIX-ish tokenizer and analyzer for shell search commands
-// (`rg`, `grep`, `egrep`, `fgrep`, `git grep`, `ag`, `ack`).
-// Conservatively returns `.None` (pass-through) whenever a command uses
-// pipelines, redirections, command substitution, complex chains, or
-// flags/patterns that spoor does not replicate.
+// Pure POSIX-ish tokenizer and analyzer for shell search, file-discovery,
+// and deletion commands (`rg`, `grep`, `egrep`, `fgrep`, `git grep`, `ag`,
+// `ack`, `find`, `fd`, `fdfind`, `rm`, `git rm`).
+// Conservatively returns `.None` (pass-through) / `[]` whenever a command uses
+// pipelines, redirections, command substitution, complex chains, side effects,
+// or flags/patterns that spoor does not replicate.
 
 pub struct ParsedSearch {
     pub pattern: str,
@@ -12,8 +13,24 @@ pub struct ParsedSearch {
     pub fixed: bool,
     pub icase: bool,
     pub word: bool,
+    pub multiline: bool,
     pub files_only: bool,
     pub files_with_matches: bool,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub globs: Vec<str>,
+    pub types: Vec<str>,
+    pub types_not: Vec<str>,
+    pub before_ctx: u64,
+    pub after_ctx: u64,
+}
+
+pub struct ParsedFiles {
+    pub query: str,
+    pub path: str,
+    pub globs: Vec<str>,
+    pub types: Vec<str>,
+    pub types_not: Vec<str>,
     pub hidden: bool,
     pub no_ignore: bool,
 }
@@ -196,20 +213,32 @@ priv fn base_name(cmd: str) -> str {
     }
 }
 
+/// True when `type_name` is supported by `spoor.files.matches_type` (`-t`/`-T`).
+pub fn is_known_type(type_name: str) -> bool {
+    let t: str = std.text.ascii_lower_str(type_name)
+    t == "rust" || t == "rs" || t == "py" || t == "python"
+        || t == "js" || t == "javascript" || t == "ts" || t == "typescript"
+        || t == "go" || t == "java" || t == "c" || t == "cpp" || t == "c++"
+        || t == "cs" || t == "csharp" || t == "rb" || t == "ruby" || t == "php"
+        || t == "kt" || t == "kotlin" || t == "swift" || t == "blood"
+        || t == "sh" || t == "shell" || t == "ps1" || t == "powershell"
+        || t == "md" || t == "markdown" || t == "json" || t == "yaml" || t == "yml"
+        || t == "toml" || t == "html" || t == "css" || t == "sql" || t == "xml"
+        || t == "proto" || t == "protobuf" || t == "zig" || t == "lua"
+        || t == "elixir" || t == "scala" || t == "dart"
+}
+
 priv fn is_unsupported_long(flag: str) -> bool {
-    if flag == "--glob" || flag == "--iglob" || flag == "--type" || flag == "--type-not" || flag == "--type-add" { return true }
-    if flag == "--include" || flag == "--exclude" || flag == "--exclude-dir" || flag == "--exclude-from" { return true }
-    if flag == "--after-context" || flag == "--before-context" || flag == "--context" { return true }
-    if flag == "--multiline" || flag == "--multiline-dotall" || flag == "--pcre2" || flag == "--perl-regexp" { return true }
+    if flag == "--iglob" || flag == "--type-add" { return true }
+    if flag == "--exclude" || flag == "--exclude-dir" || flag == "--exclude-from" { return true }
+    if flag == "--multiline-dotall" || flag == "--pcre2" || flag == "--perl-regexp" { return true }
     if flag == "--invert-match" || flag == "--only-matching" || flag == "--file" || flag == "--max-count" { return true }
     if flag == "--files" || flag == "--replace" || flag == "--search-zip" || flag == "--null" || flag == "--null-data" { return true }
     if flag == "--json" || flag == "--stats" || flag == "--sort" || flag == "--sortr" || flag == "--passthru" { return true }
     if flag == "--max-depth" || flag == "--max-filesize" || flag == "--follow" || flag == "--unrestricted" { return true }
     if flag == "--files-without-match" || flag == "--quiet" || flag == "--column" || flag == "--byte-offset" { return true }
     if flag == "--vimgrep" || flag == "--heading" || flag == "--trim" || flag == "--pretty" || flag == "--context-separator" { return true }
-    if flag.starts_with("--glob=") || flag.starts_with("--iglob=") || flag.starts_with("--type=") || flag.starts_with("--type-not=") { return true }
-    if flag.starts_with("--include=") || flag.starts_with("--exclude=") || flag.starts_with("--exclude-dir=") || flag.starts_with("--exclude-from=") { return true }
-    if flag.starts_with("--after-context=") || flag.starts_with("--before-context=") || flag.starts_with("--context=") { return true }
+    if flag.starts_with("--iglob=") || flag.starts_with("--exclude=") || flag.starts_with("--exclude-dir=") || flag.starts_with("--exclude-from=") { return true }
     if flag.starts_with("--file=") || flag.starts_with("--max-count=") || flag.starts_with("--replace=") || flag.starts_with("--max-depth=") { return true }
     if flag.starts_with("--max-filesize=") || flag.starts_with("--sort=") || flag.starts_with("--sortr=") { return true }
     false
@@ -220,6 +249,19 @@ priv fn is_benign_long(flag: str) -> bool {
         || flag == "--extended-regexp" || flag == "--no-heading" || flag == "--no-messages"
         || flag == "--smart-case" || flag == "--line-buffered" || flag == "--no-config"
         || flag.starts_with("--color=") || flag.starts_with("--colors=")
+}
+
+priv fn slice_after(s: str, off: u64) -> Option<str> {
+    let bs: [u8] = std.bytes.of_str(s)
+    if off > bs.len { return .None }
+    match (try std.text.from_utf8_slice(bs[off..bs.len])) {
+        .Ok(res) => .Some(res),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try std.num.parse_u64(s)
 }
 
 /// Analyze a shell command string. Returns `Some(ParsedSearch)` only for
@@ -247,10 +289,16 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
         fixed: prog == "fgrep",
         icase: false,
         word: false,
+        multiline: false,
         files_only: false,
         files_with_matches: false,
         hidden: false,
         no_ignore: false,
+        globs: [],
+        types: [],
+        types_not: [],
+        before_ctx: 0u64,
+        after_ctx: 0u64,
     }
     let i: u64 = if is_git_grep { idx + 2u64 } else { idx + 1u64 }
     let after_dd: bool = false
@@ -271,6 +319,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
             if a == "--ignore-case" { out.icase = true }
             else if a == "--fixed-strings" { out.fixed = true }
             else if a == "--word-regexp" { out.word = true }
+            else if a == "--multiline" { out.multiline = true }
             else if a == "--files-with-matches" { out.files_with_matches = true }
             else if a == "--count" { out.files_only = true }
             else if a == "--hidden" { out.hidden = true }
@@ -278,7 +327,66 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
             else if a == "--smart-case" { is_smart_case = true }
             else if a == "--case-sensitive" { out.icase = false; is_smart_case = false }
             else if a == "--recursive" { saw_recursive = true }
-            else if a == "--regexp" {
+            else if a == "--glob" || a == "--include" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let gv: str = tokens[i + 1u64].clone()
+                if gv.len() == 0u64 { return .None }
+                out.globs.push(gv)
+                i += 1u64
+            } else if a.starts_with("--glob=") {
+                let gv: str = slice_after(a, 7u64)?
+                if gv.len() == 0u64 { return .None }
+                out.globs.push(gv)
+            } else if a.starts_with("--include=") {
+                let gv: str = slice_after(a, 10u64)?
+                if gv.len() == 0u64 { return .None }
+                out.globs.push(gv)
+            } else if a == "--type" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let tv: str = tokens[i + 1u64].clone()
+                if !is_known_type(tv) { return .None }
+                out.types.push(tv)
+                i += 1u64
+            } else if a.starts_with("--type=") {
+                let tv: str = slice_after(a, 7u64)?
+                if !is_known_type(tv) { return .None }
+                out.types.push(tv)
+            } else if a == "--type-not" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let tv: str = tokens[i + 1u64].clone()
+                if !is_known_type(tv) { return .None }
+                out.types_not.push(tv)
+                i += 1u64
+            } else if a.starts_with("--type-not=") {
+                let tv: str = slice_after(a, 11u64)?
+                if !is_known_type(tv) { return .None }
+                out.types_not.push(tv)
+            } else if a == "--after-context" {
+                if i + 1u64 >= tokens.len() { return .None }
+                out.after_ctx = parse_u64_opt(tokens[i + 1u64])?
+                i += 1u64
+            } else if a.starts_with("--after-context=") {
+                let nv: str = slice_after(a, 16u64)?
+                out.after_ctx = parse_u64_opt(nv)?
+            } else if a == "--before-context" {
+                if i + 1u64 >= tokens.len() { return .None }
+                out.before_ctx = parse_u64_opt(tokens[i + 1u64])?
+                i += 1u64
+            } else if a.starts_with("--before-context=") {
+                let nv: str = slice_after(a, 17u64)?
+                out.before_ctx = parse_u64_opt(nv)?
+            } else if a == "--context" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let n: u64 = parse_u64_opt(tokens[i + 1u64])?
+                out.before_ctx = n
+                out.after_ctx = n
+                i += 1u64
+            } else if a.starts_with("--context=") {
+                let nv: str = slice_after(a, 10u64)?
+                let n: u64 = parse_u64_opt(nv)?
+                out.before_ctx = n
+                out.after_ctx = n
+            } else if a == "--regexp" {
                 if i + 1u64 >= tokens.len() { return .None }
                 e_count += 1u64
                 if e_count > 1u64 { return .None }
@@ -288,8 +396,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
             } else if a.starts_with("--regexp=") {
                 e_count += 1u64
                 if e_count > 1u64 { return .None }
-                let bs: [u8] = std.bytes.of_str(a)
-                out.pattern = std.text.from_utf8_slice(bs[9u64..bs.len]) ?? return .None
+                out.pattern = slice_after(a, 9u64)?
                 have_pattern = true
             } else if a == "--color" || a == "--colour" {
                 if i + 1u64 >= tokens.len() { return .None }
@@ -311,6 +418,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
                 if ch == 'i' { out.icase = true }
                 else if ch == 'F' { out.fixed = true }
                 else if ch == 'w' { out.word = true }
+                else if ch == 'U' { out.multiline = true }
                 else if ch == 'l' { out.files_with_matches = true }
                 else if ch == 'c' { out.files_only = true }
                 else if ch == 'S' { is_smart_case = true }
@@ -322,6 +430,34 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
                 }
                 else if ch == 'n' || ch == 'H' || ch == 'h' || ch == 'E' || ch == 'I' {
                     // Benign display/ERE flags.
+                }
+                else if ch == 'g' || ch == 't' || ch == 'T' || ch == 'A' || ch == 'B' || ch == 'C' {
+                    let val: str = if j + 1u64 < bs.len {
+                        std.text.from_utf8_slice(bs[j + 1u64..bs.len]) ?? return .None
+                    } else {
+                        if i + 1u64 >= tokens.len() { return .None }
+                        i += 1u64
+                        tokens[i].clone()
+                    }
+                    if ch == 'g' {
+                        if val.len() == 0u64 { return .None }
+                        out.globs.push(val)
+                    } else if ch == 't' {
+                        if !is_known_type(val) { return .None }
+                        out.types.push(val)
+                    } else if ch == 'T' {
+                        if !is_known_type(val) { return .None }
+                        out.types_not.push(val)
+                    } else if ch == 'A' {
+                        out.after_ctx = parse_u64_opt(val)?
+                    } else if ch == 'B' {
+                        out.before_ctx = parse_u64_opt(val)?
+                    } else if ch == 'C' {
+                        let n: u64 = parse_u64_opt(val)?
+                        out.before_ctx = n
+                        out.after_ctx = n
+                    }
+                    break
                 }
                 else if ch == 'e' {
                     e_count += 1u64
@@ -339,7 +475,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
                     }
                 }
                 else {
-                    // Unsupported short flag: -g, -t, -T, -A, -B, -C, -U, -P, -v, -o, -f, -m, -u, etc.
+                    // Unsupported short flag: -P, -v, -o, -f, -m, -u, -z, etc.
                     return .None
                 }
                 j += 1u64
@@ -377,6 +513,317 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
     }
     if out.path.len() == 0u64 { out.path = "." }
     .Some(out)
+}
+
+priv fn is_plain_file_query(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for b in std.bytes.of_str(s) {
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn unwrap_iname_substr(pat: str) -> Option<str> {
+    if pat.len() < 3u64 || !pat.starts_with("*") || !pat.ends_with("*") { return .None }
+    let inner: str = slice_after(pat, 1u64)?
+    let bs: [u8] = std.bytes.of_str(inner)
+    if bs.len < 2u64 { return .None }
+    let core: str = match (try std.text.from_utf8_slice(bs[0u64..(bs.len - 1u64)])) {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    if has_uppercase(core) || !is_plain_file_query(core) || core.contains("/") { return .None }
+    .Some(core)
+}
+
+/// Analyze a shell `find`, `fd`, or `fdfind` command.
+/// Returns `.None` (pass-through) for pipes, side-effectful flags (`-exec`,
+/// `-delete`, `-ok`, `-x`, `-X`), directory-only queries, depth/time/size
+/// filters, boolean `-o`/`-not`/`!`, or regex patterns that `spoor files`
+/// cannot replicate faithfully.
+pub fn parse_shell_files(raw_cmd: str) -> Option<ParsedFiles> {
+    let trimmed: str = raw_cmd.trim()
+    if trimmed.len() == 0u64 { return .None }
+    let (cd_dir, cmd) = split_leading_cd(trimmed)
+    let tokens: Vec<str> = tokenize_simple(cmd)?
+    let idx: u64 = 0u64
+    while idx < tokens.len() && is_env_assign(tokens[idx]) {
+        idx += 1u64
+    }
+    if idx >= tokens.len() { return .None }
+    let prog: str = base_name(tokens[idx])
+    if prog == "find" {
+        return parse_find_cmd(tokens, idx + 1u64, cd_dir)
+    }
+    if prog == "fd" || prog == "fdfind" {
+        return parse_fd_cmd(tokens, idx + 1u64, cd_dir)
+    }
+    .None
+}
+
+priv fn join_cd_path(cd_dir: str, a: str) -> str {
+    if cd_dir.len() > 0u64 && !a.starts_with("/") {
+        if a == "." { cd_dir.clone() } else { "$cd_dir/$a" }
+    } else {
+        a.clone()
+    }
+}
+
+priv fn parse_find_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<ParsedFiles> {
+    let out: ParsedFiles = ParsedFiles {
+        query: "",
+        path: cd_dir.clone(),
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        no_ignore: false,
+    }
+    let i: u64 = start
+    let have_path: bool = false
+    let in_expr: bool = false
+    let pos_filters: u64 = 0u64
+    while i < tokens.len() {
+        let a: str = tokens[i].clone()
+        if !in_expr && !a.starts_with("-") && a != "!" && a != "(" && a != ")" {
+            if have_path { return .None }
+            out.path = join_cd_path(cd_dir, a)
+            have_path = true
+            i += 1u64
+            continue
+        }
+        in_expr = true
+        if a == "-print" {
+            i += 1u64
+            continue
+        }
+        if a == "-type" {
+            if i + 1u64 >= tokens.len() { return .None }
+            let tv: str = tokens[i + 1u64]
+            if tv != "f" { return .None }
+            i += 2u64
+            continue
+        }
+        if a == "-name" || a == "-path" {
+            if i + 1u64 >= tokens.len() { return .None }
+            let gv: str = tokens[i + 1u64].clone()
+            if gv.len() == 0u64 || gv.starts_with("/") { return .None }
+            pos_filters += 1u64
+            // Multiple find primaries AND together; spoor globs OR positive patterns.
+            if pos_filters > 1u64 { return .None }
+            out.globs.push(gv)
+            i += 2u64
+            continue
+        }
+        if a == "-iname" {
+            if i + 1u64 >= tokens.len() { return .None }
+            let sub: str = unwrap_iname_substr(tokens[i + 1u64])?
+            if out.query.len() > 0u64 { return .None }
+            out.query = sub
+            i += 2u64
+            continue
+        }
+        // Reject -exec, -execdir, -ok, -delete, -maxdepth, -mtime, -o, -not, !, (, ), etc.
+        return .None
+    }
+    if out.path.len() == 0u64 { out.path = "." }
+    .Some(out)
+}
+
+priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<ParsedFiles> {
+    let out: ParsedFiles = ParsedFiles {
+        query: "",
+        path: cd_dir.clone(),
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        no_ignore: false,
+    }
+    let i: u64 = start
+    let after_dd: bool = false
+    let glob_mode: bool = false
+    let fixed_mode: bool = false
+    let have_pattern: bool = false
+    let have_path: bool = false
+    let raw_pat: str = ""
+    while i < tokens.len() {
+        let a: str = tokens[i].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if !after_dd && a.starts_with("--") && a.len() > 2u64 {
+            if a == "--hidden" { out.hidden = true }
+            else if a == "--no-ignore" || a == "--no-ignore-vcs" { out.no_ignore = true }
+            else if a == "--glob" { glob_mode = true }
+            else if a == "--fixed-strings" { fixed_mode = true }
+            else if a == "--full-path" || a == "--ignore-case" || a == "--case-sensitive" || a == "--strip-cwd-prefix" {
+                // Allowed mode/display flags.
+            } else if a == "--color" {
+                if i + 1u64 >= tokens.len() { return .None }
+                i += 1u64
+            } else if a.starts_with("--color=") {
+                // Benign.
+            } else if a == "--extension" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let ev: str = tokens[i + 1u64].clone()
+                let clean: str = if ev.starts_with(".") { slice_after(ev, 1u64)? } else { ev }
+                if clean.len() == 0u64 { return .None }
+                out.globs.push("*.$clean")
+                i += 1u64
+            } else if a.starts_with("--extension=") {
+                let ev: str = slice_after(a, 12u64)?
+                let clean: str = if ev.starts_with(".") { slice_after(ev, 1u64)? } else { ev }
+                if clean.len() == 0u64 { return .None }
+                out.globs.push("*.$clean")
+            } else if a == "--exclude" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let xv: str = tokens[i + 1u64].clone()
+                if xv.len() == 0u64 { return .None }
+                out.globs.push(if xv.starts_with("!") { xv } else { "!$xv" })
+                i += 1u64
+            } else if a.starts_with("--exclude=") {
+                let xv: str = slice_after(a, 10u64)?
+                if xv.len() == 0u64 { return .None }
+                out.globs.push(if xv.starts_with("!") { xv } else { "!$xv" })
+            } else if a == "--type" {
+                if i + 1u64 >= tokens.len() { return .None }
+                let tv: str = tokens[i + 1u64]
+                if tv != "f" && tv != "file" { return .None }
+                i += 1u64
+            } else if a.starts_with("--type=") {
+                let tv: str = slice_after(a, 7u64)?
+                if tv != "f" && tv != "file" { return .None }
+            } else {
+                // Reject --exec, --exec-batch, --max-depth, --size, --follow, --unrestricted, etc.
+                return .None
+            }
+            i += 1u64
+            continue
+        }
+        if !after_dd && a.starts_with("-") && a.len() > 1u64 {
+            let bs: [u8] = std.bytes.of_str(a)
+            let j: u64 = 1u64
+            while j < bs.len {
+                let ch: u8 = bs[j]
+                if ch == 'H' { out.hidden = true }
+                else if ch == 'I' { out.no_ignore = true }
+                else if ch == 'g' { glob_mode = true }
+                else if ch == 'F' { fixed_mode = true }
+                else if ch == 'p' || ch == 'i' || ch == 's' {
+                    // Benign.
+                } else if ch == 'e' || ch == 'E' || ch == 't' {
+                    let val: str = if j + 1u64 < bs.len {
+                        std.text.from_utf8_slice(bs[j + 1u64..bs.len]) ?? return .None
+                    } else {
+                        if i + 1u64 >= tokens.len() { return .None }
+                        i += 1u64
+                        tokens[i].clone()
+                    }
+                    if ch == 'e' {
+                        let clean: str = if val.starts_with(".") { slice_after(val, 1u64)? } else { val }
+                        if clean.len() == 0u64 { return .None }
+                        out.globs.push("*.$clean")
+                    } else if ch == 'E' {
+                        if val.len() == 0u64 { return .None }
+                        out.globs.push(if val.starts_with("!") { val } else { "!$val" })
+                    } else {
+                        if val != "f" && val != "file" { return .None }
+                    }
+                    break
+                } else {
+                    // Reject -x, -X, -d, -S, -L, -u, -0, -l, -c, etc.
+                    return .None
+                }
+                j += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if !have_pattern {
+            raw_pat = a
+            have_pattern = true
+        } else if !have_path {
+            out.path = join_cd_path(cd_dir, a)
+            have_path = true
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if have_pattern && raw_pat.len() > 0u64 {
+        if glob_mode {
+            if raw_pat.starts_with("/") { return .None }
+            out.globs.push(raw_pat)
+        } else if fixed_mode || is_plain_file_query(raw_pat) {
+            out.query = raw_pat
+        } else {
+            // Regex fd pattern: pass through conservatively.
+            return .None
+        }
+    }
+    if out.path.len() == 0u64 { out.path = "." }
+    .Some(out)
+}
+
+priv const MAX_DELETE_TARGETS: u64 = 5u64
+
+priv fn has_glob_meta(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == '*' || b == '?' || b == '[' { return true }
+    }
+    false
+}
+
+/// Extract concrete target paths from a simple `rm` or `git rm` command
+/// for advisory Dangling Reference checks (never blocks execution).
+pub fn parse_shell_deletes(raw_cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed: str = raw_cmd.trim()
+    if trimmed.len() == 0u64 { return out }
+    let (cd_dir, cmd) = split_leading_cd(trimmed)
+    let tokens: Vec<str> = match tokenize_simple(cmd) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    let idx: u64 = 0u64
+    while idx < tokens.len() && is_env_assign(tokens[idx]) {
+        idx += 1u64
+    }
+    if idx >= tokens.len() { return out }
+    let prog: str = base_name(tokens[idx])
+    let is_rm: bool = prog == "rm"
+    let is_git_rm: bool = prog == "git" && idx + 1u64 < tokens.len() && tokens[idx + 1u64] == "rm"
+    if !is_rm && !is_git_rm { return out }
+    let i: u64 = if is_git_rm { idx + 2u64 } else { idx + 1u64 }
+    let after_dd: bool = false
+    while i < tokens.len() && out.len() < MAX_DELETE_TARGETS {
+        let a: str = tokens[i].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if !after_dd && a.starts_with("-") && a.len() > 1u64 {
+            if is_git_rm && (a == "--pathspec-from-file" || a == "--pathspec-from-file=") {
+                return []
+            }
+            if is_git_rm && a.starts_with("--pathspec-from-file=") {
+                return []
+            }
+            i += 1u64
+            continue
+        }
+        if a.len() > 0u64 && !has_glob_meta(a) {
+            out.push(join_cd_path(cd_dir, a))
+        }
+        i += 1u64
+    }
+    out
 }
 
 priv fn has_uppercase(s: str) -> bool {

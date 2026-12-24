@@ -1,7 +1,8 @@
 """Zero-dependency Hermes Agent plugin for spoor.
 
-Delegates `pre_tool_call` (for `search_files` and `terminal`) and
-`on_session_start` to the native `spoor hook` subcommand.
+Delegates `pre_tool_call` (for `search_files`, `glob`, `terminal`, `bash`,
+`grep`, `patch`, `edit_file`, `edit`, `write_file`, and `write`) and
+non-mutating `on_session_start` to the native `spoor hook` subcommand.
 Always fails open if the binary is absent, times out, or returns invalid JSON.
 """
 
@@ -36,7 +37,7 @@ def _run_hook(event, payload, timeout_s):
 
 def _on_pre_tool_call(tool_name="", args=None, cwd=None, **_kwargs):
     name = str(tool_name or "").lower()
-    if name not in ("search_files", "terminal", "bash", "grep", "patch", "edit_file", "edit"):
+    if name not in ("search_files", "glob", "terminal", "bash", "grep", "patch", "edit_file", "edit", "write_file", "write"):
         return None
     tool_args = args if isinstance(args, dict) else {}
     effective_cwd = cwd or tool_args.get("workdir") or tool_args.get("cwd") or os.getcwd()

@@ -33,10 +33,12 @@ function checkPreTool(tool, args, directory) {
   const name = String(tool || "").toLowerCase();
   if (
     name !== "grep" &&
+    name !== "glob" &&
     name !== "bash" &&
     name !== "shell" &&
     name !== "edit" &&
-    name !== "multiedit"
+    name !== "multiedit" &&
+    name !== "write"
   ) {
     return null;
   }

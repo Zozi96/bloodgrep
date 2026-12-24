@@ -1,18 +1,26 @@
 namespace spoor.hook
 
-// Strictly gated advisory pre-edit fan-out guardrail (ADR-0005 §16).
-// Never blocks edits, never starts the daemon, never walks unindexed repos.
+// Strictly gated advisory pre-edit and pre-delete guardrails (ADR-0005 §16, ADR-0006 §7).
+// Never blocks edits or deletions, never starts the daemon, never walks unindexed repos.
 
 pub const FANOUT_MIN_FILES: u64 = 15u64
 priv const MAX_VERIFY_FILES: u64 = 200u64
 priv const PRE_EDIT_BUDGET_MS: u64 = 120u64
+priv const PRE_DELETE_BUDGET_MS: u64 = 120u64
 priv const MAX_CANDIDATES: u64 = 3u64
-priv const MAX_ADVISORY_BYTES: u64 = 240u64
+priv const MAX_LISTED_REFS: u64 = 5u64
+priv const MAX_WRITE_OLD_BYTES: u64 = 262_144u64
+priv const MAX_ADVISORY_BYTES: u64 = 360u64
 
 priv struct EditChunk {
     path: str,
     old_text: str,
     new_text: str,
+}
+
+priv struct ParsedPatch {
+    chunks: Vec<EditChunk>,
+    deleted: Vec<str>,
 }
 
 pub fn is_edit_tool(lower_tool: str) -> bool {
@@ -24,10 +32,14 @@ pub fn is_edit_tool(lower_tool: str) -> bool {
         || lower_tool == "str_replace_editor"
         || lower_tool == "patch"
         || lower_tool == "apply_patch"
+        || lower_tool == "write"
+        || lower_tool == "write_to_file"
+        || lower_tool == "write_file"
 }
 
-priv fn parse_apply_patch(raw: str, cwd: str) -> Vec<EditChunk> {
+priv fn parse_apply_patch(raw: str, cwd: str) -> ParsedPatch {
     let out: Vec<EditChunk> = []
+    let deleted: Vec<str> = []
     let cur_path: str = ""
     let old_lines: Vec<str> = []
     let new_lines: Vec<str> = []
@@ -46,7 +58,24 @@ priv fn parse_apply_patch(raw: str, cwd: str) -> Vec<EditChunk> {
             cur_path = rest.trim()
             old_lines = []
             new_lines = []
-        } else if trimmed.starts_with("*** Add File:") || trimmed.starts_with("*** Delete File:") || trimmed.starts_with("*** End Patch") {
+        } else if trimmed.starts_with("*** Delete File:") {
+            if cur_path.len() > 0u64 && old_lines.len() > 0u64 {
+                out.push(EditChunk {
+                    path: join_if_relative(cwd, cur_path),
+                    old_text: std.text.join(old_lines, "\n"),
+                    new_text: std.text.join(new_lines, "\n"),
+                })
+            }
+            let bs: [u8] = std.bytes.of_str(trimmed)
+            let rest: str = std.text.from_utf8_slice(bs[16u64..bs.len]) ?? ""
+            let del_p: str = rest.trim()
+            if del_p.len() > 0u64 {
+                deleted.push(join_if_relative(cwd, del_p))
+            }
+            cur_path = ""
+            old_lines = []
+            new_lines = []
+        } else if trimmed.starts_with("*** Add File:") || trimmed.starts_with("*** End Patch") {
             if cur_path.len() > 0u64 && old_lines.len() > 0u64 {
                 out.push(EditChunk {
                     path: join_if_relative(cwd, cur_path),
@@ -74,16 +103,39 @@ priv fn parse_apply_patch(raw: str, cwd: str) -> Vec<EditChunk> {
             new_text: std.text.join(new_lines, "\n"),
         })
     }
-    out
+    ParsedPatch { chunks: out, deleted: deleted }
 }
 
-priv fn extract_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) -> Vec<EditChunk> {
+priv fn extract_write_chunk(tool_input: std.json.Value, cwd: str) -> Option<EditChunk> needs { std.sys.Fs } {
+    let path: str = first_str(tool_input, ["file_path", "filePath", "path", "target_file", "TargetFile"])
+    if path.len() == 0u64 { return .None }
+    let full: str = join_if_relative(cwd, path)
+    let st: std.sys.Stat = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > MAX_WRITE_OLD_BYTES {
+        return .None
+    }
+    let old_s: str = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if old_s.len() == 0u64 { return .None }
+    let new_s: str = first_str(tool_input, ["content", "CodeContent", "file_text"])
+    .Some(EditChunk { path: full, old_text: old_s, new_text: new_s })
+}
+
+priv fn extract_patch_or_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) -> ParsedPatch needs { std.sys.Fs } {
     let out: Vec<EditChunk> = []
-    if !tool_input.is_object() { return out }
+    if !tool_input.is_object() { return ParsedPatch { chunks: out, deleted: [] } }
+    if lower_tool == "write" || lower_tool == "write_to_file" || lower_tool == "write_file" {
+        if extract_write_chunk(tool_input, cwd) is .Some(ch) {
+            out.push(ch)
+        }
+        return ParsedPatch { chunks: out, deleted: [] }
+    }
     if lower_tool == "apply_patch" {
         let p: str = first_str(tool_input, ["patch", "input"])
         if p.len() > 0u64 { return parse_apply_patch(p, cwd) }
-        return out
+        return ParsedPatch { chunks: out, deleted: [] }
     }
     if lower_tool == "replace_file_content" {
         let path: str = first_str(tool_input, ["TargetFile"])
@@ -92,11 +144,11 @@ priv fn extract_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) ->
         if path.len() > 0u64 && old_s.len() > 0u64 {
             out.push(EditChunk { path: join_if_relative(cwd, path), old_text: old_s, new_text: new_s })
         }
-        return out
+        return ParsedPatch { chunks: out, deleted: [] }
     }
     if lower_tool == "multi_replace_file_content" {
         let path: str = first_str(tool_input, ["TargetFile"])
-        if path.len() == 0u64 { return out }
+        if path.len() == 0u64 { return ParsedPatch { chunks: out, deleted: [] } }
         let full: str = join_if_relative(cwd, path)
         let chunks: std.json.Value = member(tool_input, "ReplacementChunks")
         if chunks.is_array() {
@@ -109,11 +161,11 @@ priv fn extract_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) ->
                 }
             }
         }
-        return out
+        return ParsedPatch { chunks: out, deleted: [] }
     }
     if lower_tool == "multiedit" {
         let path: str = first_str(tool_input, ["file_path", "filePath", "path"])
-        if path.len() == 0u64 { return out }
+        if path.len() == 0u64 { return ParsedPatch { chunks: out, deleted: [] } }
         let full: str = join_if_relative(cwd, path)
         let edits: std.json.Value = member(tool_input, "edits")
         if edits.is_array() {
@@ -126,7 +178,7 @@ priv fn extract_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) ->
                 }
             }
         }
-        if out.len() > 0u64 { return out }
+        if out.len() > 0u64 { return ParsedPatch { chunks: out, deleted: [] } }
     }
     if lower_tool == "patch" {
         let path: str = first_str(tool_input, ["path", "file_path", "filePath"])
@@ -134,11 +186,11 @@ priv fn extract_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) ->
         let new_s: str = first_str(tool_input, ["new_string", "newString", "new_str"])
         if path.len() > 0u64 && old_s.len() > 0u64 {
             out.push(EditChunk { path: join_if_relative(cwd, path), old_text: old_s, new_text: new_s })
-            return out
+            return ParsedPatch { chunks: out, deleted: [] }
         }
         let patch_txt: str = first_str(tool_input, ["patch", "input"])
         if patch_txt.len() > 0u64 { return parse_apply_patch(patch_txt, cwd) }
-        return out
+        return ParsedPatch { chunks: out, deleted: [] }
     }
     let path: str = first_str(tool_input, ["file_path", "filePath", "path", "target_file"])
     let old_s: str = first_str(tool_input, ["old_string", "oldString", "old_str"])
@@ -146,7 +198,7 @@ priv fn extract_chunks(lower_tool: str, tool_input: std.json.Value, cwd: str) ->
     if path.len() > 0u64 && old_s.len() > 0u64 {
         out.push(EditChunk { path: join_if_relative(cwd, path), old_text: old_s, new_text: new_s })
     }
-    out
+    ParsedPatch { chunks: out, deleted: [] }
 }
 
 priv fn is_guarded_kind(kind: str) -> bool {
@@ -164,6 +216,14 @@ priv fn is_boilerplate_name(name: str) -> bool {
     name == "main" || name == "init" || name == "drop" || name == "clone"
         || name == "default" || name == "from" || name == "into" || name == "fmt"
         || name == "hash" || name == "toString" || name == "equals" || name == "hashCode"
+}
+
+priv fn is_generic_stem(stem: str) -> bool {
+    let low: str = std.text.ascii_lower_str(stem)
+    low == "__init__" || low == "index" || low == "main" || low == "mod"
+        || low == "lib" || low == "types" || low == "utils" || low == "util"
+        || low == "common" || low == "helpers" || low == "config" || low == "constants"
+        || low == "errors" || low == "base" || low == "core"
 }
 
 priv fn line_of_offset(bytes: [u8], pos: u64) -> str {
@@ -202,9 +262,56 @@ priv fn has_whole_word(data: [u8], word: [u8]) -> bool {
     false
 }
 
+priv fn line_is_import_like(line: str) -> bool {
+    line.contains("import") || line.contains("from ") || line.contains("require")
+        || line.contains("include") || line.contains("use ") || line.contains("mod ")
+        || line.contains("source ") || line.contains("./") || line.contains("../")
+}
+
+priv fn has_file_ref(data: [u8], base_bytes: [u8], stem: str, stem_generic: bool) -> bool {
+    if base_bytes.len >= 3u64 && has_whole_word(data, base_bytes) {
+        return true
+    }
+    if stem_generic || stem.len() < 3u64 { return false }
+    let stem_bytes: [u8] = std.bytes.of_str(stem)
+    if stem.len() >= 4u64 {
+        return has_whole_word(data, stem_bytes)
+    }
+    // 3-char stems require an import/path line to avoid noisy word matches.
+    let at: u64 = 0u64
+    while at + stem_bytes.len <= data.len {
+        let hit: u64 = std.bytes.find(data, at, data.len, stem_bytes)
+        if hit >= data.len { return false }
+        let left_ok: bool = hit == 0u64 || !is_ident_byte(data[hit - 1u64])
+        let right: u64 = hit + stem_bytes.len
+        let right_ok: bool = right >= data.len || !is_ident_byte(data[right])
+        if left_ok && right_ok && line_is_import_like(line_of_offset(data, hit)) {
+            return true
+        }
+        at = hit + 1u64
+    }
+    false
+}
+
 priv fn parent_dir_of(path: str) -> str {
     let p: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
     if p.len() == 0u64 { "." } else { p }
+}
+
+priv fn basename_of_path(path: str) -> str {
+    let bs: [u8] = std.bytes.of_str(path)
+    match std.bytes.rfind_byte(bs, '/') {
+        .Some(pos) => std.text.from_utf8_slice(bs[(pos + 1u64)..bs.len]) ?? path.clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn stem_of_base(base: str) -> str {
+    let bs: [u8] = std.bytes.of_str(base)
+    match std.bytes.rfind_byte(bs, '.') {
+        .Some(pos) if pos > 0u64 => std.text.from_utf8_slice(bs[0u64..pos]) ?? base.clone(),
+        _ => base.clone(),
+    }
 }
 
 priv fn relative_to(root: str, full: str) -> str {
@@ -218,17 +325,44 @@ priv fn relative_to(root: str, full: str) -> str {
     full.clone()
 }
 
-priv fn push_unique_candidate(mut cands: Vec<str>, name: str) {
-    for c in cands { if c == name { return } }
-    if cands.len() < MAX_CANDIDATES {
-        cands.push(name.clone())
+priv fn format_ref_list(refs: Vec<str>, total: u64) -> str {
+    let cleaned: Vec<str> = []
+    for r in refs { cleaned.push(spoor.budget.one_line(r)) }
+    let listed: str = std.text.join(cleaned, ", ")
+    if total > refs.len() {
+        let extra: u64 = total - refs.len()
+        "$listed (+$extra more)"
+    } else {
+        listed
     }
 }
 
-priv fn modified_def_names(chunk: EditChunk, lang: spoor.symbols.Language) -> Vec<str> {
+priv fn push_unique_cand(mut cands: Vec<(str, bool)>, name: str, removed: bool) {
+    for c in cands { if c.0 == name { return } }
+    if cands.len() < MAX_CANDIDATES {
+        cands.push((name.clone(), removed))
+    }
+}
+
+/// Returns `(name, removed_or_renamed)` candidates from `old_text` vs `new_text`,
+/// prioritizing Definitions removed or renamed out of `new_text` ahead of
+/// signature-only changes.
+priv fn modified_def_candidates(chunk: EditChunk, lang: spoor.symbols.Language) -> Vec<(str, bool)> {
     let old_b: [u8] = std.bytes.of_str(chunk.old_text)
     let defs: Vec<spoor.symbols.Definition> = spoor.symbols.definitions(old_b, lang, "")
-    let cands: Vec<str> = []
+    let new_b: [u8] = std.bytes.of_str(chunk.new_text)
+    let new_defs: Vec<spoor.symbols.Definition> = spoor.symbols.definitions(new_b, lang, "")
+    let new_names: Set<str> = Set.new()
+    for nd in new_defs {
+        if !is_guarded_kind(nd.kind) { continue }
+        if nd.to <= nd.from || nd.to > new_b.len { continue }
+        let nname: str = std.text.from_utf8_slice(new_b[nd.from..nd.to]) ?? ""
+        if nname.len() > 0u64 {
+            let _ = new_names.insert(nname)
+        }
+    }
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
     for d in defs {
         if !is_guarded_kind(d.kind) { continue }
         if d.to <= d.from || d.to > old_b.len { continue }
@@ -237,21 +371,117 @@ priv fn modified_def_names(chunk: EditChunk, lang: spoor.symbols.Language) -> Ve
         // Skip unchanged signature lines used only as context anchors for body edits.
         let def_line: str = line_of_offset(old_b, d.from)
         if has_trimmed_line(chunk.new_text, def_line) { continue }
-        push_unique_candidate(mut cands, name)
-        if cands.len() >= MAX_CANDIDATES { break }
+        if !new_names.contains(name) {
+            removed.push(name)
+        } else {
+            changed.push(name)
+        }
+    }
+    let cands: Vec<(str, bool)> = []
+    for name in removed {
+        push_unique_cand(mut cands, name, true)
+        if cands.len() >= MAX_CANDIDATES { return cands }
+    }
+    for name in changed {
+        push_unique_cand(mut cands, name, false)
+        if cands.len() >= MAX_CANDIDATES { return cands }
     }
     cands
 }
 
-/// Evaluate an edit tool call and return an optional concise advisory warning.
+/// Evaluate shell or patch file deletions and return an optional concise advisory
+/// Dangling Reference warning. Strictly advisory — never blocks deletion.
+pub fn check_pre_delete(paths: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if paths.len() == 0u64 { return .None }
+    let deadline_ms: u64 = spoor.index.now_ms() + PRE_DELETE_BUDGET_MS
+    check_pre_delete_within(paths, cwd, deadline_ms)
+}
+
+priv fn check_pre_delete_within(paths: Vec<str>, cwd: str, deadline_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for raw_p in paths {
+        if spoor.index.now_ms() >= deadline_ms { return .None }
+        let full: str = join_if_relative(cwd, raw_p)
+        let st: std.sys.Stat = match (try std.sys.Fs.stat(full)) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind != std.sys.FileKind.File { continue }
+        let parent: str = parent_dir_of(full)
+        let .Some((repo_root, _)) = spoor.index.find_index_root(parent) else { continue }
+        let canon_file: str = spoor.index.resolved(full) ?? full.clone()
+        let rel: str = relative_to(repo_root, canon_file)
+        let (lang, _) = spoor.symbols.language_of(canon_file, [])
+        if lang == .None || spoor.rank.path_class(rel) != spoor.rank.CODE { continue }
+
+        let base: str = basename_of_path(rel)
+        let stem: str = stem_of_base(base)
+        let stem_generic: bool = is_generic_stem(stem)
+        let required: Vec<str> = []
+        if base.len() >= 3u64 { required.push(base.clone()) }
+        if !stem_generic && stem.len() >= 3u64 && stem != base { required.push(stem.clone()) }
+        if required.len() == 0u64 { continue }
+
+        let nom: spoor.index.Nomination = match (try spoor.index.nominate_mmap(repo_root, "", repo_root, required)) {
+            .Ok(n) => move n,
+            .Err(_) => continue,
+        }
+        let base_bytes: [u8] = std.bytes.of_str(base)
+        let ref_count: u64 = 0u64
+        let ref_files: Vec<str> = []
+        let checked: u64 = 0u64
+        let hit_limit: bool = false
+        for row in nom.read {
+            if row.abspath == canon_file || row.rel == rel { continue }
+            if checked >= MAX_VERIFY_FILES {
+                hit_limit = true
+                break
+            }
+            if checked % 8u64 == 7u64 && spoor.index.now_ms() >= deadline_ms {
+                hit_limit = true
+                break
+            }
+            checked += 1u64
+            buf.clear()
+            if (try std.sys.Fs.read_into(row.abspath, mut buf)) is .Err(_) { continue }
+            if spoor.files.is_binary(buf.view_of()) { continue }
+            if has_file_ref(buf.view_of(), base_bytes, stem, stem_generic) {
+                ref_count += 1u64
+                if ref_files.len() < MAX_LISTED_REFS {
+                    ref_files.push(row.rel.clone())
+                }
+            }
+        }
+        if ref_count > 0u64 {
+            let crel: str = spoor.budget.one_line(rel)
+            let plus: str = if hit_limit { "+" } else { "" }
+            let refs_str: str = format_ref_list(ref_files, ref_count)
+            let msg: str = "spoor: advisory Dangling Reference — deleting '$crel' may affect $ref_count$plus file(s): $refs_str. Check references before removing."
+            if msg.len() > MAX_ADVISORY_BYTES {
+                return .Some("spoor: advisory Dangling Reference — deleting '$crel' may affect $ref_count$plus file(s). Check references before removing.")
+            }
+            return .Some(msg)
+        }
+    }
+    .None
+}
+
+/// Evaluate an edit tool call and return an optional concise advisory warning
+/// (either a Dangling Reference warning for a removed/renamed Definition or a
+/// high-fan-out warning for a signature change). Never blocks edits.
 pub fn check_pre_edit(lower_tool: str, tool_input: std.json.Value, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let start_ms: u64 = spoor.index.now_ms()
     let deadline_ms: u64 = start_ms + PRE_EDIT_BUDGET_MS
-    let chunks: Vec<EditChunk> = extract_chunks(lower_tool, tool_input, cwd)
-    if chunks.len() == 0u64 { return .None }
+    let parsed: ParsedPatch = extract_patch_or_chunks(lower_tool, tool_input, cwd)
+    if parsed.deleted.len() > 0u64 {
+        if check_pre_delete_within(parsed.deleted, cwd, deadline_ms) is .Some(dmsg) {
+            return .Some(dmsg)
+        }
+    }
+    if parsed.chunks.len() == 0u64 { return .None }
 
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    for ch in chunks {
+    for ch in parsed.chunks {
         if spoor.index.now_ms() >= deadline_ms { return .None }
         let parent: str = parent_dir_of(ch.path)
         let .Some((repo_root, _)) = spoor.index.find_index_root(parent) else { continue }
@@ -262,20 +492,21 @@ pub fn check_pre_edit(lower_tool: str, tool_input: std.json.Value, cwd: str) -> 
         if lang == .None || !lang.solid() { continue }
         if spoor.rank.path_class(rel) != spoor.rank.CODE { continue }
 
-        let cands: Vec<str> = modified_def_names(ch, lang)
+        let cands: Vec<(str, bool)> = modified_def_candidates(ch, lang)
         if cands.len() == 0u64 { continue }
 
-        for name in cands {
+        for (name, removed_or_renamed) in cands {
             if spoor.index.now_ms() >= deadline_ms { return .None }
             let nom: spoor.index.Nomination = match (try spoor.index.nominate_mmap(repo_root, "", repo_root, [name.clone()])) {
                 .Ok(n) => move n,
                 .Err(_) => continue,
             }
-            if nom.read.len() < FANOUT_MIN_FILES { continue }
+            if !removed_or_renamed && nom.read.len() < FANOUT_MIN_FILES { continue }
             let word: [u8] = std.bytes.of_str(name)
             let other_files: u64 = 0u64
             let code_files: u64 = 0u64
             let other_class: u64 = 0u64
+            let ref_files: Vec<str> = []
             let checked: u64 = 0u64
             let hit_limit: bool = false
             for row in nom.read {
@@ -294,12 +525,25 @@ pub fn check_pre_edit(lower_tool: str, tool_input: std.json.Value, cwd: str) -> 
                 if spoor.files.is_binary(buf.view_of()) { continue }
                 if has_whole_word(buf.view_of(), word) {
                     other_files += 1u64
+                    if ref_files.len() < MAX_LISTED_REFS {
+                        ref_files.push(row.rel.clone())
+                    }
                     if spoor.rank.path_class(row.rel) == spoor.rank.CODE {
                         code_files += 1u64
                     } else {
                         other_class += 1u64
                     }
                 }
+            }
+            if removed_or_renamed && other_files >= 1u64 {
+                let cname: str = spoor.budget.one_line(name)
+                let plus: str = if hit_limit { "+" } else { "" }
+                let refs_str: str = format_ref_list(ref_files, other_files)
+                let msg: str = "spoor: advisory Dangling Reference — removing/renaming definition '$cname' may affect $other_files$plus other file(s): $refs_str. Run explore(\"$cname\") first."
+                if msg.len() > MAX_ADVISORY_BYTES {
+                    return .Some("spoor: advisory Dangling Reference — removing/renaming '$cname' ($other_files$plus other file(s)). Run explore(\"$cname\") first.")
+                }
+                return .Some(msg)
             }
             if other_files >= FANOUT_MIN_FILES {
                 let cname: str = spoor.budget.one_line(name)

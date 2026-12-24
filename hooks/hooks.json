@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Grep",
+        "matcher": "Grep|Glob",
         "hooks": [
           {
             "type": "command",
@@ -43,11 +43,41 @@
             "if": "Bash(git grep *)",
             "command": "spoor hook pre-tool --agent claude",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "if": "Bash(find *)",
+            "command": "spoor hook pre-tool --agent claude",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "if": "Bash(fd *)",
+            "command": "spoor hook pre-tool --agent claude",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "if": "Bash(fdfind *)",
+            "command": "spoor hook pre-tool --agent claude",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "if": "Bash(rm *)",
+            "command": "spoor hook pre-tool --agent claude",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "if": "Bash(git rm *)",
+            "command": "spoor hook pre-tool --agent claude",
+            "timeout": 5
           }
         ]
       },
       {
-        "matcher": "Edit|MultiEdit",
+        "matcher": "Edit|MultiEdit|Write",
         "hooks": [
           {
             "type": "command",

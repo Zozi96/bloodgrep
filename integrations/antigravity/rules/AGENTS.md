@@ -1,8 +1,10 @@
 # spoor
 
-Prefer `spoor` (`search_code` MCP tool or `spoor search`) over built-in grep or shell `rg`/`grep`/`git grep` in repositories with a `.spoor/` index or 2,000+ searchable files.
+Prefer `spoor` (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, `index_manage` MCP tools or `spoor search` / `spoor files` / `spoor read` / `spoor def` / `spoor refs` / `spoor explore` / `spoor impact` / `spoor path` / `spoor deps` / `spoor dead` / `spoor arch` / `spoor changes` / `spoor rename` / `spoor replace` / `spoor edit`) over built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd` in indexed repositories (user-cache `~/.cache/spoor/` or `<repo>/.spoor/`) or unindexed repositories with 500+ searchable files.
 
 - Always pass `path` as an absolute directory or file path to MCP tools.
-- Before claiming a symbol or string does not exist, re-run with `hidden: true`, `no_ignore: true`, and `include_noise: true` (CLI: `--hidden --no-ignore --include-noise`).
-- Use `index_status` / `spoor status` to inspect index state, `index_repo` / `spoor index` at the repository root to speed up repeated searches, and `drop_index` / `spoor drop` to delete an index.
-- If a hook redirects a grep call, follow the exact `search_code` call or `spoor search` command it returns.
+- `search_code` / `spoor search` supports `-g`/`--glob`, `-t`/`--type`, `-T`/`--type-not`, `-A`/`-B`/`-C` budgeted context, `-U`/`--multiline`, indexed `--hidden`, and boolean/proximity queries; MCP `json: true` defaults to compact `spoor.search/v2` (`schema: "v1"` opt-in).
+- Use `find_files` / `spoor files` for zero-walk ranked file discovery, `read_code` / `spoor read` for **Surgical Read** with content hashes, `graph` for **Code Graph** and symbol queries (`mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map`), `workspace_changes` / `spoor changes` for live **Journal** diffs and **Dangling References** (`files`, `symbols`, `dangling`), and `edit_code` / `spoor rename|replace|edit` for safe **Structured Edits** (`dry_run=true` default on multi-file ops; `expected_hash` required on single-file edits).
+- Before claiming a symbol or string does not exist, re-run `search_code` with `hidden: true`, `no_ignore: true`, and `include_noise: true` (CLI: `--hidden --no-ignore --include-noise`).
+- Use `index_manage` (`action`: `status`, `build`, `drop`) or `spoor status` / `spoor index` / `spoor drop` to inspect, build/refresh, or delete an **Index** (`SessionStart` never auto-indexes silently).
+- If a hook redirects a grep/glob/`find`/`fd` call, follow the exact MCP call or CLI command it returns. Pre-edit fan-out and **Dangling Reference** warnings (on file deletions or removed/renamed **Definitions**) are strictly advisory and never block edits.

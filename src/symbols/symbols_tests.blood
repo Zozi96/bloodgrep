@@ -647,8 +647,57 @@ int main() { }
     assert only_uses("a.cpp", "pay", "#include <pay>\nint pay(int x);\nvoid other() {\n  pay(1);\n  x.pay(2);\n  x->pay(3);\n  Shop::pay(4);\n  if (Shop::pay(5)) { }\n  int pay = 1;\n}\n// void pay() {}\nauto s = \"void pay() {}\";\nclass A { void pay(); };\n")
 }
 
+test "java: definitions, and what is none" {
+    let text: str = r#"package com.example.shop;
+import java.util.List;
+import static java.lang.Math.max;
+@Deprecated
+public final class Shop<T extends Comparable<T>> extends Base implements Payer, Closeable {
+    public static final int LIMIT = 3;
+    private static final String NAME = "shop", TAG = "v1";
+    private int count = 0;
+    public Shop(int id) {
+        super(id);
+    }
+    @Override
+    public <U> List<U> pay(Order o) throws IOException {
+        if (o != null) { return helper(o); }
+        return List.of();
+    }
+    protected static void reset() { }
+    private String block() {
+        return """
+            public void fake() {}
+            class Fake {}
+            """;
+    }
+    // public void fake() {}
+    /* class Fake {} */
+    enum Status {
+        OPEN, CLOSED;
+        public boolean ok() { return true; }
+    }
+    static final class Inner {}
+}
+public interface Payer {
+    void pay(Order o);
+    default void log() { }
+}
+public record Point(int x, int y) {
+    public int sum() { return x + y; }
+}
+public @interface Route {
+    String path() default "/";
+}
+"#
+    same(outline("Shop.java", text), "5 class Shop\n6 constant Shop.LIMIT\n7 constant Shop.NAME\n7 constant Shop.TAG\n9 method Shop.Shop\n13 method Shop.pay\n17 method Shop.reset\n18 method Shop.block\n26 enum Shop.Status\n28 method Status.ok\n30 class Shop.Inner\n32 interface Payer\n33 method Payer.pay\n34 method Payer.log\n36 record Point\n37 method Point.sum\n39 interface Route\n40 method Route.path")
+    assert only_uses("Shop.java", "pay", "class A {\n  void other(int pay) {\n    pay(1);\n    x.pay(2);\n    var c = Shop.class;\n    // void pay() {}\n    var s = \"void pay() {}\";\n    var t = new pay(1);\n  }\n}\n")
+    let (lang, name) = language_of("Shop.JAVA", [])
+    assert lang == .Java && name == "java" && lang.solid() && solid(name)
+}
+
 test "tier 2 knows declaring words only, and data has no definitions" {
-    same(outline("A.java", "public final class Shop extends Base {\n  // class Fake\n  void pay() {}\n  enum Status { OPEN }\n}\ninterface Payer {}\n"), "1 class Shop\n4 enum Status\n6 interface Payer")
+    same(outline("a.scala", "final class Shop extends Base {\n  // class Fake\n  def pay(): Unit = {}\n  enum Status { case OPEN }\n}\ntrait Payer {}\n"), "1 class Shop\n3 function pay\n4 enum Status\n6 trait Payer")
     same(outline("a.mm", "struct point;\nstruct point *next;\nenum class Color { Red };\nnamespace shop {\nclass Shop : public Base {\n/* class Fake {} */\n"), "3 class Color\n4 module shop\n5 class Shop")
     same(outline("a.pl", "sub deploy {\n  1; # sub fake\n}\n"), "1 function deploy")
     same(outline("a.lua", "function M.open(x)\nlocal function shut()\n-- function fake()\n"), "1 function open\n2 function shut")
@@ -661,8 +710,8 @@ test "tier 2 knows declaring words only, and data has no definitions" {
 }
 
 test "broken files are read to their end" {
-    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "<#", "@\"\n", "\"$$(", "$$'", "a-", "function a:", "<<-A\n", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '", "R\"x(", "@\"", "\"\"\"\"", "typedef struct {", "typedef (", "struct A::", "A::", "#if\n#else", "#else\n#endif\n#endif", "#define A \\", "int f(", "A(int x) :", "template <", "namespace a", "void F() =>", "record struct"] {
-        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.cpp", "a.cs", "a.sh", "a.ps1", "a.lua"] {
+    for text in ["", "\n", "(", "}}}", "def", "class ", "fn (", "\"", "'''", "/*", "`$${", "`$${`$${", "<<~A\n", "r#\"", "'\\", "\"\\", "func (", "impl<", "const (", "x: function", "<#", "@\"\n", "\"$$(", "$$'", "a-", "function a:", "<<-A\n", "fun `", "type (\n", "=begin", "/[", "<?php", "define('", "attr_reader :", "def a.", "import x from '", "R\"x(", "@\"", "\"\"\"\"", "typedef struct {", "typedef (", "struct A::", "A::", "#if\n#else", "#else\n#endif\n#endif", "#define A \\", "int f(", "A(int x) :", "template <", "namespace a", "void F() =>", "record struct", "@interface", "static final "] {
+        for path in ["a.py", "a.go", "a.rs", "a.rb", "a.php", "a.ts", "a.kt", "a.swift", "a.blood", "a.c", "a.cpp", "a.cs", "a.java", "a.sh", "a.ps1", "a.lua"] {
             let _ = outline(path, text)
             let _ = outline(path, "<?php $text")
             let _ = outline(path, "class A { $text")

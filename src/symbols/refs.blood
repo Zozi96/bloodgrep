@@ -309,9 +309,10 @@ priv const CALL_KEYWORDS_3: [str; 2] = ["until", "unless"]
 /// Those of PowerShell that the others lack, in lower case.
 priv const CALL_KEYWORDS_POWERSHELL: [str; 5] = ["param", "foreach", "elseif", "filter", "workflow"]
 
-/// Those of C# and of C and C++ that the others lack.
+/// Those of C#, C/C++, and Java that the others lack.
 priv const CALL_KEYWORDS_CSHARP: [str; 9] = ["foreach", "using", "lock", "nameof", "default", "checked", "unchecked", "fixed", "base"]
 priv const CALL_KEYWORDS_C: [str; 11] = ["alignof", "_Alignof", "alignas", "decltype", "noexcept", "static_assert", "_Static_assert", "__attribute__", "typeid", "asm", "__asm__"]
+priv const CALL_KEYWORDS_JAVA: [str; 4] = ["synchronized", "super", "this", "throws"]
 
 priv fn is_call_keyword(word: [u8], lang: Language) -> bool {
     if lang == .Powershell {
@@ -319,7 +320,7 @@ priv fn is_call_keyword(word: [u8], lang: Language) -> bool {
         let w: Vec<u8> = std.bytes.of_str(lower)
         return one_of(w, CALL_KEYWORDS_POWERSHELL) || one_of(w, CALL_KEYWORDS) || one_of(w, CALL_KEYWORDS_2) || one_of(w, CALL_KEYWORDS_3)
     }
-    if lang == .CSharp && one_of(word, CALL_KEYWORDS_CSHARP) || (lang is .C | .Cpp) && one_of(word, CALL_KEYWORDS_C) { return true }
+    if lang == .CSharp && one_of(word, CALL_KEYWORDS_CSHARP) || (lang is .C | .Cpp) && one_of(word, CALL_KEYWORDS_C) || lang == .Java && one_of(word, CALL_KEYWORDS_JAVA) { return true }
     one_of(word, CALL_KEYWORDS) || one_of(word, CALL_KEYWORDS_2) || one_of(word, CALL_KEYWORDS_3)
 }
 

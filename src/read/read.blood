@@ -1,0 +1,1243 @@
+namespace spoor.read
+
+// Surgical Read module (`read_code` / `spoor read`, ADR-0006 §5).
+// Slices raw file bytes (from daemon `OP_READ_FILE` RAM cache or disk fallback)
+// into a Budget-bounded line range, anchor window, enclosing Definition body,
+// named Definition body, or file outline, with 64-bit FNV-1a content hashes
+// for Wave 4 `edit_code` optimistic checks.
+//
+// Dependencies: `spoor.symbols`, `spoor.files`, `spoor.budget`, `spoor.contract` (acyclic).
+
+pub const READ_SCHEMA: str = "spoor.read/v1"
+
+pub enum ReadTarget {
+    Lines { path: str, start_line: u64, end_line: u64 }
+    Anchor { path: str, line: u64, context: u64, enclosing: bool }
+    Symbol { path: str, name: str }
+    Outline { path: str }
+}
+
+pub struct OutlineEntry {
+    pub line: u64,
+    pub end_line: u64,
+    pub name: str,
+    pub kind: str,
+    pub within: str,
+    pub signature: str,
+    pub sure: bool,
+}
+
+pub struct ReadResult {
+    pub path: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub total_lines: u64,
+    pub content_hash: str,
+    pub file_hash: str,
+    pub source: str,
+    pub mode: str,
+    pub omitted_lines: u64,
+    pub body: str,
+    pub outline: Vec<OutlineEntry>,
+    pub note: str,
+    pub ok: bool,
+    pub deleted_since_sent: Vec<str> = [],
+}
+
+priv struct LineSpan {
+    start: u64,
+    end: u64,
+    raw_end: u64,
+}
+
+priv struct RangePair {
+    start_line: u64,
+    end_line: u64,
+}
+
+/// Parse a Surgical Read target specification:
+///   - `<path>` with `outline = true` -> `Outline`
+///   - `<path>` with non-empty `symbol` -> `Symbol`
+///   - `<path>#L<line>` -> `Anchor` (or `<path>#L<start>-<end>` / `#L<start>-L<end>` -> `Lines`)
+///   - `<path>:<start>-<end>` -> `Lines`
+///   - `<path>:<line>` -> `Anchor`
+///   - `<path>` -> `Lines { start_line: 1, end_line: 0 }` (EOF within Budget)
+pub fn parse_read_spec(spec: str, context: u64, enclosing: bool, symbol: str, outline: bool) -> std.Result<ReadTarget, str> {
+    if spec.len() == 0u64 {
+        return .Err("empty read target")
+    }
+    if outline && symbol.len() > 0u64 {
+        return .Err("cannot combine --outline and --symbol")
+    }
+    if outline {
+        return .Ok(.Outline { path: spec.clone() })
+    }
+    if symbol.len() > 0u64 {
+        return .Ok(.Symbol { path: spec.clone(), name: symbol.clone() })
+    }
+
+    // Check `<path>#L<line>` (split at the last `#L` with no `/` after it).
+    match find_last_hash_l(spec) {
+        .Some(idx) => {
+            let path: str = spec[0u64..idx].clone()
+            let suffix: str = spec[idx + 2u64..spec.len()].clone()
+            if path.len() == 0u64 {
+                return .Err("missing path before #L in '$spec'")
+            }
+            if suffix.len() == 0u64 {
+                return .Err("missing line number after #L in '$spec'")
+            }
+            match parse_range_or_line(suffix, true) {
+                .Ok(rp) => {
+                    if rp.end_line == 0u64 {
+                        return .Ok(.Anchor { path: path, line: rp.start_line, context: context, enclosing: enclosing })
+                    }
+                    if enclosing {
+                        return .Err("--enclosing requires a single line anchor, not a range")
+                    }
+                    return .Ok(.Lines { path: path, start_line: rp.start_line, end_line: rp.end_line })
+                },
+                .Err(e) => return .Err(e),
+            }
+        },
+        .None => (),
+    }
+
+    // Check `<path>:<start>-<end>` or `<path>:<line>` (skipping Windows drive `C:\` / `C:/`).
+    match find_last_suffix_colon(spec) {
+        .Some(idx) => {
+            let suffix: str = spec[idx + 1u64..spec.len()].clone()
+            if suffix.len() > 0u64 && looks_like_line_spec(suffix) {
+                let path: str = spec[0u64..idx].clone()
+                if path.len() == 0u64 {
+                    return .Err("missing path before ':' in '$spec'")
+                }
+                match parse_range_or_line(suffix, false) {
+                    .Ok(rp) => {
+                        if rp.end_line == 0u64 {
+                            return .Ok(.Anchor { path: path, line: rp.start_line, context: context, enclosing: enclosing })
+                        }
+                        if enclosing {
+                            return .Err("--enclosing requires a single line anchor, not a range")
+                        }
+                        return .Ok(.Lines { path: path, start_line: rp.start_line, end_line: rp.end_line })
+                    },
+                    .Err(e) => return .Err(e),
+                }
+            }
+        },
+        .None => (),
+    }
+
+    if enclosing {
+        return .Err("--enclosing requires a line anchor (<path>#L<line> or <path>:<line>)")
+    }
+    .Ok(.Lines { path: spec.clone(), start_line: 1u64, end_line: 0u64 })
+}
+
+/// FNV-1a 64-bit content hash (shared basis with `spoor.contract.HASH_START`).
+@overflow(wrap)
+pub fn content_hash(data: [u8]) -> u64 {
+    let h: u64 = spoor.contract.HASH_START
+    for b in data {
+        h = (h ^ b.to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+/// Format a 64-bit hash as 16 zero-padded lowercase hexadecimal characters.
+pub fn format_hash_hex(h: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    out.push_hex(h, 16u64, .Lower)
+    out.to_str() ?? ""
+}
+
+/// Slice raw file bytes `data` according to `target` within `budget_tokens`.
+/// `max_line_chars == 0` disables per-line clipping; `budget_tokens == 0` is unlimited.
+pub fn slice_bytes(target: ReadTarget, display_path: str, data: [u8], budget_tokens: u64, max_line_chars: u64, source: str) -> ReadResult {
+    let file_hash: str = format_hash_hex(content_hash(data))
+    let mode_name: str = target_mode_name(target)
+    if spoor.files.is_binary(data) {
+        return ReadResult {
+            path: display_path.clone(),
+            start_line: 0u64,
+            end_line: 0u64,
+            total_lines: 0u64,
+            content_hash: "",
+            file_hash: file_hash,
+            source: source.clone(),
+            mode: mode_name,
+            omitted_lines: 0u64,
+            body: "",
+            outline: [],
+            note: "binary file cannot be read as text",
+            ok: false,
+        }
+    }
+    let lines: Vec<LineSpan> = index_lines(data)
+    let total_lines: u64 = lines.len()
+    let budget: u64 = spoor.budget.budget_bytes(budget_tokens)
+
+    match target {
+        .Lines { path: _, start_line, end_line } => {
+            read_lines(display_path, data, lines, total_lines, file_hash, source, "lines", start_line, end_line, budget, max_line_chars, "")
+        },
+        .Anchor { path: _, line, context, enclosing } => {
+            if total_lines == 0u64 {
+                return fail_result(display_path, 0u64, file_hash, source, "anchor", "file is empty")
+            }
+            if line == 0u64 || line > total_lines {
+                return fail_result(display_path, total_lines, file_hash, source, "anchor", "line $line is out of range (1..=$total_lines)")
+            }
+            if enclosing {
+                read_enclosing(display_path, data, lines, total_lines, file_hash, source, line, context, budget, max_line_chars)
+            } else {
+                let s: u64 = if line > context { line - context } else { 1u64 }
+                let e: u64 = std.num.min(total_lines, line + context)
+                read_lines(display_path, data, lines, total_lines, file_hash, source, "anchor", s, e, budget, max_line_chars, "")
+            }
+        },
+        .Symbol { path: _, name } => {
+            read_symbol(display_path, data, lines, total_lines, file_hash, source, name, budget, max_line_chars)
+        },
+        .Outline { path: _ } => {
+            read_outline(display_path, data, lines, total_lines, file_hash, source, budget, max_line_chars)
+        },
+    }
+}
+
+/// Render a `ReadResult` as compact text (with `L<n>:` line numbers and hash
+/// header) or versioned JSON (`spoor.read/v1`).
+pub fn render_read(res: ReadResult, json: bool) -> str {
+    if json {
+        return render_read_json(res)
+    }
+    if !res.ok {
+        return "error: ${spoor.budget.one_line(res.path)}: ${res.note}\n"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let safe_path: str = spoor.budget.one_line(res.path)
+    out.push_str(safe_path)
+    if res.mode == "outline" {
+        out.push_str(" (outline, ${res.outline.len()} defs, ${res.total_lines} lines, hash=${res.file_hash})\n")
+    } else if res.start_line == 0u64 && res.end_line == 0u64 {
+        out.push_str(" (empty, ${res.mode}, hash=${res.file_hash})\n")
+    } else {
+        out.push_str(":L${res.start_line}-${res.end_line} (${res.mode}, hash=${res.content_hash}")
+        if res.content_hash != res.file_hash {
+            out.push_str(", file_hash=${res.file_hash}")
+        }
+        out.push_str(")\n")
+    }
+    if res.note.len() > 0u64 {
+        out.push_str("note: ${spoor.budget.one_line(res.note)}\n")
+    }
+    if res.body.len() > 0u64 {
+        out.push_str(res.body)
+    }
+    if res.omitted_lines > 0u64 {
+        let unit: str = if res.mode == "outline" { "defs" } else { "lines" }
+        out.push_str("... (+${res.omitted_lines} omitted $unit)\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Extract `(line_no, fingerprint)` pairs from a rendered `ReadResult.body`
+/// (`L<n>: <text>\n`) using `spoor.contract.hash_text` so `read_code` shares
+/// identical line fingerprints with `search_code` inside daemon `Memory`.
+pub fn body_line_fingerprints(body: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for raw in body.split("\n") {
+        if !raw.starts_with("L") { continue }
+        let b: [u8] = std.bytes.of_str(raw)
+        let colon: u64 = std.bytes.find_byte(b, 1u64, b.len, ':')
+        if colon >= b.len || colon + 1u64 >= b.len || b[colon + 1u64] != ' ' { continue }
+        let num_s: str = std.text.from_utf8_slice(b[1u64..colon]) ?? continue
+        let lno: u64 = std.num.parse_u64(num_s) ?? continue
+        let text: str = std.text.from_utf8_slice(b[colon + 2u64..b.len]) ?? continue
+        out.push((lno, spoor.contract.hash_text(spoor.contract.HASH_START, text)))
+    }
+    out
+}
+
+priv fn render_read_json(res: ReadResult) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", READ_SCHEMA)
+    w.field_bool("ok", res.ok)
+    w.field_str("path", res.path)
+    w.field_str("mode", res.mode)
+    if res.source.len() > 0u64 { w.field_str("source", res.source) }
+    if res.start_line > 0u64 { w.field_u64("start_line", res.start_line) }
+    if res.end_line > 0u64 { w.field_u64("end_line", res.end_line) }
+    if res.total_lines > 0u64 { w.field_u64("total_lines", res.total_lines) }
+    if res.content_hash.len() > 0u64 { w.field_str("content_hash", res.content_hash) }
+    if res.file_hash.len() > 0u64 { w.field_str("file_hash", res.file_hash) }
+    if res.omitted_lines > 0u64 { w.field_u64("omitted_lines", res.omitted_lines) }
+    if res.deleted_since_sent.len() > 0u64 {
+        w.key("deleted_since_sent")
+        w.begin_array()
+        for dp in res.deleted_since_sent { w.str(dp) }
+        w.end_array()
+    }
+    if res.note.len() > 0u64 { w.field_str("note", res.note) }
+    if res.mode == "outline" {
+        w.key("outline")
+        w.begin_array()
+        for entry in res.outline {
+            w.begin_object()
+            w.field_u64("line", entry.line)
+            if entry.end_line > entry.line { w.field_u64("end_line", entry.end_line) }
+            w.field_str("name", entry.name)
+            w.field_str("kind", entry.kind)
+            if entry.within.len() > 0u64 { w.field_str("in", entry.within) }
+            w.field_str("signature", entry.signature)
+            if !entry.sure { w.field_str("confidence", "low") }
+            w.end_object()
+        }
+        w.end_array()
+    } else if res.body.len() > 0u64 {
+        w.field_str("body", res.body)
+    }
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+// ---------------- modes ----------------
+
+priv fn read_lines(
+    display_path: str,
+    data: [u8],
+    lines: Vec<LineSpan>,
+    total_lines: u64,
+    file_hash: str,
+    source: str,
+    mode: str,
+    start_line: u64,
+    end_line: u64,
+    budget: u64,
+    max_line_chars: u64,
+    note: str,
+) -> ReadResult {
+    if total_lines == 0u64 {
+        return ReadResult {
+            path: display_path.clone(),
+            start_line: 0u64,
+            end_line: 0u64,
+            total_lines: 0u64,
+            content_hash: file_hash.clone(),
+            file_hash: file_hash.clone(),
+            source: source.clone(),
+            mode: mode.clone(),
+            omitted_lines: 0u64,
+            body: "",
+            outline: [],
+            note: note.clone(),
+            ok: true,
+        }
+    }
+    let s: u64 = if start_line == 0u64 { 1u64 } else { start_line }
+    if s > total_lines {
+        return fail_result(display_path, total_lines, file_hash, source, mode, "line $s is past end of file ($total_lines lines)")
+    }
+    let e: u64 = if end_line == 0u64 || end_line > total_lines { total_lines } else { end_line }
+    if e < s {
+        return fail_result(display_path, total_lines, file_hash, source, mode, "end line $e is before start line $s")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shown: u64 = 0u64
+    let cur: u64 = s
+    while cur <= e {
+        let formatted: str = format_line_row(cur, data, lines[cur - 1u64], max_line_chars)
+        if shown > 0u64 && out.len() + formatted.len() > budget { break }
+        if shown == 0u64 && out.len() + formatted.len() > budget && budget < formatted.len() {
+            // Budget cannot fit even a single line; leave omitted honestly counted.
+            break
+        }
+        out.push_str(formatted)
+        shown += 1u64
+        cur += 1u64
+    }
+    let total_wanted: u64 = e - s + 1u64
+    let omitted: u64 = total_wanted - shown
+    let shown_end: u64 = if shown > 0u64 { s + shown - 1u64 } else { s }
+    let slice_hash: str = if shown > 0u64 {
+        let raw_start: u64 = lines[s - 1u64].start
+        let raw_end: u64 = lines[shown_end - 1u64].raw_end
+        format_hash_hex(content_hash(data[raw_start..raw_end]))
+    } else {
+        ""
+    }
+    ReadResult {
+        path: display_path.clone(),
+        start_line: if shown > 0u64 { s } else { 0u64 },
+        end_line: if shown > 0u64 { shown_end } else { 0u64 },
+        total_lines: total_lines,
+        content_hash: slice_hash,
+        file_hash: file_hash.clone(),
+        source: source.clone(),
+        mode: mode.clone(),
+        omitted_lines: omitted,
+        body: out.to_str() ?? "",
+        outline: [],
+        note: note.clone(),
+        ok: true,
+    }
+}
+
+priv fn read_enclosing(
+    display_path: str,
+    data: [u8],
+    lines: Vec<LineSpan>,
+    total_lines: u64,
+    file_hash: str,
+    source: str,
+    target_line: u64,
+    context: u64,
+    budget: u64,
+    max_line_chars: u64,
+) -> ReadResult {
+    let (lang, _lang_name) = spoor.symbols.language_of(display_path, data)
+    if lang != .None {
+        let lay: spoor.symbols.FileLayout = spoor.symbols.layout(data, lang, "")
+        let found: bool = false
+        let best_s: u64 = 1u64
+        let best_e: u64 = total_lines
+        let best_code: bool = false
+        let best_kind: str = ""
+        let best_label: str = ""
+        let code_view: [u8] = lay.code.view_of()
+
+        for sp in lay.scopes {
+            let s_line: u64 = if sp.line == 0u64 { line_of_byte(lines, sp.start) } else { sp.line }
+            let e_line: u64 = scope_end_line(data, lines, lang, s_line, sp.end)
+            if s_line <= target_line && target_line <= e_line {
+                let better: bool = if !found {
+                    true
+                } else {
+                    let cur_span: u64 = e_line - s_line
+                    let best_span: u64 = best_e - best_s
+                    cur_span < best_span || (cur_span == best_span && (sp.is_code && !best_code || (sp.is_code == best_code && s_line > best_s)))
+                }
+                if better {
+                    found = true
+                    best_s = s_line
+                    best_e = e_line
+                    best_code = sp.is_code
+                    best_kind = sp.kind.clone()
+                    best_label = if sp.within.len() > 0u64 { "${sp.within}.${sp.name}" } else { sp.name.clone() }
+                }
+            }
+        }
+        // Fallback to single-expression definitions (e.g. arrow functions) not tracked in `scopes`.
+        for def in lay.defs {
+            if def.body_to <= def.body_from { continue }
+            let s_line: u64 = if def.line == 0u64 { 1u64 } else { def.line }
+            let e_line: u64 = def_end_line(data, code_view, lines, lang, def)
+            if s_line <= target_line && target_line <= e_line {
+                let is_code: bool = def.kind == "function" || def.kind == "method"
+                let better: bool = if !found {
+                    true
+                } else {
+                    let cur_span: u64 = e_line - s_line
+                    let best_span: u64 = best_e - best_s
+                    cur_span < best_span || (cur_span == best_span && (is_code && !best_code || s_line > best_s))
+                }
+                if better {
+                    found = true
+                    best_s = s_line
+                    best_e = e_line
+                    best_code = is_code
+                    best_kind = def.kind.clone()
+                    let nm: str = std.text.from_utf8_lossy(data[def.from..def.to])
+                    best_label = if def.within.len() > 0u64 { "${def.within}.$nm" } else { nm }
+                }
+            }
+        }
+        if found {
+            let note: str = if best_label.len() > 0u64 { "enclosing $best_kind $best_label" } else { "" }
+            return read_lines(display_path, data, lines, total_lines, file_hash, source, "enclosing", best_s, best_e, budget, max_line_chars, note)
+        }
+    }
+    let s: u64 = if target_line > context { target_line - context } else { 1u64 }
+    let e: u64 = std.num.min(total_lines, target_line + context)
+    read_lines(display_path, data, lines, total_lines, file_hash, source, "anchor", s, e, budget, max_line_chars, "no enclosing definition; showing ±$context context lines")
+}
+
+priv fn read_symbol(
+    display_path: str,
+    data: [u8],
+    lines: Vec<LineSpan>,
+    total_lines: u64,
+    file_hash: str,
+    source: str,
+    name: str,
+    budget: u64,
+    max_line_chars: u64,
+) -> ReadResult {
+    if name.len() == 0u64 {
+        return fail_result(display_path, total_lines, file_hash, source, "symbol", "empty symbol name")
+    }
+    let (lang, _lang_name) = spoor.symbols.language_of(display_path, data)
+    if lang == .None {
+        return fail_result(display_path, total_lines, file_hash, source, "symbol", "unsupported language for symbol lookup in $display_path")
+    }
+    let (want_within, want_name) = split_qualified_name(name)
+    let lay: spoor.symbols.FileLayout = spoor.symbols.layout(data, lang, want_name)
+    let code_view: [u8] = lay.code.view_of()
+
+    let ranges: Vec<RangePair> = []
+    for def in lay.defs {
+        if want_within.len() > 0u64 && def.within != want_within { continue }
+        let s_line: u64 = if def.line == 0u64 { 1u64 } else { std.num.min(def.line, total_lines) }
+        let e_line: u64 = def_end_line(data, code_view, lines, lang, def)
+        if e_line < s_line { e_line = s_line }
+        // Avoid duplicating overlapping/identical ranges.
+        if ranges.len() > 0u64 {
+            let last_idx: u64 = ranges.len() - 1u64
+            if s_line <= ranges[last_idx].end_line {
+                if e_line > ranges[last_idx].end_line {
+                    ranges[last_idx].end_line = e_line
+                }
+                continue
+            }
+        }
+        ranges.push(RangePair { start_line: s_line, end_line: e_line })
+    }
+    if ranges.len() == 0u64 {
+        return fail_result(display_path, total_lines, file_hash, source, "symbol", "symbol '$name' not found in $display_path")
+    }
+    if ranges.len() == 1u64 {
+        return read_lines(display_path, data, lines, total_lines, file_hash, source, "symbol", ranges[0u64].start_line, ranges[0u64].end_line, budget, max_line_chars, "")
+    }
+
+    // Multiple matching definitions in the same file: concatenate within budget.
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw_hash: u64 = spoor.contract.HASH_START
+    let shown_lines: u64 = 0u64
+    let total_wanted: u64 = 0u64
+    let first_line: u64 = ranges[0u64].start_line
+    let last_line: u64 = first_line
+    let stopped: bool = false
+    for r in ranges {
+        total_wanted += r.end_line - r.start_line + 1u64
+    }
+    for ri in 0u64..ranges.len() {
+        if stopped { break }
+        let r: RangePair = ranges[ri]
+        if ri > 0u64 {
+            let sep: str = "...\n"
+            if out.len() + sep.len() > budget {
+                stopped = true
+                break
+            }
+            out.push_str(sep)
+        }
+        let cur: u64 = r.start_line
+        while cur <= r.end_line {
+            let formatted: str = format_line_row(cur, data, lines[cur - 1u64], max_line_chars)
+            if out.len() + formatted.len() > budget {
+                stopped = true
+                break
+            }
+            out.push_str(formatted)
+            raw_hash = hash_into(raw_hash, data[lines[cur - 1u64].start..lines[cur - 1u64].raw_end])
+            shown_lines += 1u64
+            last_line = cur
+            cur += 1u64
+        }
+    }
+    let omitted: u64 = total_wanted - shown_lines
+    let note: str = "${ranges.len()} definitions of '$name' in file"
+    ReadResult {
+        path: display_path.clone(),
+        start_line: if shown_lines > 0u64 { first_line } else { 0u64 },
+        end_line: if shown_lines > 0u64 { last_line } else { 0u64 },
+        total_lines: total_lines,
+        content_hash: if shown_lines > 0u64 { format_hash_hex(raw_hash) } else { "" },
+        file_hash: file_hash.clone(),
+        source: source.clone(),
+        mode: "symbol",
+        omitted_lines: omitted,
+        body: out.to_str() ?? "",
+        outline: [],
+        note: note,
+        ok: true,
+    }
+}
+
+priv fn read_outline(
+    display_path: str,
+    data: [u8],
+    lines: Vec<LineSpan>,
+    total_lines: u64,
+    file_hash: str,
+    source: str,
+    budget: u64,
+    max_line_chars: u64,
+) -> ReadResult {
+    let (lang, _lang_name) = spoor.symbols.language_of(display_path, data)
+    if lang == .None {
+        return ReadResult {
+            path: display_path.clone(),
+            start_line: 0u64,
+            end_line: 0u64,
+            total_lines: total_lines,
+            content_hash: file_hash.clone(),
+            file_hash: file_hash.clone(),
+            source: source.clone(),
+            mode: "outline",
+            omitted_lines: 0u64,
+            body: "",
+            outline: [],
+            note: "no definitions recognized (unsupported or non-code file)",
+            ok: true,
+        }
+    }
+    let lay: spoor.symbols.FileLayout = spoor.symbols.layout(data, lang, "")
+    let code_view: [u8] = lay.code.view_of()
+    let sure: bool = lang.solid()
+    let entries: Vec<OutlineEntry> = []
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total_defs: u64 = lay.defs.len()
+    let shown_defs: u64 = 0u64
+    for def in lay.defs {
+        let s_line: u64 = if def.line == 0u64 { 1u64 } else { std.num.min(def.line, total_lines) }
+        let e_line: u64 = def_end_line(data, code_view, lines, lang, def)
+        let nm: str = std.text.from_utf8_lossy(data[def.from..def.to])
+        let raw_sig: str = line_text(data, lines[s_line - 1u64]).trim().clone()
+        let sig: str = spoor.budget.one_line(clip_text(raw_sig, max_line_chars))
+        let qual: str = if def.within.len() > 0u64 { "${def.within}.$nm" } else { nm.clone() }
+        let range_lbl: str = if e_line > s_line { "L$s_line-$e_line" } else { "L$s_line" }
+        let sure_tag: str = if sure { "" } else { " (low confidence)" }
+        let row: str = "$range_lbl ${def.kind} $qual$sure_tag: $sig\n"
+        if shown_defs > 0u64 && out.len() + row.len() > budget { break }
+        if shown_defs == 0u64 && row.len() > budget { break }
+        out.push_str(row)
+        entries.push(OutlineEntry {
+            line: s_line,
+            end_line: e_line,
+            name: nm,
+            kind: def.kind.clone(),
+            within: def.within.clone(),
+            signature: sig,
+            sure: sure,
+        })
+        shown_defs += 1u64
+    }
+    let body: str = out.to_str() ?? ""
+    let omitted: u64 = total_defs - shown_defs
+    let start_line: u64 = if entries.len() > 0u64 { entries[0u64].line } else { 0u64 }
+    let end_line: u64 = if entries.len() > 0u64 { entries[entries.len() - 1u64].end_line } else { 0u64 }
+    let note: str = if total_defs == 0u64 { "no definitions recognized in file" } else { "" }
+    ReadResult {
+        path: display_path.clone(),
+        start_line: start_line,
+        end_line: end_line,
+        total_lines: total_lines,
+        content_hash: format_hash_hex(content_hash(std.bytes.of_str(body))),
+        file_hash: file_hash.clone(),
+        source: source.clone(),
+        mode: "outline",
+        omitted_lines: omitted,
+        body: body,
+        outline: move entries,
+        note: note,
+        ok: true,
+    }
+}
+
+priv fn fail_result(path: str, total_lines: u64, file_hash: str, source: str, mode: str, note: str) -> ReadResult {
+    ReadResult {
+        path: path.clone(),
+        start_line: 0u64,
+        end_line: 0u64,
+        total_lines: total_lines,
+        content_hash: "",
+        file_hash: file_hash.clone(),
+        source: source.clone(),
+        mode: mode.clone(),
+        omitted_lines: 0u64,
+        body: "",
+        outline: [],
+        note: note.clone(),
+        ok: false,
+    }
+}
+
+// ---------------- definition span helpers ----------------
+
+priv fn is_indented_lang(lang: spoor.symbols.Language) -> bool {
+    lang == .Python || lang == .Ruby
+}
+
+priv fn scope_end_line(data: [u8], lines: Vec<LineSpan>, lang: spoor.symbols.Language, start_line: u64, end_pos: u64) -> u64 {
+    if lines.len() == 0u64 { return start_line }
+    if is_indented_lang(lang) {
+        return trim_indented_end_line(data, lines, start_line, end_pos)
+    }
+    let pos: u64 = if end_pos >= data.len { data.len - 1u64 } else { end_pos }
+    let ln: u64 = line_of_byte(lines, pos)
+    if ln < start_line { start_line } else { ln }
+}
+
+priv fn def_end_line(data: [u8], code: [u8], lines: Vec<LineSpan>, lang: spoor.symbols.Language, def: spoor.symbols.Definition) -> u64 {
+    let start_line: u64 = if def.line == 0u64 { 1u64 } else { std.num.min(def.line, lines.len()) }
+    if lines.len() == 0u64 { return start_line }
+    if def.body_to > def.body_from {
+        if is_indented_lang(lang) {
+            return trim_indented_end_line(data, lines, start_line, def.body_to)
+        }
+        let end_pos: u64 = std.num.min(def.body_to, data.len)
+        if end_pos < data.len && data[end_pos] == '}' {
+            let ln: u64 = line_of_byte(lines, end_pos)
+            return if ln < start_line { start_line } else { ln }
+        }
+        let prev: u64 = if end_pos > def.body_from { end_pos - 1u64 } else { end_pos }
+        let ln: u64 = line_of_byte(lines, prev)
+        return if ln < start_line { start_line } else { ln }
+    }
+    // Fallback when `spoor.symbols.layout` left `body_to == body_from`.
+    if is_indented_lang(lang) {
+        return fallback_indented_end(data, lines, start_line)
+    }
+    fallback_brace_end(code, lines, start_line, def.to)
+}
+
+/// Map an indented-language dedent byte offset back to the last non-blank,
+/// non-outer-comment line belonging to the definition body.
+priv fn trim_indented_end_line(data: [u8], lines: Vec<LineSpan>, start_line: u64, end_pos: u64) -> u64 {
+    let total: u64 = lines.len()
+    if total == 0u64 { return start_line }
+    let cand: u64 = if end_pos >= data.len {
+        total
+    } else {
+        let ln: u64 = line_of_byte(lines, end_pos)
+        // `dedent` points at the first non-blank token of the next outer statement.
+        if ln > start_line { ln - 1u64 } else { start_line }
+    }
+    let def_indent: u64 = leading_indent(data, lines[start_line - 1u64])
+    while cand > start_line {
+        let sp: LineSpan = lines[cand - 1u64]
+        if is_blank_line(data, sp) {
+            cand -= 1u64
+            continue
+        }
+        if is_hash_comment_at_or_outer(data, sp, def_indent) {
+            cand -= 1u64
+            continue
+        }
+        break
+    }
+    cand
+}
+
+priv fn fallback_indented_end(data: [u8], lines: Vec<LineSpan>, start_line: u64) -> u64 {
+    let total: u64 = lines.len()
+    let def_indent: u64 = leading_indent(data, lines[start_line - 1u64])
+    let cur: u64 = start_line + 1u64
+    let last_body: u64 = start_line
+    while cur <= total {
+        let sp: LineSpan = lines[cur - 1u64]
+        if is_blank_line(data, sp) {
+            cur += 1u64
+            continue
+        }
+        if leading_indent(data, sp) <= def_indent { break }
+        last_body = cur
+        cur += 1u64
+    }
+    last_body
+}
+
+priv fn fallback_brace_end(code: [u8], lines: Vec<LineSpan>, start_line: u64, from_pos: u64) -> u64 {
+    let n: u64 = code.len
+    let limit: u64 = std.num.min(n, from_pos + 2000u64)
+    let i: u64 = from_pos
+    let open: u64 = n
+    while i < limit {
+        let ch: u8 = code[i]
+        if ch == '{' {
+            open = i
+            break
+        }
+        if ch == ';' {
+            return start_line
+        }
+        i += 1u64
+    }
+    if open >= n { return start_line }
+    let depth: u64 = 0u64
+    let j: u64 = open
+    while j < n {
+        let ch: u8 = code[j]
+        if ch == '{' {
+            depth += 1u64
+        } else if ch == '}' {
+            depth -= 1u64
+            if depth == 0u64 {
+                let ln: u64 = line_of_byte(lines, j)
+                return if ln < start_line { start_line } else { ln }
+            }
+        }
+        j += 1u64
+    }
+    lines.len()
+}
+
+priv fn leading_indent(data: [u8], sp: LineSpan) -> u64 {
+    let i: u64 = sp.start
+    let col: u64 = 0u64
+    while i < sp.end {
+        let b: u8 = data[i]
+        if b == ' ' {
+            col += 1u64
+        } else if b == '\t' {
+            col += 4u64
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    col
+}
+
+priv fn is_blank_line(data: [u8], sp: LineSpan) -> bool {
+    let i: u64 = sp.start
+    while i < sp.end {
+        let b: u8 = data[i]
+        if b != ' ' && b != '\t' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_hash_comment_at_or_outer(data: [u8], sp: LineSpan, def_indent: u64) -> bool {
+    let i: u64 = sp.start
+    let col: u64 = 0u64
+    while i < sp.end {
+        let b: u8 = data[i]
+        if b == ' ' {
+            col += 1u64
+            i += 1u64
+        } else if b == '\t' {
+            col += 4u64
+            i += 1u64
+        } else {
+            return b == '#' && col <= def_indent
+        }
+    }
+    false
+}
+
+// ---------------- line indexing & formatting ----------------
+
+priv fn index_lines(data: [u8]) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let n: u64 = data.len
+    if n == 0u64 { return out }
+    let start: u64 = 0u64
+    while start < n {
+        let nl: u64 = std.bytes.find_byte(data, start, n, '\n')
+        let raw_end: u64 = if nl < n { nl + 1u64 } else { n }
+        let end: u64 = if nl > start && data[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        out.push(LineSpan { start: start, end: end, raw_end: raw_end })
+        start = raw_end
+    }
+    out
+}
+
+priv fn line_of_byte(lines: Vec<LineSpan>, pos: u64) -> u64 {
+    if lines.len() == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = lines.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if lines[mid].start <= pos {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1u64
+}
+
+priv fn line_text(data: [u8], sp: LineSpan) -> str {
+    std.text.from_utf8_lossy(data[sp.start..sp.end])
+}
+
+priv fn format_line_row(line_no: u64, data: [u8], sp: LineSpan, max_line_chars: u64) -> str {
+    let text: str = spoor.budget.one_line(clip_text(line_text(data, sp), max_line_chars))
+    "L$line_no: $text\n"
+}
+
+priv fn clip_text(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 || s.len() <= max_chars { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    let clipped: bool = false
+    for c in s.chars() {
+        if count >= max_chars {
+            clipped = true
+            break
+        }
+        let _ = out.push_scalar(c)
+        count += 1u64
+    }
+    if clipped { out.push_str("...") }
+    out.to_str() ?? ""
+}
+
+@overflow(wrap)
+priv fn hash_into(seed: u64, bytes: [u8]) -> u64 {
+    let h: u64 = seed
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn target_mode_name(t: ReadTarget) -> str {
+    match t {
+        .Lines { .. } => "lines",
+        .Anchor { enclosing, .. } => if enclosing { "enclosing" } else { "anchor" },
+        .Symbol { .. } => "symbol",
+        .Outline { .. } => "outline",
+    }
+}
+
+// ---------------- spec parsing helpers ----------------
+
+priv fn find_last_hash_l(spec: str) -> Option<u64> {
+    let bytes: [u8] = std.bytes.of_str(spec)
+    if bytes.len < 2u64 { return .None }
+    let i: u64 = bytes.len - 1u64
+    while i > 0u64 {
+        let ch: u8 = bytes[i]
+        if ch == '/' || ch == '\\' { return .None }
+        if bytes[i - 1u64] == '#' && ch == 'L' { return .Some(i - 1u64) }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn find_last_suffix_colon(spec: str) -> Option<u64> {
+    let bytes: [u8] = std.bytes.of_str(spec)
+    let i: u64 = bytes.len
+    while i > 0u64 {
+        i -= 1u64
+        let ch: u8 = bytes[i]
+        if ch == '/' || ch == '\\' { return .None }
+        if ch == ':' {
+            // Skip Windows drive prefix like `C:\foo` or `C:/foo`.
+            if i == 1u64 && bytes.len > 2u64 && (bytes[2u64] == '/' || bytes[2u64] == '\\') {
+                return .None
+            }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn looks_like_line_spec(s: str) -> bool {
+    let saw_digit: bool = false
+    for b in std.bytes.of_str(s) {
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+        } else if b == '-' {
+            continue
+        } else {
+            return false
+        }
+    }
+    saw_digit
+}
+
+priv fn parse_range_or_line(suffix: str, allow_l_prefix: bool) -> std.Result<RangePair, str> {
+    let bytes: [u8] = std.bytes.of_str(suffix)
+    let dash: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len, '-')
+    if dash == bytes.len {
+        let line: u64 = match parse_pos_u64(suffix) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(RangePair { start_line: line, end_line: 0u64 })
+    }
+    let left: str = suffix[0u64..dash].clone()
+    let raw_right: str = suffix[dash + 1u64..suffix.len()].clone()
+    let right: str = if allow_l_prefix && raw_right.starts_with("L") {
+        raw_right[1u64..raw_right.len()].clone()
+    } else {
+        raw_right
+    }
+    let start: u64 = match parse_pos_u64(left) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let end: u64 = match parse_pos_u64(right) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if end < start {
+        return .Err("invalid line range: end line $end is before start line $start")
+    }
+    .Ok(RangePair { start_line: start, end_line: end })
+}
+
+priv fn parse_pos_u64(s: str) -> std.Result<u64, str> {
+    if s.len() == 0u64 { return .Err("expected positive line number") }
+    let v: u64 = 0u64
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return .Err("invalid line number '$s'") }
+        let d: u64 = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .Err("line number overflow in '$s'") }
+        v = v * 10u64 + d
+    }
+    if v == 0u64 { return .Err("line numbers are 1-based") }
+    .Ok(v)
+}
+
+priv fn split_qualified_name(name: str) -> (str, str) {
+    let bytes: [u8] = std.bytes.of_str(name)
+    let dot: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len, '.')
+    if dot >= bytes.len || dot == 0u64 || dot + 1u64 >= bytes.len {
+        return ("", name.clone())
+    }
+    (name[0u64..dot].clone(), name[dot + 1u64..name.len()].clone())
+}
+
+// ---------------- tests ----------------
+
+priv fn read_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    let h: [u8] = std.bytes.of_str(hay)
+    let n: [u8] = std.bytes.of_str(needle)
+    std.bytes.find(h, 0u64, h.len, n) < h.len
+}
+
+priv fn must_target(r: std.Result<ReadTarget, str>) -> ReadTarget {
+    match r {
+        .Ok(t) => t.clone(),
+        .Err(_e) => {
+            assert false
+            .Outline { path: "" }
+        },
+    }
+}
+
+test "parse_read_spec parses anchor, range, symbol, outline, and rejects invalid specs" {
+    let a: ReadTarget = must_target(parse_read_spec("src/app.rs#L42", 5u64, false, "", false))
+    match a {
+        .Anchor { path, line, context, enclosing } => {
+            assert path == "src/app.rs"
+            assert line == 42u64
+            assert context == 5u64
+            assert !enclosing
+        },
+        _ => assert false,
+    }
+
+    let enc: ReadTarget = must_target(parse_read_spec("src/app.rs#L42", 3u64, true, "", false))
+    match enc {
+        .Anchor { path, line, enclosing, .. } => {
+            assert path == "src/app.rs"
+            assert line == 42u64
+            assert enclosing
+        },
+        _ => assert false,
+    }
+
+    let r1: ReadTarget = must_target(parse_read_spec("src/app.rs:10-25", 3u64, false, "", false))
+    match r1 {
+        .Lines { path, start_line, end_line } => {
+            assert path == "src/app.rs"
+            assert start_line == 10u64
+            assert end_line == 25u64
+        },
+        _ => assert false,
+    }
+
+    let r2: ReadTarget = must_target(parse_read_spec("src/app.rs#L10-L25", 3u64, false, "", false))
+    match r2 {
+        .Lines { path, start_line, end_line } => {
+            assert path == "src/app.rs"
+            assert start_line == 10u64
+            assert end_line == 25u64
+        },
+        _ => assert false,
+    }
+
+    let c1: ReadTarget = must_target(parse_read_spec("src/app.rs:17", 4u64, false, "", false))
+    match c1 {
+        .Anchor { path, line, context, .. } => {
+            assert path == "src/app.rs"
+            assert line == 17u64
+            assert context == 4u64
+        },
+        _ => assert false,
+    }
+
+    let sym: ReadTarget = must_target(parse_read_spec("src/app.rs", 3u64, false, "save", false))
+    match sym {
+        .Symbol { path, name } => {
+            assert path == "src/app.rs"
+            assert name == "save"
+        },
+        _ => assert false,
+    }
+
+    let ol: ReadTarget = must_target(parse_read_spec("src/app.rs", 3u64, false, "", true))
+    match ol {
+        .Outline { path } => assert path == "src/app.rs",
+        _ => assert false,
+    }
+
+    assert parse_read_spec("", 3u64, false, "", false) is .Err(_)
+    assert parse_read_spec("src/app.rs#L0", 3u64, false, "", false) is .Err(_)
+    assert parse_read_spec("src/app.rs#Labc", 3u64, false, "", false) is .Err(_)
+    assert parse_read_spec("src/app.rs:25-10", 3u64, false, "", false) is .Err(_)
+    assert parse_read_spec("src/app.rs", 3u64, true, "", false) is .Err(_)
+    assert parse_read_spec("src/app.rs", 3u64, false, "foo", true) is .Err(_)
+}
+
+test "content_hash and format_hash_hex match FNV-1a 64-bit vectors" {
+    let empty_h: u64 = content_hash(std.bytes.of_str(""))
+    assert empty_h == 0xcbf29ce484222325u64
+    assert format_hash_hex(empty_h) == "cbf29ce484222325"
+
+    let foobar_h: u64 = content_hash(std.bytes.of_str("foobar"))
+    assert foobar_h == 0x85944171f73967e8u64
+    assert format_hash_hex(foobar_h) == "85944171f73967e8"
+
+    assert format_hash_hex(0u64) == "0000000000000000"
+    assert format_hash_hex(0xabu64) == "00000000000000ab"
+    // Determinism across repeated calls.
+    assert content_hash(std.bytes.of_str("fn main() {}\n")) == content_hash(std.bytes.of_str("fn main() {}\n"))
+}
+
+test "slice_bytes extracts Python indentation body and trims trailing blank/outer comment lines" {
+    let py: str = "def add(a, b):\n    total = a + b\n    if total < 0:\n        return 0\n    return total\n\n# Next function\ndef sub(a, b):\n    return a - b\n"
+    let data: [u8] = std.bytes.of_str(py)
+    let res: ReadResult = slice_bytes(.Symbol { path: "math.py", name: "add" }, "math.py", data, 2000u64, 200u64, "daemon")
+    assert res.ok
+    assert res.mode == "symbol"
+    assert res.start_line == 1u64
+    assert res.end_line == 5u64
+    assert res.omitted_lines == 0u64
+    assert read_contains(res.body, "L1: def add(a, b):")
+    assert read_contains(res.body, "L5:     return total")
+    assert !read_contains(res.body, "Next function")
+    assert !read_contains(res.body, "def sub")
+    assert res.content_hash != res.file_hash
+    assert res.content_hash.len() == 16u64
+    assert res.file_hash.len() == 16u64
+
+    // Enclosing lookup inside `sub`.
+    let enc: ReadResult = slice_bytes(.Anchor { path: "math.py", line: 9u64, context: 1u64, enclosing: true }, "math.py", data, 2000u64, 200u64, "daemon")
+    assert enc.ok
+    assert enc.mode == "enclosing"
+    assert enc.start_line == 8u64
+    assert enc.end_line == 9u64
+    assert read_contains(enc.note, "sub")
+}
+
+test "slice_bytes extracts Rust and Blood brace bodies" {
+    let rs: str = "pub fn greet(name: &str) -> String {\n    let msg = format!(\"hi {name}\");\n    // } inside comment must not close\n    msg\n}\n\npub fn bye() {}\n"
+    let rs_data: [u8] = std.bytes.of_str(rs)
+    let r: ReadResult = slice_bytes(.Symbol { path: "lib.rs", name: "greet" }, "lib.rs", rs_data, 2000u64, 200u64, "disk")
+    assert r.ok
+    assert r.start_line == 1u64
+    assert r.end_line == 5u64
+    assert read_contains(r.body, "L5: }")
+    assert !read_contains(r.body, "pub fn bye")
+
+    let bl: str = "pub struct Boxed {\n    pub v: u64,\n}\n\npub fn compute(x: u64) -> u64 {\n    let y: u64 = x + 1\n    y * 2\n}\n"
+    let bl_data: [u8] = std.bytes.of_str(bl)
+    let b: ReadResult = slice_bytes(.Symbol { path: "calc.blood", name: "compute" }, "calc.blood", bl_data, 2000u64, 200u64, "daemon")
+    assert b.ok
+    assert b.start_line == 5u64
+    assert b.end_line == 8u64
+    assert read_contains(b.body, "L5: pub fn compute")
+    assert read_contains(b.body, "L8: }")
+
+    // Enclosing inside Blood function body.
+    let enc: ReadResult = slice_bytes(.Anchor { path: "calc.blood", line: 6u64, context: 0u64, enclosing: true }, "calc.blood", bl_data, 2000u64, 200u64, "daemon")
+    assert enc.ok
+    assert enc.mode == "enclosing"
+    assert enc.start_line == 5u64
+    assert enc.end_line == 8u64
+}
+
+test "slice_bytes handles anchor context, ranges, enclosing fallback, outline, and budget omissions" {
+    let lines_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 1u64..51u64 {
+        lines_buf.push_str("line number $i payload\n")
+    }
+    let data: [u8] = lines_buf.view_of()
+
+    // `<path>#L42` ±2 context.
+    let anchor_target: ReadTarget = must_target(parse_read_spec("notes.txt#L42", 2u64, false, "", false))
+    let a: ReadResult = slice_bytes(anchor_target, "notes.txt", data, 2000u64, 200u64, "disk")
+    assert a.ok
+    assert a.mode == "anchor"
+    assert a.start_line == 40u64
+    assert a.end_line == 44u64
+    assert a.total_lines == 50u64
+    assert a.omitted_lines == 0u64
+    assert read_contains(a.body, "L40: line number 40 payload")
+    assert read_contains(a.body, "L44: line number 44 payload")
+
+    // `<path>:10-25` range with tight budget proving honest omission count.
+    let range_target: ReadTarget = must_target(parse_read_spec("notes.txt:10-25", 0u64, false, "", false))
+    let full_range: ReadResult = slice_bytes(range_target, "notes.txt", data, 2000u64, 200u64, "disk")
+    assert full_range.ok
+    assert full_range.start_line == 10u64
+    assert full_range.end_line == 25u64
+    assert full_range.omitted_lines == 0u64
+
+    let tight_target: ReadTarget = must_target(parse_read_spec("notes.txt:10-25", 0u64, false, "", false))
+    let tight: ReadResult = slice_bytes(tight_target, "notes.txt", data, 30u64, 200u64, "disk")
+    assert tight.ok
+    assert tight.start_line == 10u64
+    assert tight.end_line < 25u64
+    assert tight.omitted_lines == 16u64 - (tight.end_line - tight.start_line + 1u64)
+    assert tight.omitted_lines > 0u64
+
+    // Enclosing fallback on unsupported `.txt` file.
+    let fb: ReadResult = slice_bytes(.Anchor { path: "notes.txt", line: 12u64, context: 1u64, enclosing: true }, "notes.txt", data, 2000u64, 200u64, "disk")
+    assert fb.ok
+    assert fb.mode == "anchor"
+    assert fb.start_line == 11u64
+    assert fb.end_line == 13u64
+    assert read_contains(fb.note, "no enclosing definition")
+
+    // Render text and JSON output contracts.
+    let txt: str = render_read(tight, false)
+    assert read_contains(txt, "hash=${tight.content_hash}")
+    assert read_contains(txt, "omitted lines")
+
+    let js: str = render_read(tight, true)
+    assert read_contains(js, "\"schema\":\"spoor.read/v1\"")
+    assert read_contains(js, "\"content_hash\":\"${tight.content_hash}\"")
+    assert read_contains(js, "\"file_hash\":\"${tight.file_hash}\"")
+    assert read_contains(js, "\"omitted_lines\":${tight.omitted_lines}")
+
+    // Outline extraction in file order.
+    let py: str = "class Shop:\n    def pay(self, amount):\n        return amount\n\ndef helper():\n    pass\n"
+    let ol: ReadResult = slice_bytes(.Outline { path: "shop.py" }, "shop.py", std.bytes.of_str(py), 2000u64, 200u64, "daemon")
+    assert ol.ok
+    assert ol.mode == "outline"
+    assert ol.outline.len() == 3u64
+    assert ol.outline[0u64].name == "Shop"
+    assert ol.outline[0u64].kind == "class"
+    assert ol.outline[1u64].name == "pay"
+    assert ol.outline[1u64].kind == "method"
+    assert ol.outline[1u64].within == "Shop"
+    assert ol.outline[2u64].name == "helper"
+    assert ol.outline[2u64].kind == "function"
+    let ol_json: str = render_read(ol, true)
+    assert read_contains(ol_json, "\"schema\":\"spoor.read/v1\"")
+    assert read_contains(ol_json, "\"outline\":[")
+    assert read_contains(ol_json, "\"in\":\"Shop\"")
+}

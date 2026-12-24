@@ -27,6 +27,27 @@ namespace spoor.budget
 // pathological-scope vector shrinking (same residual the Prometheus
 // PR #143 declared).
 
+@derive(Copy, Eq)
+pub enum SchemaVersion {
+    /// Legacy `spoor.search/v1` JSON contract (ADR-0005).
+    V1
+    /// Compact `spoor.search/v2` JSON contract (ADR-0006 §1).
+    V2
+}
+
+pub fn SchemaVersion.name(v: SchemaVersion) -> str {
+    match v {
+        .V1 => "v1",
+        .V2 => "v2",
+    }
+}
+
+pub fn parse_schema(text: str) -> Option<SchemaVersion> {
+    if text == "v1" { return .Some(.V1) }
+    if text == "v2" { return .Some(.V2) }
+    .None
+}
+
 pub struct Shape {
     pub json: bool = false,
     /// Paths and counts, without the matching lines.
@@ -40,6 +61,8 @@ pub struct Shape {
     pub seen: Seen = .Refs,
     /// The caller named the session or said what to do, and gets an answer.
     pub session: bool = false,
+    /// JSON schema version (`.V1` default for backward compatibility).
+    pub schema: SchemaVersion = .V1,
 }
 
 priv fn is_clean_ascii_path(path: str) -> bool {
@@ -187,18 +210,43 @@ priv fn path_line(path: str) -> str {
     if shown.starts_with("scope:") || shown.starts_with("...") { "./$shown" } else { shown }
 }
 
+pub fn match_count(shown: Vec<spoor.search.MatchRec>) -> u64 {
+    let n: u64 = 0u64
+    for m in shown { if !m.context { n += 1u64 } }
+    n
+}
+
+pub fn ctx_count(shown: Vec<spoor.search.MatchRec>) -> u64 {
+    let n: u64 = 0u64
+    for m in shown { if m.context { n += 1u64 } }
+    n
+}
+
 /// Render `work`, the part of `found` that is shown, with its paths
 /// and lines as the format wants them. `scoped` controls
 /// the trailing scope: line in the text modes.
 priv fn render(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, shape: Shape, scoped: bool) -> Page {
     let shown_matches: u64 = 0
-    for f in work { shown_matches += if shape.files_only || shape.files_with_matches { f.total } else { f.shown.len() } }
+    let shown_ctx: u64 = 0
+    let total_ctx: u64 = 0
+    for f in found.files { total_ctx += ctx_count(f.shown) }
+    for f in work {
+        if shape.files_only || shape.files_with_matches {
+            shown_matches += f.total
+        } else {
+            shown_matches += match_count(f.shown)
+            shown_ctx += ctx_count(f.shown)
+        }
+    }
     let omitted_matches: u64 = found.total - shown_matches
     let omitted_files: u64 = found.files.len() - work.len()
+    let omitted_ctx: u64 = if !shape.files_only && !shape.files_with_matches && total_ctx > shown_ctx { total_ctx - shown_ctx } else { 0u64 }
     let truncated: bool = omitted_matches > 0 || omitted_files > 0
     if shape.json {
-        let c: Counts = Counts { shown_matches: shown_matches, omitted_matches: omitted_matches, omitted_files: omitted_files }
-        return Page { text: json_document(found, work, c, Extras {}), files: work.len(), notice: "" }
+        let c: Counts = Counts { shown_matches: shown_matches, omitted_matches: omitted_matches, omitted_files: omitted_files, omitted_ctx: omitted_ctx }
+        let x: Extras = Extras { shape: shape.clone() }
+        let text: str = if shape.schema == .V2 { json_document_v2(found, work, c, x) } else { json_document(found, work, c, x) }
+        return Page { text: text, files: work.len(), notice: "" }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for f in work {
@@ -215,20 +263,29 @@ priv fn render(found: spoor.search.Found, work: Vec<spoor.search.FileRec>, shape
             out.push_str(")\n")
             continue
         }
-        if f.shown.len() < f.total { out.push_str(", +${f.total - f.shown.len()} omitted") }
+        let mc: u64 = match_count(f.shown)
+        if mc < f.total { out.push_str(", +${f.total - mc} omitted") }
         out.push_str(")\n")
         for m in f.shown {
-            out.push_str("  L")
-            out.push_u64(m.line)
-            out.push_str(": ")
-            out.push_str(m.text)
+            out.push_str("  ")
+            out.push_str(render_text_line(m.line, m.text, m.context))
             out.push_str("\n")
         }
+    }
+    let ctx_note: str = render_ctx_note(omitted_ctx)
+    if ctx_note.len() > 0 && !shape.files_with_matches {
+        out.push_str("$ctx_note\n")
+    }
+    if found.deleted_since_sent.len() > 0 && !shape.files_with_matches {
+        out.push_str("deleted since sent: ${one_line(std.text.join(found.deleted_since_sent, ", "))}\n")
     }
     if scoped {
         out.push_str("scope: ${found.examined} examined, ${found.files.len()} matched")
         if !shape.files_only {
             out.push_str(", roots=${one_line(found.root)}, hidden=${found.filters.hidden}, no_ignore=${found.filters.no_ignore}, include_noise=${found.filters.include_noise}")
+            if found.filters.globs.len() > 0 { out.push_str(", globs=${one_line(std.text.join(found.filters.globs, ","))}") }
+            if found.filters.types.len() > 0 { out.push_str(", types=${one_line(std.text.join(found.filters.types, ","))}") }
+            if found.filters.types_not.len() > 0 { out.push_str(", types_not=${one_line(std.text.join(found.filters.types_not, ","))}") }
         }
         out.push_str("\n")
     }
@@ -241,6 +298,7 @@ priv struct Counts {
     shown_matches: u64,
     omitted_matches: u64,
     omitted_files: u64,
+    omitted_ctx: u64 = 0,
 }
 
 /// What a page adds to the JSON document. Left out where it says nothing.
@@ -284,6 +342,7 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
         w.field_str("path", f.path)
         w.field_u64("total_matches", f.total)
         if f.sent == .Changed { w.field_bool("changed_since_sent", true) }
+        if f.sent == .Deleted { w.field_bool("deleted_since_sent", true) }
         w.key("matches")
         w.begin_array()
         let elsewhere: bool = false
@@ -297,13 +356,7 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
                 elsewhere = true
                 continue
             }
-            w.begin_object()
-            w.field_u64("line", m.line)
-            w.field_str("text", m.text)
-            if m.clipped { w.field_bool("clipped", true) }
-            if x.handles { w.field_str("id", spoor.contract.handle(f.path, m.line)) }
-            if m.repeats > 0 { w.field_u64("repeats", m.repeats) }
-            w.end_object()
+            json_match_v1(mut w, f.path, m.line, m.text, m.clipped, m.repeats, x.handles, m.context)
         }
         w.end_array()
         if known.len() > 0 {
@@ -334,12 +387,19 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
     w.field_u64("shown_files", work.len())
     w.field_u64("omitted_matches", c.omitted_matches)
     w.field_u64("omitted_files", c.omitted_files)
+    if c.omitted_ctx > 0 { w.field_u64("omitted_ctx", c.omitted_ctx) }
     w.field_bool("truncated", c.omitted_matches > 0 || c.omitted_files > 0)
     if !x.bare { json_scope(mut w, found.root, found.filters) }
     if x.window.active() { json_window(mut w, found, x.window) }
     if x.earlier_matches > 0 { w.field_u64("earlier_matches", x.earlier_matches) }
     if x.uncollected_matches > 0 { w.field_u64("uncollected_matches", x.uncollected_matches) }
     if x.drifted { w.field_bool("cursor_drift", true) }
+    if found.deleted_since_sent.len() > 0 {
+        w.key("deleted_since_sent")
+        w.begin_array()
+        for p in found.deleted_since_sent { w.str(p) }
+        w.end_array()
+    }
     if has_groups(x.rollup) {
         w.key("rollup")
         w.begin_object()
@@ -384,7 +444,20 @@ pub fn json_scope(mut w: std.json.Writer, root: str, filters: spoor.files.Filter
     w.field_bool("include_noise", filters.include_noise)
     w.key("globs")
     w.begin_array()
+    for g in filters.globs { w.str(g) }
     w.end_array()
+    if filters.types.len() > 0 {
+        w.key("types")
+        w.begin_array()
+        for t in filters.types { w.str(t) }
+        w.end_array()
+    }
+    if filters.types_not.len() > 0 {
+        w.key("types_not")
+        w.begin_array()
+        for t in filters.types_not { w.str(t) }
+        w.end_array()
+    }
     w.end_object()
 }
 

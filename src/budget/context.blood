@@ -36,6 +36,8 @@ pub struct Context {
     pub files: u64 = 0,
     /// Files on the page that changed since the session was sent some of them.
     pub changed: u64 = 0,
+    /// Files previously sent to this session that have since been deleted.
+    pub deleted: u64 = 0,
     /// Files on the page that are sent again for want of proof.
     pub unverified: u64 = 0,
 }
@@ -45,11 +47,12 @@ pub fn Context.add(mut c: Context, other: Context) {
     c.matches += other.matches
     c.files += other.files
     c.changed += other.changed
+    c.deleted += other.deleted
     c.unverified += other.unverified
 }
 
 /// Whether the page has to tell. Who asked is always answered.
-pub fn Context.tells(c: Context, shape: Shape) -> bool { shape.session || c.matches + c.changed + c.unverified > 0 }
+pub fn Context.tells(c: Context, shape: Shape) -> bool { shape.session || c.matches + c.changed + c.deleted + c.unverified > 0 }
 
 /// The same in words, for a text page. No line is left out without it.
 pub fn context_notes(c: Context, shape: Shape) -> Vec<str> {
@@ -59,6 +62,7 @@ pub fn context_notes(c: Context, shape: Shape) -> Vec<str> {
         out.push("$how ${c.matches} matches in ${c.files} files that this session was sent before and that did not change; seen=full sends them again")
     }
     if c.changed > 0 { out.push("${c.changed} files changed since this session was sent lines of them") }
+    if c.deleted > 0 { out.push("${c.deleted} files were deleted since this session was sent lines of them") }
     if c.unverified > 0 { out.push("${c.unverified} files were sent before, but nothing proves that they did not change, so they are shown again") }
     if shape.session && !c.verified && shape.seen != .Full { out.push("nothing proves what this session was sent before, so everything is shown") }
     out
@@ -72,6 +76,7 @@ priv fn json_context(mut w: std.json.Writer, c: Context, shape: Shape) {
     w.field_u64("in_context_matches", c.matches)
     if c.files > 0 { w.field_u64("in_context_files", c.files) }
     if c.changed > 0 { w.field_u64("changed_files", c.changed) }
+    if c.deleted > 0 { w.field_u64("deleted_files", c.deleted) }
     if c.unverified > 0 { w.field_u64("unverified_files", c.unverified) }
     w.end_object()
 }

@@ -7,22 +7,53 @@ namespace spoor.daemon
 /// Entries kept. A checkout can touch every file of a repo.
 priv const JOURNAL_MAX: u64 = 10000
 
+@derive(Copy, Eq)
+pub enum ChangeKind {
+    Added
+    Modified
+    Deleted
+}
+
+pub fn ChangeKind.name(k: ChangeKind) -> str {
+    match k {
+        .Added => "added",
+        .Modified => "modified",
+        .Deleted => "deleted",
+    }
+}
+
+pub struct ChangeEntry {
+    pub rel: str,
+    pub kind: ChangeKind,
+    pub at_ms: u64,
+    pub old_file_id: u32 = 0,
+}
+
 pub struct Journal {
     /// When the first entry can be from, in milliseconds since 1970.
     pub began_ms: u64,
-    /// From here on, every change is in `changes`.
+    /// From here on, every change is in `changes` and `entries`.
     pub since_ms: u64,
     /// When it was set aside, or 0 while it is kept up.
     pub closed_ms: u64 = 0,
     /// Path in the repo and when the change was seen.
     pub changes: Map<str, u64>,
+    /// Path in the repo and its full change entry (added, modified, or deleted).
+    pub entries: Map<str, ChangeEntry> = Map.new(),
 }
 
 /// Begin to note changes at `now`, going on from the journal of `before` the
 /// index was replaced. No one watched in between.
 pub fn Journal.start(before: Option<Journal>, now: u64) -> Journal {
-    if before is .Some(j) { return Journal { began_ms: j.began_ms, since_ms: now, changes: j.changes.clone() } }
-    Journal { began_ms: now, since_ms: now, changes: Map.new() }
+    if before is .Some(j) {
+        return Journal {
+            began_ms: j.began_ms,
+            since_ms: now,
+            changes: j.changes.clone(),
+            entries: j.entries.clone(),
+        }
+    }
+    Journal { began_ms: now, since_ms: now, changes: Map.new(), entries: Map.new() }
 }
 
 /// A copy to keep while no one watches.
@@ -32,16 +63,69 @@ pub fn Journal.set_aside(j: Journal, now: u64) -> Journal {
     out
 }
 
-/// False if older entries had to be forgotten for it.
-pub fn Journal.note(mut j: Journal, rel: str, now: u64) -> bool {
+/// Look up the recorded change kind for `rel`, if any.
+pub fn Journal.kind_of(j: Journal, rel: str) -> Option<ChangeKind> {
+    if j.entries.lookup(rel) is .Some(e) { return .Some(e.kind) }
+    .None
+}
+
+/// Return entries at or after `since_ms` (0 = all retained entries), sorted by path.
+pub fn Journal.entries_since(j: Journal, since_ms: u64) -> Vec<ChangeEntry> {
+    let out: Vec<ChangeEntry> = []
+    for p in j.entries.keys() {
+        if j.entries.lookup(p) is .Some(e) {
+            if since_ms == 0 || e.at_ms >= since_ms {
+                out.push(e)
+            }
+        }
+    }
+    out.sort_by_key({ (e: ChangeEntry) -> str => e.rel.clone() })
+    out
+}
+
+/// Merge a new event onto an existing entry for the same path.
+priv fn merge_kind(prev: ChangeKind, next: ChangeKind) -> ChangeKind {
+    match (prev, next) {
+        (.Added, .Modified) => .Added,
+        (.Deleted, .Added) => .Modified,
+        _ => next,
+    }
+}
+
+/// Record a change with kind (Added, Modified, or Deleted).
+/// Returns false if older entries had to be forgotten to stay within `JOURNAL_MAX`.
+pub fn Journal.note_kind(mut j: Journal, rel: str, kind: ChangeKind, now: u64, old_file_id: u32) -> bool {
+    let eff_kind: ChangeKind = kind
+    let eff_old: u32 = old_file_id
+    if j.entries.lookup(rel) is .Some(prev) {
+        eff_kind = merge_kind(prev.kind, kind)
+        if eff_old == 0 { eff_old = prev.old_file_id }
+    }
     j.changes.insert(rel.clone(), now)
-    if j.changes.len() <= JOURNAL_MAX { return true }
-    // Forget the older half, and own up to it.
+    j.entries.insert(rel.clone(), ChangeEntry { rel: rel.clone(), kind: eff_kind, at_ms: now, old_file_id: eff_old })
+    if j.changes.len() <= JOURNAL_MAX && j.entries.len() <= JOURNAL_MAX { return true }
+    // Forget the older half from both maps, and own up to it.
     let times: Vec<u64> = []
-    for p in j.changes.keys() { times.push(j.changes.lookup(p) ?? 0) }
+    for p in j.entries.keys() {
+        times.push(if j.entries.lookup(p) is .Some(e) { e.at_ms } else { j.changes.lookup(p) ?? 0 })
+    }
     times.sort()
     let cut: u64 = times[times.len() / 2]
-    for p in j.changes.keys() { if (j.changes.lookup(p) ?? 0) <= cut { let _ = j.changes.remove(p) } }
+    for p in j.entries.keys() {
+        let t: u64 = if j.entries.lookup(p) is .Some(e) { e.at_ms } else { j.changes.lookup(p) ?? 0 }
+        if t <= cut {
+            let _ = j.entries.remove(p)
+            let _ = j.changes.remove(p)
+        }
+    }
+    for p in j.changes.keys() {
+        if (j.changes.lookup(p) ?? 0) <= cut { let _ = j.changes.remove(p) }
+    }
     j.since_ms = std.num.max(j.since_ms, cut + 1)
     false
+}
+
+/// False if older entries had to be forgotten for it.
+pub fn Journal.note(mut j: Journal, rel: str, now: u64) -> bool {
+    j.note_kind(rel, .Modified, now, 0)
 }

@@ -1,6 +1,6 @@
 # 0006: spoor v0.3 architecture, zero-token Code Graph, structured edits, and roadmap
 
-- **Status:** Proposed (architecture and roadmap agreed; not yet implemented)
+- **Status:** Accepted (implemented in v0.3.0)
 - **Date:** 2026-12-24
 - **Extends:** [0001-modular-layout.md](0001-modular-layout.md), [0002-binary-index-and-global-daemon.md](0002-binary-index-and-global-daemon.md), [0003-agent-integrations.md](0003-agent-integrations.md), [0005-agent-output-contract-and-ranking.md](0005-agent-output-contract-and-ranking.md)
 
@@ -22,7 +22,7 @@ An audit of `spoor v0.2.0` (`3cacc6e`) against `bgrep` (Blood), `ripgrep`, `micr
 | `bgrep` (Blood), `ripgrep` | Stateless text scanners bound to `rg` output parity. | Competes in `--scan` speed and closes flag gaps (`-g`, `-t`, `-A/-B/-C`, `-U`, `--hidden`, `find_files`), while adding what a stateless scanner cannot offer: **Session** memory, ranked **Budget** output, live modified/deleted tracking, **Code Graph**, and **Structured Edits**. |
 | `microsoft/tgrep` | Trigram **Index** + TCP server with `rg` flags, but 22× larger on 51k files and 1–4 h reconciliation lag if watcher events drop. | Already 1.5×–15.3× faster and 6.4× faster to build; adding `-g`/`-t`/`-A/-B/-C`/`-U` and indexed `--hidden` coverage in `BGIDX002` covers every axis. |
 | `CodeGraph`, `Graphify`, `codebase-memory-mcp` | Heavy AST/LLM indexing (77–1,880 s, 185–420+ MB); `Graphify` spends LLM tokens and incremental updates can drop edges. | Persistent `graph.bgi` built 100% algorithmically in pure Blood (**0 LLM tokens, 0 embeddings, 0 external deps**): ≤2 s cold build on Django, ≤25 MB total **Index**, `<5 ms` queries, 0 ms live watcher updates, plus exact regex/text/config search. |
-| `Serena` (LSP) | Symbolic navigation and editing backed by per-language LSP processes (heavy RAM, slow startup). | Single binary (~1–2 ms startup, minimal RAM), 14 Tier-1 languages plus Tier 2 with zero LSP configuration, providing **Surgical Read** and atomic **Structured Edits**. |
+| `Serena` (LSP) | Symbolic navigation and editing backed by per-language LSP processes (heavy RAM, slow startup). | Single binary (~1–2 ms startup, minimal RAM), 15 Tier-1 languages plus Tier 2 with zero LSP configuration, providing **Surgical Read** and atomic **Structured Edits**. |
 
 Specific gaps found in `spoor v0.2.0` code that drive this design:
 
@@ -73,7 +73,7 @@ Specific gaps found in `spoor v0.2.0` code that drive this design:
 
 ### §4. Persistent zero-token Code Graph (`BGGPH001`)
 
-- **Single-pass pure-Blood extraction:** promote **Java, C, C++, and C#** to Tier 1 in `src/symbols/` alongside the existing 10 Tier-1 languages (14 Tier-1 languages total plus Tier 2 generic coverage). During `spoor index`, extract trigram postings and **Code Graph** facts in the **same single file-read pass**.
+- **Single-pass pure-Blood extraction:** promote **Java** to Tier 1 in `src/symbols/` alongside the 14 existing Tier-1 languages (**C, C++, C#, PowerShell, and Shell** were already Tier 1 on `4fc1a60`, yielding **15 Tier-1 languages** total plus Tier 2 generic coverage). During `spoor index`, extract trigram postings and **Code Graph** facts in the **same single file-read pass**.
 - **Binary format (`graph.bgi` + `graph_delta.bgi`):** `mmap`-backed sidecar bound to `base.header_hash`, kept live at 0 ms lag by `RepoState.drain_watcher`. Stores **Definition** records (spans, signature hash, visibility/export, language), resolved per-file import edges, inheritance/impl edges, and call edges.
 - **Explicit Edge Confidence:** every edge is tagged `import_resolved`, `scope_resolved`, or `name_match`. Consumers never confuse name-based matches with import-resolved relationships.
 - **Deterministic `<5 ms` primitives (0 LLM tokens):**
@@ -135,7 +135,7 @@ Specific gaps found in `spoor v0.2.0` code that drive this design:
 
 1. **Wave 1 — `#1` Scan Engine, Files, Flags & Token Optimization:** parallel walk+search pipeline, parallel `status`, AVX2/Teddy multi-literal SIMD prefilter, zero-extra-`stat` daemon ranking, daemon `GlobalCache` reads for symbols/reads, user-cache storage (`--local` opt-in), `BGIDX002` with indexed `--hidden`, `find_files`, `-g`/`-t`/`-A/-B/-C`/`-U`, boolean/proximity algebra (`A AND B NOT C`, `A NEAR/N B`), **Surgical Read** (`read_code`), compact JSON `v2` (`--schema v1`), unified `Memory`.
 2. **Wave 2 — Live Workspace Changes, Deletions & Hooks:** record deletions in **Journal**, emit `deleted_since_sent` in **Session** memory, `workspace_changes` (`files`, `dangling`), upgraded 6-agent hooks (500-file threshold, `Glob`/`find`/`fd`, full flag interception, advisory deletion/signature **Dangling Reference** alerts).
-3. **Wave 3 — Persistent Zero-Token Code Graph (`BGGPH001`) & Tier-1 Expansion:** promote Java, C, C++, C# to Tier 1 (14 Tier-1 + Tier 2), single-pass `graph.bgi` + live `graph_delta.bgi` (0 LLM tokens, 0 external deps), explicit **Edge Confidence**, `<5 ms` primitives (`impact` + `impact --changed`, semantic `symbols` diff in `workspace_changes`, `call_path`, `file_deps`/Tarjan SCC `cycles`, `dead_code`, **Architecture Map** `arch_map`).
+3. **Wave 3 — Persistent Zero-Token Code Graph (`BGGPH001`) & Tier-1 Expansion:** promote Java to Tier 1 alongside the 14 existing Tier-1 languages (C, C++, C#, PowerShell, and Shell were already Tier 1 on `4fc1a60`, yielding **15 Tier-1 languages** + Tier 2), single-pass `graph.bgi` + live `graph_delta.bgi` (0 LLM tokens, 0 external deps), explicit **Edge Confidence**, `<5 ms` primitives (`impact` + `impact --changed`, semantic `symbols` diff in `workspace_changes`, `call_path`, `file_deps`/Tarjan SCC `cycles`, `dead_code`, **Architecture Map** `arch_map`).
 4. **Wave 4 — Safe Structured Edits (`edit_code`), 7-Tool MCP Consolidation & Benchmarks:** `edit_code` (`rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol`) with tiered safety, atomic rollback, synchronous daemon/graph/memory refresh, and post-edit **Dangling Reference** check; consolidate MCP to 7 polymorphic tools with `--schema v1` compatibility; run the 4-axis benchmark suite and update `BENCHMARKS.md` and `README.md`.
 
 ### §10. Official four-axis deterministic benchmark suite (0 LLM cost)

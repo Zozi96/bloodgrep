@@ -7,6 +7,9 @@ namespace spoor.contract
 /// The first key of every JSON document. Within v1, keys are only added.
 pub const SCHEMA: str = "spoor.search/v1"
 
+/// The first key of compact JSON v2 search documents (ADR-0006 §1).
+pub const SCHEMA_V2: str = "spoor.search/v2"
+
 /// The first key of a document that lists definitions (ADR-0005 §12).
 pub const SYMBOLS_SCHEMA: str = "spoor.symbols/v1"
 
@@ -124,6 +127,22 @@ pub struct Search {
     pub session: bool = false,
     /// Definitions instead of matching lines: `name` or `outline`.
     pub symbols: str = "",
+    /// Optional glob filter expression(s), serialized canonically.
+    pub globs: str = "",
+    /// Optional included file type(s) (`-t`), serialized canonically.
+    pub types: str = "",
+    /// Optional excluded file type(s) (`-T`), serialized canonically.
+    pub types_not: str = "",
+    /// Lines of context before each match (`-B` / `-C`).
+    pub before_ctx: u64 = 0,
+    /// Lines of context after each match (`-A` / `-C`).
+    pub after_ctx: u64 = 0,
+    /// Multiline matching (`-U`).
+    pub multiline: bool = false,
+    /// Boolean / proximity query expression (`--expr` / `--and` / `--not` / `--near`).
+    pub expr: str = "",
+    /// Output schema marker when non-default (e.g. `"v2"`).
+    pub schema: str = "",
 }
 
 pub fn fingerprint(s: Search) -> u64 {
@@ -137,6 +156,14 @@ pub fn fingerprint(s: Search) -> u64 {
     if s.session { h = hash_text(h, "session") }
     if s.symbols.len() > 0 { h = hash_text(hash_text(h, "symbols"), s.symbols) }
     if s.since.len() > 0 { h = hash_text(hash_text(h, "since"), s.since) }
+    if s.globs.len() > 0 { h = hash_text(hash_text(h, "globs"), s.globs) }
+    if s.types.len() > 0 { h = hash_text(hash_text(h, "types"), s.types) }
+    if s.types_not.len() > 0 { h = hash_text(hash_text(h, "types_not"), s.types_not) }
+    if s.before_ctx > 0 { h = hash_u64(hash_text(h, "before_ctx"), s.before_ctx) }
+    if s.after_ctx > 0 { h = hash_u64(hash_text(h, "after_ctx"), s.after_ctx) }
+    if s.multiline { h = hash_text(h, "multiline") }
+    if s.expr.len() > 0 { h = hash_text(hash_text(h, "expr"), s.expr) }
+    if s.schema.len() > 0 { h = hash_text(hash_text(h, "schema"), s.schema) }
     h
 }
 

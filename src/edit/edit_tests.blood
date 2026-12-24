@@ -1,0 +1,406 @@
+namespace spoor.edit
+
+// Unit tests for Structured Edit planning, safety preconditions, fault-injected
+// multi-file atomic rollback, GraphSnapshot Edge Confidence, post-edit Dangling
+// Reference checks, and rendering.
+
+priv fn test_temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir: str = "/tmp/spoor-edit-$label-${std.sys.Process.pid()}"
+    remove_tree(dir)
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn remove_tree(dir: str) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => move es,
+        .Err(_) => {
+            let _ = try { std.sys.Fs.remove(dir)? } catch { std.sys.IoError { .. } => {} }
+            return
+        },
+    }
+    for e in entries {
+        let child: str = "$dir/${e.name}"
+        if e.kind == std.sys.FileKind.Dir {
+            remove_tree(child)
+        } else {
+            let _ = try { std.sys.Fs.remove(child)? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    let _ = try { std.sys.Fs.remove(dir)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn write_test_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+priv fn read_test_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+test "make_unified_diff handles replace, insert, delete, no-op, and trailing newline" {
+    assert make_unified_diff("a.rs", "x\ny\n", "x\ny\n", 3u64) == ""
+
+    let d1: str = make_unified_diff("src/a.rs", "l1\nl2\nl3\n", "l1\nL2\nl3\n", 1u64)
+    assert d1.contains("--- a/src/a.rs\n+++ b/src/a.rs\n")
+    assert d1.contains("@@ -1,3 +1,3 @@\n")
+    assert d1.contains("-l2\n+L2\n")
+
+    let d2: str = make_unified_diff("src/b.rs", "a\nb\n", "a\ninserted\nb\n", 1u64)
+    assert d2.contains("+inserted\n")
+
+    let d3: str = make_unified_diff("src/c.rs", "a\ngone\nb\n", "a\nb\n", 1u64)
+    assert d3.contains("-gone\n")
+
+    let d4: str = make_unified_diff("src/d.rs", "a\n", "a", 1u64)
+    assert d4.contains("No newline at end of file")
+}
+
+test "rename_symbol renames code and imports, skips comments/strings honestly, and warns on name_match" {
+    let f1: str = "pub fn legacy_fn(x: u64) -> u64 {\n    // call legacy_fn carefully\n    let label = \"legacy_fn\";\n    x + 1\n}\n"
+    let f2: str = "use crate::legacy_fn;\npub fn caller() -> u64 {\n    legacy_fn(42)\n}\n"
+    let f3: str = "pub fn untouched() -> u64 {\n    legacy_fn_extra(1)\n}\n"
+    let files: Vec<(str, str, Vec<u8>)> = [
+        ("src/def.rs", "/repo/src/def.rs", std.bytes.of_str(f1)),
+        ("src/use.rs", "/repo/src/use.rs", std.bytes.of_str(f2)),
+        ("src/other.rs", "/repo/src/other.rs", std.bytes.of_str(f3)),
+    ]
+    let empty_hashes: Map<str, str> = Map.new()
+    let plan: EditPlan = plan_rename_symbol("/repo", "legacy_fn", "modern_fn", files.clone(), .None, false, false, true, empty_hashes.clone())
+    assert plan.error == ""
+    assert plan.dry_run
+    assert plan.files.len() == 2u64
+    assert plan.skipped_comments_strings == 2u64
+    assert plan.total_replacements == 3u64
+    assert plan.files[0u64].confidence == "name_match"
+    let new_def: str = std.text.from_utf8_lossy(plan.files[0u64].new_bytes.view_of())
+    assert new_def.contains("pub fn modern_fn(x: u64)")
+    assert new_def.contains("// call legacy_fn carefully")
+    assert new_def.contains("\"legacy_fn\"")
+    let new_use: str = std.text.from_utf8_lossy(plan.files[1u64].new_bytes.view_of())
+    assert new_use.contains("use crate::modern_fn;")
+    assert new_use.contains("modern_fn(42)")
+    let saw_warn: bool = false
+    for w in plan.warnings {
+        if w.contains("name_match") { saw_warn = true }
+    }
+    assert saw_warn
+
+    // Opt-in include_strings + include_comments renames all 5 occurrences.
+    let plan_all: EditPlan = plan_rename_symbol("/repo", "legacy_fn", "modern_fn", files.clone(), .None, true, true, true, empty_hashes.clone())
+    assert plan_all.skipped_comments_strings == 0u64
+    assert plan_all.total_replacements == 5u64
+
+    // Multi-file dry_run=false without expected_hashes is refused while returning preview diffs.
+    let refused: EditPlan = plan_rename_symbol("/repo", "legacy_fn", "modern_fn", files.clone(), .None, false, false, false, empty_hashes.clone())
+    assert refused.error.contains("dry_run=true")
+    assert refused.dry_run
+    assert refused.files.len() == 2u64
+
+    // Passing exact expected_hashes unlocks multi-file apply planning.
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("src/def.rs", spoor.read.format_hash_hex(spoor.read.content_hash(std.bytes.of_str(f1))))
+    hashes.insert("src/use.rs", spoor.read.format_hash_hex(spoor.read.content_hash(std.bytes.of_str(f2))))
+    let unlocked: EditPlan = plan_rename_symbol("/repo", "legacy_fn", "modern_fn", files, .None, false, false, false, hashes)
+    assert unlocked.error == "" && !unlocked.dry_run
+
+    // Reject invalid identifier, reserved keyword, and Definition collision.
+    let bad_id: EditPlan = plan_rename_symbol("/repo", "legacy_fn", "1bad", [], .None, false, false, true, Map.new())
+    assert bad_id.error.contains("invalid new identifier")
+    let bad_kw: EditPlan = plan_rename_symbol("/repo", "legacy_fn", "return", [], .None, false, false, true, Map.new())
+    assert bad_kw.error.contains("reserved keyword")
+    let coll: EditPlan = plan_rename_symbol(
+        "/repo",
+        "alpha",
+        "beta",
+        [("src/c.rs", "/repo/src/c.rs", std.bytes.of_str("pub fn alpha() {}\npub fn beta() {}\n"))],
+        .None,
+        false,
+        false,
+        true,
+        Map.new(),
+    )
+    assert coll.error.contains("collision")
+}
+
+test "rename_symbol tags per-file Edge Confidence from GraphSnapshot and warns on name_match" {
+    let f0: str = "pub fn target_fn() -> u64 { 1 }\n"
+    let f1: str = "use crate::target_fn;\npub fn imp_caller() -> u64 { target_fn() }\n"
+    let f2: str = "pub fn loose_caller() -> u64 { target_fn() }\n"
+    let files: Vec<(str, str, Vec<u8>)> = [
+        ("src/def.rs", "/repo/src/def.rs", std.bytes.of_str(f0)),
+        ("src/imp.rs", "/repo/src/imp.rs", std.bytes.of_str(f1)),
+        ("src/loose.rs", "/repo/src/loose.rs", std.bytes.of_str(f2)),
+    ]
+    let snap: spoor.graph.GraphSnapshot = spoor.graph.GraphSnapshot.empty(1u64)
+    snap.valid = true
+    snap.file_ids = [0u32, 1u32, 2u32]
+    snap.file_paths.insert(0u32, "src/def.rs")
+    snap.file_paths.insert(1u32, "src/imp.rs")
+    snap.file_paths.insert(2u32, "src/loose.rs")
+    snap.path_to_file.insert("src/def.rs", 0u32)
+    snap.path_to_file.insert("src/imp.rs", 1u32)
+    snap.path_to_file.insert("src/loose.rs", 2u32)
+    snap.file_id_to_idx.insert(0u32, 0u32)
+    snap.file_id_to_idx.insert(1u32, 1u32)
+    snap.file_id_to_idx.insert(2u32, 2u32)
+    snap.defs = [
+        spoor.graph.DefRec { def_id: 0u32, file_id: 0u32, name: "target_fn", kind: "function", enclosing: "", line: 1u32, end_line: 1u32, sig_hash: 1u64, exported: true },
+        spoor.graph.DefRec { def_id: 1u32, file_id: 1u32, name: "imp_caller", kind: "function", enclosing: "", line: 2u32, end_line: 2u32, sig_hash: 2u64, exported: true },
+        spoor.graph.DefRec { def_id: 2u32, file_id: 2u32, name: "loose_caller", kind: "function", enclosing: "", line: 1u32, end_line: 1u32, sig_hash: 3u64, exported: true },
+    ]
+    snap.defs_by_name.insert("target_fn", [0u32])
+    snap.file_defs_off = [0u32, 1u32, 2u32, 3u32]
+    snap.file_defs = [0u32, 1u32, 2u32]
+    snap.calls = [
+        spoor.graph.CallEdge { from_def: 1u32, to_def: 0u32, line: 2u32, confidence: spoor.graph.CONF_IMPORT_RESOLVED },
+        spoor.graph.CallEdge { from_def: 2u32, to_def: 0u32, line: 1u32, confidence: spoor.graph.CONF_NAME_MATCH },
+    ]
+    snap.calls_out_off = [0u32, 0u32, 1u32, 2u32]
+    snap.calls_out = [0u32, 1u32]
+    snap.calls_in_off = [0u32, 2u32, 2u32, 2u32]
+    snap.calls_in = [0u32, 1u32]
+    snap.file_deps_out_off = [0u32, 0u32, 0u32, 0u32]
+    snap.file_deps_in_off = [0u32, 0u32, 0u32, 0u32]
+    snap.inherits_out_off = [0u32, 0u32, 0u32, 0u32]
+    snap.inherits_in_off = [0u32, 0u32, 0u32, 0u32]
+
+    let plan: EditPlan = plan_rename_symbol("/repo", "target_fn", "renamed_fn", files, .Some(snap), false, false, true, Map.new())
+    assert plan.error == "" && plan.files.len() == 3u64
+    assert plan.files[0u64].confidence == "scope_resolved"
+    assert plan.files[1u64].confidence == "import_resolved"
+    assert plan.files[2u64].confidence == "name_match"
+    let saw_loose_warn: bool = false
+    for w in plan.warnings {
+        if w.contains("src/loose.rs") && w.contains("name_match") { saw_loose_warn = true }
+    }
+    assert saw_loose_warn
+}
+
+test "batch_replace scopes by glob and type and supports literal and regex capture replacement" {
+    let files: Vec<(str, str, Vec<u8>)> = [
+        ("src/a.rs", "/repo/src/a.rs", std.bytes.of_str("let v1 = foo_12;\nlet v2 = foo_34;\n")),
+        ("src/b.py", "/repo/src/b.py", std.bytes.of_str("x = foo_56\n")),
+        ("src/ignore.rs", "/repo/src/ignore.rs", std.bytes.of_str("let x = foo_78;\n")),
+    ]
+    let lit: EditPlan = plan_batch_replace(
+        "/repo",
+        "foo_",
+        "bar_",
+        true,
+        ["!src/ignore.rs"],
+        ["rust"],
+        [],
+        files.clone(),
+        true,
+    )
+    assert lit.error == ""
+    assert lit.files.len() == 1u64
+    assert lit.files[0u64].rel == "src/a.rs"
+    assert lit.total_replacements == 2u64
+    assert std.text.from_utf8_lossy(lit.files[0u64].new_bytes.view_of()) == "let v1 = bar_12;\nlet v2 = bar_34;\n"
+
+    let rx: EditPlan = plan_batch_replace(
+        "/repo",
+        "foo_([0-9]+)",
+        "baz_$1",
+        false,
+        [],
+        [],
+        ["python"],
+        files,
+        true,
+    )
+    assert rx.error == ""
+    assert rx.files.len() == 2u64
+    assert std.text.from_utf8_lossy(rx.files[0u64].new_bytes.view_of()) == "let v1 = baz_12;\nlet v2 = baz_34;\n"
+
+    let bad_rx: EditPlan = plan_batch_replace("/repo", "[unclosed", "x", false, [], [], [], [], true)
+    assert bad_rx.error.contains("invalid regex")
+}
+
+test "edit_symbol and insert_after_symbol validate expected_hash and preserve trailing newline" {
+    provide { std.sys.Host } {
+        let dir: str = match (try test_temp_dir("sym")) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let path: str = "$dir/mod.rs"
+        let orig: str = "pub fn compute(x: u64) -> u64 {\n    x + 1\n}\n"
+        let res: std.Result<(), std.sys.IoError> = try {
+            write_test_file(path, orig)?
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            let sr: spoor.read.ReadResult = spoor.read.slice_bytes(.Symbol { path: "mod.rs", name: "compute" }, "mod.rs", data.view_of(), 0u64, 0u64, "edit")
+            assert sr.ok
+
+            // Wrong expected_hash rejected with 0 bytes written to disk.
+            let bad: EditPlan = plan_edit_symbol(dir, "mod.rs", path, data.view_of(), "compute", "pub fn compute(x: u64) -> u64 {\n    x * 2\n}", "0000000000000000", false)
+            assert bad.error.contains("expected_hash mismatch")
+            let bad_res: EditResult = execute_edit(move bad, true, "0000000000000000", [], [])
+            assert !bad_res.applied && bad_res.error.contains("expected_hash mismatch")
+            assert read_test_file(path)? == orig
+
+            // Matching Definition slice content_hash succeeds.
+            let good: EditPlan = plan_edit_symbol(dir, "mod.rs", path, data.view_of(), "compute", "pub fn compute(x: u64) -> u64 {\n    x * 2\n}", sr.content_hash, false)
+            assert good.error == ""
+            refresh_plan_idents(mut good)
+            let good_res: EditResult = execute_edit(move good, true, sr.content_hash, [], [])
+            assert good_res.applied && !good_res.rolled_back
+            assert read_test_file(path)? == "pub fn compute(x: u64) -> u64 {\n    x * 2\n}\n"
+
+            // insert_after_symbol with file_hash preserves newline style.
+            let data2: Vec<u8> = std.sys.Fs.read(path)?
+            let fh2: str = spoor.read.format_hash_hex(spoor.read.content_hash(data2.view_of()))
+            let ins: EditPlan = plan_insert_after_symbol(dir, "mod.rs", path, data2.view_of(), "compute", "\npub fn helper() -> u64 {\n    7\n}", fh2, false)
+            assert ins.error == ""
+            refresh_plan_idents(mut ins)
+            let ins_res: EditResult = execute_edit(move ins, true, fh2, [], [])
+            assert ins_res.applied
+            assert read_test_file(path)? == "pub fn compute(x: u64) -> u64 {\n    x * 2\n}\n\npub fn helper() -> u64 {\n    7\n}\n"
+        }
+        remove_tree(dir)
+        assert res is .Ok(_)
+    }
+}
+
+test "apply_plan_atomic aborts with zero writes when a file is modified concurrently" {
+    provide { std.sys.Host } {
+        let dir: str = match (try test_temp_dir("optimistic")) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let p1: str = "$dir/one.rs"
+        let p2: str = "$dir/two.rs"
+        let res: std.Result<(), std.sys.IoError> = try {
+            write_test_file(p1, "pub fn alpha() {}\n")?
+            write_test_file(p2, "pub fn call() { alpha(); }\n")?
+            let b1: Vec<u8> = std.sys.Fs.read(p1)?
+            let b2: Vec<u8> = std.sys.Fs.read(p2)?
+            let hashes: Map<str, str> = Map.new()
+            hashes.insert("one.rs", spoor.read.format_hash_hex(spoor.read.content_hash(b1.view_of())))
+            hashes.insert("two.rs", spoor.read.format_hash_hex(spoor.read.content_hash(b2.view_of())))
+            let plan: EditPlan = plan_rename_symbol(
+                dir,
+                "alpha",
+                "gamma",
+                [("one.rs", p1.clone(), b1), ("two.rs", p2.clone(), b2)],
+                .None,
+                false,
+                false,
+                false,
+                hashes,
+            )
+            refresh_plan_idents(mut plan)
+
+            // First prove mtime_ns mismatch aborts cleanly even before re-reading bytes.
+            let stale_mtime_plan: EditPlan = plan.clone()
+            stale_mtime_plan.files[1u64].ident.mtime_ns = stale_mtime_plan.files[1u64].ident.mtime_ns - 1i64
+            let mtime_res: EditResult = apply_plan_atomic(stale_mtime_plan, "", false)
+            assert !mtime_res.applied && !mtime_res.rolled_back
+            assert mtime_res.error.contains("mtime mismatch")
+
+            // Mutate the second file concurrently after planning.
+            write_test_file(p2, "pub fn call() { alpha(); /* concurrent */ }\n")?
+            let applied: EditResult = apply_plan_atomic(plan, "", false)
+            assert !applied.applied && !applied.rolled_back
+            assert applied.error.contains("concurrent modification")
+            // Neither file may have been modified.
+            assert read_test_file(p1)? == "pub fn alpha() {}\n"
+            assert read_test_file(p2)? == "pub fn call() { alpha(); /* concurrent */ }\n"
+        }
+        remove_tree(dir)
+        assert res is .Ok(_)
+    }
+}
+
+test "apply_plan_atomic_fail_at rolls back already-renamed files byte-for-byte" {
+    provide { std.sys.Host } {
+        let dir: str = match (try test_temp_dir("rollback")) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let p0: str = "$dir/f0.rs"
+        let p1: str = "$dir/f1.rs"
+        let p2: str = "$dir/f2.rs"
+        let orig0: str = "pub fn old_tok() -> u64 { 1 }\n"
+        let orig1: str = "pub fn mid() -> u64 { old_tok() }\n"
+        let orig2: str = "pub fn end() -> u64 { old_tok() }\n"
+        let res: std.Result<(), std.sys.IoError> = try {
+            write_test_file(p0, orig0)?
+            write_test_file(p1, orig1)?
+            write_test_file(p2, orig2)?
+            let b0: Vec<u8> = std.sys.Fs.read(p0)?
+            let b1: Vec<u8> = std.sys.Fs.read(p1)?
+            let b2: Vec<u8> = std.sys.Fs.read(p2)?
+            let hashes: Map<str, str> = Map.new()
+            hashes.insert("f0.rs", spoor.read.format_hash_hex(spoor.read.content_hash(b0.view_of())))
+            hashes.insert("f1.rs", spoor.read.format_hash_hex(spoor.read.content_hash(b1.view_of())))
+            hashes.insert("f2.rs", spoor.read.format_hash_hex(spoor.read.content_hash(b2.view_of())))
+            let plan: EditPlan = plan_rename_symbol(
+                dir,
+                "old_tok",
+                "new_tok",
+                [("f0.rs", p0.clone(), b0), ("f1.rs", p1.clone(), b1), ("f2.rs", p2.clone(), b2)],
+                .None,
+                false,
+                false,
+                false,
+                hashes,
+            )
+            assert plan.error == "" && plan.files.len() == 3u64
+            refresh_plan_idents(mut plan)
+
+            // Inject failure right before renaming f1.rs (after f0.rs was renamed).
+            let failed: EditResult = apply_plan_atomic_fail_at(plan, "", false, .Some(1u64))
+            assert !failed.applied
+            assert failed.rolled_back
+            assert failed.changed_files.len() == 0u64
+            assert failed.error.contains("rolled back 1 file(s)")
+            assert read_test_file(p0)? == orig0
+            assert read_test_file(p1)? == orig1
+            assert read_test_file(p2)? == orig2
+        }
+        remove_tree(dir)
+        assert res is .Ok(_)
+    }
+}
+
+test "execute_edit reports post-edit Dangling References and renders spoor.edit/v1 JSON and text" {
+    provide { std.sys.Host } {
+        let dir: str = match (try test_temp_dir("dangling")) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let def_path: str = "$dir/def.rs"
+        let orig: str = "pub fn obsolete_fn() -> u64 {\n    1\n}\n"
+        let res: std.Result<(), std.sys.IoError> = try {
+            write_test_file(def_path, orig)?
+            let data: Vec<u8> = std.sys.Fs.read(def_path)?
+            let fh: str = spoor.read.format_hash_hex(spoor.read.content_hash(data.view_of()))
+            let plan: EditPlan = plan_edit_symbol(dir, "def.rs", def_path, data.view_of(), "obsolete_fn", "pub fn replacement_fn() -> u64 {\n    1\n}", fh, false)
+            refresh_plan_idents(mut plan)
+            let cands: Vec<(str, Vec<u8>)> = [
+                ("caller.rs", std.bytes.of_str("fn run() {\n    obsolete_fn();\n}\n")),
+            ]
+            let edited: EditResult = execute_edit(move plan, true, fh, cands, ["obsolete_fn"])
+            assert edited.applied && !edited.rolled_back
+            assert edited.dangling.len() == 1u64
+            assert edited.dangling[0u64].file == "caller.rs"
+            assert edited.dangling[0u64].line == 2u64
+            assert edited.dangling[0u64].target == "obsolete_fn"
+            assert edited.dangling[0u64].target_kind == "removed_definition"
+
+            let json_out: str = render_edit(edited, true)
+            assert json_out.contains("\"schema\":\"spoor.edit/v1\"")
+            assert json_out.contains("\"applied\":true")
+            assert json_out.contains("\"target\":\"obsolete_fn\"")
+
+            let text_out: str = render_edit(edited, false)
+            assert text_out.contains("edit (edit_symbol, dry_run=false, applied=true, rolled_back=false")
+            assert text_out.contains("dangling: caller.rs:2")
+        }
+        remove_tree(dir)
+        assert res is .Ok(_)
+    }
+}

@@ -281,6 +281,8 @@ pub struct Scan {
     spans: Vec<ScopeSpan> = [],
     /// For each open `#if`: what was open before it.
     branches: Vec<(Vec<Scope>, u64)> = [],
+    /// Java member modifier bits: 1 = static, 2 = final.
+    java_mods: u8 = 0,
 }
 
 /// The languages with lines such as `#if` and `#define`.
@@ -393,6 +395,7 @@ pub fn Scan.punctuation(mut s: Scan, ch: u8, pos: u64) {
             if s.level < s.group_level { s.close_group() }
         },
         '{' => {
+            s.java_mods = 0
             if s.lang == .Python || s.lang == .Ruby { return }
             let scope: Scope = Scope { holds: .Other, level: s.level, header_from: pos, open_at: pos + 1 }
             if s.pending is .Some(p) && p.level == s.level {
@@ -403,6 +406,7 @@ pub fn Scan.punctuation(mut s: Scan, ch: u8, pos: u64) {
             s.scopes.push(scope)
         },
         '}' => {
+            s.java_mods = 0
             if s.lang == .Python || s.lang == .Ruby { return }
             s.pending = .None
             // Whatever was left open in the braces ends with them.
@@ -411,7 +415,10 @@ pub fn Scan.punctuation(mut s: Scan, ch: u8, pos: u64) {
                 s.level = scope.level
             }
         },
-        ';' => { if s.pending is .Some(p) && p.level == s.level { s.pending = .None } },
+        ';' => {
+            s.java_mods = 0
+            if s.pending is .Some(p) && p.level == s.level { s.pending = .None }
+        },
         _ => (),
     }
 }
@@ -642,6 +649,7 @@ pub fn Scan.word(mut s: Scan, d: [u8], from: u64, to: u64, first: bool) -> u64 {
         .Powershell => s.powershell(from, to, first),
         .Shell => s.shell(from, to, first),
         .CSharp => s.csharp(from, to, first),
+        .Java => s.java(from, to, first),
         .C | .Cpp => s.c_family(from, to, first),
         .Slashes | .Hashes | .Dashes => s.generic(from, to, first),
         .None => to,

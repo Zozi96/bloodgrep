@@ -1,0 +1,901 @@
+namespace spoor.query
+
+// Boolean and proximity Query expressions (`--expr`, `--and`, `--not`, `--near`).
+// Keeps an arena-based AST (`ExprNode` + compiled `Query` table) so this module
+// stays acyclic with `query.blood` and avoids recursive ownership friction.
+//
+// Grammar for `parse_expr`:
+//   expr      := and_expr EOF
+//   and_expr  := not_expr ( ('AND' not_expr) | (?='NOT') not_expr )*
+//   not_expr  := 'NOT' not_expr | near_expr
+//   near_expr := primary ( 'NEAR/' <digits> primary )*
+//   primary   := '(' and_expr ')' | WORD
+//
+// Keywords (`AND`, `NOT`, `NEAR/N`) are case-insensitive when unquoted. Quoted
+// phrases (`"..."` or `'...'`) are always terms; inside quotes only `\\` and
+// the matching quote are unescaped so regex escapes like `\b` stay intact.
+
+pub enum ExprNode {
+    Term { query_idx: u64, pattern: str }
+    And { left: u64, right: u64 }
+    Not { inner: u64 }
+    Near { left: u64, right: u64, max_lines: u64 }
+}
+
+pub struct QueryExpr {
+    pub nodes: Vec<ExprNode>,
+    pub queries: Vec<Query>,
+    pub root: u64,
+    pub rules: Rules,
+}
+
+priv struct ExprBuilder {
+    nodes: Vec<ExprNode>,
+    queries: Vec<Query>,
+    rules: Rules,
+}
+
+priv fn ExprBuilder.add_term(mut b: ExprBuilder, pattern: str) -> std.Result<u64, str> {
+    if pattern.len() == 0u64 { return .Err("empty query term") }
+    let q: Query = try { compile(pattern, b.rules)? } catch {
+        Refused { from: f, to: t, why: w } => return .Err("pattern refused at bytes $f..$t: $w"),
+    }
+    let q_idx: u64 = b.queries.len()
+    b.queries.push(move q)
+    let n_idx: u64 = b.nodes.len()
+    b.nodes.push(.Term { query_idx: q_idx, pattern: pattern.clone() })
+    .Ok(n_idx)
+}
+
+priv fn ExprBuilder.add_and(mut b: ExprBuilder, left: u64, right: u64) -> u64 {
+    let idx: u64 = b.nodes.len()
+    b.nodes.push(.And { left: left, right: right })
+    idx
+}
+
+priv fn ExprBuilder.add_not(mut b: ExprBuilder, inner: u64) -> u64 {
+    let idx: u64 = b.nodes.len()
+    b.nodes.push(.Not { inner: inner })
+    idx
+}
+
+priv fn ExprBuilder.add_near(mut b: ExprBuilder, left: u64, right: u64, max_lines: u64) -> u64 {
+    let idx: u64 = b.nodes.len()
+    b.nodes.push(.Near { left: left, right: right, max_lines: max_lines })
+    idx
+}
+
+priv fn ExprBuilder.finish(move b: ExprBuilder, root: u64) -> QueryExpr {
+    QueryExpr {
+        nodes: move b.nodes,
+        queries: move b.queries,
+        root: root,
+        rules: b.rules,
+    }
+}
+
+// ---------------- public constructors & parsers ----------------
+
+/// Compiles a single-term `QueryExpr`.
+pub fn expr_term(pattern: str, rules: Rules) -> std.Result<QueryExpr, str> {
+    let b: ExprBuilder = ExprBuilder { nodes: [], queries: [], rules: rules }
+    let root: u64 = match b.add_term(pattern) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    .Ok(b.finish(root))
+}
+
+/// Combines two expressions with file-level conjunction (`left AND right`).
+pub fn expr_and(move left: QueryExpr, move right: QueryExpr) -> QueryExpr {
+    let (merged, r_root) = merge_expr(move left, move right)
+    let root: u64 = merged.nodes.len()
+    merged.nodes.push(.And { left: merged.root, right: r_root })
+    merged.root = root
+    merged
+}
+
+/// Negates an expression at file level (`NOT inner`).
+pub fn expr_not(move inner: QueryExpr) -> QueryExpr {
+    let root: u64 = inner.nodes.len()
+    inner.nodes.push(.Not { inner: inner.root })
+    inner.root = root
+    inner
+}
+
+/// Combines two expressions with line-distance proximity (`left NEAR/N right`).
+/// `max_lines == 0` requires both operands to match on the same line.
+pub fn expr_near(move left: QueryExpr, move right: QueryExpr, max_lines: u64) -> QueryExpr {
+    let (merged, r_root) = merge_expr(move left, move right)
+    let root: u64 = merged.nodes.len()
+    merged.nodes.push(.Near { left: merged.root, right: r_root, max_lines: max_lines })
+    merged.root = root
+    merged
+}
+
+priv fn merge_expr(move left: QueryExpr, move right: QueryExpr) -> (QueryExpr, u64) {
+    let n_off: u64 = left.nodes.len()
+    let q_off: u64 = left.queries.len()
+    let r_root: u64 = right.root + n_off
+    let rev_q: Vec<Query> = []
+    while right.queries.len() > 0u64 {
+        match (try right.queries.pop()) {
+            .Ok(q) => rev_q.push(move q),
+            .Err(_) => break,
+        }
+    }
+    while rev_q.len() > 0u64 {
+        match (try rev_q.pop()) {
+            .Ok(q) => left.queries.push(move q),
+            .Err(_) => break,
+        }
+    }
+    let rev_n: Vec<ExprNode> = []
+    while right.nodes.len() > 0u64 {
+        match (try right.nodes.pop()) {
+            .Ok(nd) => rev_n.push(move nd),
+            .Err(_) => break,
+        }
+    }
+    while rev_n.len() > 0u64 {
+        match (try rev_n.pop()) {
+            .Ok(nd) => {
+                let shifted: ExprNode = match nd {
+                    .Term { query_idx: qi, pattern: p } => .Term { query_idx: qi + q_off, pattern: p },
+                    .And { left: l, right: r } => .And { left: l + n_off, right: r + n_off },
+                    .Not { inner: inn } => .Not { inner: inn + n_off },
+                    .Near { left: l, right: r, max_lines: m } => .Near { left: l + n_off, right: r + n_off, max_lines: m },
+                }
+                left.nodes.push(move shifted)
+            },
+            .Err(_) => break,
+        }
+    }
+    (left, r_root)
+}
+
+/// Builds a `QueryExpr` from CLI flags: `base` plus `--and` (`must`), `--not`
+/// (`must_not`), and `--near N` (`near_lines`).
+///   - When `near_lines == 0`, each `must` term is attached with `And`.
+///   - When `near_lines > 0`, each `must` term is paired with `base` via
+///     `Near { max_lines: near_lines }`, and multiple pairs combine with `And`.
+///   - Each `must_not` term is attached as `And(_, Not(term))`.
+pub fn build_query_expr(base: str, must: Vec<str>, must_not: Vec<str>, near_lines: u64, rules: Rules) -> std.Result<QueryExpr, str> {
+    let b: ExprBuilder = ExprBuilder { nodes: [], queries: [], rules: rules }
+    let base_id: u64 = match b.add_term(base) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    let root: u64 = base_id
+    let first_must: bool = true
+    for m in must {
+        let m_id: u64 = match b.add_term(m) {
+            .Ok(id) => id,
+            .Err(err) => return .Err(err),
+        }
+        if near_lines > 0u64 {
+            let pair: u64 = b.add_near(base_id, m_id, near_lines)
+            if first_must {
+                root = pair
+                first_must = false
+            } else {
+                root = b.add_and(root, pair)
+            }
+        } else {
+            root = b.add_and(root, m_id)
+        }
+    }
+    for mn in must_not {
+        let mn_id: u64 = match b.add_term(mn) {
+            .Ok(id) => id,
+            .Err(err) => return .Err(err),
+        }
+        let neg_id: u64 = b.add_not(mn_id)
+        root = b.add_and(root, neg_id)
+    }
+    .Ok(b.finish(root))
+}
+
+/// Parses a boolean/proximity `--expr` string such as `A AND B NOT C`,
+/// `A NEAR/3 B`, or `("foo bar" NEAR/2 baz) NOT "debug log"`.
+/// In `parse_expr`, `NEAR/0` requires both operands to match on the same line.
+pub fn parse_expr(input: str, rules: Rules) -> std.Result<QueryExpr, str> {
+    let toks: Vec<Tok> = match tokenize_expr(input) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(err),
+    }
+    if toks.len() == 0u64 { return .Err("empty query expression") }
+    let p: Parser = Parser {
+        toks: toks,
+        pos: 0u64,
+        builder: ExprBuilder { nodes: [], queries: [], rules: rules },
+    }
+    let root: u64 = match p.parse_and_expr() {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    if p.pos < p.toks.len() {
+        return .Err("unexpected token `${tok_label(p.toks[p.pos])}` in query expression; use AND, NOT, NEAR/N, or quote phrases")
+    }
+    .Ok(p.builder.finish(root))
+}
+
+// ---------------- tokenizer & recursive-descent parser ----------------
+
+priv enum Tok {
+    LParen
+    RParen
+    And
+    Not
+    Near { max_lines: u64 }
+    Word { text: str }
+}
+
+priv fn tok_label(t: Tok) -> str {
+    match t {
+        .LParen => "(",
+        .RParen => ")",
+        .And => "AND",
+        .Not => "NOT",
+        .Near { max_lines: n } => "NEAR/$n",
+        .Word { text: w } => w.clone(),
+    }
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn tokenize_expr(input: str) -> std.Result<Vec<Tok>, str> {
+    let b: [u8] = std.bytes.of_str(input)
+    let n: u64 = b.len
+    let out: Vec<Tok> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws(b[i]) { i += 1u64 }
+        if i >= n { break }
+        let c: u8 = b[i]
+        if c == '(' {
+            out.push(.LParen)
+            i += 1u64
+            continue
+        }
+        if c == ')' {
+            out.push(.RParen)
+            i += 1u64
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let quote: u8 = c
+            i += 1u64
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < n {
+                let ch: u8 = b[i]
+                if ch == '\\' && i + 1u64 < n {
+                    let nxt: u8 = b[i + 1u64]
+                    if nxt == '\\' || nxt == quote {
+                        buf.push_byte(nxt)
+                        i += 2u64
+                        continue
+                    }
+                }
+                if ch == quote {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                buf.push_byte(ch)
+                i += 1u64
+            }
+            if !closed { return .Err("unclosed quoted term in query expression") }
+            let word: str = buf.to_str() ?? ""
+            if word.len() == 0u64 { return .Err("empty quoted term in query expression") }
+            out.push(.Word { text: word })
+            continue
+        }
+        let start: u64 = i
+        while i < n && !is_ws(b[i]) && b[i] != '(' && b[i] != ')' && b[i] != '"' && b[i] != '\'' {
+            i += 1u64
+        }
+        let raw: str = input[start..i].clone()
+        let low: str = std.text.ascii_lower_str(raw)
+        if low == "and" {
+            out.push(.And)
+        } else if low == "not" {
+            out.push(.Not)
+        } else if low.starts_with("near/") {
+            let dist: str = raw[5..raw.len()].clone()
+            let max_lines: u64 = match parse_u64_strict(dist) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            out.push(.Near { max_lines: max_lines })
+        } else {
+            out.push(.Word { text: raw })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_u64_strict(s: str) -> std.Result<u64, str> {
+    let b: [u8] = std.bytes.of_str(s)
+    if b.len == 0u64 { return .Err("missing distance in NEAR/N") }
+    let val: u64 = 0u64
+    let max_div10: u64 = std.u64.MAX / 10u64
+    let max_rem10: u64 = std.u64.MAX % 10u64
+    for ch in b {
+        if ch < '0' || ch > '9' {
+            return .Err("invalid NEAR distance `$s`: expected non-negative integer")
+        }
+        let d: u64 = (ch - '0').to_u64()
+        if val > max_div10 || (val == max_div10 && d > max_rem10) {
+            return .Err("NEAR distance `$s` overflows u64")
+        }
+        val = val * 10u64 + d
+    }
+    .Ok(val)
+}
+
+priv struct Parser {
+    toks: Vec<Tok>,
+    pos: u64,
+    builder: ExprBuilder,
+}
+
+priv fn Parser.parse_and_expr(mut p: Parser) -> std.Result<u64, str> {
+    let left: u64 = match p.parse_not_expr() {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    while p.pos < p.toks.len() {
+        if p.toks[p.pos] is .And {
+            p.pos += 1u64
+            let right: u64 = match p.parse_not_expr() {
+                .Ok(id) => id,
+                .Err(err) => return .Err(err),
+            }
+            left = p.builder.add_and(left, right)
+        } else if p.toks[p.pos] is .Not {
+            // Support `A AND B NOT C` and `A NOT C` (implicit AND before NOT).
+            let right: u64 = match p.parse_not_expr() {
+                .Ok(id) => id,
+                .Err(err) => return .Err(err),
+            }
+            left = p.builder.add_and(left, right)
+        } else {
+            break
+        }
+    }
+    .Ok(left)
+}
+
+priv fn Parser.parse_not_expr(mut p: Parser) -> std.Result<u64, str> {
+    if p.pos < p.toks.len() && p.toks[p.pos] is .Not {
+        p.pos += 1u64
+        let inner: u64 = match p.parse_not_expr() {
+            .Ok(id) => id,
+            .Err(err) => return .Err(err),
+        }
+        return .Ok(p.builder.add_not(inner))
+    }
+    p.parse_near_expr()
+}
+
+priv fn Parser.parse_near_expr(mut p: Parser) -> std.Result<u64, str> {
+    let left: u64 = match p.parse_primary() {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    while p.pos < p.toks.len() {
+        match p.toks[p.pos] {
+            .Near { max_lines: n } => {
+                p.pos += 1u64
+                let right: u64 = match p.parse_primary() {
+                    .Ok(id) => id,
+                    .Err(err) => return .Err(err),
+                }
+                left = p.builder.add_near(left, right, n)
+            },
+            _ => break,
+        }
+    }
+    .Ok(left)
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> std.Result<u64, str> {
+    if p.pos >= p.toks.len() {
+        return .Err("unexpected end of query expression")
+    }
+    match p.toks[p.pos] {
+        .LParen => {
+            p.pos += 1u64
+            let inner: u64 = match p.parse_and_expr() {
+                .Ok(id) => id,
+                .Err(err) => return .Err(err),
+            }
+            if p.pos >= p.toks.len() || !(p.toks[p.pos] is .RParen) {
+                return .Err("unclosed `(` in query expression")
+            }
+            p.pos += 1u64
+            .Ok(inner)
+        },
+        .Word { text: w } => {
+            p.pos += 1u64
+            p.builder.add_term(w)
+        },
+        other => .Err("expected term or `(`, found `${tok_label(other)}`"),
+    }
+}
+
+// ---------------- required text for Index Nomination ----------------
+
+/// Returns conjunction groups of **Required Text** for **Index** **Nomination**:
+/// every file matching `e` must contain at least one literal from each inner
+/// group (up to ASCII case). `Not` subtrees are excluded so the **Index** can
+/// never falsely rule out a matching file. An empty outer `Vec` means no
+/// **Index** constraint (must **Scan**).
+pub fn expr_required_groups(e: QueryExpr) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if e.root < e.nodes.len() {
+        collect_required_groups(e, e.root, mut out)
+    }
+    out
+}
+
+priv fn collect_required_groups(e: QueryExpr, idx: u64, mut out: Vec<Vec<str>>) {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => {
+            let req: Vec<str> = required_text(e.queries[qi])
+            if req.len() > 0u64 {
+                out.push(move req)
+            }
+        },
+        .And { left: l, right: r } => {
+            collect_required_groups(e, l, mut out)
+            collect_required_groups(e, r, mut out)
+        },
+        .Near { left: l, right: r, .. } => {
+            collect_required_groups(e, l, mut out)
+            collect_required_groups(e, r, mut out)
+        },
+        .Not { .. } => (),
+    }
+}
+
+// ---------------- exact file & line-window verification ----------------
+
+/// Verifies `e` against raw file bytes `data`.
+///   - `Term`: matches if any line matches the compiled `Query`.
+///   - `And`: both operands match somewhere in `data`.
+///   - `Not`: operand must not match anywhere in `data`.
+///   - `Near`: both operands match within `max_lines` lines of each other
+///     (`|line_a - line_b| <= max_lines`; `0` means same line).
+pub fn expr_verify_bytes(e: QueryExpr, data: [u8]) -> bool {
+    if e.root >= e.nodes.len() { return false }
+    let spans: Vec<(u64, u64)> = split_line_spans(data)
+    let sc: regex.Scratch = regex.Scratch.new()
+    eval_node(e, e.root, data, spans, mut sc)
+}
+
+/// Evaluate `e` against `data` and, when matched, return sorted 0-based line
+/// indices plus the first matching byte span `(lo, hi)` within each line
+/// (excluding `Not` subtrees so negative terms never highlight as matches).
+/// For pure-negation expressions (`NOT foo`) that match a file with lines,
+/// returns line `0` with span `(0, 0)`.
+pub fn expr_verify_with_lines(e: QueryExpr, data: [u8]) -> (bool, Vec<(u64, u64, u64)>) {
+    if e.root >= e.nodes.len() { return (false, []) }
+    let spans: Vec<(u64, u64)> = split_line_spans(data)
+    let sc: regex.Scratch = regex.Scratch.new()
+    if !eval_node(e, e.root, data, spans, mut sc) { return (false, []) }
+    let idxs: Vec<u64> = evidence_lines(e, e.root, data, spans, mut sc)
+    if idxs.len() == 0u64 && spans.len() > 0u64 {
+        return (true, [(0u64, 0u64, 0u64)])
+    }
+    let out: Vec<(u64, u64, u64)> = Vec.with_capacity(idxs.len())
+    for li in idxs {
+        if li >= spans.len() { continue }
+        let sp: (u64, u64) = spans[li]
+        let (mlo, mhi) = first_positive_span(e, e.root, data[sp.0..sp.1], mut sc)
+        out.push((li, mlo, mhi))
+    }
+    (true, move out)
+}
+
+/// Canonical cursor fingerprint string for `expr` or `--and`/`--not`/`--near` flags.
+pub fn expr_canon(expr: str, must: Vec<str>, must_not: Vec<str>, near_lines: u64) -> str {
+    if expr.len() > 0u64 { return "e:${expr.len()}:$expr" }
+    if must.len() == 0u64 && must_not.len() == 0u64 && near_lines == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("m:")
+    for m in must {
+        out.push_u64(m.len())
+        out.push_byte(':')
+        out.push_str(m)
+        out.push_byte(';')
+    }
+    out.push_str("|n:")
+    for mn in must_not {
+        out.push_u64(mn.len())
+        out.push_byte(':')
+        out.push_str(mn)
+        out.push_byte(';')
+    }
+    if near_lines > 0u64 {
+        out.push_str("|d:")
+        out.push_u64(near_lines)
+    }
+    out.to_str() ?? ""
+}
+
+/// Compile a `QueryExpr` from either `--expr` or `pattern` + `--and`/`--not`/`--near`.
+/// Returns `Ok(.None)` when no boolean/proximity operator is active.
+pub fn compile_opt_expr(pattern: str, expr: str, must: Vec<str>, must_not: Vec<str>, near_lines: u64, rules: Rules) -> std.Result<Option<QueryExpr>, str> {
+    if expr.len() > 0u64 {
+        return match parse_expr(expr, rules) {
+            .Ok(qe) => .Ok(.Some(move qe)),
+            .Err(why) => .Err(why),
+        }
+    }
+    if must.len() == 0u64 && must_not.len() == 0u64 && near_lines == 0u64 {
+        return .Ok(.None)
+    }
+    match build_query_expr(pattern, must, must_not, near_lines, rules) {
+        .Ok(qe) => .Ok(.Some(move qe)),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// Returns the first positive `Query` pattern if present (used when a caller
+/// passes `--expr` without a separate positional `<pattern>`).
+pub fn expr_primary_pattern(e: QueryExpr) -> str {
+    for nd in e.nodes {
+        match nd {
+            .Term { pattern: p, .. } => return p.clone(),
+            _ => continue,
+        }
+    }
+    ""
+}
+
+priv fn evidence_lines(e: QueryExpr, idx: u64, data: [u8], spans: Vec<(u64, u64)>, mut sc: regex.Scratch) -> Vec<u64> {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => {
+            let q: Query = e.queries[qi]
+            let hits: Vec<u64> = []
+            for i in 0..spans.len() {
+                let sp: (u64, u64) = spans[i]
+                if find_bytes_scratch(q, data[sp.0..sp.1], mut sc) is .Some(_) {
+                    hits.push(i)
+                }
+            }
+            hits
+        },
+        .Near { left: l, right: r, max_lines: max_lines } => {
+            let ls: Vec<u64> = match_lines(e, l, data, spans, mut sc)
+            let rs: Vec<u64> = match_lines(e, r, data, spans, mut sc)
+            near_participating_lines(ls, rs, max_lines)
+        },
+        .And { left: l, right: r } => {
+            let ls: Vec<u64> = evidence_lines(e, l, data, spans, mut sc)
+            let rs: Vec<u64> = evidence_lines(e, r, data, spans, mut sc)
+            merge_unique_sorted(ls, rs)
+        },
+        .Not { .. } => [],
+    }
+}
+
+priv fn first_positive_span(e: QueryExpr, idx: u64, line: [u8], mut sc: regex.Scratch) -> (u64, u64) {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => find_bytes_scratch(e.queries[qi], line, mut sc) ?? (0u64, 0u64),
+        .And { left: l, right: r } | .Near { left: l, right: r, .. } => {
+            let ls: (u64, u64) = first_positive_span(e, l, line, mut sc)
+            if ls.1 > ls.0 { ls } else { first_positive_span(e, r, line, mut sc) }
+        },
+        .Not { .. } => (0u64, 0u64),
+    }
+}
+
+priv fn split_line_spans(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n: u64 = data.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(data, pos, n, '\n')
+        let line_end: u64 = if nl > pos && data[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        out.push((pos, line_end))
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+priv fn eval_node(e: QueryExpr, idx: u64, data: [u8], spans: Vec<(u64, u64)>, mut sc: regex.Scratch) -> bool {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => {
+            let q: Query = e.queries[qi]
+            for sp in spans {
+                if find_bytes_scratch(q, data[sp.0..sp.1], mut sc) is .Some(_) {
+                    return true
+                }
+            }
+            false
+        },
+        .And { left: l, right: r } => {
+            eval_node(e, l, data, spans, mut sc) && eval_node(e, r, data, spans, mut sc)
+        },
+        .Not { inner: inn } => {
+            !eval_node(e, inn, data, spans, mut sc)
+        },
+        .Near { left: l, right: r, max_lines: max_lines } => {
+            let ls: Vec<u64> = match_lines(e, l, data, spans, mut sc)
+            if ls.len() == 0u64 { return false }
+            let rs: Vec<u64> = match_lines(e, r, data, spans, mut sc)
+            has_near_pair(ls, rs, max_lines)
+        },
+    }
+}
+
+priv fn match_lines(e: QueryExpr, idx: u64, data: [u8], spans: Vec<(u64, u64)>, mut sc: regex.Scratch) -> Vec<u64> {
+    match e.nodes[idx] {
+        .Term { query_idx: qi, .. } => {
+            let q: Query = e.queries[qi]
+            let hits: Vec<u64> = []
+            for i in 0..spans.len() {
+                let sp: (u64, u64) = spans[i]
+                if find_bytes_scratch(q, data[sp.0..sp.1], mut sc) is .Some(_) {
+                    hits.push(i)
+                }
+            }
+            hits
+        },
+        .Near { left: l, right: r, max_lines: max_lines } => {
+            let ls: Vec<u64> = match_lines(e, l, data, spans, mut sc)
+            let rs: Vec<u64> = match_lines(e, r, data, spans, mut sc)
+            near_participating_lines(ls, rs, max_lines)
+        },
+        .And { left: l, right: r } => {
+            let ls: Vec<u64> = match_lines(e, l, data, spans, mut sc)
+            if ls.len() == 0u64 { return [] }
+            let rs: Vec<u64> = match_lines(e, r, data, spans, mut sc)
+            if rs.len() == 0u64 { return [] }
+            merge_unique_sorted(ls, rs)
+        },
+        .Not { inner: inn } => {
+            if eval_node(e, inn, data, spans, mut sc) { return [] }
+            let all: Vec<u64> = Vec.with_capacity(spans.len())
+            for i in 0..spans.len() { all.push(i) }
+            all
+        },
+    }
+}
+
+@inline
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn has_near_pair(ls: Vec<u64>, rs: Vec<u64>, max_lines: u64) -> bool {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < ls.len() && j < rs.len() {
+        let a: u64 = ls[i]
+        let b: u64 = rs[j]
+        if abs_diff(a, b) <= max_lines { return true }
+        if a < b { i += 1u64 } else { j += 1u64 }
+    }
+    false
+}
+
+priv fn near_participating_lines(ls: Vec<u64>, rs: Vec<u64>, max_lines: u64) -> Vec<u64> {
+    let keep_l: Vec<u64> = []
+    let j: u64 = 0u64
+    for a in ls {
+        while j < rs.len() && rs[j] < a && abs_diff(a, rs[j]) > max_lines {
+            j += 1u64
+        }
+        if j < rs.len() && abs_diff(a, rs[j]) <= max_lines {
+            keep_l.push(a)
+        }
+    }
+    let keep_r: Vec<u64> = []
+    let i: u64 = 0u64
+    for b in rs {
+        while i < ls.len() && ls[i] < b && abs_diff(ls[i], b) > max_lines {
+            i += 1u64
+        }
+        if i < ls.len() && abs_diff(ls[i], b) <= max_lines {
+            keep_r.push(b)
+        }
+    }
+    merge_unique_sorted(keep_l, keep_r)
+}
+
+priv fn merge_unique_sorted(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() || j < b.len() {
+        let next: u64 = if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
+            let v: u64 = a[i]
+            i += 1u64
+            v
+        } else {
+            let v: u64 = b[j]
+            j += 1u64
+            v
+        }
+        if out.len() == 0u64 || out[out.len() - 1u64] != next {
+            out.push(next)
+        }
+    }
+    out
+}
+
+// ---------------- unit tests ----------------
+
+priv fn unwrap_expr(move res: std.Result<QueryExpr, str>) -> QueryExpr fails { Refused } {
+    match res {
+        .Ok(e) => e,
+        .Err(why) => fail Refused { from: 0u64, to: 0u64, why: why },
+    }
+}
+
+priv fn groups_match_data(groups: Vec<Vec<str>>, data: [u8]) -> bool {
+    let text: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(data))
+    for g in groups {
+        let hit: bool = false
+        for alt in g {
+            if text.contains(std.text.ascii_lower_str(alt)) {
+                hit = true
+                break
+            }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+test "parse_expr handles AND, implicit NOT, NEAR, quotes, and parens" {
+    let rules: Rules = Rules { fixed: true }
+    let e1: QueryExpr = unwrap_expr(parse_expr("alpha AND beta NOT gamma", rules))?
+    assert expr_verify_bytes(e1, b"alpha\nline\nbeta\n")
+    assert !expr_verify_bytes(e1, b"alpha\ngamma\nbeta\n")
+    assert !expr_verify_bytes(e1, b"alpha only\n")
+
+    let e2: QueryExpr = unwrap_expr(parse_expr("alpha NOT gamma", rules))?
+    assert expr_verify_bytes(e2, b"alpha\n")
+    assert !expr_verify_bytes(e2, b"alpha gamma\n")
+
+    let e3: QueryExpr = unwrap_expr(parse_expr("NOT gamma", rules))?
+    assert expr_verify_bytes(e3, b"alpha\n")
+    assert expr_verify_bytes(e3, b"")
+    assert !expr_verify_bytes(e3, b"gamma\n")
+
+    let e4: QueryExpr = unwrap_expr(parse_expr("foo NEAR/2 bar", rules))?
+    assert expr_verify_bytes(e4, b"foo\nmid\nbar\n")
+    assert !expr_verify_bytes(e4, b"foo\nl1\nl2\nbar\n")
+    assert expr_verify_bytes(e4, b"bar\nfoo\n")
+
+    let e5: QueryExpr = unwrap_expr(parse_expr("foo NEAR/0 bar", rules))?
+    assert expr_verify_bytes(e5, b"foo and bar\n")
+    assert !expr_verify_bytes(e5, b"foo\nbar\n")
+
+    let e6: QueryExpr = unwrap_expr(parse_expr("(\"foo bar\" near/1 baz) and qux not 'debug log'", rules))?
+    assert expr_verify_bytes(e6, b"foo bar\nbaz\n\n\nqux\n")
+    assert !expr_verify_bytes(e6, b"foo bar\n\n\nbaz\nqux\n")
+    assert !expr_verify_bytes(e6, b"foo bar\nbaz\nqux\ndebug log\n")
+
+    // Quoted keywords are treated as literal terms, not operators.
+    let e7: QueryExpr = unwrap_expr(parse_expr("\"and\" AND \"not\"", rules))?
+    assert expr_verify_bytes(e7, b"and\nnot\n")
+    assert !expr_verify_bytes(e7, b"and\n")
+
+    // Nested grouping with negated conjunction.
+    let e8: QueryExpr = unwrap_expr(parse_expr("(alpha AND beta) NOT (gamma AND delta)", rules))?
+    assert expr_verify_bytes(e8, b"alpha beta gamma\n")
+    assert !expr_verify_bytes(e8, b"alpha beta gamma delta\n")
+
+    // Double negation.
+    let e9: QueryExpr = unwrap_expr(parse_expr("NOT NOT alpha", rules))?
+    assert expr_verify_bytes(e9, b"alpha\n")
+    assert !expr_verify_bytes(e9, b"beta\n")
+}
+
+test "parse_expr preserves regex escapes in quotes and respects Rules" {
+    let e_re: QueryExpr = unwrap_expr(parse_expr("\"\\bfoo\\s+bar\\b\" AND \"(a|b)_id\"", Rules {}))?
+    assert expr_verify_bytes(e_re, b"x foo   bar y\nb_id\n")
+    assert !expr_verify_bytes(e_re, b"xfoobar y\nb_id\n")
+
+    let e_ic: QueryExpr = unwrap_expr(parse_expr("Alpha NEAR/1 Beta", Rules { fixed: true, icase: true, word: true }))?
+    assert expr_verify_bytes(e_ic, b"alpha\nbeta\n")
+    assert !expr_verify_bytes(e_ic, b"alphabet\nbeta\n")
+
+    // CRLF line endings strip `\r` so `$` anchors match cleanly.
+    let e_eol: QueryExpr = unwrap_expr(parse_expr("^alpha$ AND ^beta$", Rules {}))?
+    assert expr_verify_bytes(e_eol, b"alpha\r\nbeta\r\n")
+    assert !expr_verify_bytes(e_eol, b"alpha \r\nbeta\r\n")
+}
+
+test "parse_expr rejects malformed expressions" {
+    let rules: Rules = Rules { fixed: true }
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "AND foo",
+        "foo AND",
+        "foo bar",
+        "(foo AND bar",
+        "foo AND bar)",
+        "foo NEAR/ bar",
+        "foo NEAR/-1 bar",
+        "foo NEAR/abc bar",
+        "foo NEAR/999999999999999999999999 bar",
+        "foo NEAR/2",
+        "\"unclosed",
+        "\"\"",
+        "NOT",
+    ]
+    for input in bad {
+        assert parse_expr(input, rules) is .Err(_)
+    }
+    assert parse_expr("ab(?=c)", Rules {}) is .Err(_)
+}
+
+test "build_query_expr handles --and, --not, and --near" {
+    let rules: Rules = Rules { fixed: true }
+    let e_and: QueryExpr = unwrap_expr(build_query_expr("auth", ["token", "expiry"], ["mock"], 0u64, rules))?
+    assert expr_verify_bytes(e_and, b"auth\n\n\n\ntoken\n\n\n\nexpiry\n")
+    assert !expr_verify_bytes(e_and, b"auth\ntoken\nexpiry\nmock\n")
+    assert !expr_verify_bytes(e_and, b"auth\ntoken\n")
+
+    let e_near: QueryExpr = unwrap_expr(build_query_expr("auth", ["token", "expiry"], ["mock"], 2u64, rules))?
+    assert expr_verify_bytes(e_near, b"token\n\nauth\n\nexpiry\n")
+    assert !expr_verify_bytes(e_near, b"token\n\n\nauth\nexpiry\n")
+    assert !expr_verify_bytes(e_near, b"token\nauth\nexpiry\nmock\n")
+
+    let e_only: QueryExpr = unwrap_expr(build_query_expr("auth", [], [], 5u64, rules))?
+    assert expr_verify_bytes(e_only, b"auth\n")
+    assert !expr_verify_bytes(e_only, b"other\n")
+}
+
+test "expr constructors compose cleanly without losing order" {
+    let rules: Rules = Rules { fixed: true }
+    let a: QueryExpr = unwrap_expr(expr_term("alpha", rules))?
+    let b: QueryExpr = unwrap_expr(expr_term("beta", rules))?
+    let c: QueryExpr = unwrap_expr(expr_term("gamma", rules))?
+    let composed: QueryExpr = expr_and(expr_near(move a, move b, 1u64), expr_not(move c))
+    assert expr_verify_bytes(composed, b"alpha\nbeta\n")
+    assert !expr_verify_bytes(composed, b"alpha\n\nbeta\n")
+    assert !expr_verify_bytes(composed, b"alpha\nbeta\ngamma\n")
+}
+
+test "expr_required_groups excludes NOT and stays sound for Index Nomination" {
+    let e1: QueryExpr = unwrap_expr(parse_expr("alpha AND (foo|bar) NOT gamma", Rules {}))?
+    let g1: Vec<Vec<str>> = expr_required_groups(e1)
+    assert g1.len() == 2u64
+    assert g1[0u64].len() == 1u64 && g1[0u64][0u64] == "alpha"
+    assert g1[1u64].len() == 2u64 && g1[1u64][0u64] == "foo" && g1[1u64][1u64] == "bar"
+    let sample: [u8] = b"alpha\nbar\n"
+    assert expr_verify_bytes(e1, sample)
+    assert groups_match_data(g1, sample)
+
+    let e2: QueryExpr = unwrap_expr(parse_expr("alpha NEAR/3 beta", Rules { fixed: true }))?
+    let g2: Vec<Vec<str>> = expr_required_groups(e2)
+    assert g2.len() == 2u64
+    assert g2[0u64][0u64] == "alpha" && g2[1u64][0u64] == "beta"
+
+    let e3: QueryExpr = unwrap_expr(parse_expr("NOT gamma", Rules { fixed: true }))?
+    assert expr_required_groups(e3).len() == 0u64
+
+    let e4: QueryExpr = unwrap_expr(parse_expr("[0-9]+ AND alpha NOT (beta AND gamma)", Rules {}))?
+    let g4: Vec<Vec<str>> = expr_required_groups(e4)
+    assert g4.len() == 1u64 && g4[0u64][0u64] == "alpha"
+}
+
+test "chained NEAR matches participating lines accurately" {
+    let e: QueryExpr = unwrap_expr(parse_expr("(alpha NEAR/1 beta) NEAR/1 gamma", Rules { fixed: true }))?
+    assert expr_verify_bytes(e, b"alpha\nbeta\ngamma\n")
+    assert !expr_verify_bytes(e, b"alpha\n\n\nbeta\n")
+    assert !expr_verify_bytes(e, b"alpha\nbeta\n\n\ngamma\n")
+}

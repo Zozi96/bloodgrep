@@ -1,0 +1,618 @@
+namespace spoor.files
+
+// Pure-Blood filename/path ranking and rendering for `find_files` / `spoor files`
+// (ADR-0006 §2). Zero-walk when fed live rows from daemon RAM (`OP_FIND_FILES`).
+// Reuses `matches_path_filters` from `glob.blood` and `normalize_sep` from
+// `files.blood`; intentionally avoids depending on `spoor.budget` (which
+// depends on `spoor.files`) to keep namespaces acyclic.
+
+pub const FILES_SCHEMA: str = "spoor.files/v1"
+
+pub struct FileEntryRow {
+    pub rel: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub hidden: bool,
+}
+
+pub struct FindOptions {
+    pub query: str,
+    pub globs: Vec<str>,
+    pub types: Vec<str>,
+    pub types_not: Vec<str>,
+    pub hidden: bool,
+    pub budget_tokens: u64 = 2000,
+    pub max_files: u64 = 50,
+    pub json: bool = false,
+}
+
+pub struct RankedFile {
+    pub rel: str,
+    pub score: u64,
+    /// One of `"exact"`, `"prefix"`, `"substring"`, `"fuzzy"`, or `"all"`.
+    pub match_kind: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+}
+
+pub struct FindResult {
+    pub files: Vec<RankedFile>,
+    pub total_matched: u64,
+    pub total_examined: u64,
+    pub omitted: u64,
+    pub source: str,
+}
+
+// Strict tier separation ensures exact basename > exact path > basename prefix >
+// path prefix > basename substring > path substring > subsequence fuzzy.
+priv const SCORE_EXACT_BASE: u64 = 7000u64
+priv const SCORE_EXACT_PATH: u64 = 6000u64
+priv const SCORE_PREFIX_BASE: u64 = 5000u64
+priv const SCORE_PREFIX_PATH: u64 = 4000u64
+priv const SCORE_SUBSTR_BASE: u64 = 3000u64
+priv const SCORE_SUBSTR_PATH: u64 = 2000u64
+priv const SCORE_FUZZY_BASE_FLOOR: u64 = 1500u64
+priv const SCORE_FUZZY_PATH_FLOOR: u64 = 1000u64
+priv const SCORE_FUZZY_MAX_BONUS: u64 = 499u64
+
+/// Filter and rank `rows` according to `opts`. Applies hidden filtering,
+/// `matches_path_filters`, and smart-case filename/path ranking (empty query
+/// returns all passing rows ranked by recency, depth, and path).
+pub fn find_in_rows(rows: Vec<FileEntryRow>, opts: FindOptions, source: str) -> FindResult {
+    let total_examined: u64 = rows.len()
+    let norm_query: str = find_normalize_rel(opts.query)
+    let has_query: bool = norm_query.len() > 0u64
+    let case_sensitive: bool = has_query && find_has_ascii_upper(norm_query)
+    let q_cmp: str = if case_sensitive { norm_query.clone() } else { std.text.ascii_lower_str(norm_query) }
+    let q_chars: Vec<std.text.Char> = if has_query { find_str_chars(q_cmp) } else { [] }
+
+    let matched: Vec<RankedFile> = []
+    for row in rows {
+        if row.hidden && !opts.hidden { continue }
+        let norm_rel: str = find_normalize_rel(row.rel)
+        if !matches_path_filters(norm_rel, opts.globs, opts.types, opts.types_not) { continue }
+        if !has_query {
+            matched.push(RankedFile {
+                rel: norm_rel,
+                score: 0u64,
+                match_kind: "all",
+                mtime_ns: row.mtime_ns,
+                size: row.size,
+            })
+            continue
+        }
+        let base_raw: str = find_basename_of(norm_rel)
+        let (score, kind) = find_score_path(norm_rel, base_raw, q_cmp, q_chars, case_sensitive)
+        if score == 0u64 { continue }
+        matched.push(RankedFile {
+            rel: norm_rel,
+            score: score,
+            match_kind: kind,
+            mtime_ns: row.mtime_ns,
+            size: row.size,
+        })
+    }
+
+    if !has_query {
+        matched.sort_by_key({ (f: RankedFile) -> (u64, u64, str) =>
+            (find_inv_mtime(f.mtime_ns), find_depth(f.rel), f.rel.clone())
+        })
+    } else {
+        matched.sort_by_key({ (f: RankedFile) -> ((u64, u64), (u64, u64, str)) =>
+            ((std.u64.MAX - f.score, find_inv_mtime(f.mtime_ns)), (find_depth(f.rel), find_pos_size(f.size), f.rel.clone()))
+        })
+    }
+
+    let total_matched: u64 = matched.len()
+    let cap: u64 = if opts.max_files == 0u64 { total_matched } else { std.num.min(opts.max_files, total_matched) }
+    let omitted: u64 = total_matched - cap
+    let shown: Vec<RankedFile> = if cap < total_matched { matched.slice(0u64, cap) } else { move matched }
+    FindResult {
+        files: move shown,
+        total_matched: total_matched,
+        total_examined: total_examined,
+        omitted: omitted,
+        source: source.clone(),
+    }
+}
+
+/// Render `res` within `opts.budget_tokens` as compact text (one path per line)
+/// or versioned JSON (`spoor.files/v1`), always counting omitted files.
+pub fn render_find(res: FindResult, opts: FindOptions) -> str {
+    let budget: u64 = find_budget_bytes(opts.budget_tokens)
+    if opts.json {
+        return render_find_json(res, budget)
+    }
+    render_find_text(res, budget)
+}
+
+priv fn render_find_text(res: FindResult, budget: u64) -> str {
+    if res.files.len() == 0u64 {
+        if res.omitted > 0u64 {
+            let notice: str = find_omitted_notice(res.omitted)
+            return "$notice\n"
+        }
+        let full: str = "0 files (${res.total_examined} examined)\n"
+        if full.len() <= budget { return full }
+        return "0 files\n"
+    }
+    let safe_lines: Vec<str> = []
+    for f in res.files {
+        safe_lines.push(find_path_line(f.rel))
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shown: u64 = 0u64
+    let n: u64 = safe_lines.len()
+    while shown < n {
+        let line: str = safe_lines[shown]
+        let after_shown: u64 = shown + 1u64
+        let rem_omitted: u64 = res.omitted + (n - after_shown)
+        let reserve: u64 = if rem_omitted > 0u64 { find_omitted_notice(rem_omitted).len() + 1u64 } else { 0u64 }
+        if out.len() + line.len() + 1u64 + reserve > budget { break }
+        out.push_str(line)
+        out.push_byte('\n')
+        shown = after_shown
+    }
+    let total_omitted: u64 = res.omitted + (n - shown)
+    if total_omitted > 0u64 {
+        let notice: str = find_omitted_notice(total_omitted)
+        if out.len() == 0u64 {
+            return "$notice\n"
+        }
+        while out.len() + notice.len() + 1u64 > budget && shown > 0u64 {
+            shown -= 1u64
+            total_omitted = res.omitted + (n - shown)
+            notice = find_omitted_notice(total_omitted)
+            let rebuilt: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0u64..shown {
+                rebuilt.push_str(safe_lines[i])
+                rebuilt.push_byte('\n')
+            }
+            out = move rebuilt
+        }
+        out.push_str(notice)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_omitted_notice(omitted: u64) -> str {
+    "... (+$omitted omitted files; narrow with -g/-t or --max-tokens)"
+}
+
+priv fn render_find_json(res: FindResult, budget: u64) -> str {
+    let shown: u64 = res.files.len()
+    loop {
+        let extra_omitted: u64 = res.files.len() - shown
+        let doc: str = build_find_json(res, shown, res.omitted + extra_omitted)
+        if doc.len() <= budget || shown == 0u64 { return doc }
+        // Trim proportionally when far over budget to keep trimming fast on large lists.
+        if doc.len() > budget * 2u64 && shown > 1u64 {
+            let next: u64 = shown / 2u64
+            shown = if next == 0u64 { 0u64 } else { next }
+        } else {
+            shown -= 1u64
+        }
+    }
+}
+
+priv fn build_find_json(res: FindResult, shown: u64, total_omitted: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", FILES_SCHEMA)
+    if res.source.len() > 0u64 { w.field_str("source", res.source) }
+    w.field_u64("total_matched", res.total_matched)
+    w.field_u64("total_examined", res.total_examined)
+    if total_omitted > 0u64 { w.field_u64("omitted", total_omitted) }
+    w.key("files")
+    w.begin_array()
+    for i in 0u64..shown {
+        let f: RankedFile = res.files[i]
+        w.begin_object()
+        w.field_str("path", f.rel)
+        if f.match_kind.len() > 0u64 && f.match_kind != "all" {
+            w.field_str("kind", f.match_kind)
+        }
+        if f.score > 0u64 { w.field_u64("score", f.score) }
+        if f.mtime_ns != 0 { w.field_i64("mtime_ns", f.mtime_ns) }
+        if f.size > 0 { w.field_i64("size", f.size) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+// ---------------- scoring ----------------
+
+priv fn find_score_path(raw_rel: str, raw_base: str, q_cmp: str, q_chars: Vec<std.text.Char>, case_sensitive: bool) -> (u64, str) {
+    let rel_cmp: str = if case_sensitive { raw_rel.clone() } else { std.text.ascii_lower_str(raw_rel) }
+    let base_cmp: str = if case_sensitive { raw_base.clone() } else { std.text.ascii_lower_str(raw_base) }
+
+    if base_cmp == q_cmp { return (SCORE_EXACT_BASE, "exact") }
+    if rel_cmp == q_cmp { return (SCORE_EXACT_PATH, "exact") }
+    if base_cmp.starts_with(q_cmp) { return (SCORE_PREFIX_BASE, "prefix") }
+    if rel_cmp.starts_with(q_cmp) { return (SCORE_PREFIX_PATH, "prefix") }
+    if find_contains_str(base_cmp, q_cmp) { return (SCORE_SUBSTR_BASE, "substring") }
+    if find_contains_str(rel_cmp, q_cmp) { return (SCORE_SUBSTR_PATH, "substring") }
+
+    let base_bonus: Option<u64> = find_fuzzy_score(raw_base, base_cmp, q_chars)
+    if base_bonus is .Some(b) {
+        return (SCORE_FUZZY_BASE_FLOOR + std.num.min(b, SCORE_FUZZY_MAX_BONUS), "fuzzy")
+    }
+    let path_bonus: Option<u64> = find_fuzzy_score(raw_rel, rel_cmp, q_chars)
+    if path_bonus is .Some(b) {
+        return (SCORE_FUZZY_PATH_FLOOR + std.num.min(b, SCORE_FUZZY_MAX_BONUS), "fuzzy")
+    }
+    (0u64, "")
+}
+
+/// Returns `Some(bonus)` in `0..=SCORE_FUZZY_MAX_BONUS` if `q_chars` is a
+/// subsequence of `hay_cmp`, preferring word boundaries, consecutive runs,
+/// and tighter spans.
+priv fn find_fuzzy_score(raw_hay: str, hay_cmp: str, q_chars: Vec<std.text.Char>) -> Option<u64> {
+    if q_chars.len() == 0u64 { return .Some(0u64) }
+    let hay: Vec<std.text.Char> = find_str_chars(hay_cmp)
+    let raw: Vec<std.text.Char> = find_str_chars(raw_hay)
+    if q_chars.len() > hay.len() { return .None }
+
+    let positions: Vec<u64> = Vec.with_capacity(q_chars.len())
+    let hi: u64 = 0u64
+    let qi: u64 = 0u64
+    while hi < hay.len() && qi < q_chars.len() {
+        if hay[hi] == q_chars[qi] {
+            // Prefer a word-boundary match when the same char appears immediately ahead.
+            let chosen: u64 = hi
+            if !find_is_boundary(raw, hi) {
+                let look: u64 = hi + 1u64
+                while look < hay.len() && (hay.len() - look) >= (q_chars.len() - qi) {
+                    if hay[look] == q_chars[qi] && find_is_boundary(raw, look) {
+                        // Confirm remainder still fits after `look`.
+                        if find_is_subseq_from(hay, look + 1u64, q_chars, qi + 1u64) {
+                            chosen = look
+                        }
+                        break
+                    }
+                    look += 1u64
+                }
+            }
+            positions.push(chosen)
+            hi = chosen + 1u64
+            qi += 1u64
+        } else {
+            hi += 1u64
+        }
+    }
+    if qi < q_chars.len() { return .None }
+
+    let bonus: u64 = 200u64
+    let gap_total: u64 = 0u64
+    for i in 0u64..positions.len() {
+        let p: u64 = positions[i]
+        if find_is_boundary(raw, p) { bonus += 20u64 }
+        if i > 0u64 {
+            let prev: u64 = positions[i - 1u64]
+            if p == prev + 1u64 {
+                bonus += 30u64
+            } else {
+                gap_total += p - prev - 1u64
+            }
+        }
+    }
+    let extra: u64 = hay.len() - q_chars.len()
+    let penalty: u64 = std.num.min(gap_total, 150u64) + std.num.min(extra, 100u64)
+    let score: u64 = if bonus > penalty { bonus - penalty } else { 0u64 }
+    .Some(std.num.min(score, SCORE_FUZZY_MAX_BONUS))
+}
+
+priv fn find_is_subseq_from(hay: Vec<std.text.Char>, h_start: u64, q: Vec<std.text.Char>, q_start: u64) -> bool {
+    let hi: u64 = h_start
+    let qi: u64 = q_start
+    while hi < hay.len() && qi < q.len() {
+        if hay[hi] == q[qi] { qi += 1u64 }
+        hi += 1u64
+    }
+    qi == q.len()
+}
+
+priv fn find_is_boundary(raw: Vec<std.text.Char>, idx: u64) -> bool {
+    if idx == 0u64 { return true }
+    let prev: std.text.Char = raw[idx - 1u64]
+    if prev == '/' || prev == '_' || prev == '-' || prev == '.' || prev == ' ' { return true }
+    let cur: std.text.Char = raw[idx]
+    // CamelCase boundary: lowercase followed by uppercase.
+    prev >= 'a' && prev <= 'z' && cur >= 'A' && cur <= 'Z'
+}
+
+// ---------------- helpers ----------------
+
+priv fn find_normalize_rel(rel: str) -> str {
+    let s: str = normalize_sep(rel)
+    let start: u64 = 0u64
+    let n: u64 = s.len()
+    while start < n {
+        if s.byte(start) == '/' {
+            start += 1u64
+        } else if start + 1u64 < n && s.byte(start) == '.' && s.byte(start + 1u64) == '/' {
+            start += 2u64
+        } else {
+            break
+        }
+    }
+    if start == 0u64 { s } else { s[start..n].clone() }
+}
+
+priv fn find_basename_of(rel: str) -> str {
+    let i: u64 = rel.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rel.byte(i) == '/' { return rel[i + 1u64..rel.len()].clone() }
+    }
+    rel.clone()
+}
+
+priv fn find_depth(rel: str) -> u64 {
+    std.bytes.count_byte(std.bytes.of_str(rel), '/')
+}
+
+priv fn find_inv_mtime(m: i64) -> u64 {
+    let max_i: u64 = std.i64.MAX.to_u64()
+    if m >= 0 {
+        return max_i - m.to_u64()
+    }
+    if m == std.i64.MIN {
+        return std.u64.MAX
+    }
+    max_i + (0 - m).to_u64()
+}
+
+priv fn find_pos_size(sz: i64) -> u64 {
+    if sz < 0 { 0u64 } else { sz.to_u64() }
+}
+
+priv fn find_has_ascii_upper(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+priv fn find_contains_str(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    let h: [u8] = std.bytes.of_str(hay)
+    let n: [u8] = std.bytes.of_str(needle)
+    std.bytes.find(h, 0u64, h.len, n) < h.len
+}
+
+priv fn find_str_chars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+priv fn find_budget_bytes(max_tokens: u64) -> u64 {
+    if max_tokens == 0u64 || max_tokens > std.u64.MAX / 4u64 { std.u64.MAX } else { max_tokens * 4u64 }
+}
+
+priv fn find_path_line(path: str) -> str {
+    let clean: bool = true
+    for c in path.chars() {
+        if find_breaks_line(c) { clean = false; break }
+    }
+    let shown: str = if clean {
+        path.clone()
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for c in path.chars() {
+            if find_breaks_line(c) {
+                out.push_str("\\u{")
+                out.push_hex(c.to_u64(), 1u64, .Lower)
+                out.push_str("}")
+            } else {
+                let _ = out.push_scalar(c)
+            }
+        }
+        out.to_str() ?? ""
+    }
+    if shown.starts_with("...") { "./$shown" } else { shown }
+}
+
+priv fn find_breaks_line(c: std.text.Char) -> bool {
+    (c < 32 && c != '\t') || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029
+}
+
+// ---------------- tests ----------------
+
+priv fn test_row(rel: str, mtime_ns: i64, size: i64, hidden: bool) -> FileEntryRow {
+    FileEntryRow { rel: rel.clone(), mtime_ns: mtime_ns, size: size, hidden: hidden }
+}
+
+priv fn test_find_opts(query: str) -> FindOptions {
+    FindOptions { query: query.clone(), globs: [], types: [], types_not: [], hidden: false }
+}
+
+test "find_in_rows enforces strict ranking hierarchy" {
+    let rows: Vec<FileEntryRow> = [
+        test_row("f/i/n/d/misc.rs", 500, 10, false),
+        test_row("src/f_i_n_d.rs", 500, 10, false),
+        test_row("x/find_dir/a.rs", 500, 10, false),
+        test_row("src/my_find.rs", 500, 10, false),
+        test_row("find_dir/a.rs", 500, 10, false),
+        test_row("src/find.blood", 500, 10, false),
+        test_row("src/find", 500, 10, false),
+    ]
+    let res: FindResult = find_in_rows(rows, test_find_opts("find"), "daemon")
+    assert res.total_examined == 7u64
+    assert res.total_matched == 7u64
+    assert res.omitted == 0u64
+    assert res.files[0u64].rel == "src/find"
+    assert res.files[0u64].match_kind == "exact"
+    assert res.files[1u64].rel == "src/find.blood"
+    assert res.files[1u64].match_kind == "prefix"
+    assert res.files[2u64].rel == "find_dir/a.rs"
+    assert res.files[2u64].match_kind == "prefix"
+    assert res.files[3u64].rel == "src/my_find.rs"
+    assert res.files[3u64].match_kind == "substring"
+    assert res.files[4u64].rel == "x/find_dir/a.rs"
+    assert res.files[4u64].match_kind == "substring"
+    assert res.files[5u64].rel == "src/f_i_n_d.rs"
+    assert res.files[5u64].match_kind == "fuzzy"
+    assert res.files[6u64].rel == "f/i/n/d/misc.rs"
+    assert res.files[6u64].match_kind == "fuzzy"
+    assert res.files[0u64].score > res.files[1u64].score
+    assert res.files[1u64].score > res.files[2u64].score
+    assert res.files[2u64].score > res.files[3u64].score
+    assert res.files[3u64].score > res.files[4u64].score
+    assert res.files[4u64].score > res.files[5u64].score
+    assert res.files[5u64].score > res.files[6u64].score
+}
+
+test "find_in_rows distinguishes exact basename over exact path" {
+    let rows: Vec<FileEntryRow> = [
+        test_row("a/b.rs", 100, 10, false),
+        test_row("dir/a/b.rs", 100, 10, false),
+    ]
+    let exact_path: FindResult = find_in_rows(rows, test_find_opts("a/b.rs"), "scan")
+    assert exact_path.total_matched == 2u64
+    assert exact_path.files[0u64].rel == "a/b.rs"
+    assert exact_path.files[0u64].match_kind == "exact"
+    assert exact_path.files[0u64].score == SCORE_EXACT_PATH
+    assert exact_path.files[1u64].rel == "dir/a/b.rs"
+    assert exact_path.files[1u64].match_kind == "substring"
+}
+
+test "find_in_rows breaks ties by recency, depth, size, and rel" {
+    let rows: Vec<FileEntryRow> = [
+        test_row("c/d/foo.rs", 100, 50, false),
+        test_row("b/foo.rs", 100, 50, false),
+        test_row("a/foo.rs", 100, 50, false),
+        test_row("z/foo.rs", 100, 10, false),
+        test_row("deep/nested/foo.rs", 200, 999, false),
+    ]
+    let res: FindResult = find_in_rows(rows, test_find_opts("foo.rs"), "daemon")
+    assert res.files[0u64].rel == "deep/nested/foo.rs"
+    assert res.files[1u64].rel == "z/foo.rs"
+    assert res.files[2u64].rel == "a/foo.rs"
+    assert res.files[3u64].rel == "b/foo.rs"
+    assert res.files[4u64].rel == "c/d/foo.rs"
+}
+
+test "find_in_rows empty query ranks by recency then depth then rel" {
+    let rows: Vec<FileEntryRow> = [
+        test_row("b/c/file.rs", 100, 10, false),
+        test_row("z.rs", 100, 10, false),
+        test_row("a.rs", 100, 10, false),
+        test_row("new.rs", 300, 10, false),
+        test_row(".env", 999, 5, true),
+    ]
+    let res: FindResult = find_in_rows(rows, test_find_opts(""), "daemon")
+    assert res.total_examined == 5u64
+    assert res.total_matched == 4u64
+    assert res.files[0u64].rel == "new.rs"
+    assert res.files[0u64].match_kind == "all"
+    assert res.files[1u64].rel == "a.rs"
+    assert res.files[2u64].rel == "z.rs"
+    assert res.files[3u64].rel == "b/c/file.rs"
+
+    let with_hidden: FindOptions = test_find_opts("")
+    with_hidden.hidden = true
+    let hres: FindResult = find_in_rows(rows, with_hidden, "daemon")
+    assert hres.total_matched == 5u64
+    assert hres.files[0u64].rel == ".env"
+}
+
+test "find_in_rows applies smart-case, glob, type, type_not, and max_files" {
+    let rows: Vec<FileEntryRow> = [
+        test_row("src/ReadCode.rs", 10, 10, false),
+        test_row("src/readcode.rs", 20, 10, false),
+        test_row("src/readcode.py", 30, 10, false),
+        test_row("gen/readcode.rs", 40, 10, false),
+    ]
+    let opts: FindOptions = FindOptions {
+        query: "ReadCode",
+        globs: ["!gen/**"],
+        types: ["rust", "py"],
+        types_not: ["py"],
+        hidden: false,
+        max_files: 10u64,
+    }
+    let res: FindResult = find_in_rows(rows, opts, "daemon")
+    assert res.total_matched == 1u64
+    assert res.files[0u64].rel == "src/ReadCode.rs"
+
+    let lower_opts: FindOptions = FindOptions {
+        query: "readcode",
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        max_files: 2u64,
+    }
+    let lres: FindResult = find_in_rows(rows, lower_opts, "daemon")
+    assert lres.total_matched == 4u64
+    assert lres.files.len() == 2u64
+    assert lres.omitted == 2u64
+}
+
+test "render_find emits budget-bounded text and spoor.files/v1 JSON" {
+    let rows: Vec<FileEntryRow> = [
+        test_row("src/alpha_module.blood", 100, 120, false),
+        test_row("src/beta_module.blood", 90, 80, false),
+        test_row("src/gamma_module.blood", 80, 0, false),
+    ]
+    let text_opts: FindOptions = FindOptions {
+        query: "module",
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        budget_tokens: 20u64,
+        max_files: 50u64,
+        json: false,
+    }
+    let res: FindResult = find_in_rows(rows, text_opts, "daemon")
+    let rendered: str = render_find(res, text_opts)
+    assert find_contains_str(rendered, "omitted files")
+    assert rendered.len() <= 80u64
+
+    let json_opts: FindOptions = FindOptions {
+        query: "module",
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        budget_tokens: 2000u64,
+        max_files: 2u64,
+        json: true,
+    }
+    let jres: FindResult = find_in_rows(rows, json_opts, "daemon")
+    let jdoc: str = render_find(jres, json_opts)
+    assert find_contains_str(jdoc, "\"schema\":\"spoor.files/v1\"")
+    assert find_contains_str(jdoc, "\"source\":\"daemon\"")
+    assert find_contains_str(jdoc, "\"total_matched\":3")
+    assert find_contains_str(jdoc, "\"total_examined\":3")
+    assert find_contains_str(jdoc, "\"omitted\":1")
+    assert find_contains_str(jdoc, "\"path\":\"src/alpha_module.blood\"")
+    assert find_contains_str(jdoc, "\"kind\":\"substring\"")
+    assert find_contains_str(jdoc, "\"size\":120")
+
+    // Empty query omits zero/default fields cleanly (`kind`, `score`, `omitted`, `size` when 0).
+    let all_opts: FindOptions = FindOptions {
+        query: "",
+        globs: [],
+        types: [],
+        types_not: [],
+        hidden: false,
+        budget_tokens: 2000u64,
+        max_files: 50u64,
+        json: true,
+    }
+    let ares: FindResult = find_in_rows([test_row("a.txt", 0, 0, false)], all_opts, "scan")
+    let adoc: str = render_find(ares, all_opts)
+    assert !find_contains_str(adoc, "\"omitted\"")
+    assert !find_contains_str(adoc, "\"kind\"")
+    assert !find_contains_str(adoc, "\"score\"")
+    assert !find_contains_str(adoc, "\"mtime_ns\"")
+    assert !find_contains_str(adoc, "\"size\"")
+}

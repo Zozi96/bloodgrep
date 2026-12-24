@@ -25,7 +25,12 @@ priv linear enum RepoCmd {
     Attach { repo_root: str, skip_reconcile: bool, reply: std.sync.Sink<std.Result<(), str>> },
     Reload { repo_root: str, reply: std.sync.Sink<std.Result<(), str>> },
     Detach { repo_root: str, flush: bool, reply: std.sync.Sink<()> },
-    PlanSearch { req: SearchRequest, q: spoor.query.Query, reply: std.sync.Sink<std.Result<PlanResult, str>> },
+    PlanSearch { req: SearchRequest, q: spoor.query.Query, expr: Option<spoor.query.QueryExpr>, reply: std.sync.Sink<std.Result<PlanResult, str>> },
+    PlanReadFile { req: ReadFileRequest, reply: std.sync.Sink<std.Result<ReadFilePlan, str>> },
+    ListFiles { req: FindFilesRequest, reply: std.sync.Sink<std.Result<FindFilesResponse, str>> },
+    Changes { req: ChangesRequest, reply: std.sync.Sink<std.Result<ChangesResponse, str>> },
+    Graph { req: GraphRequest, reply: std.sync.Sink<std.Result<GraphResponse, str>> },
+    ApplyRefresh { req: ApplyRefreshRequest, reply: std.sync.Sink<std.Result<ApplyRefreshResponse, str>> },
     Recall { req: RecallRequest, reply: std.sync.Sink<RecallReply> },
     Remember { served: spoor.search.Served, reply: std.sync.Sink<()> },
     Forget { session: str, repo: str, reply: std.sync.Sink<()> },
@@ -40,7 +45,12 @@ priv fn drop_repo_cmd(move cmd: RepoCmd) {
         .Attach { repo_root: _, skip_reconcile: _, reply } => std.sync.Sink.release(move reply),
         .Reload { repo_root: _, reply } => std.sync.Sink.release(move reply),
         .Detach { repo_root: _, flush: _, reply } => std.sync.Sink.release(move reply),
-        .PlanSearch { req: _, q: _, reply } => std.sync.Sink.release(move reply),
+        .PlanSearch { req: _, q: _, expr: _, reply } => std.sync.Sink.release(move reply),
+        .PlanReadFile { req: _, reply } => std.sync.Sink.release(move reply),
+        .ListFiles { req: _, reply } => std.sync.Sink.release(move reply),
+        .Changes { req: _, reply } => std.sync.Sink.release(move reply),
+        .Graph { req: _, reply } => std.sync.Sink.release(move reply),
+        .ApplyRefresh { req: _, reply } => std.sync.Sink.release(move reply),
         .Recall { req: _, reply } => std.sync.Sink.release(move reply),
         .Remember { served: _, reply } => std.sync.Sink.release(move reply),
         .Forget { session: _, repo: _, reply } => std.sync.Sink.release(move reply),
@@ -99,7 +109,7 @@ pub fn run_server_cfg(
     version: str,
     repo_idle_ms: u64,
     daemon_idle_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Signals, std.os.Libc, SockTimeoutSys, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Signals, std.os.Libc, SockTimeoutSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
     let port: u16 = match (try std.sys.Net.local_port(listener)) {
         .Ok(p) => p,
@@ -135,6 +145,7 @@ pub fn run_server_cfg(
         },
     }
 
+    let cache_root: str = spoor.index.cache_root()
     let cache: GlobalCache = GlobalCache.new(cache_mb)
     let shut: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
     let shared_tok: std.sync.Shared<Vec<u8>> = std.sync.Shared.new(move token)
@@ -157,7 +168,7 @@ pub fn run_server_cfg(
     scope {
         let actor_h: std.tasks.Task<(), std.tasks.NoError> = fork {
             if move (try actor_cache_ch.recv()) is .Ok(ac) {
-                repo_actor(cmd_ch, move ac, repo_idle_ms, daemon_idle_ms, pid, seed)
+                repo_actor(cmd_ch, move ac, cache_root, repo_idle_ms, daemon_idle_ms, pid, seed)
             }
         }
         let maint_h: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -331,7 +342,7 @@ priv fn handle_connection(
         let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
-    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET {
+    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET && op != OP_READ_FILE && op != OP_FIND_FILES && op != OP_CHANGES && op != OP_GRAPH && op != OP_APPLY_REFRESH {
         let _ = try write_frame_deadline(fd, encode_err(STATUS_ERR, "unknown op").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
@@ -436,12 +447,24 @@ priv fn dispatch_op(
             .Ok(v) => v,
             .Err(e) => return encode_err(STATUS_ERR, e.why),
         }
-        let q: spoor.query.Query = match (try spoor.query.compile(req.pattern, req.rules)) {
+        let maybe_expr: Option<spoor.query.QueryExpr> = match spoor.query.compile_opt_expr(req.pattern, req.expr, req.must, req.must_not, req.near_lines, req.rules) {
+            .Ok(me) => move me,
+            .Err(why) => return encode_err(STATUS_ERR, why),
+        }
+        let qpat: str = if req.pattern.len() > 0u64 {
+            req.pattern.clone()
+        } else if maybe_expr is .Some(qe) {
+            let p: str = spoor.query.expr_primary_pattern(qe)
+            if p.len() > 0u64 { p } else { "." }
+        } else {
+            return encode_err(STATUS_ERR, "empty pattern")
+        }
+        let q: spoor.query.Query = match (try spoor.query.compile(qpat, req.rules)) {
             .Ok(compiled) => compiled,
             .Err(refused) => return encode_err(STATUS_ERR, refused.why),
         }
         let rch: std.sync.Channel<std.Result<PlanResult, str>> = std.sync.Channel.new(1u64)
-        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: req.clone(), q: q.clone(), reply: rch.sink() })
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: req.clone(), q: q.clone(), expr: maybe_expr.clone(), reply: rch.sink() })
         let plan_res: std.Result<PlanResult, str> = match (try rch.recv()) {
             .Ok(r) => move r,
             .Err(_) => .Err("daemon shutting down"),
@@ -462,8 +485,94 @@ priv fn dispatch_op(
             }
             return encode_nominate(NominateResponse { targets: move targets, versions: move versions, ruled_out: plan.ruled_out, binary: plan.binary, route: move plan.route, changed: move changed, watched: plan.watched })
         }
-        let found: spoor.search.Found = execute_plan(move plan, req, q, cache)
+        let found: spoor.search.Found = execute_plan_expr(move plan, req, q, maybe_expr, cache)
         return encode_found(found)
+    }
+    if op == OP_READ_FILE {
+        let req: ReadFileRequest = match (try decode_read_file_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<ReadFilePlan, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanReadFile { req: req, reply: rch.sink() })
+        let plan_res: std.Result<ReadFilePlan, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        let plan: ReadFilePlan = match move plan_res {
+            .Ok(p) => move p,
+            .Err(w) => return encode_err(STATUS_ERR, w),
+        }
+        return encode_read_file_resp(execute_read_file(plan, cache))
+    }
+    if op == OP_FIND_FILES {
+        let req: FindFilesRequest = match (try decode_find_files_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<FindFilesResponse, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.ListFiles { req: req, reply: rch.sink() })
+        let res: std.Result<FindFilesResponse, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match move res {
+            .Ok(resp) => encode_find_files_resp(resp),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
+    }
+    if op == OP_CHANGES {
+        let req: ChangesRequest = match (try decode_changes_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<ChangesResponse, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Changes { req: req, reply: rch.sink() })
+        let res: std.Result<ChangesResponse, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match move res {
+            .Ok(resp) => encode_changes_resp(resp),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
+    }
+    if op == OP_GRAPH {
+        let req: GraphRequest = match (try decode_graph_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<GraphResponse, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.Graph { req: req, reply: rch.sink() })
+        let res: std.Result<GraphResponse, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match move res {
+            .Ok(resp) => encode_graph_resp(resp),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
+    }
+    if op == OP_APPLY_REFRESH {
+        let req: ApplyRefreshRequest = match (try decode_apply_refresh_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rch: std.sync.Channel<std.Result<ApplyRefreshResponse, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.ApplyRefresh { req: req, reply: rch.sink() })
+        let res: std.Result<ApplyRefreshResponse, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        return match move res {
+            .Ok(resp) => encode_apply_refresh_resp(resp),
+            .Err(w) => encode_err(STATUS_ERR, w),
+        }
     }
     if op == OP_RECALL {
         let req: RecallRequest = match (try decode_recall_req(mut cur)) {
@@ -565,6 +674,7 @@ priv fn signal_loop(
 priv fn repo_actor(
     cmd_ch: std.sync.Channel<RepoCmd>,
     move cache: GlobalCache,
+    cache_root: str,
     repo_idle_ms: u64,
     daemon_idle_ms: u64,
     pid: u32,
@@ -580,13 +690,13 @@ priv fn repo_actor(
         let cmd: RepoCmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move cmd {
             .Attach { repo_root, skip_reconcile, reply } => {
-                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut kept, mut next_repo_id, seed, repo_root, skip_reconcile, false, cache)
+                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut kept, mut next_repo_id, seed, cache_root, repo_root, skip_reconcile, false, cache)
                 let _ = std.sync.Sink.send(reply, res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
             },
             .Reload { repo_root, reply } => {
-                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut kept, mut next_repo_id, seed, repo_root, true, true, cache)
+                let res: std.Result<(), str> = actor_ensure_attached(mut repos, mut kept, mut next_repo_id, seed, cache_root, repo_root, true, true, cache)
                 let _ = std.sync.Sink.send(reply, res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
@@ -599,9 +709,44 @@ priv fn repo_actor(
                 let _ = std.sync.Sink.send(reply, ())
                 std.sync.Sink.release(move reply)
             },
-            .PlanSearch { req, q, reply } => {
+            .PlanSearch { req, q, expr, reply } => {
                 let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
-                let res: std.Result<PlanResult, str> = actor_plan_search(mut repos, mut kept, mut next_repo_id, seed, canon, req, q, cache)
+                let res: std.Result<PlanResult, str> = actor_plan_search_expr(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req, q, expr, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .PlanReadFile { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<ReadFilePlan, str> = actor_plan_read_file(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.rel_path, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .ListFiles { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<FindFilesResponse, str> = actor_list_files(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.include_hidden, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .Changes { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<ChangesResponse, str> = actor_changes(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.since_ms, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .Graph { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<GraphResponse, str> = actor_graph(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req, cache)
+                let _ = std.sync.Sink.send(reply, move res)
+                std.sync.Sink.release(move reply)
+                if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
+            },
+            .ApplyRefresh { req, reply } => {
+                let canon: str = spoor.index.resolved(req.repo_root) ?? req.repo_root.clone()
+                let res: std.Result<ApplyRefreshResponse, str> = actor_apply_refresh(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, req.touched_rels, cache, pid)
                 let _ = std.sync.Sink.send(reply, move res)
                 std.sync.Sink.release(move reply)
                 if std.Vec.len_linear(repos) > 0u64 { last_nonempty_ms = spoor.index.now_ms() }
@@ -679,13 +824,14 @@ priv fn actor_ensure_attached(
     mut kept: Map<str, Journal>,
     mut next_repo_id: u64,
     seed: u64,
+    cache_root: str,
     repo_root: str,
     skip_reconcile: bool,
     force_reload: bool,
     cache: GlobalCache,
 ) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     let .Some(canon) = spoor.index.resolved(repo_root) else {
-        return .Err(spoor.index.reason(.NoPath, repo_root))
+        return .Err(spoor.index.reason_in(.NoPath, repo_root))
     }
     let found_idx: Option<u64> = find_repo_idx(repos, canon)
     if found_idx is .Some(_) {
@@ -694,7 +840,7 @@ priv fn actor_ensure_attached(
     }
     let rid: u64 = next_repo_id
     next_repo_id += 1u64
-    match (try RepoState.attach(rid, canon, skip_reconcile, kept.remove(canon), spoor.contract.hash_u64(seed, rid), cache)) {
+    match (try RepoState.attach(rid, canon, cache_root, skip_reconcile, kept.remove(canon), spoor.contract.hash_u64(seed, rid), cache)) {
         .Ok(state) => {
             std.Vec.push_linear(mut repos, move state)
             .Ok(())
@@ -703,16 +849,15 @@ priv fn actor_ensure_attached(
     }
 }
 
-priv fn actor_plan_search(
+priv fn actor_get_or_attach_repo_idx(
     mut repos: Vec<RepoState>,
     mut kept: Map<str, Journal>,
     mut next_repo_id: u64,
     seed: u64,
+    cache_root: str,
     canon: str,
-    req: SearchRequest,
-    q: spoor.query.Query,
     cache: GlobalCache,
-) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+) -> std.Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
     if find_repo_idx(repos, canon) is .Some(idx) {
         let valid: bool = std.Vec.view_linear(repos)[idx].base_still_valid()
         if !valid {
@@ -720,21 +865,139 @@ priv fn actor_plan_search(
         }
     }
     if find_repo_idx(repos, canon) is .None {
-        match actor_ensure_attached(mut repos, mut kept, mut next_repo_id, seed, canon, false, false, cache) {
+        match actor_ensure_attached(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, false, false, cache) {
             .Ok(_) => {},
             .Err(w) => return .Err(w),
         }
     }
-    let .Some(idx) = find_repo_idx(repos, canon) else {
-        return .Err("failed to attach repository")
+    match find_repo_idx(repos, canon) {
+        .Some(idx) => .Ok(idx),
+        .None => .Err("failed to attach repository"),
     }
+}
+
+priv fn actor_plan_search_expr(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    req: SearchRequest,
+    q: spoor.query.Query,
+    maybe_expr: Option<spoor.query.QueryExpr>,
+    cache: GlobalCache,
+) -> std.Result<PlanResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
     // Pop-plan-push avoids mutable indexing on a linear Vec.
     let .Some(target) = take_repo_at(mut repos, idx) else {
         return .Err("failed to attach repository")
     }
-    let plan: PlanResult = target.plan_query(req, q, cache)
+    let plan_res: std.Result<PlanResult, spoor.index.Unusable> = try target.plan_query_expr(req, q, maybe_expr, cache)
     std.Vec.push_linear(mut repos, move target)
-    .Ok(move plan)
+    match move plan_res {
+        .Ok(plan) => .Ok(move plan),
+        .Err(u) => .Err(u.why),
+    }
+}
+
+priv fn actor_plan_read_file(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    rel_path: str,
+    cache: GlobalCache,
+) -> std.Result<ReadFilePlan, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let res: std.Result<ReadFilePlan, str> = target.plan_read_file(rel_path, cache)
+    std.Vec.push_linear(mut repos, move target)
+    move res
+}
+
+priv fn actor_list_files(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    include_hidden: bool,
+    cache: GlobalCache,
+) -> std.Result<FindFilesResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let res: std.Result<FindFilesResponse, spoor.index.Unusable> = try target.list_files(include_hidden, cache)
+    std.Vec.push_linear(mut repos, move target)
+    match move res {
+        .Ok(resp) => .Ok(move resp),
+        .Err(u) => .Err(u.why),
+    }
+}
+
+priv fn actor_changes(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    since_ms: u64,
+    cache: GlobalCache,
+) -> std.Result<ChangesResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let resp: ChangesResponse = target.changes(since_ms, cache)
+    std.Vec.push_linear(mut repos, move target)
+    .Ok(move resp)
+}
+
+priv fn actor_graph(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    req: GraphRequest,
+    cache: GlobalCache,
+) -> std.Result<GraphResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let resp: GraphResponse = target.query_graph(req, cache)
+    std.Vec.push_linear(mut repos, move target)
+    .Ok(move resp)
+}
+
+priv fn actor_apply_refresh(
+    mut repos: Vec<RepoState>,
+    mut kept: Map<str, Journal>,
+    mut next_repo_id: u64,
+    seed: u64,
+    cache_root: str,
+    canon: str,
+    touched_rels: Vec<str>,
+    cache: GlobalCache,
+    pid: u32,
+) -> std.Result<ApplyRefreshResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let idx: u64 = actor_get_or_attach_repo_idx(mut repos, mut kept, mut next_repo_id, seed, cache_root, canon, cache)?
+    let .Some(target) = take_repo_at(mut repos, idx) else {
+        return .Err("failed to attach repository")
+    }
+    let resp: ApplyRefreshResponse = target.apply_refresh(touched_rels, cache, pid)
+    std.Vec.push_linear(mut repos, move target)
+    .Ok(move resp)
 }
 
 /// Detach a repo whose index was replaced, but keep what is known of its

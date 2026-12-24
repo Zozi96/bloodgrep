@@ -1,0 +1,209 @@
+namespace spoor.cli
+
+/// `spoor read`: Surgical Read over daemon `GlobalCache` RAM (`OP_READ_FILE`)
+/// with disk fallback, FNV-1a content hashes, and optional Session `Memory`
+/// deduplication (ADR-0006 §5).
+pub fn read(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let context: u64 = 5u64
+    let enclosing: bool = false
+    let symbol: str = ""
+    let outline: bool = false
+    let budget: u64 = 2000u64
+    let max_line_chars: u64 = 200u64
+    let json: bool = false
+    let no_daemon: bool = false
+    let session: str = ""
+    let seen: spoor.budget.Seen = .Refs
+    let seen_set: bool = false
+    let specs: Vec<str> = []
+    let end_opts: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if end_opts || !a.starts_with("-") || a.len() == 1u64 {
+            specs.push(a)
+        } else if a == "--" {
+            end_opts = true
+        } else if a == "--enclosing" {
+            enclosing = true
+        } else if a == "--outline" {
+            outline = true
+        } else if a == "--json" {
+            json = true
+        } else if a == "--no-daemon" {
+            no_daemon = true
+        } else if a == "--symbol" || a == "--session" || a == "--seen" {
+            if i + 1u64 >= args.len() {
+                complain("spoor read: $a needs a value")
+                return 2u8
+            }
+            i += 1u64
+            let v: str = args[i].clone()
+            if a == "--symbol" {
+                symbol = v
+            } else if a == "--session" {
+                if v.len() == 0u64 || v.len() > spoor.daemon.SESSION_MAX {
+                    complain("spoor read: --session needs a name of 1 to ${spoor.daemon.SESSION_MAX} bytes")
+                    return 2u8
+                }
+                session = v
+            } else {
+                let .Some(s) = spoor.budget.parse_seen(v) else {
+                    complain("spoor read: --seen is refs, delta or full, not $v")
+                    return 2u8
+                }
+                seen = s
+                seen_set = true
+            }
+        } else if a == "--context" || a == "-C" || a == "--budget" || a == "--max-tokens" || a == "--max-line-chars" {
+            if i + 1u64 >= args.len() {
+                complain("spoor read: $a needs a value")
+                return 2u8
+            }
+            i += 1u64
+            let v: u64 = std.num.parse_u64(args[i]) ?? {
+                complain("spoor read: $a needs a whole number, not ${args[i]}")
+                return 2u8
+            }
+            if a == "--context" || a == "-C" { context = v }
+            if a == "--budget" || a == "--max-tokens" { budget = v }
+            if a == "--max-line-chars" { max_line_chars = v }
+        } else {
+            complain("spoor read: unknown option $a")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if specs.len() != 1u64 {
+        complain("spoor read: expected one target spec; usage: spoor read <file[#Lline|:start-end]> [options]")
+        return 2u8
+    }
+    if seen_set && session.len() == 0u64 {
+        session = std.sys.Env.var("SPOOR_SESSION") ?? ""
+    }
+    if seen_set && session.len() == 0u64 && seen != .Full {
+        complain("spoor read: --seen needs --session NAME (or SPOOR_SESSION)")
+        return 2u8
+    }
+    let target: spoor.read.ReadTarget = match spoor.read.parse_read_spec(specs[0u64], context, enclosing, symbol, outline) {
+        .Ok(t) => t,
+        .Err(why) => {
+            complain("spoor read: $why")
+            return 2u8
+        },
+    }
+    let file_path: str = match target {
+        .Lines { path, .. } | .Anchor { path, .. } | .Symbol { path, .. } | .Outline { path } => path.clone(),
+    }
+    let data: Vec<u8> = []
+    let source: str = "disk"
+    let repo_root_found: str = ""
+    let version_id: u64 = 0u64
+    let watched: spoor.search.Watched = spoor.search.Watched {}
+    let loaded: bool = false
+    if !no_daemon {
+        if spoor.index.find_index_root(file_path) is .Some((repo_root, rel_prefix)) {
+            if rel_prefix.len() > 0u64 {
+                if session.len() > 0u64 {
+                    let _ = spoor.daemon.ensure_running(version, .None)
+                }
+                if move spoor.daemon.try_read_file(version, repo_root, rel_prefix) is .Ok(resp) {
+                    if !resp.exists {
+                        complain("spoor read: no file at $file_path")
+                        return 1u8
+                    }
+                    data = move resp.bytes
+                    source = "daemon"
+                    repo_root_found = repo_root
+                    version_id = resp.version
+                    watched = resp.watched
+                    loaded = true
+                }
+            }
+        }
+    }
+    if !loaded {
+        data = match (try std.sys.Fs.read(file_path)) {
+            .Ok(b) => move b,
+            .Err(_) => {
+                complain("spoor read: cannot read $file_path")
+                return 1u8
+            },
+        }
+    }
+    let res: spoor.read.ReadResult = spoor.read.slice_bytes(target, file_path, data.view_of(), budget, max_line_chars, source)
+    let served: Vec<spoor.search.Served> = []
+    if res.ok && session.len() > 0u64 && source == "daemon" && version_id != 0u64 {
+        if spoor.daemon.recall_file_raw_full(repo_root_found, session, version_id, watched) is .Some(fr) {
+            let mem: spoor.search.Memory = fr.memory
+            let state: spoor.search.Sent = fr.state
+            let known_lines: Vec<(u64, u64)> = fr.lines
+            let deleted_paths: Vec<str> = fr.deleted_paths
+            if state == .Changed {
+                let extra: str = if res.note.len() > 0u64 { "${res.note}; changed since it was sent" } else { "changed since it was sent" }
+                res.note = extra
+            }
+            if deleted_paths.len() > 0u64 {
+                res.deleted_since_sent = deleted_paths.clone()
+                let dmsg: str = "deleted since it was sent: ${std.text.join(deleted_paths, ", ")}"
+                res.note = if res.note.len() > 0u64 { "${res.note}; $dmsg" } else { dmsg }
+            }
+            let fps: Vec<(u64, u64)> = spoor.read.body_line_fingerprints(res.body)
+            let all_known: bool = state == .Same && fps.len() > 0u64 && seen != .Full
+            if all_known {
+                let known_set: Set<(u64, u64)> = Set.new()
+                for kl in known_lines { let _ = known_set.insert(kl) }
+                for fp in fps {
+                    if !known_set.contains(fp) {
+                        all_known = false
+                        break
+                    }
+                }
+            }
+            if all_known {
+                let note: str = "[in context: ${file_path}:L${res.start_line}-${res.end_line}, unchanged (hash=${res.content_hash})]"
+                if deleted_paths.len() > 0u64 {
+                    note.push("\nnote: deleted since it was sent: ${std.text.join(deleted_paths, ", ")}")
+                }
+                let out: str = if json {
+                    let w: std.json.Writer = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("schema", spoor.read.READ_SCHEMA)
+                    w.field_bool("ok", true)
+                    w.field_str("path", res.path)
+                    w.field_str("mode", res.mode)
+                    w.field_str("source", res.source)
+                    w.field_u64("start_line", res.start_line)
+                    w.field_u64("end_line", res.end_line)
+                    w.field_str("content_hash", res.content_hash)
+                    w.field_str("file_hash", res.file_hash)
+                    w.field_bool("in_context", true)
+                    if deleted_paths.len() > 0u64 {
+                        w.key("deleted_since_sent")
+                        w.begin_array()
+                        for dp in deleted_paths { w.str(dp) }
+                        w.end_array()
+                    }
+                    w.field_str("note", note)
+                    w.end_object()
+                    w.newline()
+                    std.json.Writer.finish(move w)
+                } else {
+                    "$note\n"
+                }
+                put_out(out, [])
+                return 0u8
+            }
+            if mem.watch != 0u64 && fps.len() > 0u64 {
+                served.push(spoor.search.Served {
+                    memory: mem,
+                    asked_ms: watched.asked_ms,
+                    files: [(version_id, move fps)],
+                })
+            }
+        }
+    }
+    let out: str = spoor.read.render_read(res, json)
+    put_out(out, served)
+    if res.ok { 0u8 } else { 1u8 }
+}

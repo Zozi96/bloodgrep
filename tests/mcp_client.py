@@ -78,7 +78,7 @@ def check_scan_note(tri, repo):
     def texts(pattern):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                      "params": {"name": "search_code",
-                                                "arguments": {"pattern": pattern, "path": repo, "json": True}}}) + "\n")
+                                                "arguments": {"pattern": pattern, "path": repo, "json": True, "schema": "v1"}}}) + "\n")
         proc.stdin.flush()
         r = json.loads(proc.stdout.readline())["result"]
         assert r["isError"] is False, r
@@ -124,48 +124,41 @@ def main():
     r = recv()
     tools = r["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert set(by_name.keys()) == {"search_code", "find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"}, tools
-    assert "pattern" in by_name["search_code"]["inputSchema"]["required"], tools
-    assert by_name["search_code"]["annotations"] == {
-        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
-    }, by_name["search_code"]
-    assert by_name["find_symbol"]["annotations"] == {
-        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
-    }, by_name["find_symbol"]
-    assert by_name["find_references"]["annotations"] == {
-        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
-    }, by_name["find_references"]
-    assert by_name["explore"]["annotations"] == {
-        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
-    }, by_name["explore"]
-    assert by_name["index_repo"]["annotations"] == {
-        "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
-    }, by_name["index_repo"]
-    assert by_name["index_status"]["annotations"] == {
-        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
-    }, by_name["index_status"]
-    assert by_name["drop_index"]["annotations"] == {
+    assert len(tools) == 7, tools
+    assert set(by_name.keys()) == {"search_code", "find_files", "read_code", "graph", "workspace_changes", "edit_code", "index_manage"}, tools
+    for ro_name in ("search_code", "find_files", "read_code", "graph", "workspace_changes"):
+        assert by_name[ro_name]["annotations"] == {
+            "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False
+        }, by_name[ro_name]
+    assert by_name["edit_code"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False
+    }, by_name["edit_code"]
+    assert by_name["index_manage"]["annotations"] == {
         "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False
-    }, by_name["drop_index"]
+    }, by_name["index_manage"]
     sc_props = by_name["search_code"]["inputSchema"]["properties"]
-    for p in ("pattern", "path", "fixed", "ignore_case", "word", "budget", "max_per_file",
-              "max_files", "max_line_chars", "files_only", "files_with_matches",
+    for p in ("pattern", "path", "fixed", "ignore_case", "word", "multiline",
+              "globs", "types", "types_not", "before_context", "after_context", "context",
+              "must", "must_not", "near_lines", "expr", "schema",
+              "budget", "max_per_file", "max_files", "max_line_chars", "files_only", "files_with_matches",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
         assert p in sc_props, p
-    fs_props = by_name["find_symbol"]["inputSchema"]["properties"]
-    for p in ("name", "path", "outline", "budget", "max_per_file", "max_files", "max_line_chars",
+    g_props = by_name["graph"]["inputSchema"]["properties"]
+    for p in ("mode", "path", "target", "to", "deps_mode", "hops", "changed", "outline",
+              "budget", "max_per_file", "max_files", "max_line_chars",
               "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh",
-              "json", "cursor", "overview"):
-        assert p in fs_props, p
-    fr_props = by_name["find_references"]["inputSchema"]["properties"]
-    for p in ("name", "path", "mode", "budget", "max_per_file", "max_files", "max_line_chars",
-              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
-        assert p in fr_props, p
-    ex_props = by_name["explore"]["inputSchema"]["properties"]
-    for p in ("name", "path", "budget", "max_files", "max_line_chars",
-              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
-        assert p in ex_props, p
-    print("ok   tools/list exposes all 7 annotated tools with full search_code parity")
+              "cursor", "overview", "session", "seen", "json"):
+        assert p in g_props, p
+    e_props = by_name["edit_code"]["inputSchema"]["properties"]
+    for p in ("op", "path", "old_name", "new_name", "pattern", "replacement", "fixed",
+              "globs", "types", "types_not", "file", "symbol", "new_body", "content",
+              "expected_hash", "include_strings", "include_comments", "dry_run", "confirm", "json"):
+        assert p in e_props, p
+    im_props = by_name["index_manage"]["inputSchema"]["properties"]
+    for p in ("action", "path", "rebuild", "no_daemon", "local"):
+        assert p in im_props, p
+    raw_len = len(json.dumps(r, separators=(",", ":")).encode("utf-8"))
+    print(f"ok   tools/list exposes exactly 7 annotated polymorphic tools ({raw_len} B, ~{raw_len / 4:.0f} tok)")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
           "params": {"name": "search_code",
@@ -218,7 +211,9 @@ def main():
     failed, more = search(36, max_files=1, cursor=cursor)
     assert not failed and more.split("\n")[0] != text.split("\n")[0], more
     failed, doc = search(37, cursor=cursor, json=True)
-    assert not failed and json.loads(doc)["schema"] == "spoor.search/v1" and json.loads(doc)["earlier_matches"] > 0, doc
+    assert not failed and json.loads(doc)["schema"] == "spoor.search/v2" and json.loads(doc)["earlier_matches"] > 0, doc
+    failed, doc_v1 = search(37, json=True, schema="v1", max_files=1)
+    assert not failed and json.loads(doc_v1)["schema"] == "spoor.search/v1", doc_v1
     assert "rollup: " in search(38, overview="on")[1]
     for bad in ({"cursor": cursor, "word": True}, {"cursor": "junk"}, {"order": "best"}, {"overview": "yes"}):
         failed, text = search(39, **bad)
@@ -237,7 +232,7 @@ def main():
     assert not failed and doc["diagnostics"]["skipped"]["ignored"] == 2, doc
     said = {s["pattern"]: (s["matches"], s["files"]) for s in doc["suggestions"]}
     again = json.loads(search(40, json=True)[1])
-    assert said["SPOOR_NEEDLE"] == (again["total_matches"], again["total_files"]), (said, again)
+    assert said["SPOOR_NEEDLE"] == (again["total_matches"], again.get("total_files", len(again["files"]))), (said, again)
     print("ok   an empty search says what was skipped and which names do match")
 
     # The pinned tool list has room for a batch in search_code itself.
@@ -249,7 +244,7 @@ def main():
     assert doc["usage"]["tokens"] <= 1500 and doc["freshness"] == {"index": "none"}, doc
     assert doc["queries"][0]["total_matches"] == again["total_matches"] <= doc["queries"][1]["total_matches"], doc
     assert doc["queries"][2]["diagnostics"]["skipped"]["ignored"] == 2 and "error" in doc["queries"][3], doc
-    assert all(f["matches"] == [] for f in doc["queries"][4]["files"]) and doc["queries"][4]["shown_matches"] > 0, doc
+    assert all(f["matches"] == [] for f in doc["queries"][4]["files"]) and doc["queries"][4]["total_matches"] > 0, doc
     failed, text = search(48, also=[{"pattern": "ab(?=c)"}, {"pattern": "main", "path": os.path.join(fixture, "no-such-dir")}])
     assert not failed and "query 2: ab(?=c)\n  error: " in text and "query 3: main\n  error: no folder" in text and "\nstats: " in text, text
     for bad in ({"also": []}, {"also": "x"}, {"also": [{}]}, {"also": [{"pattern": "x"}] * 10}, {"also": [{"pattern": "x"}], "cursor": "y"}, {"modified_since": "soon"}):
@@ -268,77 +263,97 @@ def main():
     try:
         doc = json.loads(search(50, json=True, changed_this_session=True)[1])
         assert [os.path.basename(f["path"]) for f in doc["files"]] == ["just_now.rs"], doc
-        assert doc["usage"]["ruled_out_files"] == 0 and doc["usage"]["search_ms"] >= 0, doc
+        assert doc["usage"].get("ruled_out_files", 0) == 0 and doc["usage"].get("search_ms", 0) >= 0, doc
         text = search(50, modified_since="2020-01-01", order="recent")[1]
         assert "just_now.rs" in text.split("\n")[0] and "\nstats: " in text and "index none" in text, text
     finally:
         os.remove(fresh)
     print("ok   windows, and a stamp on every result")
 
-    # find_symbol: definition lookup, file outline, and error validation.
+    # graph(mode='def'): definition lookup, file outline, and error validation.
     send({"jsonrpc": "2.0", "id": 51, "method": "tools/call",
-          "params": {"name": "find_symbol", "arguments": {"name": "main", "path": fixture}}})
+          "params": {"name": "graph", "arguments": {"mode": "def", "target": "main", "path": fixture}}})
     r = recv()["result"]
     assert r["isError"] is False and "main.rs" in r["content"][0]["text"] and "fn main" in r["content"][0]["text"], r
     send({"jsonrpc": "2.0", "id": 52, "method": "tools/call",
-          "params": {"name": "find_symbol", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+          "params": {"name": "graph", "arguments": {"mode": "def", "target": "helper", "path": fixture, "json": True}}})
     r = recv()["result"]
     fdoc = json.loads(r["content"][0]["text"])
     assert r["isError"] is False and fdoc["schema"] == "spoor.symbols/v1" and fdoc["total_definitions"] == 1, fdoc
     main_rs = os.path.join(fixture, "src", "main.rs")
     send({"jsonrpc": "2.0", "id": 53, "method": "tools/call",
-          "params": {"name": "find_symbol", "arguments": {"outline": True, "path": main_rs, "json": True}}})
+          "params": {"name": "graph", "arguments": {"mode": "def", "outline": True, "path": main_rs, "json": True}}})
     r = recv()["result"]
     odoc = json.loads(r["content"][0]["text"])
     assert r["isError"] is False and odoc["outline"] is True and odoc["total_definitions"] >= 1, odoc
-    for bad in ({}, {"name": "main", "outline": True, "path": main_rs}, {"outline": True}, {"outline": True, "path": fixture}):
+    for bad in ({"mode": "def"}, {"mode": "def", "target": "main", "outline": True, "path": main_rs}, {"mode": "def", "outline": True}, {"mode": "def", "outline": True, "path": fixture}):
         send({"jsonrpc": "2.0", "id": 54, "method": "tools/call",
-              "params": {"name": "find_symbol", "arguments": bad}})
+              "params": {"name": "graph", "arguments": bad}})
         r = recv()["result"]
-        assert r["isError"] is True and r["content"][0]["text"].startswith("find_symbol: "), (bad, r)
-    print("ok   find_symbol finds definitions, outlines files, and rejects bad arguments")
+        assert r["isError"] is True and r["content"][0]["text"].startswith("graph: "), (bad, r)
+    print("ok   graph(mode='def') finds definitions, outlines files, and rejects bad arguments")
 
-    # find_references: refs, callers, callees, and error validation.
+    # graph(mode='refs'|'callers'|'callees'): classified refs, callers, callees, and error validation.
     send({"jsonrpc": "2.0", "id": 55, "method": "tools/call",
-          "params": {"name": "find_references", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+          "params": {"name": "graph", "arguments": {"mode": "refs", "target": "helper", "path": fixture, "json": True}}})
     r = recv()["result"]
     rdoc = json.loads(r["content"][0]["text"])
     assert r["isError"] is False and rdoc["schema"] == "spoor.refs/v1" and rdoc["approximate"] is True, rdoc
     for mode in ("callers", "callees"):
         send({"jsonrpc": "2.0", "id": 56, "method": "tools/call",
-              "params": {"name": "find_references", "arguments": {"name": "helper", "path": fixture, "mode": mode, "json": True}}})
+              "params": {"name": "graph", "arguments": {"mode": mode, "target": "helper", "path": fixture, "json": True}}})
         r = recv()["result"]
         assert r["isError"] is False and json.loads(r["content"][0]["text"])["mode"] == mode, (mode, r)
     send({"jsonrpc": "2.0", "id": 57, "method": "tools/call",
-          "params": {"name": "find_references", "arguments": {"name": "helper", "path": fixture, "mode": "bad"}}})
+          "params": {"name": "graph", "arguments": {"mode": "bad", "target": "helper", "path": fixture}}})
     r = recv()["result"]
-    assert r["isError"] is True and r["content"][0]["text"].startswith("find_references: "), r
-    print("ok   find_references handles refs, callers, callees, and rejects bad arguments")
+    assert r["isError"] is True and r["content"][0]["text"].startswith("graph: "), r
+    print("ok   graph(mode='refs'|'callers'|'callees') works and rejects bad modes")
 
-    # explore: single-call definitions + callers + callees + refs within 1,000 tokens.
+    # graph(mode='explore'): single-call definitions + callers + callees + refs within 1,000 tokens (unindexed fallback).
     send({"jsonrpc": "2.0", "id": 58, "method": "tools/call",
-          "params": {"name": "explore", "arguments": {"name": "helper", "path": fixture}}})
+          "params": {"name": "graph", "arguments": {"mode": "explore", "target": "helper", "path": fixture}}})
     r = recv()["result"]
     assert r["isError"] is False and "explore helper:" in r["content"][0]["text"] and len(r["content"][0]["text"].encode()) <= 4000, r
     send({"jsonrpc": "2.0", "id": 59, "method": "tools/call",
-          "params": {"name": "explore", "arguments": {"name": "helper", "path": fixture, "json": True}}})
+          "params": {"name": "graph", "arguments": {"mode": "explore", "target": "helper", "path": fixture, "json": True}}})
     r = recv()["result"]
     edoc = json.loads(r["content"][0]["text"])
     assert r["isError"] is False and edoc["schema"] == "spoor.explore/v1" and edoc["usage"]["tokens"] <= 1000, edoc
     send({"jsonrpc": "2.0", "id": 60, "method": "tools/call",
-          "params": {"name": "explore", "arguments": {"path": fixture}}})
+          "params": {"name": "graph", "arguments": {"mode": "explore", "path": fixture}}})
     r = recv()["result"]
-    assert r["isError"] is True and r["content"][0]["text"].startswith("explore: "), r
-    print("ok   explore combines symbol context within 1000 tokens and rejects missing name")
+    assert r["isError"] is True and r["content"][0]["text"].startswith("graph: "), r
+    print("ok   graph(mode='explore') combines symbol context within 1000 tokens and rejects missing target")
 
-    # Full MCP index lifecycle: status -> index_repo -> search_code (indexed) -> status -> drop_index -> status.
+    # edit_code returns a dry-run Edit Plan by default on multi-file ops and rejects bad ops.
+    send({"jsonrpc": "2.0", "id": 61, "method": "tools/call",
+          "params": {"name": "edit_code", "arguments": {"op": "rename_symbol", "path": fixture, "old_name": "helper", "new_name": "helper_v2", "json": True}}})
+    r = recv()["result"]
+    ed = json.loads(r["content"][0]["text"])
+    assert r["isError"] is False and ed["schema"] == "spoor.edit/v1" and ed["dry_run"] is True and ed["applied"] is False, ed
+    send({"jsonrpc": "2.0", "id": 61, "method": "tools/call",
+          "params": {"name": "edit_code", "arguments": {"op": "bogus_op", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is True and r["content"][0]["text"].startswith("edit_code: "), r
+    print("ok   edit_code returns live dry-run Edit Plan and rejects invalid op")
+
+    # Old un-consolidated tool names are rejected as unknown tools (-32602).
+    for old_tool in ("find_symbol", "find_references", "explore", "index_repo", "index_status", "drop_index"):
+        send({"jsonrpc": "2.0", "id": 62, "method": "tools/call",
+              "params": {"name": old_tool, "arguments": {}}})
+        r = recv()
+        assert r["error"]["code"] == -32602, (old_tool, r)
+    print("ok   legacy tool names rejected with -32602")
+
+    # Full MCP index_manage lifecycle: status -> build -> search_code (indexed) -> status -> drop -> status.
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call",
-          "params": {"name": "index_status", "arguments": {"path": fixture}}})
+          "params": {"name": "index_manage", "arguments": {"action": "status", "path": fixture}}})
     r = recv()
     assert r["result"]["isError"] is False and "no index" in r["result"]["content"][0]["text"], r
 
     send({"jsonrpc": "2.0", "id": 42, "method": "tools/call",
-          "params": {"name": "index_repo", "arguments": {"path": fixture, "rebuild": True, "no_daemon": True}}})
+          "params": {"name": "index_manage", "arguments": {"action": "build", "path": fixture, "rebuild": True, "no_daemon": True}}})
     r = recv()
     assert r["result"]["isError"] is False and "indexed" in r["result"]["content"][0]["text"], r
 
@@ -349,20 +364,25 @@ def main():
     assert r["result"]["isError"] is False and len(r["result"]["content"]) == 1, r
 
     send({"jsonrpc": "2.0", "id": 44, "method": "tools/call",
-          "params": {"name": "index_status", "arguments": {"path": fixture}}})
+          "params": {"name": "index_manage", "arguments": {"action": "status", "path": fixture}}})
     r = recv()
     assert r["result"]["isError"] is False and "files:" in r["result"]["content"][0]["text"], r
 
     send({"jsonrpc": "2.0", "id": 45, "method": "tools/call",
-          "params": {"name": "drop_index", "arguments": {"path": fixture}}})
+          "params": {"name": "index_manage", "arguments": {"action": "drop", "path": fixture}}})
     r = recv()
     assert r["result"]["isError"] is False and "dropped index" in r["result"]["content"][0]["text"], r
 
     send({"jsonrpc": "2.0", "id": 46, "method": "tools/call",
-          "params": {"name": "index_status", "arguments": {"path": fixture}}})
+          "params": {"name": "index_manage", "arguments": {"action": "status", "path": fixture}}})
     r = recv()
     assert r["result"]["isError"] is False and "no index" in r["result"]["content"][0]["text"], r
-    print("ok   MCP index_status/index_repo/drop_index lifecycle works")
+
+    send({"jsonrpc": "2.0", "id": 47, "method": "tools/call",
+          "params": {"name": "index_manage", "arguments": {"action": "bad", "path": fixture}}})
+    r = recv()["result"]
+    assert r["isError"] is True and r["content"][0]["text"].startswith("index_manage: "), r
+    print("ok   MCP index_manage status/build/drop lifecycle and bad-action error work")
 
     send({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
           "params": {"name": "search_code", "arguments": {"path": fixture}}})

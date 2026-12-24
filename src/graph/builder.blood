@@ -1,0 +1,1284 @@
+namespace spoor.graph
+
+// Deterministic pure-Blood Code Graph builder, multi-language import resolver,
+// call/inherit edge resolver with explicit Edge Confidence, and overlay merger.
+//
+// `RawDef`, `RawImport`, `RawInherit`, `RawCall`, and `RawFileGraph` mirror
+// `spoor.symbols.FileGraphFacts` 1:1 so indexing adapts extracted facts with
+// zero duplication.
+
+priv const AMBIGUOUS_ID: u32 = 0xFFFF_FFFFu32
+priv const DIR_FILES_CAP: u64 = 64u64
+priv const IMPORT_CALL_CAP: u64 = 16u64
+
+// ---------------- builder input types (1:1 with spoor.symbols.FileGraphFacts) ----------------
+
+pub struct RawDef {
+    pub name: str,
+    pub kind: str,
+    pub enclosing: str,
+    pub line: u32,
+    pub end_line: u32,
+    pub sig_hash: u64,
+    pub exported: bool,
+}
+
+pub struct RawImport {
+    pub raw_target: str,
+    pub symbol: str,
+    pub line: u32,
+}
+
+pub struct RawInherit {
+    pub child: str,
+    pub parent: str,
+    pub line: u32,
+}
+
+pub struct RawCall {
+    pub caller: str,
+    pub callee: str,
+    pub qualifier: str,
+    pub line: u32,
+}
+
+pub struct RawFileGraph {
+    pub file_id: u32,
+    pub rel: str,
+    pub lang: str,
+    pub defs: Vec<RawDef>,
+    pub imports: Vec<RawImport>,
+    pub inherits: Vec<RawInherit>,
+    pub calls: Vec<RawCall>,
+}
+
+@derive(Copy)
+pub struct GraphBuilt {
+    pub files: u64,
+    pub defs: u64,
+    pub calls: u64,
+    pub file_deps: u64,
+    pub inherits: u64,
+    pub bytes: u64,
+    pub build_ms: u64,
+}
+
+// ---------------- path normalization & slicing ----------------
+
+priv fn norm_rel_path(raw: str) -> str {
+    if raw.len() == 0u64 { return "" }
+    let b: [u8] = std.bytes.of_str(raw)
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < b.len {
+        while i < b.len && (b[i] == '/' || b[i] == '\\') { i += 1u64 }
+        if i >= b.len { break }
+        let start: u64 = i
+        while i < b.len && b[i] != '/' && b[i] != '\\' { i += 1u64 }
+        let seg: str = std.text.from_utf8_slice(b[start..i]) ?? ""
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() == 0u64 { return "" }
+            let _ = try parts.pop()
+            continue
+        }
+        parts.push(seg)
+    }
+    join_parts(parts, "/")
+}
+
+priv fn join_parts(parts: Vec<str>, sep: str) -> str {
+    if parts.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parts.len() * 12u64)
+    for idx in 0u64..parts.len() {
+        if idx > 0u64 { out.push_bytes(std.bytes.of_str(sep)) }
+        out.push_bytes(std.bytes.of_str(parts[idx]))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = std.bytes.of_str(path)
+    let i: u64 = 0u64
+    while i < b.len {
+        while i < b.len && b[i] == '/' { i += 1u64 }
+        if i >= b.len { break }
+        let start: u64 = i
+        while i < b.len && b[i] != '/' { i += 1u64 }
+        if (try std.text.from_utf8_slice(b[start..i])) is .Ok(s) {
+            if s.len() > 0u64 { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn dir_of_rel(rel: str) -> str {
+    match std.bytes.rfind_byte(std.bytes.of_str(rel), '/') {
+        .None => "",
+        .Some(pos) => std.text.from_utf8_slice(std.bytes.of_str(rel)[0u64..pos]) ?? "",
+    }
+}
+
+priv fn base_of_rel(rel: str) -> str {
+    match std.bytes.rfind_byte(std.bytes.of_str(rel), '/') {
+        .None => rel,
+        .Some(pos) => {
+            let b: [u8] = std.bytes.of_str(rel)
+            std.text.from_utf8_slice(b[pos + 1u64..b.len]) ?? rel
+        },
+    }
+}
+
+priv fn strip_ext(path: str) -> str {
+    let b: [u8] = std.bytes.of_str(path)
+    let slash: u64 = match std.bytes.rfind_byte(b, '/') {
+        .None => 0u64,
+        .Some(p) => p + 1u64,
+    }
+    match std.bytes.rfind_byte(b, '.') {
+        .None => path,
+        .Some(dot) => {
+            if dot > slash {
+                std.text.from_utf8_slice(b[0u64..dot]) ?? path
+            } else {
+                path
+            }
+        },
+    }
+}
+
+priv fn tail_segments(path_no_ext: str, n: u64) -> str {
+    let segs: Vec<str> = split_segments(path_no_ext)
+    if segs.len() < n { return "" }
+    let start: u64 = segs.len() - n
+    let slice: Vec<str> = []
+    for i in start..segs.len() { slice.push(segs[i].clone()) }
+    join_parts(slice, "/")
+}
+
+priv fn is_barrel_stem(stem: str) -> bool {
+    stem == "__init__" || stem == "mod" || stem == "index"
+}
+
+priv fn is_type_kind(kind: str) -> bool {
+    match kind {
+        "class" | "struct" | "interface" | "trait" | "enum" | "record"
+        | "object" | "protocol" | "actor" | "extension" | "type" | "union" => true,
+        _ => false,
+    }
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+priv fn record_unique(mut m: Map<str, u32>, key: str, fid: u32) {
+    if key.len() == 0u64 { return }
+    match m.lookup(key) {
+        .None => m.insert(key.clone(), fid),
+        .Some(prev) => {
+            if prev != fid && prev != AMBIGUOUS_ID {
+                m.insert(key.clone(), AMBIGUOUS_ID)
+            }
+        },
+    }
+}
+
+priv fn push_capped_def(
+    mut table: Map<str, Vec<u32>>,
+    mut overflow: Set<str>,
+    key: str,
+    def_id: u32,
+) {
+    if key.len() == 0u64 || overflow.contains(key) { return }
+    match table.lookup(key) {
+        .None => table.insert(key.clone(), [def_id]),
+        .Some(existing) => {
+            if existing.len() >= NAME_MATCH_FANOUT_CAP {
+                let _ = overflow.insert(key.clone())
+                let _ = table.remove(key)
+            } else {
+                let next: Vec<u32> = existing.clone()
+                next.push(def_id)
+                table.insert(key.clone(), move next)
+            }
+        },
+    }
+}
+
+// ---------------- resolver indices ----------------
+
+priv struct ResolverIndex {
+    path_to_fid: Map<str, u32>,
+    stem_to_fid: Map<str, u32>,
+    tail3_to_fid: Map<str, u32>,
+    tail2_to_fid: Map<str, u32>,
+    base_stem_to_fid: Map<str, u32>,
+    base_name_to_fid: Map<str, u32>,
+    dir_index_to_fid: Map<str, u32>,
+    dir_files: Map<str, Vec<u32>>,
+    fid_to_defs: Map<u32, Vec<u32>>,
+    name_to_defs: Map<str, Vec<u32>>,
+    name_overflow: Set<str>,
+    qual_to_defs: Map<str, Vec<u32>>,
+    qual_overflow: Set<str>,
+}
+
+priv fn ResolverIndex.new() -> ResolverIndex {
+    ResolverIndex {
+        path_to_fid: Map.new(),
+        stem_to_fid: Map.new(),
+        tail3_to_fid: Map.new(),
+        tail2_to_fid: Map.new(),
+        base_stem_to_fid: Map.new(),
+        base_name_to_fid: Map.new(),
+        dir_index_to_fid: Map.new(),
+        dir_files: Map.new(),
+        fid_to_defs: Map.new(),
+        name_to_defs: Map.new(),
+        name_overflow: Set.new(),
+        qual_to_defs: Map.new(),
+        qual_overflow: Set.new(),
+    }
+}
+
+priv fn ResolverIndex.add_file(mut idx: ResolverIndex, fid: u32, raw_rel: str) {
+    let rel: str = norm_rel_path(raw_rel)
+    if rel.len() == 0u64 { return }
+    idx.path_to_fid.insert(rel.clone(), fid)
+    let stem: str = strip_ext(rel)
+    record_unique(mut idx.stem_to_fid, stem, fid)
+    let t3: str = tail_segments(stem, 3u64)
+    if t3.len() > 0u64 { record_unique(mut idx.tail3_to_fid, t3, fid) }
+    let t2: str = tail_segments(stem, 2u64)
+    if t2.len() > 0u64 { record_unique(mut idx.tail2_to_fid, t2, fid) }
+    let bname: str = base_of_rel(rel)
+    let bstem: str = strip_ext(bname)
+    record_unique(mut idx.base_name_to_fid, bname, fid)
+    if !is_barrel_stem(bstem) {
+        record_unique(mut idx.base_stem_to_fid, bstem, fid)
+    }
+    let dir: str = dir_of_rel(rel)
+    if is_barrel_stem(bstem) && dir.len() > 0u64 {
+        record_unique(mut idx.dir_index_to_fid, dir, fid)
+    }
+    if dir.len() > 0u64 {
+        match idx.dir_files.lookup(dir) {
+            .None => idx.dir_files.insert(dir, [fid]),
+            .Some(existing) => {
+                if existing.len() < DIR_FILES_CAP {
+                    let next: Vec<u32> = existing.clone()
+                    next.push(fid)
+                    idx.dir_files.insert(dir, move next)
+                }
+            },
+        }
+    }
+}
+
+priv fn ResolverIndex.add_def(mut idx: ResolverIndex, d: DefRec) {
+    push_capped_def(mut idx.name_to_defs, mut idx.name_overflow, d.name, d.def_id)
+    if d.enclosing.len() > 0u64 {
+        let qk: str = "${d.enclosing}.${d.name}"
+        push_capped_def(mut idx.qual_to_defs, mut idx.qual_overflow, qk, d.def_id)
+    }
+}
+
+priv fn ResolverIndex.index_file_defs(mut idx: ResolverIndex, defs: Vec<DefRec>) {
+    let slot_of: Map<u32, u64> = Map.new()
+    let order: Vec<u32> = []
+    let buckets: Vec<Vec<u32>> = []
+    for di in 0u64..defs.len() {
+        let fid: u32 = defs[di].file_id
+        let did: u32 = defs[di].def_id
+        match slot_of.lookup(fid) {
+            .Some(slot) => buckets[slot].push(did),
+            .None => {
+                let slot: u64 = buckets.len()
+                slot_of.insert(fid, slot)
+                order.push(fid)
+                buckets.push([did])
+            },
+        }
+    }
+    for bi in 0u64..order.len() {
+        let ids: Vec<u32> = std.mem.take(mut buckets[bi])
+        idx.fid_to_defs.insert(order[bi], move ids)
+    }
+}
+
+// ---------------- deterministic import resolution ----------------
+
+priv const PROBE_EXTS: [str; 22] = [
+    ".py", ".pyi", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".rs", ".go", ".java", ".cs", ".c", ".h", ".cpp", ".hpp", ".cc", ".hh",
+    ".rb", ".blood",
+]
+
+priv const BARREL_FILES: [str; 6] = [
+    "__init__.py", "mod.rs", "index.ts", "index.tsx", "index.js", "index.jsx",
+]
+
+priv fn probe_exact_path(idx: ResolverIndex, candidate: str) -> Option<u32> {
+    let norm: str = norm_rel_path(candidate)
+    if norm.len() == 0u64 { return .None }
+    if idx.path_to_fid.lookup(norm) is .Some(fid) { return .Some(fid) }
+    if idx.stem_to_fid.lookup(norm) is .Some(fid) {
+        if fid != AMBIGUOUS_ID { return .Some(fid) }
+        return .None
+    }
+    for ext in PROBE_EXTS {
+        let with_ext: str = "$norm$ext"
+        if idx.path_to_fid.lookup(with_ext) is .Some(fid) { return .Some(fid) }
+    }
+    for bf in BARREL_FILES {
+        let bpath: str = "$norm/$bf"
+        if idx.path_to_fid.lookup(bpath) is .Some(fid) { return .Some(fid) }
+    }
+    .None
+}
+
+priv fn probe_unique_suffix(idx: ResolverIndex, path_cand: str) -> Option<u32> {
+    let norm: str = strip_ext(norm_rel_path(path_cand))
+    if norm.len() == 0u64 { return .None }
+    if idx.stem_to_fid.lookup(norm) is .Some(fid) {
+        if fid != AMBIGUOUS_ID { return .Some(fid) }
+        return .None
+    }
+    if idx.dir_index_to_fid.lookup(norm) is .Some(fid) {
+        if fid != AMBIGUOUS_ID { return .Some(fid) }
+        return .None
+    }
+    let segs: Vec<str> = split_segments(norm)
+    if segs.len() >= 3u64 {
+        let t3: str = tail_segments(norm, 3u64)
+        if idx.tail3_to_fid.lookup(t3) is .Some(fid) {
+            if fid != AMBIGUOUS_ID { return .Some(fid) }
+            return .None
+        }
+    }
+    if segs.len() >= 2u64 {
+        let t2: str = tail_segments(norm, 2u64)
+        if idx.tail2_to_fid.lookup(t2) is .Some(fid) {
+            if fid != AMBIGUOUS_ID { return .Some(fid) }
+            return .None
+        }
+    }
+    // Check base filename with extension (e.g. C/C++ #include "local.h").
+    let bname: str = base_of_rel(norm_rel_path(path_cand))
+    if bname != norm_rel_path(path_cand) {
+        if idx.base_name_to_fid.lookup(bname) is .Some(fid) {
+            if fid != AMBIGUOUS_ID { return .Some(fid) }
+            return .None
+        }
+    } else if std.bytes.find_byte(std.bytes.of_str(bname), 0u64, bname.len(), '.') < bname.len() {
+        if idx.base_name_to_fid.lookup(bname) is .Some(fid) {
+            if fid != AMBIGUOUS_ID { return .Some(fid) }
+            return .None
+        }
+    }
+    // Only fall back to bare stem when target had a single segment.
+    if segs.len() == 1u64 {
+        if idx.base_stem_to_fid.lookup(segs[0]) is .Some(fid) {
+            if fid != AMBIGUOUS_ID { return .Some(fid) }
+        }
+    }
+    .None
+}
+
+priv fn replace_str_all(s: str, from: str, to: str) -> str {
+    let sb: [u8] = std.bytes.of_str(s)
+    let fb: [u8] = std.bytes.of_str(from)
+    if fb.len == 0u64 || sb.len < fb.len { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len)
+    let tb: [u8] = std.bytes.of_str(to)
+    let i: u64 = 0u64
+    while i < sb.len {
+        let pos: u64 = std.bytes.find(sb, i, sb.len, fb)
+        if pos >= sb.len {
+            out.push_bytes(sb[i..sb.len])
+            break
+        }
+        if pos > i { out.push_bytes(sb[i..pos]) }
+        out.push_bytes(tb)
+        i = pos + fb.len
+    }
+    out.to_str() ?? s
+}
+
+priv fn strip_rust_prefix(target: str) -> (str, u64) {
+    // Returns (remainder_slash_path, parent_hops).
+    if target.starts_with("crate::") {
+        let rest: str = std.text.from_utf8_slice(std.bytes.of_str(target)[7u64..target.len()]) ?? ""
+        return (replace_str_all(rest, "::", "/"), 0u64)
+    }
+    if target.starts_with("self::") {
+        let rest: str = std.text.from_utf8_slice(std.bytes.of_str(target)[6u64..target.len()]) ?? ""
+        return (replace_str_all(rest, "::", "/"), 0u64)
+    }
+    let cur: str = target.clone()
+    let hops: u64 = 0u64
+    while cur.starts_with("super::") {
+        hops += 1u64
+        cur = std.text.from_utf8_slice(std.bytes.of_str(cur)[7u64..cur.len()]) ?? ""
+    }
+    (replace_str_all(cur, "::", "/"), hops)
+}
+
+priv fn ascend_dir(dir: str, levels: u64) -> Option<str> {
+    let cur: str = dir.clone()
+    for _i in 0u64..levels {
+        if cur.len() == 0u64 { return .None }
+        cur = dir_of_rel(cur)
+    }
+    .Some(cur)
+}
+
+priv fn resolve_dir_with_symbol(
+    idx: ResolverIndex,
+    defs: Vec<DefRec>,
+    dir: str,
+    symbol: str,
+) -> Option<u32> {
+    let .Some(fids) = idx.dir_files.lookup(dir) else { return .None }
+    if fids.len() == 1u64 { return .Some(fids[0]) }
+    if symbol.len() == 0u64 { return .None }
+    let matched: u32 = AMBIGUOUS_ID
+    for fid in fids {
+        if idx.fid_to_defs.lookup(fid) is .Some(fdefs) {
+            for did in fdefs {
+                if did.to_u64() < defs.len() && defs[did.to_u64()].name == symbol {
+                    if matched == AMBIGUOUS_ID {
+                        matched = fid
+                    } else if matched != fid {
+                        return .None
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if matched != AMBIGUOUS_ID { .Some(matched) } else { .None }
+}
+
+priv fn resolve_import_target(
+    idx: ResolverIndex,
+    defs: Vec<DefRec>,
+    from_rel: str,
+    lang: str,
+    imp: RawImport,
+) -> Option<u32> {
+    let raw: str = imp.raw_target
+    if raw.len() == 0u64 { return .None }
+    let from_dir: str = dir_of_rel(norm_rel_path(from_rel))
+
+    // 1. Slash-relative imports (`./foo`, `../bar`, C `#include "local.h"`).
+    if raw.starts_with("./") || raw.starts_with("../") {
+        let joined: str = if from_dir.len() > 0u64 { "$from_dir/$raw" } else { raw }
+        if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
+        if imp.symbol.len() > 0u64 {
+            let with_sym: str = "$joined/${imp.symbol}"
+            if probe_exact_path(idx, with_sym) is .Some(fid) { return .Some(fid) }
+        }
+        return .None
+    }
+
+    // 2. Python leading-dot relative imports (`.utils`, `..common.types`, `.`).
+    if raw.starts_with(".") && !raw.contains("/") && !raw.contains("::") {
+        let b: [u8] = std.bytes.of_str(raw)
+        let dots: u64 = 0u64
+        while dots < b.len && b[dots] == '.' { dots += 1u64 }
+        let rest: str = std.text.from_utf8_slice(b[dots..b.len]) ?? ""
+        let .Some(base_dir) = ascend_dir(from_dir, dots - 1u64) else { return .None }
+        let slash: str = replace_str_all(rest, ".", "/")
+        let joined: str = if base_dir.len() == 0u64 {
+            slash
+        } else if slash.len() == 0u64 {
+            base_dir
+        } else {
+            "$base_dir/$slash"
+        }
+        if joined.len() > 0u64 {
+            if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
+            if imp.symbol.len() > 0u64 {
+                if probe_exact_path(idx, "$joined/${imp.symbol}") is .Some(fid) { return .Some(fid) }
+            }
+        } else if imp.symbol.len() > 0u64 {
+            if probe_exact_path(idx, imp.symbol) is .Some(fid) { return .Some(fid) }
+        }
+        return .None
+    }
+
+    // 3. Rust `crate::`, `super::`, `self::`, and `::` module paths.
+    if raw.contains("::") {
+        let (slash, hops) = strip_rust_prefix(raw)
+        if raw.starts_with("crate::") {
+            if probe_exact_path(idx, "src/$slash") is .Some(fid) { return .Some(fid) }
+            if probe_exact_path(idx, slash) is .Some(fid) { return .Some(fid) }
+            // Strip trailing item name (`crate::foo::bar::Item` -> `src/foo/bar.rs`).
+            let parent: str = dir_of_rel(slash)
+            if parent.len() > 0u64 {
+                if probe_exact_path(idx, "src/$parent") is .Some(fid) { return .Some(fid) }
+                if probe_exact_path(idx, parent) is .Some(fid) { return .Some(fid) }
+            }
+            return .None
+        }
+        if raw.starts_with("self::") || raw.starts_with("super::") {
+            let .Some(base_dir) = ascend_dir(from_dir, hops) else { return .None }
+            let joined: str = if base_dir.len() > 0u64 { "$base_dir/$slash" } else { slash }
+            if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
+            let parent: str = dir_of_rel(joined)
+            if parent.len() > 0u64 {
+                if probe_exact_path(idx, parent) is .Some(fid) { return .Some(fid) }
+            }
+            return .None
+        }
+        if probe_unique_suffix(idx, slash) is .Some(fid) { return .Some(fid) }
+        let parent: str = dir_of_rel(slash)
+        if parent.len() > 0u64 {
+            if probe_unique_suffix(idx, parent) is .Some(fid) { return .Some(fid) }
+        }
+        return .None
+    }
+
+    // 4. C/C++ local header includes relative to caller directory, then unique suffix.
+    if lang == "c" || lang == "cpp" || raw.ends_with(".h") || raw.ends_with(".hpp") || raw.ends_with(".hh") || raw.ends_with(".hxx") {
+        let joined: str = if from_dir.len() > 0u64 { "$from_dir/$raw" } else { raw }
+        if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
+        if probe_unique_suffix(idx, raw) is .Some(fid) { return .Some(fid) }
+        return .None
+    }
+
+    // 5. Dotted modules (Python `pkg.sub.mod`, Java `pkg.Class`, C# `Ns.Type`, Blood `spoor.graph`).
+    if !raw.contains("/") && raw.contains(".") {
+        let slash: str = replace_str_all(raw, ".", "/")
+        if probe_exact_path(idx, slash) is .Some(fid) { return .Some(fid) }
+        if probe_unique_suffix(idx, slash) is .Some(fid) { return .Some(fid) }
+        if imp.symbol.len() > 0u64 {
+            if probe_exact_path(idx, "$slash/${imp.symbol}") is .Some(fid) { return .Some(fid) }
+            if probe_unique_suffix(idx, "$slash/${imp.symbol}") is .Some(fid) { return .Some(fid) }
+        }
+        // Try directory-level package resolution (Go/Blood/Java package with unique symbol def).
+        if resolve_dir_with_symbol(idx, defs, slash, imp.symbol) is .Some(fid) { return .Some(fid) }
+        if lang == "blood" {
+            if resolve_dir_with_symbol(idx, defs, "src/$slash", imp.symbol) is .Some(fid) {
+                return .Some(fid)
+            }
+            let last: str = base_of_rel(slash)
+            if resolve_dir_with_symbol(idx, defs, "src/$last", imp.symbol) is .Some(fid) {
+                return .Some(fid)
+            }
+        }
+        // Java/Python `pkg.sub.Symbol`: strip trailing segment to find defining file.
+        let parent: str = dir_of_rel(slash)
+        if parent.len() > 0u64 {
+            if probe_exact_path(idx, parent) is .Some(fid) { return .Some(fid) }
+            if probe_unique_suffix(idx, parent) is .Some(fid) { return .Some(fid) }
+        }
+        return .None
+    }
+
+    // 6. Slash paths (Go module imports `example.com/repo/pkg/sub`, JS/TS alias paths).
+    let norm: str = norm_rel_path(raw)
+    if norm.len() == 0u64 { return .None }
+    if probe_exact_path(idx, norm) is .Some(fid) { return .Some(fid) }
+    if probe_unique_suffix(idx, norm) is .Some(fid) { return .Some(fid) }
+    // Go package directory suffix match against `tail_segments`.
+    let segs: Vec<str> = split_segments(norm)
+    if segs.len() >= 1u64 {
+        let dir_try: str = norm
+        if resolve_dir_with_symbol(idx, defs, dir_try, imp.symbol) is .Some(fid) { return .Some(fid) }
+        if segs.len() >= 2u64 {
+            let t2: str = tail_segments(norm, 2u64)
+            if resolve_dir_with_symbol(idx, defs, t2, imp.symbol) is .Some(fid) { return .Some(fid) }
+        }
+        if segs.len() >= 3u64 {
+            let t3: str = tail_segments(norm, 3u64)
+            if resolve_dir_with_symbol(idx, defs, t3, imp.symbol) is .Some(fid) { return .Some(fid) }
+        }
+    }
+    .None
+}
+
+// ---------------- call & inherit edge resolution ----------------
+
+priv fn record_call_edge(
+    mut call_map: Map<u64, (u32, u8)>,
+    from_def: u32,
+    to_def: u32,
+    line: u32,
+    conf: u8,
+) {
+    let k: u64 = edge_key(from_def, to_def)
+    match call_map.lookup(k) {
+        .None => call_map.insert(k, (line, conf)),
+        .Some((old_line, old_conf)) => {
+            if conf_stronger(conf, old_conf) || (conf == old_conf && line < old_line) {
+                call_map.insert(k, (line, conf))
+            }
+        },
+    }
+}
+
+priv fn record_inherit_edge(
+    mut inh_map: Map<u64, (u32, u8)>,
+    child_def: u32,
+    parent_def: u32,
+    line: u32,
+    conf: u8,
+) {
+    if child_def == parent_def { return }
+    let k: u64 = edge_key(child_def, parent_def)
+    match inh_map.lookup(k) {
+        .None => inh_map.insert(k, (line, conf)),
+        .Some((old_line, old_conf)) => {
+            if conf_stronger(conf, old_conf) || (conf == old_conf && line < old_line) {
+                inh_map.insert(k, (line, conf))
+            }
+        },
+    }
+}
+
+priv fn record_dep_edge(mut dep_map: Map<u64, u8>, from_file: u32, to_file: u32, conf: u8) {
+    let k: u64 = edge_key(from_file, to_file)
+    match dep_map.lookup(k) {
+        .None => dep_map.insert(k, conf),
+        .Some(old_conf) => {
+            if conf_stronger(conf, old_conf) { dep_map.insert(k, conf) }
+        },
+    }
+}
+
+priv fn find_caller_def(
+    defs: Vec<DefRec>,
+    local_defs: Vec<u32>,
+    caller: str,
+    line: u32,
+) -> Option<u32> {
+    if caller.len() > 0u64 {
+        // Exact qualified match (`Type.method` or top-level `fn`).
+        for did in local_defs {
+            let d: DefRec = defs[did.to_u64()].clone()
+            let qual: str = if d.enclosing.len() > 0u64 { "${d.enclosing}.${d.name}" } else { d.name }
+            if qual == caller { return .Some(did) }
+        }
+        // Fallback match by bare name.
+        for did in local_defs {
+            if defs[did.to_u64()].name == caller { return .Some(did) }
+        }
+    }
+    // Narrowest enclosing definition span containing `line`.
+    let best: u32 = AMBIGUOUS_ID
+    let best_span: u32 = std.u32.MAX
+    for did in local_defs {
+        let d: DefRec = defs[did.to_u64()].clone()
+        if line >= d.line && line <= d.end_line {
+            let span: u32 = d.end_line - d.line
+            if span <= best_span {
+                best = did
+                best_span = span
+            }
+        }
+    }
+    if best != AMBIGUOUS_ID { .Some(best) } else { .None }
+}
+
+priv fn find_type_def_in_file(defs: Vec<DefRec>, local_defs: Vec<u32>, name: str) -> Option<u32> {
+    let fallback: u32 = AMBIGUOUS_ID
+    for did in local_defs {
+        let d: DefRec = defs[did.to_u64()].clone()
+        if d.name == name {
+            if is_type_kind(d.kind) { return .Some(did) }
+            if fallback == AMBIGUOUS_ID { fallback = did }
+        }
+    }
+    if fallback != AMBIGUOUS_ID { .Some(fallback) } else { .None }
+}
+
+priv fn resolve_file_facts(
+    idx: ResolverIndex,
+    defs: Vec<DefRec>,
+    f: RawFileGraph,
+    mut call_map: Map<u64, (u32, u8)>,
+    mut dep_map: Map<u64, u8>,
+    mut inh_map: Map<u64, (u32, u8)>,
+) {
+    let fid: u32 = f.file_id
+    let local_defs: Vec<u32> = idx.fid_to_defs.lookup(fid) ?? []
+
+    // 1. Resolve file imports and record symbol->imported_files bindings.
+    let imported_files: Vec<u32> = []
+    let imported_set: Set<u32> = Set.new()
+    let sym_to_imp_files: Map<str, Vec<u32>> = Map.new()
+    for imp in f.imports {
+        if resolve_import_target(idx, defs, f.rel, f.lang, imp) is .Some(target_fid) {
+            record_dep_edge(mut dep_map, fid, target_fid, CONF_IMPORT_RESOLVED)
+            if imported_set.insert(target_fid) {
+                imported_files.push(target_fid)
+            }
+            if imp.symbol.len() > 0u64 {
+                match sym_to_imp_files.lookup(imp.symbol) {
+                    .None => sym_to_imp_files.insert(imp.symbol.clone(), [target_fid]),
+                    .Some(existing) => {
+                        if existing.len() < IMPORT_CALL_CAP {
+                            let next: Vec<u32> = existing.clone()
+                            next.push(target_fid)
+                            sym_to_imp_files.insert(imp.symbol.clone(), move next)
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    // 2. Resolve inheritance / implementation edges.
+    for inh in f.inherits {
+        let .Some(child_did) = find_type_def_in_file(defs, local_defs, inh.child) else { continue }
+        // Step 1: same-file scope -> CONF_SCOPE_RESOLVED.
+        if find_type_def_in_file(defs, local_defs, inh.parent) is .Some(parent_did) {
+            record_inherit_edge(mut inh_map, child_did, parent_did, inh.line, CONF_SCOPE_RESOLVED)
+            continue
+        }
+        // Step 2: imported files -> CONF_IMPORT_RESOLVED.
+        let found_imp: bool = false
+        for tfid in imported_files {
+            if idx.fid_to_defs.lookup(tfid) is .Some(tdefs) {
+                if find_type_def_in_file(defs, tdefs, inh.parent) is .Some(parent_did) {
+                    record_inherit_edge(mut inh_map, child_did, parent_did, inh.line, CONF_IMPORT_RESOLVED)
+                    found_imp = true
+                }
+            }
+        }
+        if found_imp { continue }
+        // Step 3: bounded repo-wide name match -> CONF_NAME_MATCH.
+        if !idx.name_overflow.contains(inh.parent) {
+            if idx.name_to_defs.lookup(inh.parent) is .Some(cands) {
+                if cands.len() > 0u64 && cands.len() <= NAME_MATCH_FANOUT_CAP {
+                    for pdid in cands {
+                        record_inherit_edge(mut inh_map, child_did, pdid, inh.line, CONF_NAME_MATCH)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Resolve call edges: scope_resolved -> import_resolved -> bounded name_match.
+    for cl in f.calls {
+        if cl.callee.len() == 0u64 { continue }
+        let .Some(from_did) = find_caller_def(defs, local_defs, cl.caller, cl.line) else { continue }
+        let caller_enc: str = defs[from_did.to_u64()].enclosing
+
+        // Step 1: same-file scope -> CONF_SCOPE_RESOLVED.
+        let scoped: Vec<u32> = []
+        if cl.qualifier.len() > 0u64 {
+            for did in local_defs {
+                let d: DefRec = defs[did.to_u64()].clone()
+                if d.enclosing == cl.qualifier && d.name == cl.callee {
+                    scoped.push(did)
+                }
+            }
+        } else {
+            // Prefer sibling method in same enclosing type, then top-level, then any local def.
+            if caller_enc.len() > 0u64 {
+                for did in local_defs {
+                    let d: DefRec = defs[did.to_u64()].clone()
+                    if d.enclosing == caller_enc && d.name == cl.callee {
+                        scoped.push(did)
+                    }
+                }
+            }
+            if scoped.len() == 0u64 {
+                for did in local_defs {
+                    let d: DefRec = defs[did.to_u64()].clone()
+                    if d.enclosing.len() == 0u64 && d.name == cl.callee {
+                        scoped.push(did)
+                    }
+                }
+            }
+            if scoped.len() == 0u64 {
+                for did in local_defs {
+                    if defs[did.to_u64()].name == cl.callee {
+                        scoped.push(did)
+                    }
+                }
+            }
+        }
+        if scoped.len() > 0u64 {
+            for tdid in scoped {
+                record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_SCOPE_RESOLVED)
+            }
+            continue
+        }
+
+        // Step 2: imported target file's matching def -> CONF_IMPORT_RESOLVED.
+        let imp_hits: Vec<u32> = []
+        let exact_sym_files: Vec<u32> = if cl.qualifier.len() > 0u64 {
+            sym_to_imp_files.lookup(cl.qualifier) ?? []
+        } else {
+            sym_to_imp_files.lookup(cl.callee) ?? []
+        }
+        for tfid in exact_sym_files {
+            if idx.fid_to_defs.lookup(tfid) is .Some(tdefs) {
+                for did in tdefs {
+                    if imp_hits.len() >= IMPORT_CALL_CAP { break }
+                    let d: DefRec = defs[did.to_u64()].clone()
+                    if cl.qualifier.len() > 0u64 {
+                        if d.name == cl.callee && (d.enclosing == cl.qualifier || d.enclosing.len() == 0u64) {
+                            imp_hits.push(did)
+                        }
+                    } else if d.name == cl.callee {
+                        imp_hits.push(did)
+                    }
+                }
+            }
+        }
+        if imp_hits.len() == 0u64 {
+            for tfid in imported_files {
+                if idx.fid_to_defs.lookup(tfid) is .Some(tdefs) {
+                    for did in tdefs {
+                        if imp_hits.len() >= IMPORT_CALL_CAP { break }
+                        let d: DefRec = defs[did.to_u64()].clone()
+                        if cl.qualifier.len() > 0u64 {
+                            if d.enclosing == cl.qualifier && d.name == cl.callee {
+                                imp_hits.push(did)
+                            }
+                        } else if d.name == cl.callee {
+                            imp_hits.push(did)
+                        }
+                    }
+                }
+            }
+        }
+        if imp_hits.len() > 0u64 {
+            for tdid in imp_hits {
+                record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_IMPORT_RESOLVED)
+            }
+            continue
+        }
+
+        // Step 3: unique/bounded repo-wide name match -> CONF_NAME_MATCH (cap <= 16).
+        if cl.qualifier.len() > 0u64 {
+            let qk: str = "${cl.qualifier}.${cl.callee}"
+            if !idx.qual_overflow.contains(qk) {
+                if idx.qual_to_defs.lookup(qk) is .Some(cands) {
+                    if cands.len() > 0u64 && cands.len() <= NAME_MATCH_FANOUT_CAP {
+                        for tdid in cands {
+                            record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_NAME_MATCH)
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        if !idx.name_overflow.contains(cl.callee) {
+            if idx.name_to_defs.lookup(cl.callee) is .Some(cands) {
+                if cands.len() > 0u64 && cands.len() <= NAME_MATCH_FANOUT_CAP {
+                    for tdid in cands {
+                        record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_NAME_MATCH)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn materialize_calls(call_map: Map<u64, (u32, u8)>) -> Vec<CallEdge> {
+    let keys: Vec<u64> = call_map.keys()
+    keys.sort()
+    let out: Vec<CallEdge> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if call_map.lookup(k) is .Some((line, conf)) {
+            let from_def: u32 = (k >> 32).to_u32()
+            let to_def: u32 = (k & 0xFFFF_FFFFu64).to_u32()
+            out.push(CallEdge { from_def: from_def, to_def: to_def, line: line, confidence: conf })
+        }
+    }
+    out
+}
+
+priv fn materialize_inherits(inh_map: Map<u64, (u32, u8)>) -> Vec<InheritEdge> {
+    let keys: Vec<u64> = inh_map.keys()
+    keys.sort()
+    let out: Vec<InheritEdge> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if inh_map.lookup(k) is .Some((line, conf)) {
+            let child_def: u32 = (k >> 32).to_u32()
+            let parent_def: u32 = (k & 0xFFFF_FFFFu64).to_u32()
+            out.push(InheritEdge { child_def: child_def, parent_def: parent_def, line: line, confidence: conf })
+        }
+    }
+    out
+}
+
+priv fn materialize_deps(dep_map: Map<u64, u8>) -> Vec<FileDepEdge> {
+    let keys: Vec<u64> = dep_map.keys()
+    keys.sort()
+    let out: Vec<FileDepEdge> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if dep_map.lookup(k) is .Some(conf) {
+            let from_file: u32 = (k >> 32).to_u32()
+            let to_file: u32 = (k & 0xFFFF_FFFFu64).to_u32()
+            out.push(FileDepEdge { from_file: from_file, to_file: to_file, confidence: conf })
+        }
+    }
+    out
+}
+
+// ---------------- cold graph.bgi builder ----------------
+
+/// Deterministically resolve and encode `files` into canonical `graph.bgi` bytes.
+pub fn encode_graph(base_tag: u64, created_ms: u64, files_in: Vec<RawFileGraph>) -> (Vec<u8>, GraphBuilt) {
+    let files: Vec<RawFileGraph> = files_in.clone()
+    files.sort_by_key({ (f: RawFileGraph) -> u32 => f.file_id })
+    let idx: ResolverIndex = ResolverIndex.new()
+    let defs: Vec<DefRec> = []
+    for i in 0u64..files.len() {
+        let f: RawFileGraph = files[i].clone()
+        idx.add_file(f.file_id, f.rel)
+        for df in f.defs {
+            let def_id: u32 = defs.len().to_u32()
+            let end_line: u32 = if df.end_line >= df.line { df.end_line } else { df.line }
+            let rec: DefRec = DefRec {
+                def_id: def_id,
+                file_id: f.file_id,
+                name: df.name.clone(),
+                kind: df.kind.clone(),
+                enclosing: df.enclosing.clone(),
+                line: df.line,
+                end_line: end_line,
+                sig_hash: df.sig_hash,
+                exported: df.exported,
+            }
+            idx.add_def(rec.clone())
+            defs.push(rec)
+        }
+    }
+
+    idx.index_file_defs(defs)
+    let call_map: Map<u64, (u32, u8)> = Map.new()
+    let dep_map: Map<u64, u8> = Map.new()
+    let inh_map: Map<u64, (u32, u8)> = Map.new()
+    for i in 0u64..files.len() {
+        resolve_file_facts(idx, defs, files[i].clone(), mut call_map, mut dep_map, mut inh_map)
+    }
+
+    let calls: Vec<CallEdge> = materialize_calls(call_map)
+    let file_deps: Vec<FileDepEdge> = materialize_deps(dep_map)
+    let inherits: Vec<InheritEdge> = materialize_inherits(inh_map)
+
+    let intern: Interner = Interner.new()
+    let files_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(files.len() * FILE_NODE_LEN)
+    for i in 0u64..files.len() {
+        let f: RawFileGraph = files[i].clone()
+        let path_off: u32 = intern.intern(norm_rel_path(f.rel))
+        files_buf.push_u32_le(f.file_id)
+        files_buf.push_u32_le(path_off)
+        files_buf.push_byte(lang_to_id(f.lang))
+        files_buf.push_byte(0u8)
+        files_buf.push_u16_le(0u16)
+    }
+
+    let defs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(defs.len() * DEF_REC_LEN)
+    for i in 0u64..defs.len() {
+        let d: DefRec = defs[i].clone()
+        let name_off: u32 = intern.intern(d.name)
+        let enc_off: u32 = intern.intern(d.enclosing)
+        let flags: u8 = if d.exported { DEF_FLAG_EXPORTED } else { 0u8 }
+        defs_buf.push_u64_le(d.sig_hash)
+        defs_buf.push_u32_le(d.file_id)
+        defs_buf.push_u32_le(name_off)
+        defs_buf.push_u32_le(enc_off)
+        defs_buf.push_u32_le(d.line)
+        defs_buf.push_u32_le(d.end_line)
+        defs_buf.push_byte(kind_to_id(d.kind))
+        defs_buf.push_byte(flags)
+        defs_buf.push_u16_le(0u16)
+    }
+
+    let calls_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(calls.len() * CALL_EDGE_LEN)
+    for e in calls {
+        calls_buf.push_u32_le(e.from_def)
+        calls_buf.push_u32_le(e.to_def)
+        calls_buf.push_u32_le(pack_line_conf(e.line, e.confidence))
+    }
+
+    let deps_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_deps.len() * FILE_DEP_LEN)
+    for e in file_deps {
+        deps_buf.push_u32_le(e.from_file)
+        deps_buf.push_u32_le(e.to_file)
+        deps_buf.push_byte(e.confidence)
+        deps_buf.push_byte(0u8)
+        deps_buf.push_u16_le(0u16)
+    }
+
+    let inh_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inherits.len() * INHERIT_EDGE_LEN)
+    for e in inherits {
+        inh_buf.push_u32_le(e.child_def)
+        inh_buf.push_u32_le(e.parent_def)
+        inh_buf.push_u32_le(pack_line_conf(e.line, e.confidence))
+    }
+
+    let files_off: u64 = GRAPH_HDR_LEN
+    let defs_off: u64 = files_off + files_buf.len()
+    let calls_off: u64 = defs_off + defs_buf.len()
+    let file_deps_off: u64 = calls_off + calls_buf.len()
+    let inherits_off: u64 = file_deps_off + deps_buf.len()
+    let strings_off: u64 = inherits_off + inh_buf.len()
+    let strings_end: u64 = strings_off + intern.buf.len()
+    let total_len: u64 = strings_end + TRAILER_LEN
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(GRAPH_MAGIC)
+    out.push_u32_le(GRAPH_FORMAT_VERSION)
+    out.push_u32_le(0u32)
+    out.push_u64_le(base_tag)
+    out.push_u64_le(created_ms)
+    out.push_u32_le(files.len().to_u32())
+    out.push_u32_le(defs.len().to_u32())
+    out.push_u32_le(calls.len().to_u32())
+    out.push_u32_le(file_deps.len().to_u32())
+    out.push_u32_le(inherits.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u64_le(files_off)
+    out.push_u64_le(defs_off)
+    out.push_u64_le(calls_off)
+    out.push_u64_le(file_deps_off)
+    out.push_u64_le(inherits_off)
+    out.push_u64_le(strings_off)
+    out.push_u64_le(strings_end)
+    out.push_u64_le(0u64)
+    let hdr_hash: u64 = graph_header_hash(out.view_of(), total_len)
+    out.push_u64_le(hdr_hash)
+    out.push_bytes(files_buf.view_of())
+    out.push_bytes(defs_buf.view_of())
+    out.push_bytes(calls_buf.view_of())
+    out.push_bytes(deps_buf.view_of())
+    out.push_bytes(inh_buf.view_of())
+    out.push_bytes(intern.buf.view_of())
+    out.push_bytes(GRAPH_TRAILER)
+
+    let stats: GraphBuilt = GraphBuilt {
+        files: files.len(),
+        defs: defs.len(),
+        calls: calls.len(),
+        file_deps: file_deps.len(),
+        inherits: inherits.len(),
+        bytes: total_len,
+        build_ms: 0u64,
+    }
+    (std.bytes.Bytes.into_vec(move out), stats)
+}
+
+/// Build `graph.bgi` atomically (temp + fsync + rename) inside `idx_dir`.
+pub fn build_graph_in(
+    idx_dir: str,
+    base_tag: u64,
+    files: Vec<RawFileGraph>,
+) -> GraphBuilt needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let t0: u64 = spoor.index.now_ms()
+    std.sys.Fs.make_dir_all(idx_dir)?
+    let (bytes, stats0) = encode_graph(base_tag, spoor.index.wall_ms(), files)
+    let dest: str = graph_path_in(idx_dir)
+    let tmp: str = "$dest.tmp.${std.sys.Process.pid()}"
+    spoor.index.write_synced_atomic(tmp, dest, bytes.view_of())?
+    GraphBuilt { files: stats0.files, defs: stats0.defs, calls: stats0.calls, file_deps: stats0.file_deps, inherits: stats0.inherits, bytes: stats0.bytes, build_ms: spoor.index.now_ms() - t0 }
+}
+
+// ---------------- snapshot merge (base graph.bgi + live GraphOverlay) ----------------
+
+priv fn find_replacement_def(
+    old_d: DefRec,
+    new_fid: u32,
+    new_exact: Map<str, u32>,
+    new_named: Map<str, u32>,
+) -> Option<u32> {
+    let exact_key: str = "$new_fid\0${old_d.enclosing}\0${old_d.name}\0${old_d.kind}"
+    if new_exact.lookup(exact_key) is .Some(did) { return .Some(did) }
+    let name_key: str = "$new_fid\0${old_d.enclosing}\0${old_d.name}"
+    if new_named.lookup(name_key) is .Some(did) { return .Some(did) }
+    .None
+}
+
+/// Decode `graph.bgi` bytes bound to `base_tag`, apply optional `GraphOverlay`
+/// (dropping tombstoned files, remapping replaced paths' incoming edges, and
+/// re-resolving overlay edges deterministically against `base + overlay`), and
+/// assemble a CSR-indexed `GraphSnapshot`.
+pub fn snapshot_from_bytes(
+    base_bytes: [u8],
+    base_tag: u64,
+    ov_opt: Option<GraphOverlay>,
+) -> GraphSnapshot fails { spoor.index.Fault } {
+    let base: DecodedBaseGraph = decode_base_graph(base_bytes, base_tag)?
+    let has_ov: bool = match ov_opt {
+        .None => false,
+        .Some(ov) => ov.tombstones.len() > 0u64 || ov.files.len() > 0u64,
+    }
+    if !has_ov {
+        return assemble_snapshot(
+            base_tag,
+            true,
+            base.file_ids,
+            move base.file_paths,
+            move base.file_langs,
+            move base.defs,
+            move base.calls,
+            move base.file_deps,
+            move base.inherits,
+        )
+    }
+    let .Some(ov) = ov_opt else { fail spoor.index.Fault.Damaged }
+
+    // Collect live overlay files (a tombstone placed after add_file wins).
+    let live_ov: Vec<RawFileGraph> = []
+    let dead_base_fids: Set<u32> = Set.new()
+    let rel_to_new_fid: Map<str, u32> = Map.new()
+    ov.tombstones.for_each({ tid: u32 =>
+        let _ = dead_base_fids.insert(tid)
+    })
+    for i in 0u64..ov.files.len() {
+        let entry: GraphOverlayFile = ov.files[i].clone()
+        if ov.tombstones.contains(entry.file_id) { continue }
+        let _ = dead_base_fids.insert(entry.file_id)
+        let norm: str = norm_rel_path(entry.facts.rel)
+        if norm.len() > 0u64 { rel_to_new_fid.insert(norm, entry.file_id) }
+        live_ov.push(entry.facts)
+    }
+
+    // Track tombstoned base files that were replaced at the same repo-relative path.
+    let replaced_fids: Map<u32, u32> = Map.new()
+    let file_ids: Vec<u32> = []
+    let file_paths: Map<u32, str> = Map.new()
+    let file_langs: Map<u32, str> = Map.new()
+    let idx: ResolverIndex = ResolverIndex.new()
+
+    for fid in base.file_ids {
+        if dead_base_fids.contains(fid) {
+            if base.file_paths.lookup(fid) is .Some(old_rel) {
+                if rel_to_new_fid.lookup(norm_rel_path(old_rel)) is .Some(new_fid) {
+                    replaced_fids.insert(fid, new_fid)
+                }
+            }
+            continue
+        }
+        let rel: str = base.file_paths.lookup(fid) ?? ""
+        let lang: str = base.file_langs.lookup(fid) ?? ""
+        file_ids.push(fid)
+        file_paths.insert(fid, rel.clone())
+        file_langs.insert(fid, lang)
+        idx.add_file(fid, rel)
+    }
+
+    let defs: Vec<DefRec> = []
+    let base_def_to_new: Vec<u32> = Vec.filled(base.defs.len(), AMBIGUOUS_ID)
+    for di in 0u64..base.defs.len() {
+        let d: DefRec = base.defs[di].clone()
+        if dead_base_fids.contains(d.file_id) { continue }
+        let new_id: u32 = defs.len().to_u32()
+        base_def_to_new[di] = new_id
+        let nd: DefRec = DefRec {
+            def_id: new_id,
+            file_id: d.file_id,
+            name: d.name,
+            kind: d.kind,
+            enclosing: d.enclosing,
+            line: d.line,
+            end_line: d.end_line,
+            sig_hash: d.sig_hash,
+            exported: d.exported,
+        }
+        idx.add_def(nd.clone())
+        defs.push(nd)
+    }
+
+    // Append live overlay files and definitions.
+    let new_exact: Map<str, u32> = Map.new()
+    let new_named: Map<str, u32> = Map.new()
+    for i in 0u64..live_ov.len() {
+        let f: RawFileGraph = live_ov[i].clone()
+        let norm: str = norm_rel_path(f.rel)
+        file_ids.push(f.file_id)
+        file_paths.insert(f.file_id, norm.clone())
+        file_langs.insert(f.file_id, f.lang)
+        idx.add_file(f.file_id, norm)
+        for df in f.defs {
+            let new_id: u32 = defs.len().to_u32()
+            let end_line: u32 = if df.end_line >= df.line { df.end_line } else { df.line }
+            let nd: DefRec = DefRec {
+                def_id: new_id,
+                file_id: f.file_id,
+                name: df.name.clone(),
+                kind: df.kind.clone(),
+                enclosing: df.enclosing.clone(),
+                line: df.line,
+                end_line: end_line,
+                sig_hash: df.sig_hash,
+                exported: df.exported,
+            }
+            new_exact.insert("${f.file_id}\0${df.enclosing}\0${df.name}\0${df.kind}", new_id)
+            new_named.insert("${f.file_id}\0${df.enclosing}\0${df.name}", new_id)
+            idx.add_def(nd.clone())
+            defs.push(nd)
+        }
+    }
+
+    // Retain surviving base edges (remapping incoming edges to replaced paths when the def survives).
+    idx.index_file_defs(defs)
+    let call_map: Map<u64, (u32, u8)> = Map.new()
+    let dep_map: Map<u64, u8> = Map.new()
+    let inh_map: Map<u64, (u32, u8)> = Map.new()
+
+    for e in base.file_deps {
+        if dead_base_fids.contains(e.from_file) { continue }
+        let target: u32 = if dead_base_fids.contains(e.to_file) {
+            let .Some(rf) = replaced_fids.lookup(e.to_file) else { continue }
+            rf
+        } else {
+            e.to_file
+        }
+        record_dep_edge(mut dep_map, e.from_file, target, e.confidence)
+    }
+
+    for e in base.calls {
+        let f_new: u32 = base_def_to_new[e.from_def.to_u64()]
+        if f_new == AMBIGUOUS_ID { continue }
+        let t_new: u32 = base_def_to_new[e.to_def.to_u64()]
+        if t_new == AMBIGUOUS_ID {
+            let old_t: DefRec = base.defs[e.to_def.to_u64()].clone()
+            let .Some(rf) = replaced_fids.lookup(old_t.file_id) else { continue }
+            let .Some(mapped) = find_replacement_def(old_t, rf, new_exact, new_named) else { continue }
+            t_new = mapped
+        }
+        record_call_edge(mut call_map, f_new, t_new, e.line, e.confidence)
+    }
+
+    for e in base.inherits {
+        let c_new: u32 = base_def_to_new[e.child_def.to_u64()]
+        if c_new == AMBIGUOUS_ID { continue }
+        let p_new: u32 = base_def_to_new[e.parent_def.to_u64()]
+        if p_new == AMBIGUOUS_ID {
+            let old_p: DefRec = base.defs[e.parent_def.to_u64()].clone()
+            let .Some(rf) = replaced_fids.lookup(old_p.file_id) else { continue }
+            let .Some(mapped) = find_replacement_def(old_p, rf, new_exact, new_named) else { continue }
+            p_new = mapped
+        }
+        record_inherit_edge(mut inh_map, c_new, p_new, e.line, e.confidence)
+    }
+
+    // Re-resolve every live overlay file against the merged `base + overlay` world.
+    for i in 0u64..live_ov.len() {
+        resolve_file_facts(idx, defs, live_ov[i].clone(), mut call_map, mut dep_map, mut inh_map)
+    }
+
+    assemble_snapshot(
+        base_tag,
+        true,
+        file_ids,
+        move file_paths,
+        move file_langs,
+        move defs,
+        move materialize_calls(call_map),
+        move materialize_deps(dep_map),
+        move materialize_inherits(inh_map),
+    )
+}

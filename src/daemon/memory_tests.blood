@@ -102,6 +102,12 @@ test "a line is in context only if it reads as it did" {
     let unproven: RecallReply = RecallReply { era: 1, watch: 8, files: [Recalled { version: 5, state: .Unproven, lines: [] }] }
     mark(mut h, "s", "/r", unproven)
     assert h.files[0].sent == .Unproven && !h.files[0].shown[0].in_context
+    // Deleted files previously sent are surfaced in Found.deleted_since_sent.
+    let d: spoor.search.Found = found()
+    let deleted: RecallReply = RecallReply { era: 1, watch: 7, files: [Recalled { version: 5, state: .Deleted, lines: [] }], deleted_paths: ["gone.rs"] }
+    mark(mut d, "s", "/r", deleted)
+    assert d.files[0].sent == .Deleted && !d.files[0].shown[0].in_context
+    assert d.deleted_since_sent == ["gone.rs"]
 }
 
 test "what is asked and told about the memory arrives as it was sent" {
@@ -109,13 +115,14 @@ test "what is asked and told about the memory arrives as it was sent" {
     let a: Cursor = Cursor.new(encode_recall_req(tok, RecallRequest { repo_root: "/r", session: "año", versions: [5, 6] }), 33)
     let q: RecallRequest = decode_recall_req(mut a)?
     assert q.repo_root == "/r" && q.session == "año" && q.versions == [5, 6]
-    let states: [spoor.search.Sent; 4] = [.Never, .Same, .Changed, .Unproven]
-    let reply: RecallReply = RecallReply { era: 3, watch: 7, files: [] }
+    let states: [spoor.search.Sent; 5] = [.Never, .Same, .Changed, .Unproven, .Deleted]
+    let reply: RecallReply = RecallReply { era: 3, watch: 7, files: [], deleted_paths: ["old.rs", "sub/gone.py"] }
     for s in states { reply.files.push(Recalled { version: 5, state: s, lines: [(1, std.u64.MAX)] }) }
     let b: Cursor = Cursor.new(encode_recalled(reply), 1)
     let r: RecallReply = decode_recalled(mut b)?
-    assert r.era == 3 && r.watch == 7 && r.files.len() == 4 && r.files[2].lines == [(1, std.u64.MAX)]
-    for i in 0..4 { assert r.files[i].state == states[i] }
+    assert r.era == 3 && r.watch == 7 && r.files.len() == 5 && r.files[2].lines == [(1, std.u64.MAX)]
+    for i in 0..5 { assert r.files[i].state == states[i] }
+    assert r.deleted_paths == ["old.rs", "sub/gone.py"]
     let served: spoor.search.Served = spoor.search.Served { memory: spoor.search.Memory { session: "s", repo: "/r", era: 3, watch: 7 }, asked_ms: 9, files: [(5, [(1, 10), (2, 20)])] }
     let raw: Vec<u8> = encode_remember_req(tok, served)
     let c: Cursor = Cursor.new(raw.clone(), 33)

@@ -108,7 +108,7 @@ test "stale entries add up until they force a rebuild" {
     }
 }
 
-priv fn refusal(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn refusal(root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     try { let _ = nominate_mmap(root, "", root, ["needle"])?; "" } catch { Unusable { why: w } => w }
 }
 

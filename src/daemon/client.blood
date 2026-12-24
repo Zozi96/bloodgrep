@@ -214,6 +214,16 @@ pub fn try_search(
         nominate_only: false,
         mtime: spoor.search.wants_mtime(options),
         limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
+        hidden: options.filters.hidden,
+        globs: options.filters.globs.clone(),
+        types: options.filters.types.clone(),
+        types_not: options.filters.types_not.clone(),
+        before_ctx: options.before_ctx,
+        after_ctx: options.after_ctx,
+        expr: options.expr.clone(),
+        must: options.must.clone(),
+        must_not: options.must_not.clone(),
+        near_lines: options.near_lines,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_SEARCH_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
@@ -246,11 +256,140 @@ pub fn try_nominate(
         nominate_only: true,
         mtime: spoor.search.wants_mtime(options),
         limit_ms: if options.deadline_ms > 0 { time_left(options, std.u64.MAX)? } else { 0 },
+        hidden: options.filters.hidden,
+        globs: options.filters.globs.clone(),
+        types: options.filters.types.clone(),
+        types_not: options.filters.types_not.clone(),
+        before_ctx: options.before_ctx,
+        after_ctx: options.after_ctx,
+        expr: options.expr.clone(),
+        must: options.must.clone(),
+        must_not: options.must_not.clone(),
+        near_lines: options.near_lines,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_NOMINATE_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?
     match (try decode_nominate(mut cur)) {
         .Ok(n) => .Ok(move n),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+/// Read a single file from an already-running daemon's `GlobalCache` RAM
+/// (never spawns a daemon on miss). Callers fall back to disk on `.Err`.
+pub fn try_read_file(
+    version: str,
+    repo_root: str,
+    rel_path: str,
+) -> std.Result<ReadFileResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_read_file_with(info, repo_root, rel_path)
+}
+
+/// `Env`-free variant of `try_read_file` safe to call inside `PoolTasks` worker threads.
+pub fn try_read_file_with(
+    info: DaemonInfo,
+    repo_root: str,
+    rel_path: str,
+) -> std.Result<ReadFileResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let req: ReadFileRequest = ReadFileRequest { repo_root: repo_root.clone(), rel_path: rel_path.clone() }
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_read_file_req(info.token, req), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_read_file_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+/// List all live repository files straight from an already-running daemon's RAM
+/// (`base` + `overlay` minus tombstones, zero disk walk). Never spawns a daemon.
+pub fn try_list_files(
+    version: str,
+    repo_root: str,
+    include_hidden: bool,
+) -> std.Result<FindFilesResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    let req: FindFilesRequest = FindFilesRequest { repo_root: repo_root.clone(), include_hidden: include_hidden }
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_find_files_req(info.token, req), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_find_files_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+/// Fetch journaled added/modified/deleted entries since `since_ms` from an
+/// already-running daemon after a synchronous watcher drain. Never spawns a daemon.
+pub fn try_changes(
+    version: str,
+    repo_root: str,
+    since_ms: u64,
+) -> std.Result<ChangesResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_changes_with(info, repo_root, since_ms)
+}
+
+/// `Env`-free variant of `try_changes` safe to call inside worker threads.
+pub fn try_changes_with(
+    info: DaemonInfo,
+    repo_root: str,
+    since_ms: u64,
+) -> std.Result<ChangesResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_changes_req(info.token, repo_root, since_ms), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_changes_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+/// Execute a warm Code Graph query against a running daemon (`OP_GRAPH = 18u8`).
+pub fn try_graph(
+    version: str,
+    req: GraphRequest,
+) -> std.Result<GraphResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_graph_with(info, req)
+}
+
+/// `Env`-free variant of `try_graph`.
+pub fn try_graph_with(
+    info: DaemonInfo,
+    req: GraphRequest,
+) -> std.Result<GraphResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_graph_req(info.token, req), CLIENT_NOMINATE_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_graph_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(e.why),
+    }
+}
+
+/// Synchronously refresh touched files in a running daemon after a Structured Edit (`OP_APPLY_REFRESH = 19u8`).
+pub fn try_apply_refresh(
+    version: str,
+    repo_root: str,
+    touched_rels: Vec<str>,
+) -> std.Result<ApplyRefreshResponse, str> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
+    let info: DaemonInfo = read_info(runtime_dir()) ?? return .Err("daemon unavailable")
+    if info.version != version { return .Err("daemon version mismatch") }
+    try_apply_refresh_with(info, repo_root, touched_rels)
+}
+
+/// `Env`-free variant of `try_apply_refresh`.
+pub fn try_apply_refresh_with(
+    info: DaemonInfo,
+    repo_root: str,
+    touched_rels: Vec<str>,
+) -> std.Result<ApplyRefreshResponse, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let resp: Vec<u8> = send_rpc_timeout(info, encode_apply_refresh_req(info.token, repo_root, touched_rels), CLIENT_SEARCH_TIMEOUT_MS)?
+    let cur: Cursor = check_status(move resp)?
+    match (try decode_apply_refresh_resp(mut cur)) {
+        .Ok(r) => .Ok(move r),
         .Err(e) => .Err(e.why),
     }
 }
@@ -266,6 +405,53 @@ pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, optio
     let .Ok(resp) = move send_rpc_timeout(info, encode_recall_req(info.token, req), ms) else { return }
     let .Ok(cur) = move check_status(move resp) else { return }
     if (try decode_recalled(mut cur)) is .Ok(reply) { mark(mut found, session, repo_root, reply) }
+}
+
+pub struct FileRecall {
+    pub memory: spoor.search.Memory,
+    pub state: spoor.search.Sent,
+    pub lines: Vec<(u64, u64)>,
+    pub deleted_paths: Vec<str>,
+}
+
+/// Recall a single file's remembered `(line, fingerprint)` pairs plus any
+/// previously sent paths that were deleted since last seen.
+pub fn recall_file_raw_full(
+    repo_root: str,
+    session: str,
+    version: u64,
+    watched: spoor.search.Watched,
+) -> Option<FileRecall> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    if session.len() == 0u64 || version == 0u64 { return .None }
+    let .Some(info) = read_info(runtime_dir()) else { return .None }
+    let req: RecallRequest = RecallRequest { repo_root: repo_root.clone(), session: session.clone(), versions: [version] }
+    let .Ok(resp) = move send_rpc_timeout(info, encode_recall_req(info.token, req), CLIENT_MEMORY_TIMEOUT_MS) else { return .None }
+    let .Ok(cur) = move check_status(move resp) else { return .None }
+    let .Ok(reply) = move (try decode_recalled(mut cur)) else { return .None }
+    let straddled: bool = reply.watch != watched.watch
+    let eff_watch: u64 = if straddled { 0u64 } else { reply.watch }
+    let mem: spoor.search.Memory = spoor.search.Memory { session: session.clone(), repo: repo_root.clone(), era: reply.era, watch: eff_watch }
+    let deleted: Vec<str> = reply.deleted_paths.clone()
+    for f in reply.files {
+        if f.version == version {
+            let st: spoor.search.Sent = if straddled && f.state == .Same { .Unproven } else { f.state }
+            let lines: Vec<(u64, u64)> = if st == .Same { f.lines.clone() } else { [] }
+            return .Some(FileRecall { memory: move mem, state: st, lines: move lines, deleted_paths: move deleted })
+        }
+    }
+    .Some(FileRecall { memory: move mem, state: .Never, lines: [], deleted_paths: move deleted })
+}
+
+/// Recall a single file's remembered `(line, fingerprint)` pairs from the daemon
+/// using the existing `OP_RECALL` RPC with honest `watch` + `Ident` proof.
+pub fn recall_file_raw(
+    repo_root: str,
+    session: str,
+    version: u64,
+    watched: spoor.search.Watched,
+) -> Option<(spoor.search.Memory, spoor.search.Sent, Vec<(u64, u64)>)> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    let fr: FileRecall = recall_file_raw_full(repo_root, session, version, watched)?
+    .Some((move fr.memory, fr.state, move fr.lines))
 }
 
 /// Tell the daemon what a page sent. If that fails, it is sent again.

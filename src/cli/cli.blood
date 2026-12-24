@@ -15,6 +15,17 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  spoor def <name> [path] [options] | --outline <file>")
     std.sys.Stdio.eprintln("  spoor refs|callers|callees <name> [path] [options]")
     std.sys.Stdio.eprintln("  spoor explore <name> [path] [options]")
+    std.sys.Stdio.eprintln("  spoor files [query] [path] [options]")
+    std.sys.Stdio.eprintln("  spoor read <file[#Lline|:start-end]> [options]")
+    std.sys.Stdio.eprintln("  spoor changes [--mode files|dangling|symbols] [path] [options]")
+    std.sys.Stdio.eprintln("  spoor impact <target|--changed> [path] [--hops N] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor path <from> <to> [path] [--max-depth N] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor deps [file] [path] [--mode importers|dependencies|cycles|all] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor dead [path] [--scope PREFIX] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor arch [path] [--top N] [--budget N] [--json]")
+    std.sys.Stdio.eprintln("  spoor rename <old> <new> [path] [--apply] [--dry-run] [--include-strings] [--include-comments] [-g GLOB] [-t TYPE] [-T TYPE] [--json]")
+    std.sys.Stdio.eprintln("  spoor replace <pattern> <replacement> [path] [-F] [-g GLOB] [-t TYPE] [-T TYPE] [--apply] [--dry-run] [--json]")
+    std.sys.Stdio.eprintln("  spoor edit <file> <symbol> --expected-hash H [--body CODE|--body-file FILE] [--insert-after] [--dry-run] [--json]")
     std.sys.Stdio.eprintln("  spoor index [path] [--rebuild] [--no-daemon]")
     std.sys.Stdio.eprintln("  spoor status [path]")
     std.sys.Stdio.eprintln("  spoor drop [path]")
@@ -24,11 +35,14 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  spoor hook <pre-tool|session-start> [--agent NAME]")
     std.sys.Stdio.eprintln("  spoor uninstall [--keep-integrations] [--dry-run] [--yes]")
     std.sys.Stdio.eprintln("  spoor mcp [--timeout SECONDS]")
-    std.sys.Stdio.eprintln("search options: -i --ignore-case, -F --fixed-strings, -w --word-regexp")
+    std.sys.Stdio.eprintln("search options: -i --ignore-case, -F --fixed-strings, -w --word-regexp, -U --multiline")
+    std.sys.Stdio.eprintln("                -g --glob GLOB, -t --type TYPE, -T --type-not TYPE (repeatable)")
+    std.sys.Stdio.eprintln("                -A --after-context N, -B --before-context N, -C --context N")
+    std.sys.Stdio.eprintln("                --and TERM, --not TERM, --near N, --expr EXPR")
     std.sys.Stdio.eprintln("                --budget N (alias --max-tokens), --max-per-file N,")
     std.sys.Stdio.eprintln("                --max-files N, --max-line-chars N")
     std.sys.Stdio.eprintln("                --include-noise --hidden --no-ignore")
-    std.sys.Stdio.eprintln("                --json --files-only -l --files-with-matches")
+    std.sys.Stdio.eprintln("                --json [--schema v1|v2] --files-only -l --files-with-matches")
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
     std.sys.Stdio.eprintln("                --order ranked|walk|recent, --cursor TOKEN, --overview, --no-overview")
     std.sys.Stdio.eprintln("                --modified-since TIME (90m, 2h, 3d, 2026-12-24), --changed-this-session")
@@ -39,8 +53,11 @@ pub fn usage(version: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                --scan --index --no-daemon --fresh")
     std.sys.Stdio.eprintln("refs options:   --json --budget N --max-per-file N --max-files N --max-line-chars N")
     std.sys.Stdio.eprintln("                --hidden --no-ignore --include-noise --scan --index --no-daemon --fresh --stats")
-    std.sys.Stdio.eprintln("explore opts:   --json --budget N (default 1000) --max-files N --max-line-chars N")
+    std.sys.Stdio.eprintln("explore opts:   --graph --json --budget N (default 1000) --max-files N --max-line-chars N")
     std.sys.Stdio.eprintln("                --hidden --no-ignore --include-noise --scan --index --no-daemon --fresh --stats")
+    std.sys.Stdio.eprintln("files options:  -g --glob GLOB, -t --type TYPE, -T --type-not TYPE, --hidden, --budget N, --max-files N, --json")
+    std.sys.Stdio.eprintln("read options:   -C --context N, --enclosing, --symbol NAME, --outline, --budget N, --max-line-chars N, --json, --session NAME, --seen refs|delta|full")
+    std.sys.Stdio.eprintln("changes opts:   --mode files|dangling|symbols, --since MS, --deleted REL, --removed-def NAME, --budget N, --json, --no-daemon")
 }
 
 pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
@@ -86,6 +103,8 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
             rules.fixed = true
         } else if a == "-w" || a == "--word-regexp" {
             rules.word = true
+        } else if a == "-U" || a == "--multiline" {
+            rules.multiline = true
         } else if a == "--include-noise" {
             options.filters.include_noise = true
         } else if a == "--hidden" {
@@ -116,6 +135,32 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
             options.window.session = true
         } else if a == "--stats" {
             want_stats = true
+        } else if a == "-g" || a == "--glob" || a == "-t" || a == "--type" || a == "-T" || a == "--type-not" || a == "--and" || a == "--not" || a == "--expr" || a == "--schema" {
+            if i + 1 >= args.len() {
+                complain("spoor search: $a needs a value")
+                return 2
+            }
+            let v: str = args[i + 1].clone()
+            if a == "-g" || a == "--glob" {
+                options.filters.globs.push(v)
+            } else if a == "-t" || a == "--type" {
+                options.filters.types.push(v)
+            } else if a == "-T" || a == "--type-not" {
+                options.filters.types_not.push(v)
+            } else if a == "--and" {
+                options.must.push(v)
+            } else if a == "--not" {
+                options.must_not.push(v)
+            } else if a == "--expr" {
+                options.expr = v
+            } else if a == "--schema" {
+                let .Some(sv) = spoor.budget.parse_schema(v) else {
+                    complain("spoor search: --schema is v1 or v2, not $v")
+                    return 2
+                }
+                shape.schema = sv
+            }
+            i += 1
         } else if a == "--cursor" || a == "--order" || a == "--also" || a == "--modified-since" || a == "--timeout" || a == "--session" || a == "--seen" {
             if i + 1 >= args.len() {
                 complain("spoor search: $a needs a value")
@@ -163,16 +208,26 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
                 return 2
             }
             i += 1
-        } else if a == "--budget" || a == "--max-tokens" || a == "--max-per-file" || a == "--max-files" || a == "--max-line-chars" {
+        } else if a == "--budget" || a == "--max-tokens" || a == "--max-per-file" || a == "--max-files" || a == "--max-line-chars" || a == "-A" || a == "--after-context" || a == "-B" || a == "--before-context" || a == "-C" || a == "--context" || a == "--near" {
             if i + 1 >= args.len() {
                 complain("spoor search: $a needs a value")
                 return 2
             }
-            let v: u64 = std.num.parse_u64(args[i + 1]) ?? 0
+            let v: u64 = std.num.parse_u64(args[i + 1]) ?? {
+                complain("spoor search: $a needs a whole number, not ${args[i + 1]}")
+                return 2
+            }
             if a == "--budget" || a == "--max-tokens" { shape.max_tokens = v }
             if a == "--max-per-file" { options.max_per_file = v }
             if a == "--max-files" { shape.max_files = v }
             if a == "--max-line-chars" { options.max_line_chars = v }
+            if a == "-A" || a == "--after-context" { options.after_ctx = v }
+            if a == "-B" || a == "--before-context" { options.before_ctx = v }
+            if a == "-C" || a == "--context" {
+                options.before_ctx = v
+                options.after_ctx = v
+            }
+            if a == "--near" { options.near_lines = v }
             i += 1
         } else if a.starts_with("-") && a.len() > 1 {
             complain("spoor search: unknown option $a")
@@ -189,7 +244,17 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         }
         i += 1
     }
-    if !have_pattern {
+    if options.expr.len() > 0 && have_pattern && !have_root {
+        // With `--expr`, a single positional argument is the root path.
+        root = pattern.clone()
+        have_root = true
+        pattern = ""
+        have_pattern = false
+    } else if options.expr.len() > 0 && have_pattern && have_root {
+        complain("spoor search: cannot combine positional <pattern> with --expr")
+        return 2
+    }
+    if !have_pattern && options.expr.len() == 0 {
         complain("spoor search: missing <pattern>")
         usage(version)
         return 2
@@ -217,6 +282,10 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         return 2
     }
     if also.len() > 0 {
+        if options.expr.len() > 0 || options.must.len() > 0 || options.must_not.len() > 0 || options.near_lines > 0 {
+            complain("spoor search: --also cannot be combined with --expr/--and/--not/--near")
+            return 2
+        }
         if token.is_some() {
             complain("spoor search: a cursor belongs to one search; repeat it without --also")
             return 2
@@ -230,7 +299,22 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         for p in also { patterns.push(p.clone()) }
         return search_all(version, patterns, rules, root, options, shape, order ?? .Ranked, since, overview, no_daemon, limit_s ?? MCP_TIMEOUT_S, session)
     }
-    let q: spoor.query.Query = try { spoor.query.compile(pattern, rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => {
+    let maybe_expr: Option<spoor.query.QueryExpr> = match spoor.query.compile_opt_expr(pattern, options.expr, options.must, options.must_not, options.near_lines, rules) {
+        .Ok(me) => move me,
+        .Err(why) => {
+            complain("spoor search: $why")
+            return 2
+        },
+    }
+    let qpat: str = if have_pattern {
+        pattern.clone()
+    } else if maybe_expr is .Some(qe) {
+        let p: str = spoor.query.expr_primary_pattern(qe)
+        if p.len() > 0u64 { p } else { "." }
+    } else {
+        "."
+    }
+    let q: spoor.query.Query = try { spoor.query.compile(qpat, rules)? } catch { spoor.query.Refused { from: f, to: t, why: w } => {
         complain("spoor: regex refused from=${f} to=${t} why=$w")
         return 2
     } }
@@ -261,9 +345,9 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         return 2
     } }
     if paged { options = spoor.budget.collecting(options) }
-    let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: pattern.clone(), rules: rules, root: root.clone(), options: options.clone(), took_ms: 0 }
+    let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: qpat.clone(), rules: rules, root: root.clone(), options: options.clone(), took_ms: 0 }
     let started_ms: u64 = now_ms()
-    if root_is_dir && !force_scan && !no_daemon && !options.filters.hidden && !options.filters.no_ignore && !options.filters.include_noise {
+    if root_is_dir && !force_scan && !no_daemon && !options.filters.no_ignore && !options.filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             if spoor.daemon.try_search(version, repo_root, rel_prefix, root, pattern, rules, options) is .Ok(found) {
                 match found.route {
@@ -280,7 +364,7 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         complain(NO_SESSION)
         return 2
     }
-    let plan: spoor.search.Plan = spoor.search.plan(root, q, options)
+    let plan: spoor.search.Plan = spoor.search.plan_expr(root, q, maybe_expr, options)
     match plan.route {
         .FewFiles(why) | .NoIndex(why) => complain("spoor: scanning ($why)"),
         .Index | .Scan => (),
@@ -382,11 +466,14 @@ pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Li
     let have_root: bool = false
     let rebuild: bool = false
     let no_daemon: bool = false
+    let local: bool = false
     for a in args {
         if a == "--rebuild" {
             rebuild = true
         } else if a == "--no-daemon" {
             no_daemon = true
+        } else if a == "--local" {
+            local = true
         } else if a.starts_with("-") && a.len() > 1 {
             complain("spoor index: unknown option $a")
             return 2
@@ -399,7 +486,7 @@ pub fn index(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.Li
         }
     }
     let t0: u64 = now_ms()
-    let r: spoor.index.Refreshed = try { spoor.index.refresh(root, spoor.files.walked_parallel(root, spoor.files.Filters {}), rebuild)? } catch { spoor.index.Unusable { why: w } => {
+    let r: spoor.index.Refreshed = try { spoor.index.refresh_mode(root, spoor.files.walked_parallel(root, spoor.files.Filters { hidden: true }), rebuild, local)? } catch { spoor.index.Unusable { why: w } => {
         complain("spoor index: $w")
         return 1
     } }
@@ -429,7 +516,7 @@ priv fn println(s: str) needs { std.sys.Stdio } {
 pub fn say(line: str) needs { std.sys.Stdio } { println(spoor.budget.one_line(line)) }
 pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(spoor.budget.one_line(line)) }
 
-pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     let root: str = "."
     let have_root: bool = false
     for a in args {
@@ -444,7 +531,7 @@ pub fn status(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, spoor.dae
             have_root = true
         }
     }
-    let d: spoor.index.Described = try { spoor.index.describe(root, spoor.files.walked(root, spoor.files.Filters {}))? } catch { spoor.index.Unusable { why: w } => {
+    let d: spoor.index.Described = try { spoor.index.describe(root, spoor.files.walked_parallel(root, spoor.files.Filters { hidden: true }))? } catch { spoor.index.Unusable { why: w } => {
         say(w)
         return 1
     } }

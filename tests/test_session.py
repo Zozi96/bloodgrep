@@ -70,6 +70,8 @@ class Server:
         return "\n".join(c["text"] for c in r["content"])
 
     def doc(self, pattern="tok_one", **args):
+        if "schema" not in args:
+            args["schema"] = "v1"
         r = self.call(pattern, json=True, **args)
         assert not r["isError"], r
         d = json.loads(r["content"][0]["text"])
@@ -168,7 +170,8 @@ def test_delta_and_changes():
     settle()
     d = s.doc(seen="delta")
     assert sent(d) == ["f1.rs:1", "f1.rs:2", "f1.rs:3", "new.rs:1"] and changed(d) == ["f1.rs"], d
-    assert d["session"] == {"seen": "delta", "verified": True, "in_context_matches": 8, "in_context_files": 4, "changed_files": 1}, d
+    assert d["session"] == {"seen": "delta", "verified": True, "in_context_matches": 8, "in_context_files": 4, "changed_files": 1, "deleted_files": 1}, d
+    assert d["deleted_since_sent"] == ["f5.rs"], d
     assert d["total_matches"] == 12 and sent(s.doc(seen="delta")) == [], d
     # A change is told once, with the lines as they are now, in every mode.
     for how, args in (("f2.rs", {}), ("f3.rs", {"seen": "full"}), ("f4.rs", {"seen": "delta"})):
@@ -245,7 +248,7 @@ def test_no_proof():
             f.write("x")
     assert sent_again("journal overflow")["session"]["unverified_files"] == 6
     # Without the daemon there is no memory, and who asks is told.
-    for args in ({"no_daemon": True}, {"scan": True}, {"hidden": True}):
+    for args in ({"no_daemon": True}, {"scan": True}):
         d = s.doc(seen="delta", **args)
         assert sent(d) == ALL and d["session"] == {"seen": "delta", "verified": False, "in_context_matches": 0}, (args, d)
         assert "session" not in s.doc(**args)

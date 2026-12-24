@@ -10,6 +10,7 @@ pub struct OverlayFile {
     pub mtime_ns: i64,
     pub size: i64,
     pub binary: bool,
+    pub hidden: bool = false,
 }
 
 pub struct LiveOverlay {
@@ -56,6 +57,7 @@ pub fn LiveOverlay.from_delta_bytes(d: [u8], base_tag: u64, base_next_id: u32) -
             mtime_ns: fe.mtime_ns,
             size: fe.size,
             binary: fe.binary,
+            hidden: fe.hidden,
         })
     }
     for i in 0u64..h.trigram_count.to_u64() {
@@ -95,8 +97,9 @@ pub fn LiveOverlay.add_file(
     let id: u32 = ov.next_id
     ov.next_id += 1u32
     let idx: u64 = ov.files.len()
+    let hidden: bool = spoor.files.is_hidden_rel(rel)
     ov.path_to_idx.insert(rel.clone(), idx)
-    ov.files.push(OverlayFile { id: id, path: rel.clone(), mtime_ns: mtime_ns, size: size, binary: binary })
+    ov.files.push(OverlayFile { id: id, path: rel.clone(), mtime_ns: mtime_ns, size: size, binary: binary, hidden: hidden })
     if !binary {
         for tri in trigrams {
             match ov.postings.lookup(tri) {
@@ -153,10 +156,33 @@ pub fn LiveOverlay.hits_for(ov: LiveOverlay, required: Vec<str>) -> Vec<u32> {
     out
 }
 
-/// Serialize `ov` into `delta.bgi` binary bytes and write atomically under `root/.spoor/`.
-pub fn LiveOverlay.persist(ov: LiveOverlay, root: str, pid: u32) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// Evaluate conjunction of disjunction groups against live overlay postings.
+pub fn LiveOverlay.hits_for_groups(ov: LiveOverlay, groups: Vec<Vec<str>>) -> Vec<u32> {
+    let have: bool = false
+    let acc: Vec<u32> = []
+    for g in groups {
+        if !can_nominate(g.clone()) { continue }
+        let gh: Vec<u32> = ov.hits_for(g)
+        if gh.len() == 0u64 { return [] }
+        if !have {
+            acc = move gh
+            have = true
+        } else {
+            acc = intersect_sorted(acc, gh)
+            if acc.len() == 0u64 { return [] }
+        }
+    }
+    acc
+}
+
+/// Serialize `ov` into `delta.bgi` binary bytes and write atomically into `root`'s active index dir.
+pub fn LiveOverlay.persist(ov: LiveOverlay, root: str, pid: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    ov.persist_in(dir_of(root), pid)?
+}
+
+pub fn LiveOverlay.persist_in(ov: LiveOverlay, idx_dir: str, pid: u32) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let bytes: Vec<u8> = ov.encode(wall_ms())
-    let dest: str = delta_path_of(root)
+    let dest: str = delta_path_in(idx_dir)
     let tmp: str = "$dest.tmp.$pid"
     write_synced_atomic(tmp, dest, bytes.view_of())?
 }
@@ -176,10 +202,12 @@ pub fn LiveOverlay.encode(ov: LiveOverlay, updated_ms: u64) -> Vec<u8> {
         let rb: [u8] = std.bytes.of_str(f.path)
         if rb.len > 65535u64 { continue }
         let path_off: u32 = paths_buf.len().to_u32()
+        let flags: u16 = (if f.binary { FILE_FLAG_BINARY } else { 0u16 })
+            | (if f.hidden { FILE_FLAG_HIDDEN } else { 0u16 })
         paths_buf.push_bytes(rb)
         files_buf.push_u32_le(path_off)
         files_buf.push_u16_le(rb.len.to_u16())
-        files_buf.push_u16_le(if f.binary { FILE_FLAG_BINARY } else { 0u16 })
+        files_buf.push_u16_le(flags)
         files_buf.push_u64_le(f.mtime_ns.to_u64())
         files_buf.push_u64_le(f.size.to_u64())
         files_buf.push_u32_le(f.id)

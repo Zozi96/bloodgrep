@@ -4,20 +4,23 @@ namespace spoor.index
 // `delta.bgi` (incremental overlay segment bound to `base.header_hash`).
 // All multi-byte integers are little-endian.
 
-priv const BASE_MAGIC: [u8] = b"BGIDX001"
-priv const BASE_TRAILER: [u8] = b"BGIEND01"
-priv const DELTA_MAGIC: [u8] = b"BGDEL001"
-priv const DELTA_TRAILER: [u8] = b"BGDEND01"
+priv const BASE_MAGIC: [u8] = b"BGIDX002"
+priv const BASE_TRAILER: [u8] = b"BGIEND02"
+priv const DELTA_MAGIC: [u8] = b"BGDEL002"
+priv const DELTA_TRAILER: [u8] = b"BGDEND02"
 
-priv const FORMAT_VERSION: u32 = 1u32
-priv const BASE_HDR_LEN: u64 = 96u64
+priv const FORMAT_VERSION: u32 = 2u32
+priv const BASE_HDR_LEN: u64 = 112u64
 priv const DELTA_HDR_LEN: u64 = 96u64
 priv const TRAILER_LEN: u64 = 8u64
 priv const FILE_REC_LEN: u64 = 32u64
 priv const DIR_REC_LEN: u64 = 16u64
 priv const FANOUT_LEN: u64 = 257u64 * 4u64
 
-priv const FILE_FLAG_BINARY: u16 = 1u16
+pub const INDEX_FLAG_HIDDEN: u32 = 1u32
+
+pub const FILE_FLAG_BINARY: u16 = 1u16
+pub const FILE_FLAG_HIDDEN: u16 = 2u16
 priv const DIR_KIND_BITSET: u32 = 0x8000_0000u32
 priv const DIR_FREQ_MASK: u32 = 0x7FFF_FFFFu32
 
@@ -35,9 +38,16 @@ pub struct BaseHeader {
     pub fanout_off: u64,
     pub dir_off: u64,
     pub postings_off: u64,
+    pub index_flags: u32,
+    pub hidden_text_count: u32,
+    pub hidden_binary_count: u32,
     pub header_hash: u64,
     pub total_len: u64,
     pub root: str,
+}
+
+pub fn BaseHeader.has_hidden(h: BaseHeader) -> bool {
+    (h.index_flags & INDEX_FLAG_HIDDEN) != 0u32
 }
 
 /// Parsed header of `delta.bgi`, verified against its mapped slice.
@@ -73,12 +83,13 @@ pub struct FileEntry {
     pub mtime_ns: i64,
     pub size: i64,
     pub binary: bool,
+    pub hidden: bool = false,
 }
 
 // ---------------- header hashing & validation ----------------
 
-pub fn base_header_hash(header_0_88: [u8], root_bytes: [u8], total_len: u64) -> u64 {
-    let h: u64 = std.hash.fnv1a(header_0_88)
+pub fn base_header_hash(header_0_104: [u8], root_bytes: [u8], total_len: u64) -> u64 {
+    let h: u64 = std.hash.fnv1a(header_0_104)
     h = std.hash.fnv1a_from(h, root_bytes)
     let len_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
     len_buf.push_u64_le(total_len)
@@ -111,11 +122,15 @@ pub fn parse_base_header(d: [u8]) -> BaseHeader fails { Fault } {
     let fanout_off: u64 = std.bytes.load_u64_le(d, 64u64)
     let dir_off: u64 = std.bytes.load_u64_le(d, 72u64)
     let postings_off: u64 = std.bytes.load_u64_le(d, 80u64)
-    let stored_hash: u64 = std.bytes.load_u64_le(d, 88u64)
+    let index_flags: u32 = std.bytes.load_u32_le(d, 88u64)
+    let hidden_text_count: u32 = std.bytes.load_u32_le(d, 92u64)
+    let hidden_binary_count: u32 = std.bytes.load_u32_le(d, 96u64)
+    let stored_hash: u64 = std.bytes.load_u64_le(d, 104u64)
 
     let body_end: u64 = total - TRAILER_LEN
     let root_end: u64 = BASE_HDR_LEN + root_len.to_u64()
     if root_end > files_off || next_id < file_count || binary_count > file_count { fail Fault.Damaged }
+    if hidden_binary_count > binary_count || hidden_text_count > (file_count - binary_count) { fail Fault.Damaged }
     let files_bytes: u64 = file_count.to_u64() * FILE_REC_LEN
     if files_off > paths_off || paths_off - files_off != files_bytes { fail Fault.Damaged }
     if paths_off > fanout_off || fanout_off > dir_off || dir_off - fanout_off != FANOUT_LEN { fail Fault.Damaged }
@@ -124,7 +139,7 @@ pub fn parse_base_header(d: [u8]) -> BaseHeader fails { Fault } {
     if postings_off > body_end { fail Fault.Damaged }
 
     let root_slice: [u8] = d[BASE_HDR_LEN..root_end]
-    if base_header_hash(d[0u64..88u64], root_slice, total) != stored_hash { fail Fault.Damaged }
+    if base_header_hash(d[0u64..104u64], root_slice, total) != stored_hash { fail Fault.Damaged }
     let root: str = try { std.text.from_utf8_slice(root_slice)? } catch { std.Malformed { .. } => fail Fault.Damaged }
     // Verify fanout monotonicity and end marker.
     let prev: u32 = 0u32
@@ -148,6 +163,9 @@ pub fn parse_base_header(d: [u8]) -> BaseHeader fails { Fault } {
         fanout_off: fanout_off,
         dir_off: dir_off,
         postings_off: postings_off,
+        index_flags: index_flags,
+        hidden_text_count: hidden_text_count,
+        hidden_binary_count: hidden_binary_count,
         header_hash: stored_hash,
         total_len: total,
         root: root,
@@ -209,10 +227,19 @@ pub fn base_file_at(d: [u8], h: BaseHeader, idx: u32) -> FileEntry fails { Fault
 }
 
 @inline
+pub fn base_file_flags(d: [u8], h: BaseHeader, idx: u32) -> u16 {
+    if idx >= h.file_count { return 0u16 }
+    std.bytes.load_u16_le(d, h.files_off + idx.to_u64() * FILE_REC_LEN + 6u64)
+}
+
+@inline
 pub fn base_file_is_binary(d: [u8], h: BaseHeader, idx: u32) -> bool {
-    if idx >= h.file_count { return false }
-    let flags: u16 = std.bytes.load_u16_le(d, h.files_off + idx.to_u64() * FILE_REC_LEN + 6u64)
-    (flags & FILE_FLAG_BINARY) != 0u16
+    (base_file_flags(d, h, idx) & FILE_FLAG_BINARY) != 0u16
+}
+
+@inline
+pub fn base_file_is_hidden(d: [u8], h: BaseHeader, idx: u32) -> bool {
+    (base_file_flags(d, h, idx) & FILE_FLAG_HIDDEN) != 0u16
 }
 
 @inline
@@ -250,6 +277,7 @@ priv fn read_file_rec(d: [u8], off: u64, paths_off: u64, paths_end: u64) -> File
         mtime_ns: mtime_ns,
         size: size,
         binary: (flags & FILE_FLAG_BINARY) != 0u16,
+        hidden: (flags & FILE_FLAG_HIDDEN) != 0u16,
     }
 }
 
@@ -388,6 +416,53 @@ pub fn delta_hits_for(d: [u8], h: DeltaHeader, required: Vec<str>) -> Vec<u32> f
     out
 }
 
+/// True when at least one conjunction group has a literal >= 3 bytes usable for Nomination.
+pub fn can_nominate_groups(groups: Vec<Vec<str>>) -> bool {
+    for g in groups {
+        if can_nominate(g) { return true }
+    }
+    false
+}
+
+/// Evaluate conjunction of disjunction groups against `base.bgi` postings.
+/// Only nominatable groups constrain the result (sound over-approximation).
+pub fn base_hits_for_groups(d: [u8], h: BaseHeader, groups: Vec<Vec<str>>) -> Vec<u32> fails { Fault } {
+    let have: bool = false
+    let acc: Vec<u32> = []
+    for g in groups {
+        if !can_nominate(g.clone()) { continue }
+        let gh: Vec<u32> = base_hits_for(d, h, g)?
+        if gh.len() == 0u64 { return [] }
+        if !have {
+            acc = move gh
+            have = true
+        } else {
+            acc = intersect_sorted(acc, gh)
+            if acc.len() == 0u64 { return [] }
+        }
+    }
+    acc
+}
+
+/// Evaluate conjunction of disjunction groups against `delta.bgi` postings.
+pub fn delta_hits_for_groups(d: [u8], h: DeltaHeader, groups: Vec<Vec<str>>) -> Vec<u32> fails { Fault } {
+    let have: bool = false
+    let acc: Vec<u32> = []
+    for g in groups {
+        if !can_nominate(g.clone()) { continue }
+        let gh: Vec<u32> = delta_hits_for(d, h, g)?
+        if gh.len() == 0u64 { return [] }
+        if !have {
+            acc = move gh
+            have = true
+        } else {
+            acc = intersect_sorted(acc, gh)
+            if acc.len() == 0u64 { return [] }
+        }
+    }
+    acc
+}
+
 /// Fast prefix filter check: returns true if `rel` matches `prefix` (empty prefix matches all).
 @inline
 pub fn matches_rel_prefix(rel: [u8], prefix: [u8]) -> bool {
@@ -432,9 +507,10 @@ pub fn format_display(rel_prefix: str, display_root: str, rel: str) -> str {
 
 // ---------------- parent-index discovery ----------------
 
-/// Walk upward from `path` (resolved) looking for a `.spoor/` directory containing
-/// `base.bgi` or legacy `index.db`. Returns `(repo_root, rel_prefix)` or `.None`.
-pub fn find_index_root(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+/// Walk upward from `path` (resolved) looking for either a local `.spoor/` directory
+/// or a user-cached index (`~/.cache/spoor/indexes/<hash>/`) containing `base.bgi` or
+/// legacy `index.db`. Returns `(repo_root, rel_prefix)` or `.None`.
+pub fn find_index_root(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
     let .Some(abs_start) = resolved(path) else {
         if has_index_marker(path) { return .Some((path.clone(), "")) }
         return .None
@@ -472,17 +548,18 @@ pub fn find_index_root(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
     }
 }
 
-priv fn has_index_marker(dir: str) -> bool needs { std.sys.Fs } {
+priv fn has_index_marker(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     migrate_legacy_dir(dir)
-    let bg_dir: str = if dir == "/" { "/.spoor" } else { "$dir/.spoor" }
-    match (try { kind_of(bg_dir)? } catch { std.sys.IoError { .. } => .None }) {
-        .Some(.Dir) => {},
-        _ => return false,
+    let local_dir: str = local_dir_of(dir)
+    if (try { kind_of(local_dir)? } catch { std.sys.IoError { .. } => .None }) is .Some(.Dir) {
+        if (try { kind_of(base_path_in(local_dir))? } catch { std.sys.IoError { .. } => .None }) is .Some(_) { return true }
+        if (try { kind_of(legacy_db_in(local_dir))? } catch { std.sys.IoError { .. } => .None }) is .Some(_) { return true }
     }
-    let base: str = "$bg_dir/base.bgi"
-    let legacy: str = "$bg_dir/index.db"
-    if (try { kind_of(base)? } catch { std.sys.IoError { .. } => .None }) is .Some(_) { return true }
-    (try { kind_of(legacy)? } catch { std.sys.IoError { .. } => .None }) is .Some(_)
+    let cache_dir: str = cached_dir_for_canon(dir)
+    if (try { kind_of(cache_dir)? } catch { std.sys.IoError { .. } => .None }) is .Some(.Dir) {
+        if (try { kind_of(base_path_in(cache_dir))? } catch { std.sys.IoError { .. } => .None }) is .Some(_) { return true }
+    }
+    false
 }
 
 // ---------------- segment writing helper ----------------

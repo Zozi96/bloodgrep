@@ -23,10 +23,14 @@ pub struct Wanted {
 /// The result, already narrowed to `options.window`. `cut_short` when the
 /// deadline came first.
 pub fn find(w: Wanted, q: spoor.query.Query) -> spoor.search.Found needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
-    let found: spoor.search.Found = by_daemon(w, q) ?? if late(w.options) {
-        spoor.search.Found { root: w.root.clone(), filters: w.options.filters, files: [], total: 0, examined: 0, route: .Scan, cut_short: true }
+    find_expr(w, q, .None)
+}
+
+pub fn find_expr(w: Wanted, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>) -> spoor.search.Found needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let found: spoor.search.Found = by_daemon(w, q, maybe_expr.clone()) ?? if late(w.options) {
+        spoor.search.Found { root: w.root.clone(), filters: w.options.filters.clone(), files: [], total: 0, examined: 0, route: .Scan, cut_short: true }
     } else {
-        spoor.search.run(w.root, q, w.options)
+        spoor.search.run_expr(w.root, q, maybe_expr, w.options)
     }
     spoor.search.keep_changed(mut found, w.options.window)
     if w.options.definitions is .Some(_) { spoor.search.keep_defined(mut found) }
@@ -38,14 +42,23 @@ priv fn late(o: spoor.search.Options) -> bool needs { std.sys.Clock } { o.deadli
 /// Can the daemon answer this? It knows only what the index covers.
 pub fn daemon_can(w: Wanted) -> bool {
     let f: spoor.files.Filters = w.options.filters
-    w.root_is_dir && !w.no_daemon && !(w.options.use_index is .Never) && !f.hidden && !f.no_ignore && !f.include_noise
+    w.root_is_dir && !w.no_daemon && !(w.options.use_index is .Never) && !f.no_ignore && !f.include_noise
 }
 
-priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+priv fn by_daemon(w: Wanted, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>) -> Option<spoor.search.Found> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     if !daemon_can(w) { return .None }
     let .Some((repo, prefix)) = spoor.index.find_index_root(w.root) else { return .None }
     // Definitions are told apart here, from the files the daemon names.
-    if w.options.definitions is .None && !(w.killable && spoor.query.uses_pike(q)) {
+    if w.options.definitions is .None && !(w.killable && spoor.query.uses_pike(q)) && maybe_expr is .None {
+        return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
+            .Ok(f) => {
+                spoor.daemon.recall(repo, w.session, mut f, w.options)
+                .Some(move f)
+            },
+            .Err(_) => .None,
+        }
+    }
+    if w.options.definitions is .None && !w.killable {
         return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
             .Ok(f) => {
                 spoor.daemon.recall(repo, w.session, mut f, w.options)
@@ -56,7 +69,7 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found>
     }
     match spoor.daemon.try_nominate(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
         .Ok(n) => {
-            let p: spoor.search.Plan = spoor.search.plan_from_targets(w.root, n.targets, n.ruled_out, n.binary, n.route, .Daemon, w.options)
+            let p: spoor.search.Plan = spoor.search.plan_from_targets_expr(w.root, n.targets, n.ruled_out, n.binary, n.route, .Daemon, w.options, maybe_expr)
             let found: spoor.search.Found = spoor.search.carry_out(move p, q)
             let changed: Map<str, u64> = Map.new()
             for (display, at_ms) in n.changed { changed.insert(display.clone(), at_ms) }
@@ -77,6 +90,8 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found>
 /// Targets nominated for a query without reading file bodies yet.
 pub struct Nominated {
     pub targets: Vec<(str, str)>,
+    pub versions: Vec<u64> = [],
+    pub repo_root: str = "",
     pub ruled_out: u64,
     pub binary: u64,
     pub route: spoor.search.Route,
@@ -90,6 +105,8 @@ pub fn nominate(w: Wanted, q: spoor.query.Query) -> Nominated needs { std.sys.Ho
             if spoor.daemon.try_nominate(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) is .Ok(n) {
                 return Nominated {
                     targets: move n.targets,
+                    versions: move n.versions,
+                    repo_root: repo,
                     ruled_out: n.ruled_out,
                     binary: n.binary,
                     route: move n.route,

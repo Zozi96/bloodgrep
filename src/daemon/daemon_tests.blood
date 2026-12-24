@@ -146,7 +146,7 @@ test "in-process daemon auth, watcher 0ms freshness, no-literal RAM scan, and de
             for i in 0u64..20u64 {
                 std.sys.write_text("$repo/f$i.txt", "dummy filler line\n")?
             }
-            let _ = try spoor.index.refresh(repo, spoor.files.walked_parallel(repo, spoor.files.Filters {}), true)
+            let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
 
         scope {
             let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -273,7 +273,7 @@ test "daemon resists idle connection flood and rejects oversized or unauthentica
                 defer { let _ = try std.sys.Fs.remove_tree(base) }
                 std.sys.Fs.make_dir_all(repo)?
                 std.sys.write_text("$repo/a.txt", "alpha DOS_NEEDLE_OK\n")?
-                let _ = try spoor.index.refresh(repo, spoor.files.walked_parallel(repo, spoor.files.Filters {}), true)
+                let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
 
                 scope {
                     let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -410,3 +410,366 @@ test "client RPC times out cleanly against a wedged server" {
         }
     }
 }
+
+test "GlobalCache.read_bytes serves LRU hits, populates on miss, and bypasses oversized entries" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cache-rb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let p: str = "$root/hello.txt"
+        std.sys.write_text(p, "cached content v1\n")?
+
+        let cache: GlobalCache = GlobalCache.new_bytes(16u64 * 1024u64) // 1024 B per shard
+        defer GlobalCache.release(move cache)
+
+        assert !cache.contains(1u64, 7u32)
+        let r1: Option<Vec<u8>> = cache.read_bytes(1u64, 7u32, p)
+        assert r1 is .Some(b1) && std.bytes.eq(b1.view_of(), b"cached content v1\n")
+        assert cache.contains(1u64, 7u32)
+
+        // Modify file on disk; read_bytes must still serve the cached RAM copy until invalidated.
+        std.sys.write_text(p, "disk content v2\n")?
+        let r2: Option<Vec<u8>> = cache.read_bytes(1u64, 7u32, p)
+        assert r2 is .Some(b2) && std.bytes.eq(b2.view_of(), b"cached content v1\n")
+
+        // After invalidate, read_bytes refreshes from disk.
+        cache.invalidate(1u64, 7u32)
+        let r3: Option<Vec<u8>> = cache.read_bytes(1u64, 7u32, p)
+        assert r3 is .Some(b3) && std.bytes.eq(b3.view_of(), b"disk content v2\n")
+
+        // Oversized entry (> sh.max_bytes / 2) returns bytes without populating LRU.
+        let big_p: str = "$root/big.txt"
+        let big_s: str = ""
+        for _i in 0u64..700u64 { big_s.push("x") }
+        std.sys.write_text(big_p, big_s)?
+        let r_big: Option<Vec<u8>> = cache.read_bytes(1u64, 42u32, big_p)
+        assert r_big is .Some(bb) && bb.len() == 700u64
+        assert !cache.contains(1u64, 42u32)
+
+        // Missing file returns None.
+        assert cache.read_bytes(1u64, 99u32, "$root/missing.txt") is .None
+    }
+}
+
+test "OP_READ_FILE and OP_FIND_FILES protocol codecs round trip" {
+    let tok: Vec<u8> = []
+    for i in 0u64..32u64 { tok.push(i.to_u8()) }
+    let rreq: ReadFileRequest = ReadFileRequest { repo_root: "/r", rel_path: "src/a.blood" }
+    let rraw: Vec<u8> = encode_read_file_req(tok.clone(), rreq)
+    assert rraw[32u64] == OP_READ_FILE
+    let rdec: ReadFileRequest = decode_read_file_req(mut Cursor.new(move rraw, 33u64))?
+    assert rdec.repo_root == "/r" && rdec.rel_path == "src/a.blood"
+
+    let rresp: ReadFileResponse = ReadFileResponse {
+        bytes: b"fn main() {}\n".to_vec(),
+        version: 42u64,
+        mtime_ns: 999i64,
+        size: 13i64,
+        watched: spoor.search.Watched { generation: 7u64 },
+        exists: true,
+    }
+    let rrraw: Vec<u8> = encode_read_file_resp(rresp)
+    assert rrraw[0u64] == STATUS_OK
+    let rrdec: ReadFileResponse = decode_read_file_resp(mut Cursor.new(move rrraw, 1u64))?
+    assert rrdec.exists && rrdec.version == 42u64 && rrdec.mtime_ns == 999i64 && rrdec.size == 13i64
+    assert std.bytes.eq(rrdec.bytes.view_of(), b"fn main() {}\n")
+    assert rrdec.watched.generation == 7u64
+
+    let freq: FindFilesRequest = FindFilesRequest { repo_root: "/r", include_hidden: true }
+    let fraw: Vec<u8> = encode_find_files_req(tok, freq)
+    assert fraw[32u64] == OP_FIND_FILES
+    let fdec: FindFilesRequest = decode_find_files_req(mut Cursor.new(move fraw, 33u64))?
+    assert fdec.repo_root == "/r" && fdec.include_hidden
+
+    let fresp: FindFilesResponse = FindFilesResponse {
+        files: [
+            ListedFile { rel: "a.txt", mtime_ns: 100i64, size: 5i64, hidden: false },
+            ListedFile { rel: ".env", mtime_ns: 200i64, size: 9i64, hidden: true },
+        ],
+        watched: spoor.search.Watched { watch: 55u64 },
+    }
+    let frraw: Vec<u8> = encode_find_files_resp(fresp)
+    assert frraw[0u64] == STATUS_OK
+    let frdec: FindFilesResponse = decode_find_files_resp(mut Cursor.new(move frraw, 1u64))?
+    assert frdec.files.len() == 2u64 && frdec.watched.watch == 55u64
+    assert frdec.files[0u64].rel == "a.txt" && !frdec.files[0u64].hidden
+    assert frdec.files[1u64].rel == ".env" && frdec.files[1u64].hidden && frdec.files[1u64].mtime_ns == 200i64
+}
+
+test "in-process daemon OP_READ_FILE, OP_FIND_FILES, and zero-stat mtime ranking" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, SockTimeoutSys } {
+            provide { std.tasks.PoolTasks } {
+                let base: str = "/tmp/spoor-daemon-v03-${std.sys.Process.pid()}"
+                let rt: str = "$base/rt"
+                let repo: str = "$base/repo"
+                let _ = try std.sys.Fs.remove_tree(base)
+                defer { let _ = try std.sys.Fs.remove_tree(base) }
+                std.sys.Fs.make_dir_all("$repo/sub")?
+                std.sys.write_text("$repo/a.txt", "alpha RANK_NEEDLE\n")?
+                std.sys.write_text("$repo/sub/b.txt", "beta plain\n")?
+                std.sys.write_text("$repo/.secret", "hidden token\n")?
+                let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
+
+                scope {
+                    let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        run_v03_rpc_client(rt, repo)
+                    }
+                    let _ = try run_server_cfg(rt, 16u64, "test-v03", 60_000u64, 60_000u64)
+                    std.tasks.Task.join_ok(move cli)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_v03_rpc_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
+    let deadline: u64 = spoor.index.now_ms() + 3000u64
+    let maybe_info: Option<DaemonInfo> = .None
+    while spoor.index.now_ms() < deadline {
+        if read_info(rt) is .Some(i) {
+            if probe_ping(i) is .Some(_) {
+                maybe_info = .Some(i)
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let .Some(info) = maybe_info else { assert false; return }
+    assert client_attach(info, repo, false) is .Ok(_)
+
+    // OP_READ_FILE serves indexed file with version/mtime/size.
+    let rr1: ReadFileResponse = match try_read_file_with(info, repo, "a.txt") {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert rr1.exists && rr1.version > 0u64 && rr1.mtime_ns != 0i64 && rr1.size > 0i64
+    assert std.bytes.eq(rr1.bytes.view_of(), b"alpha RANK_NEEDLE\n")
+
+    // Traversal outside repo must return error.
+    assert try_read_file_with(info, repo, "../outside.txt") is .Err(_)
+    assert try_read_file_with(info, repo, "/etc/passwd") is .Err(_)
+
+    // Missing in-repo path returns exists == false.
+    let rrmiss: ReadFileResponse = match try_read_file_with(info, repo, "no_such_file.txt") {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert !rrmiss.exists
+
+    // OP_FIND_FILES excludes hidden by default, includes when asked.
+    let fno_raw: Vec<u8> = match send_rpc(info, encode_find_files_req(info.token, FindFilesRequest { repo_root: repo.clone(), include_hidden: false })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let fno: FindFilesResponse = match (try decode_find_files_resp(mut Cursor.new(move fno_raw, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert fno.files.len() == 2u64
+
+    let fyes_raw: Vec<u8> = match send_rpc(info, encode_find_files_req(info.token, FindFilesRequest { repo_root: repo.clone(), include_hidden: true })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let fyes: FindFilesResponse = match (try decode_find_files_resp(mut Cursor.new(move fyes_raw, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert fyes.files.len() == 3u64
+
+    // Ranked search receives non-zero mtime_ns straight from TargetFile.
+    let sr: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "RANK_NEEDLE",
+        rules: spoor.query.Rules {}, files_with_matches: false, fresh: false, for_ranking: true,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false, mtime: true,
+    }
+    let sraw: Vec<u8> = match send_rpc(info, encode_search_req(info.token, sr)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let found: spoor.search.Found = match (try decode_found(mut Cursor.new(move sraw, 1u64), repo, spoor.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert found.files.len() == 1u64 && found.files[0u64].mtime_ns == rr1.mtime_ns
+
+    // Live edit + create + delete reflected immediately by OP_READ_FILE and OP_FIND_FILES.
+    let _ = try std.sys.write_text("$repo/a.txt", "updated body\n")
+    let _ = try std.sys.write_text("$repo/new.txt", "brand new\n")
+    let _ = try std.sys.Fs.remove("$repo/sub/b.txt")
+    std.sys.Clock.sleep(std.time.nanos(25_000_000u64))
+
+    let rr2: ReadFileResponse = match try_read_file_with(info, repo, "a.txt") {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert rr2.exists && std.bytes.eq(rr2.bytes.view_of(), b"updated body\n")
+    let rrgone: ReadFileResponse = match try_read_file_with(info, repo, "sub/b.txt") {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert !rrgone.exists
+
+    let fpost_raw: Vec<u8> = match send_rpc(info, encode_find_files_req(info.token, FindFilesRequest { repo_root: repo.clone(), include_hidden: false })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let fpost: FindFilesResponse = match (try decode_find_files_resp(mut Cursor.new(move fpost_raw, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert fpost.files.len() == 2u64
+
+    let _ = send_rpc(info, encode_shutdown_req(info.token))
+}
+
+test "OP_CHANGES protocol codec round trips all ChangeKinds and truncation" {
+    let tok: Vec<u8> = Vec.filled(32, 7u8)
+    let raw_req: Vec<u8> = encode_changes_req(tok, "/repo", 12345u64)
+    assert raw_req[32u64] == OP_CHANGES
+    let req: ChangesRequest = decode_changes_req(mut Cursor.new(move raw_req, 33u64))?
+    assert req.repo_root == "/repo" && req.since_ms == 12345u64
+
+    let resp: ChangesResponse = ChangesResponse {
+        began_ms: 100u64,
+        since_ms: 200u64,
+        watched: spoor.search.Watched { began_ms: 100u64, since_ms: 200u64, watch: 9u64 },
+        entries: [
+            ChangeEntry { rel: "a.rs", kind: .Added, at_ms: 210u64, old_file_id: 0u32 },
+            ChangeEntry { rel: "b.rs", kind: .Modified, at_ms: 220u64, old_file_id: 3u32 },
+            ChangeEntry { rel: "c.rs", kind: .Deleted, at_ms: 230u64, old_file_id: 4u32 },
+        ],
+        truncated: true,
+    }
+    let raw_resp: Vec<u8> = encode_changes_resp(resp)
+    assert raw_resp[0u64] == STATUS_OK
+    let dec: ChangesResponse = decode_changes_resp(mut Cursor.new(move raw_resp, 1u64))?
+    assert dec.began_ms == 100u64 && dec.since_ms == 200u64 && dec.truncated
+    assert dec.watched.watch == 9u64 && dec.entries.len() == 3u64
+    assert dec.entries[0u64].rel == "a.rs" && dec.entries[0u64].kind == .Added && dec.entries[0u64].old_file_id == 0u32
+    assert dec.entries[1u64].rel == "b.rs" && dec.entries[1u64].kind == .Modified && dec.entries[1u64].old_file_id == 3u32
+    assert dec.entries[2u64].rel == "c.rs" && dec.entries[2u64].kind == .Deleted && dec.entries[2u64].old_file_id == 4u32
+}
+
+test "in-process daemon OP_CHANGES records added, modified, deleted and OP_RECALL surfaces deleted_since_sent" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, SockTimeoutSys } {
+            provide { std.tasks.PoolTasks } {
+                let base: str = "/tmp/spoor-daemon-wave2-${std.sys.Process.pid()}"
+                let rt: str = "$base/rt"
+                let repo: str = "$base/repo"
+                let _ = try std.sys.Fs.remove_tree(base)
+                defer { let _ = try std.sys.Fs.remove_tree(base) }
+                std.sys.Fs.make_dir_all(repo)?
+                std.sys.write_text("$repo/keep.rs", "fn keep() {}\n")?
+                std.sys.write_text("$repo/mod.rs", "fn mod_v1() {}\n")?
+                std.sys.write_text("$repo/gone.rs", "fn gone() {}\n")?
+                let _ = try spoor.index.refresh_mode(repo, spoor.files.walked_parallel(repo, spoor.files.Filters { hidden: true }), true, true)
+
+                scope {
+                    let cli: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        run_wave2_client(rt, repo)
+                    }
+                    let _ = try run_server_cfg(rt, 16u64, "test-wave2", 60_000u64, 60_000u64)
+                    std.tasks.Task.join_ok(move cli)
+                }
+            }
+        }
+    }
+}
+
+priv fn run_wave2_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, SockTimeoutSys } {
+    let deadline: u64 = spoor.index.now_ms() + 3000u64
+    let maybe_info: Option<DaemonInfo> = .None
+    while spoor.index.now_ms() < deadline {
+        if read_info(rt) is .Some(i) {
+            if probe_ping(i) is .Some(_) {
+                maybe_info = .Some(i)
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+    }
+    let .Some(info) = maybe_info else { assert false; return }
+    assert client_attach(info, repo, false) is .Ok(_)
+
+    // Search gone.rs and remember it in session "sess-w2".
+    let sreq: SearchRequest = SearchRequest {
+        repo_root: repo.clone(), rel_prefix: "", display_root: repo.clone(), pattern: "gone",
+        rules: spoor.query.Rules {}, files_with_matches: false, fresh: false,
+        max_per_file: 5u64, max_line_chars: 180u64, nominate_only: false,
+    }
+    let sraw: Vec<u8> = match send_rpc(info, encode_search_req(info.token, sreq)) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let found: spoor.search.Found = match (try decode_found(mut Cursor.new(move sraw, 1u64), repo, spoor.files.Filters {})) {
+        .Ok(f) => move f,
+        .Err(_) => { assert false; return },
+    }
+    assert found.files.len() == 1u64
+    let gone_ver: u64 = found.files[0u64].version
+    let initial_watch: u64 = found.watched.watch
+    let initial_asked: u64 = found.watched.asked_ms
+    let rraw0: Vec<u8> = match send_rpc(info, encode_recall_req(info.token, RecallRequest { repo_root: repo.clone(), session: "sess-w2", versions: [gone_ver] })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let rec0: RecallReply = match (try decode_recalled(mut Cursor.new(move rraw0, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let served: spoor.search.Served = spoor.search.Served {
+        memory: spoor.search.Memory { session: "sess-w2", repo: repo.clone(), era: rec0.era, watch: initial_watch },
+        asked_ms: initial_asked,
+        files: [(gone_ver, [(1u64, found.files[0u64].shown[0u64].fingerprint())])],
+    }
+    let _ = send_rpc(info, encode_remember_req(info.token, served))
+
+    // Wait briefly for watcher events to coalesce cleanly, then add, modify, delete.
+    std.sys.Clock.sleep(std.time.nanos(25_000_000u64))
+    let _ = try std.sys.write_text("$repo/added.rs", "fn added() {}\n")
+    let _ = try std.sys.write_text("$repo/mod.rs", "fn mod_v2() {}\n")
+    let _ = try std.sys.Fs.remove("$repo/gone.rs")
+    std.sys.Clock.sleep(std.time.nanos(50_000_000u64))
+
+    // OP_CHANGES reports all three change kinds.
+    let ch: ChangesResponse = match try_changes_with(info, repo, 0u64) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert !ch.truncated
+    let saw_add: bool = false
+    let saw_mod: bool = false
+    let saw_del: bool = false
+    for e in ch.entries {
+        if e.rel == "added.rs" && e.kind == .Added { saw_add = true }
+        if e.rel == "mod.rs" && e.kind == .Modified { saw_mod = true }
+        if e.rel == "gone.rs" && e.kind == .Deleted && e.old_file_id + 1u32 == gone_ver.to_u32() { saw_del = true }
+    }
+    assert saw_add && saw_mod && saw_del
+
+    // OP_CHANGES with since_ms in the future returns zero entries.
+    let ch_empty: ChangesResponse = match try_changes_with(info, repo, ch.watched.asked_ms + 60_000u64) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert ch_empty.entries.len() == 0u64
+
+    // OP_RECALL surfaces gone.rs as .Deleted and in deleted_paths even when versions is empty.
+    let rraw1: Vec<u8> = match send_rpc(info, encode_recall_req(info.token, RecallRequest { repo_root: repo.clone(), session: "sess-w2", versions: [] })) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    let rec1: RecallReply = match (try decode_recalled(mut Cursor.new(move rraw1, 1u64))) {
+        .Ok(r) => move r,
+        .Err(_) => { assert false; return },
+    }
+    assert rec1.deleted_paths == ["gone.rs"]
+    assert rec1.files.len() == 1u64 && rec1.files[0u64].version == gone_ver && rec1.files[0u64].state == .Deleted
+
+    let _ = send_rpc(info, encode_shutdown_req(info.token))
+}
+
+

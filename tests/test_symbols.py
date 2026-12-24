@@ -93,7 +93,10 @@ class McpClient:
         return msg
 
     def find_symbol(self, **arguments):
-        msg = self.call("tools/call", {"name": "find_symbol", "arguments": arguments})
+        args = {"mode": "def", **arguments}
+        if "name" in args:
+            args["target"] = args.pop("name")
+        msg = self.call("tools/call", {"name": "graph", "arguments": args})
         return msg["result"]
 
     def close(self):
@@ -174,12 +177,18 @@ def populate_repo(repo):
         "namespace demo\n"
         "pub fn pay(n: u64) -> u64 { n }\n"
     ))
-    # Tier 2: Java and Perl (low confidence)
+    # Tier 1: Java
     write(repo, "Worker.java", (
-        "class Worker {\n"
-        "    public void pay(int n) {}\n"
+        "package demo;\n"
+        "import static demo.Util.helper;\n"
+        "public final class Worker extends Base implements Runnable {\n"
+        "    public static final int LIMIT = 10;\n"
+        "    public Worker() {}\n"
+        "    public void pay(int n) { helper(n); }\n"
+        "    // public void pay() {}\n"
         "}\n"
     ))
+    # Tier 2: Perl (low confidence)
     write(repo, "run.pl", "sub pay {\n    return 1;\n}\n")
     # Tier 1: Shell
     write(repo, "run.sh", (
@@ -202,6 +211,7 @@ def main():
     work = tempfile.mkdtemp(prefix="spoor-sym-")
     env = os.environ.copy()
     env["SPOOR_RUNTIME_DIR"] = os.path.join(work, "rt")
+    env["SPOOR_CACHE_DIR"] = os.path.join(work, "cache")
     repo = os.path.join(work, "repo")
     populate_repo(repo)
     try:
@@ -215,7 +225,7 @@ def main():
         assert "method in Service" in out, out
         assert "method in Cart" in out, out
         assert "method in Billing" in out, out
-        assert "Worker.java" not in out, out
+        assert "method in Worker" in out, out
         assert "run.sh" in out and "run.pl" in out and "(low confidence)" in out, out
         assert "README.md" not in out and "data.json" not in out, out
         assert "# def pay()" not in out and '"""def pay()' not in out, out
@@ -227,21 +237,39 @@ def main():
         doc = json.loads(rj.stdout)
         assert doc["schema"] == "spoor.symbols/v1", doc
         assert doc["name"] == "pay", doc
-        assert doc["total_definitions"] == 11, doc  # 2 py + 1 rs + 1 ts + 1 rb + 1 php + 1 kt + 1 swift + 1 blood + 1 sh + 1 pl
-        assert doc["total_files"] == 10, doc
-        assert doc["shown_definitions"] == 11 and doc["omitted_definitions"] == 0 and doc["truncated"] is False, doc
-        assert isinstance(doc["kinds"], dict) and doc["kinds"].get("method", 0) >= 6, doc
+        assert doc["total_definitions"] == 12, doc  # 2 py + 1 rs + 1 ts + 1 rb + 1 php + 1 kt + 1 swift + 1 blood + 1 java + 1 sh + 1 pl
+        assert doc["total_files"] == 11, doc
+        assert doc["shown_definitions"] == 12 and doc["omitted_definitions"] == 0 and doc["truncated"] is False, doc
+        assert isinstance(doc["kinds"], dict) and doc["kinds"].get("method", 0) >= 7, doc
         assert "usage" in doc and "freshness" in doc, doc
         by_base = {os.path.basename(f["path"]): f for f in doc["files"]}
         assert by_base["run.pl"]["definitions"][0].get("confidence") == "low", by_base["run.pl"]
         assert "confidence" not in by_base["run.sh"]["definitions"][0], by_base["run.sh"]
+        assert "confidence" not in by_base["Worker.java"]["definitions"][0], by_base["Worker.java"]
+        assert by_base["Worker.java"]["definitions"][0].get("in") == "Worker", by_base["Worker.java"]
         assert "confidence" not in by_base["shop.py"]["definitions"][0], by_base["shop.py"]
         assert "README.md" not in by_base and "data.json" not in by_base, by_base.keys()
         rw = run_cli(["def", "Worker", repo, "--json"], env)
         assert rw.returncode == 0, (rw.returncode, rw.stdout, rw.stderr)
         wdoc = json.loads(rw.stdout)
-        assert wdoc["total_definitions"] == 1 and wdoc["files"][0]["definitions"][0].get("confidence") == "low", wdoc
-        print("ok   spoor def --json emits valid spoor.symbols/v1 with low-confidence Tier 2 marks")
+        assert wdoc["total_definitions"] == 2 and all("confidence" not in d for d in wdoc["files"][0]["definitions"]), wdoc
+        worker_java = os.path.join(repo, "Worker.java")
+        rjo = run_cli(["def", "--outline", worker_java, "--json"], env)
+        assert rjo.returncode == 0, (rjo.returncode, rjo.stdout, rjo.stderr)
+        jodoc = json.loads(rjo.stdout)
+        jdefs = [(d["name"], d["kind"], d.get("in", "")) for d in jodoc["files"][0]["definitions"]]
+        assert jdefs == [
+            ("Worker", "class", ""),
+            ("LIMIT", "constant", "Worker"),
+            ("Worker", "method", "Worker"),
+            ("pay", "method", "Worker"),
+        ], jdefs
+        rjr = run_cli(["refs", "pay", worker_java, "--json"], env)
+        assert rjr.returncode == 0, (rjr.returncode, rjr.stdout, rjr.stderr)
+        jrdoc = json.loads(rjr.stdout)
+        j_refs = {x["line"]: (x["kind"], x.get("in", "")) for x in jrdoc["files"][0]["references"]}
+        assert j_refs == {6: ("definition", "Worker"), 7: ("comment", "Worker")}, jrdoc
+        print("ok   spoor def --json emits valid spoor.symbols/v1 with Java Tier-1 and low-confidence Tier-2 marks")
 
         # 3. Outline (text, JSON, and cursor pagination)
         shop_py = os.path.join(repo, "shop.py")
@@ -316,7 +344,7 @@ def main():
         print("ok   usage errors exit 2")
 
         # 7. Index + daemon parity + 0-byte index guardrail + live edit freshness
-        ri = run_cli(["index", repo], env)
+        ri = run_cli(["index", "--local", repo], env)
         assert ri.returncode == 0, (ri.returncode, ri.stdout, ri.stderr)
         spoor_dir = os.path.join(repo, ".spoor")
         before_bytes = dir_size(spoor_dir)
@@ -328,7 +356,7 @@ def main():
         rs = run_cli(["def", "pay", repo, "--scan", "--json"], env)
         assert rd.returncode == 0 and rnd.returncode == 0 and rs.returncode == 0
         ddoc, nddoc, sdoc = json.loads(rd.stdout), json.loads(rnd.stdout), json.loads(rs.stdout)
-        assert ddoc["total_definitions"] == nddoc["total_definitions"] == sdoc["total_definitions"] == 11
+        assert ddoc["total_definitions"] == nddoc["total_definitions"] == sdoc["total_definitions"] == 12
         assert def_tuples(ddoc) == def_tuples(nddoc) == def_tuples(sdoc)
 
         after_bytes = dir_size(spoor_dir)
@@ -351,9 +379,9 @@ def main():
         mcp = McpClient(env)
         try:
             res = mcp.find_symbol(name="pay", path=repo)
-            assert res["isError"] is False and "definitions of pay: 11" in res["content"][0]["text"], res
+            assert res["isError"] is False and "definitions of pay: 12" in res["content"][0]["text"], res
             res_j = mcp.find_symbol(name="pay", path=repo, json=True)
-            assert res_j["isError"] is False and json.loads(res_j["content"][0]["text"])["total_definitions"] == 11, res_j
+            assert res_j["isError"] is False and json.loads(res_j["content"][0]["text"])["total_definitions"] == 12, res_j
 
             out_j = mcp.find_symbol(outline=True, path=shop_py, json=True)
             assert out_j["isError"] is False
@@ -378,7 +406,7 @@ def main():
                 {"outline": True, "path": repo},
             ):
                 err = mcp.find_symbol(**bad_args)
-                assert err["isError"] is True and err["content"][0]["text"].startswith("find_symbol: "), (bad_args, err)
+                assert err["isError"] is True and err["content"][0]["text"].startswith("graph: "), (bad_args, err)
         finally:
             mcp.close()
         print("ok   MCP find_symbol supports lookup, outline, pagination, mentions, near-miss, and errors")

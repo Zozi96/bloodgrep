@@ -10,17 +10,28 @@ pub const OP_SHUTDOWN: u8 = 2u8
 pub const OP_ATTACH: u8 = 3u8
 pub const OP_RELOAD: u8 = 4u8
 pub const OP_DETACH: u8 = 5u8
-/// The number changes with the layout of the reply: 6 lacked the ranking
-/// signals, 7 the counts of binary and unreadable files, 8 the changes and
-/// the freshness, 9 the versions of the files. A client and a daemon that
-/// disagree get "unknown op", and the client searches itself.
-pub const OP_SEARCH: u8 = 10u8
+/// The number changes with the layout of the reply or request: 6 lacked the
+/// ranking signals, 7 the counts of binary and unreadable files, 8 the changes
+/// and the freshness, 9 the versions of the files, 10 v0.2 layout, 16 v0.3
+/// hidden/filter/context/multiline fields. A client and a daemon that disagree
+/// get "unknown op", and the client searches itself.
+pub const OP_SEARCH: u8 = 16u8
 /// What a session was sent before (ADR-0005 §11).
 pub const OP_RECALL: u8 = 11u8
 /// What a page sent.
 pub const OP_REMEMBER: u8 = 12u8
 /// Forget what every session was sent.
 pub const OP_FORGET: u8 = 13u8
+/// Read a single repository file from daemon `GlobalCache` RAM (0 ms watcher drain).
+pub const OP_READ_FILE: u8 = 14u8
+/// List live repository files straight from daemon RAM (`base` + `overlay` minus tombstones).
+pub const OP_FIND_FILES: u8 = 15u8
+/// Return journaled added/modified/deleted changes after a synchronous watcher drain.
+pub const OP_CHANGES: u8 = 17u8
+/// Execute a warm `<5ms` Code Graph query against the daemon's cached CSR `GraphSnapshot`.
+pub const OP_GRAPH: u8 = 18u8
+/// Synchronously re-index touched files into `overlay`, `graph_overlay`, `GlobalCache`, `Journal`, and `Memory` after a Structured Edit.
+pub const OP_APPLY_REFRESH: u8 = 19u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -29,16 +40,21 @@ pub const STATUS_REFUSED: u8 = 2u8
 pub const RULE_FIXED: u8 = 1u8
 pub const RULE_ICASE: u8 = 2u8
 pub const RULE_WORD: u8 = 4u8
+pub const RULE_MULTILINE: u8 = 8u8
 
 pub const OPT_FILES_WITH_MATCHES: u8 = 1u8
 pub const OPT_FRESH: u8 = 2u8
 pub const OPT_FOR_RANKING: u8 = 4u8
 pub const OPT_MTIME: u8 = 8u8
+pub const OPT_HIDDEN: u8 = 16u8
 
 pub const LINE_CLIPPED: u8 = 1u8
 pub const LINE_MACHINE: u8 = 2u8
-/// From this bit up: `MatchRec.defines`.
+/// From bit 2 through bit 6: `MatchRec.defines`.
 pub const LINE_DEFINES_AT: u8 = 2u8
+pub const LINE_DEFINES_MASK: u8 = 0x1Fu8
+/// Bit 7: `MatchRec.context` (`-A`/`-B`/`-C` context line).
+pub const LINE_CONTEXT: u8 = 128u8
 
 pub const ROUTE_INDEX: u8 = 0u8
 pub const ROUTE_SCAN: u8 = 1u8
@@ -116,6 +132,17 @@ pub struct SearchRequest {
     pub mtime: bool = false,
     /// Stop reading files after this long (0 = never).
     pub limit_ms: u64 = 0,
+    /// Include hidden files and directories (requires base.has_hidden()).
+    pub hidden: bool = false,
+    pub globs: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub types_not: Vec<str> = [],
+    pub before_ctx: u64 = 0,
+    pub after_ctx: u64 = 0,
+    pub expr: str = "",
+    pub must: Vec<str> = [],
+    pub must_not: Vec<str> = [],
+    pub near_lines: u64 = 0,
 }
 
 pub struct RepoSummary {
@@ -144,6 +171,79 @@ pub struct NominateResponse {
     pub route: spoor.search.Route,
     /// `FileRec.changed_ms` by display path, only of files that changed.
     pub changed: Vec<(str, u64)> = [],
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+}
+
+pub struct ReadFileRequest {
+    pub repo_root: str,
+    pub rel_path: str,
+}
+
+pub struct ReadFileResponse {
+    pub bytes: Vec<u8>,
+    pub version: u64 = 0,
+    pub mtime_ns: i64 = 0,
+    pub size: i64 = 0,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub exists: bool = false,
+}
+
+pub struct FindFilesRequest {
+    pub repo_root: str,
+    pub include_hidden: bool = false,
+}
+
+pub struct ListedFile {
+    pub rel: str,
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub hidden: bool,
+}
+
+pub struct FindFilesResponse {
+    pub files: Vec<ListedFile>,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+}
+
+pub struct ChangesRequest {
+    pub repo_root: str,
+    pub since_ms: u64 = 0,
+}
+
+pub struct ChangesResponse {
+    pub began_ms: u64 = 0,
+    pub since_ms: u64 = 0,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub entries: Vec<ChangeEntry> = [],
+    pub truncated: bool = false,
+}
+
+pub struct GraphRequest {
+    pub repo_root: str,
+    pub rel_prefix: str = "",
+    /// `"explore" | "impact" | "call_path" | "file_deps" | "dead_code" | "arch_map" | "symbols_diff"`.
+    pub mode: str,
+    pub target: str = "",
+    pub target2: str = "",
+    pub submode: str = "",
+    pub param_u64: u64 = 0,
+    pub changed: bool = false,
+    pub budget_tokens: u64 = 2000,
+    pub json: bool = false,
+}
+
+pub struct GraphResponse {
+    pub ok: bool,
+    pub body: str,
+}
+
+pub struct ApplyRefreshRequest {
+    pub repo_root: str,
+    pub touched_rels: Vec<str>,
+}
+
+pub struct ApplyRefreshResponse {
+    pub refreshed: u64 = 0,
     pub watched: spoor.search.Watched = spoor.search.Watched {},
 }
 
@@ -299,6 +399,23 @@ pub fn begin_req(token: Vec<u8>, op: u8) -> std.bytes.Bytes {
     b
 }
 
+priv fn put_str_vec(mut b: std.bytes.Bytes, items: Vec<str>) {
+    b.push_u32_le(items.len().to_u32())
+    for it in items { put_str(mut b, it) }
+}
+
+priv fn Cursor.str_vec_max(mut c: Cursor, max_items: u64) -> Vec<str> fails { ProtoError } {
+    let n: u64 = c.u32()?.to_u64()
+    if n > max_items { fail ProtoError { why: "too many items" } }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(c.str()?) }
+    out
+}
+
+priv fn Cursor.str_vec(mut c: Cursor) -> Vec<str> fails { ProtoError } {
+    c.str_vec_max(1024u64)?
+}
+
 pub fn encode_search_req(token: Vec<u8>, req: SearchRequest) -> Vec<u8> {
     let b: std.bytes.Bytes = begin_req(token, OP_SEARCH)
     put_str(mut b, req.repo_root)
@@ -308,16 +425,27 @@ pub fn encode_search_req(token: Vec<u8>, req: SearchRequest) -> Vec<u8> {
     let rbits: u8 = (if req.rules.fixed { RULE_FIXED } else { 0u8 })
         | (if req.rules.icase { RULE_ICASE } else { 0u8 })
         | (if req.rules.word { RULE_WORD } else { 0u8 })
+        | (if req.rules.multiline { RULE_MULTILINE } else { 0u8 })
     let obits: u8 = (if req.files_with_matches { OPT_FILES_WITH_MATCHES } else { 0u8 })
         | (if req.fresh { OPT_FRESH } else { 0u8 })
         | (if req.for_ranking { OPT_FOR_RANKING } else { 0u8 })
         | (if req.mtime { OPT_MTIME } else { 0u8 })
+        | (if req.hidden { OPT_HIDDEN } else { 0u8 })
     b.push_byte(rbits)
     b.push_byte(obits)
     b.push_u64_le(req.max_per_file)
     b.push_u64_le(req.max_line_chars)
     b.push_byte(if req.nominate_only { 1u8 } else { 0u8 })
     b.push_u64_le(req.limit_ms)
+    put_str_vec(mut b, req.globs)
+    put_str_vec(mut b, req.types)
+    put_str_vec(mut b, req.types_not)
+    b.push_u64_le(req.before_ctx)
+    b.push_u64_le(req.after_ctx)
+    put_str(mut b, req.expr)
+    put_str_vec(mut b, req.must)
+    put_str_vec(mut b, req.must_not)
+    b.push_u64_le(req.near_lines)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -332,6 +460,15 @@ pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
     let max_line_chars: u64 = c.u64()?
     let nom_only: u8 = c.u8()?
     let limit_ms: u64 = c.u64()?
+    let globs: Vec<str> = c.str_vec()?
+    let types: Vec<str> = c.str_vec()?
+    let types_not: Vec<str> = c.str_vec()?
+    let before_ctx: u64 = c.u64()?
+    let after_ctx: u64 = c.u64()?
+    let expr: str = c.str()?
+    let must: Vec<str> = c.str_vec()?
+    let must_not: Vec<str> = c.str_vec()?
+    let near_lines: u64 = c.u64()?
     SearchRequest {
         repo_root: repo_root,
         rel_prefix: rel_prefix,
@@ -341,6 +478,7 @@ pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
             fixed: (rbits & RULE_FIXED) != 0u8,
             icase: (rbits & RULE_ICASE) != 0u8,
             word: (rbits & RULE_WORD) != 0u8,
+            multiline: (rbits & RULE_MULTILINE) != 0u8,
         },
         files_with_matches: (obits & OPT_FILES_WITH_MATCHES) != 0u8,
         fresh: (obits & OPT_FRESH) != 0u8,
@@ -350,6 +488,16 @@ pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
         nominate_only: nom_only != 0u8,
         mtime: (obits & OPT_MTIME) != 0u8,
         limit_ms: limit_ms,
+        hidden: (obits & OPT_HIDDEN) != 0u8,
+        globs: move globs,
+        types: move types,
+        types_not: move types_not,
+        before_ctx: before_ctx,
+        after_ctx: after_ctx,
+        expr: expr,
+        must: move must,
+        must_not: move must_not,
+        near_lines: near_lines,
     }
 }
 
@@ -450,7 +598,8 @@ pub fn encode_found(found: spoor.search.Found) -> Vec<u8> {
             put_str(mut b, m.text)
             b.push_byte((if m.clipped { LINE_CLIPPED } else { 0u8 })
                 | (if m.machine { LINE_MACHINE } else { 0u8 })
-                | (m.defines << LINE_DEFINES_AT))
+                | ((m.defines & LINE_DEFINES_MASK) << LINE_DEFINES_AT)
+                | (if m.context { LINE_CONTEXT } else { 0u8 }))
         }
     }
     std.bytes.Bytes.into_vec(move b)
@@ -483,14 +632,15 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
                 line: line,
                 text: text,
                 clipped: (bits & LINE_CLIPPED) != 0u8,
-                defines: bits >> LINE_DEFINES_AT,
+                defines: (bits >> LINE_DEFINES_AT) & LINE_DEFINES_MASK,
                 machine: (bits & LINE_MACHINE) != 0u8,
+                context: (bits & LINE_CONTEXT) != 0u8,
             })
         }
         files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown, mtime_ns: mtime_ns, changed_ms: changed_ms, version: version })
     }
     spoor.search.Found {
-        root: root.clone(), filters: filters, files: move files, total: total,
+        root: root.clone(), filters: filters.clone(), files: move files, total: total,
         examined: examined, binary: binary, unreadable: unreadable, route: move route, listing: .Daemon,
         ruled_out: ruled_out, cut_short: cut_short, watched: watched,
     }
@@ -633,14 +783,15 @@ pub fn encode_recalled(r: RecallReply) -> Vec<u8> {
     b.push_u32_le(r.files.len().to_u32())
     for f in r.files {
         b.push_u64_le(f.version)
-        b.push_byte(match f.state { .Never => 0u8, .Same => 1u8, .Changed => 2u8, .Unproven => 3u8 })
+        b.push_byte(match f.state { .Never => 0u8, .Same => 1u8, .Changed => 2u8, .Unproven => 3u8, .Deleted => 4u8 })
         put_lines(mut b, f.lines)
     }
+    put_str_vec(mut b, r.deleted_paths)
     std.bytes.Bytes.into_vec(move b)
 }
 
 pub fn decode_recalled(mut c: Cursor) -> RecallReply fails { ProtoError } {
-    let out: RecallReply = RecallReply { era: c.u64()?, watch: c.u64()?, files: [] }
+    let out: RecallReply = RecallReply { era: c.u64()?, watch: c.u64()?, files: [], deleted_paths: [] }
     let n: u64 = c.u32()?.to_u64()
     for _i in 0..n {
         let version: u64 = c.u64()?
@@ -649,9 +800,13 @@ pub fn decode_recalled(mut c: Cursor) -> RecallReply fails { ProtoError } {
             1u8 => .Same,
             2u8 => .Changed,
             3u8 => .Unproven,
+            4u8 => .Deleted,
             _ => fail ProtoError { why: "bad state" },
         }
         out.files.push(Recalled { version: version, state: state, lines: c.lines()? })
+    }
+    if c.pos < c.data.len() {
+        out.deleted_paths = c.str_vec_max(SENT_FILES_MAX)?
     }
     out
 }
@@ -697,6 +852,235 @@ pub fn decode_forget_req(mut c: Cursor) -> (str, str) fails { ProtoError } {
     let session: str = c.str()?
     let repo: str = c.str()?
     (session, repo)
+}
+
+// ---------------- RAM cache read & file list codecs ----------------
+
+pub fn encode_read_file_req(token: Vec<u8>, req: ReadFileRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_READ_FILE)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_path)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_read_file_req(mut c: Cursor) -> ReadFileRequest fails { ProtoError } {
+    ReadFileRequest { repo_root: c.str()?, rel_path: c.str()? }
+}
+
+pub fn encode_read_file_resp(resp: ReadFileResponse) -> Vec<u8> {
+    let est: u64 = 64u64 + resp.bytes.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    b.push_byte(if resp.exists { 1u8 } else { 0u8 })
+    b.push_u64_le(resp.version)
+    b.push_u64_le(resp.mtime_ns.to_u64())
+    b.push_u64_le(resp.size.to_u64())
+    encode_watched(mut b, resp.watched)
+    b.push_u32_le(resp.bytes.len().to_u32())
+    b.push_bytes(resp.bytes.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_read_file_resp(mut c: Cursor) -> ReadFileResponse fails { ProtoError } {
+    let exists: bool = c.u8()? != 0u8
+    let version: u64 = c.u64()?
+    let mtime_ns: i64 = c.u64()?.to_i64()
+    let size: i64 = c.u64()?.to_i64()
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let blen: u64 = c.u32()?.to_u64()
+    if c.pos + blen > c.data.len() { fail ProtoError { why: "truncated file bytes" } }
+    let bytes: Vec<u8> = c.data.view_of()[c.pos..c.pos + blen].to_vec()
+    c.pos += blen
+    ReadFileResponse {
+        bytes: move bytes,
+        version: version,
+        mtime_ns: mtime_ns,
+        size: size,
+        watched: watched,
+        exists: exists,
+    }
+}
+
+pub fn encode_find_files_req(token: Vec<u8>, req: FindFilesRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_FIND_FILES)
+    put_str(mut b, req.repo_root)
+    b.push_byte(if req.include_hidden { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_find_files_req(mut c: Cursor) -> FindFilesRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let include_hidden: bool = c.u8()? != 0u8
+    FindFilesRequest { repo_root: repo_root, include_hidden: include_hidden }
+}
+
+pub fn encode_find_files_resp(resp: FindFilesResponse) -> Vec<u8> {
+    let est: u64 = 64u64 + resp.files.len() * 48u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    encode_watched(mut b, resp.watched)
+    b.push_u32_le(resp.files.len().to_u32())
+    for f in resp.files {
+        put_str(mut b, f.rel)
+        b.push_u64_le(f.mtime_ns.to_u64())
+        b.push_u64_le(f.size.to_u64())
+        b.push_byte(if f.hidden { 1u8 } else { 0u8 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_find_files_resp(mut c: Cursor) -> FindFilesResponse fails { ProtoError } {
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let n: u64 = c.u32()?.to_u64()
+    let files: Vec<ListedFile> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        let rel: str = c.str()?
+        let mtime_ns: i64 = c.u64()?.to_i64()
+        let size: i64 = c.u64()?.to_i64()
+        let hidden: bool = c.u8()? != 0u8
+        files.push(ListedFile { rel: rel, mtime_ns: mtime_ns, size: size, hidden: hidden })
+    }
+    FindFilesResponse { files: move files, watched: watched }
+}
+
+pub fn encode_changes_req(token: Vec<u8>, repo_root: str, since_ms: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_CHANGES)
+    put_str(mut b, repo_root)
+    b.push_u64_le(since_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_changes_req(mut c: Cursor) -> ChangesRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let since_ms: u64 = c.u64()?
+    ChangesRequest { repo_root: repo_root, since_ms: since_ms }
+}
+
+pub fn encode_changes_resp(resp: ChangesResponse) -> Vec<u8> {
+    let est: u64 = 64u64 + resp.entries.len() * 48u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    b.push_u64_le(resp.began_ms)
+    b.push_u64_le(resp.since_ms)
+    encode_watched(mut b, resp.watched)
+    b.push_byte(if resp.truncated { 1u8 } else { 0u8 })
+    b.push_u32_le(resp.entries.len().to_u32())
+    for e in resp.entries {
+        put_str(mut b, e.rel)
+        b.push_byte(match e.kind { .Added => 0u8, .Modified => 1u8, .Deleted => 2u8 })
+        b.push_u64_le(e.at_ms)
+        b.push_u32_le(e.old_file_id)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_changes_resp(mut c: Cursor) -> ChangesResponse fails { ProtoError } {
+    let began_ms: u64 = c.u64()?
+    let since_ms: u64 = c.u64()?
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let truncated: bool = c.u8()? != 0u8
+    let n: u64 = c.u32()?.to_u64()
+    if n > JOURNAL_MAX { fail ProtoError { why: "too many change entries" } }
+    let entries: Vec<ChangeEntry> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        let rel: str = c.str()?
+        let kind: ChangeKind = match c.u8()? {
+            0u8 => .Added,
+            1u8 => .Modified,
+            2u8 => .Deleted,
+            _ => fail ProtoError { why: "bad change kind" },
+        }
+        let at_ms: u64 = c.u64()?
+        let old_file_id: u32 = c.u32()?
+        entries.push(ChangeEntry { rel: rel, kind: kind, at_ms: at_ms, old_file_id: old_file_id })
+    }
+    ChangesResponse {
+        began_ms: began_ms,
+        since_ms: since_ms,
+        watched: watched,
+        entries: move entries,
+        truncated: truncated,
+    }
+}
+
+pub fn encode_graph_req(token: Vec<u8>, req: GraphRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_GRAPH)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_prefix)
+    put_str(mut b, req.mode)
+    put_str(mut b, req.target)
+    put_str(mut b, req.target2)
+    put_str(mut b, req.submode)
+    b.push_u64_le(req.param_u64)
+    let flags: u8 = (if req.changed { 1u8 } else { 0u8 }) | (if req.json { 2u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_u64_le(req.budget_tokens)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_graph_req(mut c: Cursor) -> GraphRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let rel_prefix: str = c.str()?
+    let mode: str = c.str()?
+    let target: str = c.str()?
+    let target2: str = c.str()?
+    let submode: str = c.str()?
+    let param_u64: u64 = c.u64()?
+    let flags: u8 = c.u8()?
+    let budget_tokens: u64 = c.u64()?
+    GraphRequest {
+        repo_root: repo_root,
+        rel_prefix: rel_prefix,
+        mode: mode,
+        target: target,
+        target2: target2,
+        submode: submode,
+        param_u64: param_u64,
+        changed: (flags & 1u8) != 0u8,
+        budget_tokens: budget_tokens,
+        json: (flags & 2u8) != 0u8,
+    }
+}
+
+pub fn encode_graph_resp(resp: GraphResponse) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.body.len() + 16u64)
+    b.push_byte(STATUS_OK)
+    b.push_byte(if resp.ok { 1u8 } else { 0u8 })
+    put_str(mut b, resp.body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_graph_resp(mut c: Cursor) -> GraphResponse fails { ProtoError } {
+    let ok: bool = c.u8()? != 0u8
+    let body: str = c.str()?
+    GraphResponse { ok: ok, body: body }
+}
+
+pub fn encode_apply_refresh_req(token: Vec<u8>, repo_root: str, touched_rels: Vec<str>) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_APPLY_REFRESH)
+    put_str(mut b, repo_root)
+    put_str_vec(mut b, touched_rels)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_apply_refresh_req(mut c: Cursor) -> ApplyRefreshRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let touched_rels: Vec<str> = c.str_vec_max(65536u64)?
+    ApplyRefreshRequest { repo_root: repo_root, touched_rels: move touched_rels }
+}
+
+pub fn encode_apply_refresh_resp(resp: ApplyRefreshResponse) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    b.push_byte(STATUS_OK)
+    b.push_u64_le(resp.refreshed)
+    encode_watched(mut b, resp.watched)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_apply_refresh_resp(mut c: Cursor) -> ApplyRefreshResponse fails { ProtoError } {
+    let refreshed: u64 = c.u64()?
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    ApplyRefreshResponse { refreshed: refreshed, watched: watched }
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

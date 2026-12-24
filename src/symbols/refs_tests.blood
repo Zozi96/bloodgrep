@@ -146,3 +146,27 @@ test "csharp, c and cpp: what encloses a use, and what a body calls" {
     let calls: Vec<str> = callee_names("a.cpp", cpp, "pay")
     assert calls.len() == 1 && calls[0] == "send:1"
 }
+
+test "java: imports, text blocks, enclosing types, and callees" {
+    let text: str = r#"package com.example;
+import static com.example.Util.send;
+// send comment
+class Worker {
+    public Worker() {
+        super();
+    }
+    public void pay(int x) {
+        synchronized (this) {
+            send(x);
+        }
+        String s = """
+            send(999);
+            """;
+    }
+}
+"#
+    assert ref_lines("Worker.java", text, "send") == "2 import\n3 comment\n10 call in Worker.pay\n13 string in Worker.pay"
+    let cals: Vec<str> = callee_names("Worker.java", text, "pay")
+    assert cals.len() == 1 && cals[0] == "send:1"
+}
+

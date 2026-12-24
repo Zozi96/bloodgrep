@@ -1,0 +1,1059 @@
+namespace spoor.graph
+
+// Binary mmap Code Graph sidecar format: `graph.bgi` (immutable base segment
+// bound to `base.header_hash`) and `graph_delta.bgi` (incremental overlay
+// segment bound to `base.header_hash`). All multi-byte integers are little-endian.
+//
+// Compact disk layout targets `base.bgi + graph.bgi <= 25 MB` on Django (~7k files):
+// - FileNode: 12 bytes
+// - DefRec: 32 bytes (def_id is implicit array index 0..def_count-1)
+// - CallEdge: 12 bytes (line packed in low 24 bits, Edge Confidence in high 8 bits)
+// - FileDepEdge: 12 bytes
+// - InheritEdge: 12 bytes (line packed in low 24 bits, Edge Confidence in high 8 bits)
+// - Interned string table: length-prefixed `[u16_le len][utf8 bytes]`, empty string at offset 0
+
+pub const GRAPH_MAGIC: [u8] = b"BGGPH001"
+pub const GRAPH_TRAILER: [u8] = b"BGGEND01"
+pub const GRAPH_DELTA_MAGIC: [u8] = b"BGGDL001"
+pub const GRAPH_DELTA_TRAILER: [u8] = b"BGDEND01"
+
+pub const GRAPH_FORMAT_VERSION: u32 = 1u32
+pub const GRAPH_HDR_LEN: u64 = 128u64
+pub const GRAPH_DELTA_HDR_LEN: u64 = 80u64
+pub const TRAILER_LEN: u64 = 8u64
+
+pub const FILE_NODE_LEN: u64 = 12u64
+pub const DEF_REC_LEN: u64 = 32u64
+pub const CALL_EDGE_LEN: u64 = 12u64
+pub const FILE_DEP_LEN: u64 = 12u64
+pub const INHERIT_EDGE_LEN: u64 = 12u64
+
+pub const DEF_FLAG_EXPORTED: u8 = 1u8
+pub const LINE_MASK: u32 = 0x00FF_FFFFu32
+pub const NAME_MATCH_FANOUT_CAP: u64 = 16u64
+
+/// Explicit Edge Confidence values carried by every Code Graph edge.
+pub const CONF_IMPORT_RESOLVED: u8 = 1u8
+pub const CONF_SCOPE_RESOLVED: u8 = 2u8
+pub const CONF_NAME_MATCH: u8 = 3u8
+
+/// Code Graph edge kind tags.
+pub const EDGE_CALL: u8 = 1u8
+pub const EDGE_IMPORT: u8 = 2u8
+pub const EDGE_INHERIT: u8 = 3u8
+
+pub fn confidence_name(c: u8) -> str {
+    match c {
+        1u8 => "import_resolved",
+        2u8 => "scope_resolved",
+        3u8 => "name_match",
+        _ => "unknown",
+    }
+}
+
+/// Strength rank where lower is stronger (1 = scope_resolved, 2 = import_resolved, 3 = name_match).
+pub fn confidence_rank(c: u8) -> u8 {
+    match c {
+        2u8 => 1u8,
+        1u8 => 2u8,
+        3u8 => 3u8,
+        _ => 4u8,
+    }
+}
+
+pub fn conf_stronger(a: u8, b: u8) -> bool {
+    confidence_rank(a) < confidence_rank(b)
+}
+
+pub fn conf_weakest(a: u8, b: u8) -> u8 {
+    if confidence_rank(a) >= confidence_rank(b) { a } else { b }
+}
+
+pub fn is_valid_conf(c: u8) -> bool {
+    c == CONF_IMPORT_RESOLVED || c == CONF_SCOPE_RESOLVED || c == CONF_NAME_MATCH
+}
+
+pub fn graph_path_in(idx_dir: str) -> str { "$idx_dir/graph.bgi" }
+pub fn graph_delta_path_in(idx_dir: str) -> str { "$idx_dir/graph_delta.bgi" }
+
+pub fn pack_line_conf(line: u32, conf: u8) -> u32 {
+    let clamped: u32 = if line > LINE_MASK { LINE_MASK } else { line }
+    clamped | (conf.to_u32() << 24)
+}
+
+pub fn unpack_line(v: u32) -> u32 { v & LINE_MASK }
+pub fn unpack_conf(v: u32) -> u8 { (v >> 24).to_u8() }
+
+// ---------------- compact kind & language codes ----------------
+
+pub fn kind_to_id(kind: str) -> u8 {
+    match kind {
+        "function" => 1u8,
+        "method" => 2u8,
+        "class" => 3u8,
+        "struct" => 4u8,
+        "enum" => 5u8,
+        "interface" => 6u8,
+        "trait" => 7u8,
+        "type" => 8u8,
+        "module" => 9u8,
+        "constant" => 10u8,
+        "const" => 11u8,
+        "variable" => 12u8,
+        "macro" => 13u8,
+        "union" => 14u8,
+        "property" => 15u8,
+        "namespace" => 16u8,
+        "fn" => 17u8,
+        "record" => 18u8,
+        "impl" => 19u8,
+        "protocol" => 20u8,
+        "object" => 21u8,
+        "extension" => 22u8,
+        "delegate" => 23u8,
+        "alias" => 24u8,
+        "event" => 25u8,
+        "field" => 26u8,
+        "constructor" => 27u8,
+        "annotation" => 28u8,
+        "actor" => 29u8,
+        _ => 0u8,
+    }
+}
+
+pub fn id_to_kind(id: u8) -> str {
+    match id {
+        1u8 => "function",
+        2u8 => "method",
+        3u8 => "class",
+        4u8 => "struct",
+        5u8 => "enum",
+        6u8 => "interface",
+        7u8 => "trait",
+        8u8 => "type",
+        9u8 => "module",
+        10u8 => "constant",
+        11u8 => "const",
+        12u8 => "variable",
+        13u8 => "macro",
+        14u8 => "union",
+        15u8 => "property",
+        16u8 => "namespace",
+        17u8 => "fn",
+        18u8 => "record",
+        19u8 => "impl",
+        20u8 => "protocol",
+        21u8 => "object",
+        22u8 => "extension",
+        23u8 => "delegate",
+        24u8 => "alias",
+        25u8 => "event",
+        26u8 => "field",
+        27u8 => "constructor",
+        28u8 => "annotation",
+        29u8 => "actor",
+        _ => "symbol",
+    }
+}
+
+pub fn lang_to_id(lang: str) -> u8 {
+    match lang {
+        "python" => 1u8,
+        "go" => 2u8,
+        "rust" => 3u8,
+        "ruby" => 4u8,
+        "php" => 5u8,
+        "javascript" => 6u8,
+        "typescript" => 7u8,
+        "kotlin" => 8u8,
+        "swift" => 9u8,
+        "blood" => 10u8,
+        "powershell" => 11u8,
+        "shell" => 12u8,
+        "java" => 13u8,
+        "csharp" => 14u8,
+        "c" => 15u8,
+        "cpp" => 16u8,
+        "scala" => 17u8,
+        "dart" => 18u8,
+        "groovy" => 19u8,
+        "zig" => 20u8,
+        "protobuf" => 21u8,
+        "objective-c" => 22u8,
+        "solidity" => 23u8,
+        "vue" => 24u8,
+        "svelte" => 25u8,
+        "perl" => 26u8,
+        "elixir" => 27u8,
+        "julia" => 28u8,
+        "crystal" => 29u8,
+        "nim" => 30u8,
+        "r" => 31u8,
+        "lua" => 32u8,
+        "haskell" => 33u8,
+        "elm" => 34u8,
+        "sql" => 35u8,
+        _ => 0u8,
+    }
+}
+
+pub fn id_to_lang(id: u8) -> str {
+    match id {
+        1u8 => "python",
+        2u8 => "go",
+        3u8 => "rust",
+        4u8 => "ruby",
+        5u8 => "php",
+        6u8 => "javascript",
+        7u8 => "typescript",
+        8u8 => "kotlin",
+        9u8 => "swift",
+        10u8 => "blood",
+        11u8 => "powershell",
+        12u8 => "shell",
+        13u8 => "java",
+        14u8 => "csharp",
+        15u8 => "c",
+        16u8 => "cpp",
+        17u8 => "scala",
+        18u8 => "dart",
+        19u8 => "groovy",
+        20u8 => "zig",
+        21u8 => "protobuf",
+        22u8 => "objective-c",
+        23u8 => "solidity",
+        24u8 => "vue",
+        25u8 => "svelte",
+        26u8 => "perl",
+        27u8 => "elixir",
+        28u8 => "julia",
+        29u8 => "crystal",
+        30u8 => "nim",
+        31u8 => "r",
+        32u8 => "lua",
+        33u8 => "haskell",
+        34u8 => "elm",
+        35u8 => "sql",
+        _ => "",
+    }
+}
+
+// ---------------- public record types ----------------
+
+pub struct DefRec {
+    pub def_id: u32,
+    pub file_id: u32,
+    pub name: str,
+    pub kind: str,
+    pub enclosing: str,
+    pub line: u32,
+    pub end_line: u32,
+    pub sig_hash: u64,
+    pub exported: bool,
+}
+
+@derive(Copy)
+pub struct CallEdge {
+    pub from_def: u32,
+    pub to_def: u32,
+    pub line: u32,
+    pub confidence: u8,
+}
+
+@derive(Copy)
+pub struct FileDepEdge {
+    pub from_file: u32,
+    pub to_file: u32,
+    pub confidence: u8,
+}
+
+@derive(Copy)
+pub struct InheritEdge {
+    pub child_def: u32,
+    pub parent_def: u32,
+    pub line: u32,
+    pub confidence: u8,
+}
+
+/// Parsed and verified header of `graph.bgi`.
+pub struct GraphHeader {
+    pub version: u32,
+    pub flags: u32,
+    pub base_tag: u64,
+    pub created_ms: u64,
+    pub file_count: u32,
+    pub def_count: u32,
+    pub call_count: u32,
+    pub file_dep_count: u32,
+    pub inherit_count: u32,
+    pub files_off: u64,
+    pub defs_off: u64,
+    pub calls_off: u64,
+    pub file_deps_off: u64,
+    pub inherits_off: u64,
+    pub strings_off: u64,
+    pub strings_end: u64,
+    pub header_hash: u64,
+    pub total_len: u64,
+}
+
+/// Parsed and verified header of `graph_delta.bgi`.
+pub struct GraphDeltaHeader {
+    pub version: u32,
+    pub flags: u32,
+    pub base_tag: u64,
+    pub updated_ms: u64,
+    pub tombstone_count: u32,
+    pub file_count: u32,
+    pub payload_off: u64,
+    pub payload_end: u64,
+    pub header_hash: u64,
+    pub total_len: u64,
+}
+
+/// Unified in-memory Code Graph view merging `graph.bgi` + live `GraphOverlay`
+/// with CSR adjacency arrays for `< 5 ms` BFS/Tarjan/PageRank queries.
+///
+/// Indexing invariants:
+/// - `defs` is dense `0..defs.len()-1` (`defs[i].def_id == i.to_u32()`).
+/// - `file_ids` is dense `0..file_ids.len()-1` sorted ascending; map sparse
+///   `file_id` values via `file_id_to_idx` (or `file_idx_of`) before indexing
+///   `file_defs_off`, `file_deps_out_off`, or `file_deps_in_off`.
+/// - All `*_out`/`*_in` CSR arrays store `u32` indices into `calls`,
+///   `file_deps`, or `inherits` (`file_defs` stores `def_id: u32`).
+pub struct GraphSnapshot {
+    pub base_tag: u64,
+    pub valid: bool,
+    pub file_ids: Vec<u32>,
+    pub file_paths: Map<u32, str>,
+    pub path_to_file: Map<str, u32>,
+    pub file_langs: Map<u32, str>,
+    pub file_id_to_idx: Map<u32, u32>,
+    pub defs: Vec<DefRec>,
+    pub defs_by_name: Map<str, Vec<u32>>,
+    pub file_defs_off: Vec<u32>,
+    pub file_defs: Vec<u32>,
+    pub calls: Vec<CallEdge>,
+    pub calls_out_off: Vec<u32>,
+    pub calls_out: Vec<u32>,
+    pub calls_in_off: Vec<u32>,
+    pub calls_in: Vec<u32>,
+    pub file_deps: Vec<FileDepEdge>,
+    pub file_deps_out_off: Vec<u32>,
+    pub file_deps_out: Vec<u32>,
+    pub file_deps_in_off: Vec<u32>,
+    pub file_deps_in: Vec<u32>,
+    pub inherits: Vec<InheritEdge>,
+    pub inherits_out_off: Vec<u32>,
+    pub inherits_out: Vec<u32>,
+    pub inherits_in_off: Vec<u32>,
+    pub inherits_in: Vec<u32>,
+}
+
+pub fn GraphSnapshot.empty(base_tag: u64) -> GraphSnapshot {
+    GraphSnapshot {
+        base_tag: base_tag,
+        valid: false,
+        file_ids: [],
+        file_paths: Map.new(),
+        path_to_file: Map.new(),
+        file_langs: Map.new(),
+        file_id_to_idx: Map.new(),
+        defs: [],
+        defs_by_name: Map.new(),
+        file_defs_off: [0u32],
+        file_defs: [],
+        calls: [],
+        calls_out_off: [0u32],
+        calls_out: [],
+        calls_in_off: [0u32],
+        calls_in: [],
+        file_deps: [],
+        file_deps_out_off: [0u32],
+        file_deps_out: [],
+        file_deps_in_off: [0u32],
+        file_deps_in: [],
+        inherits: [],
+        inherits_out_off: [0u32],
+        inherits_out: [],
+        inherits_in_off: [0u32],
+        inherits_in: [],
+    }
+}
+
+pub fn GraphSnapshot.def_at(s: GraphSnapshot, def_id: u32) -> Option<DefRec> {
+    let idx: u64 = def_id.to_u64()
+    if idx >= s.defs.len() { return .None }
+    .Some(s.defs[idx].clone())
+}
+
+pub fn GraphSnapshot.file_path(s: GraphSnapshot, file_id: u32) -> str {
+    s.file_paths.lookup(file_id) ?? ""
+}
+
+pub fn GraphSnapshot.file_id_of_path(s: GraphSnapshot, rel: str) -> Option<u32> {
+    s.path_to_file.lookup(rel)
+}
+
+pub fn GraphSnapshot.file_lang(s: GraphSnapshot, file_id: u32) -> str {
+    s.file_langs.lookup(file_id) ?? ""
+}
+
+pub fn GraphSnapshot.file_idx_of(s: GraphSnapshot, file_id: u32) -> Option<u32> {
+    s.file_id_to_idx.lookup(file_id)
+}
+
+pub fn GraphSnapshot.defs_named(s: GraphSnapshot, name: str) -> Vec<u32> {
+    match s.defs_by_name.lookup(name) {
+        .Some(ids) => ids.clone(),
+        .None => [],
+    }
+}
+
+pub fn GraphSnapshot.defs_in_file(s: GraphSnapshot, file_id: u32) -> Vec<u32> {
+    let .Some(fidx) = s.file_id_to_idx.lookup(file_id) else { return [] }
+    let i: u64 = fidx.to_u64()
+    if i + 1u64 >= s.file_defs_off.len() { return [] }
+    let start: u64 = s.file_defs_off[i].to_u64()
+    let end: u64 = s.file_defs_off[i + 1u64].to_u64()
+    let out: Vec<u32> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.file_defs[k]) }
+    out
+}
+
+pub fn GraphSnapshot.callees_of(s: GraphSnapshot, def_id: u32) -> Vec<CallEdge> {
+    let i: u64 = def_id.to_u64()
+    if i + 1u64 >= s.calls_out_off.len() { return [] }
+    let start: u64 = s.calls_out_off[i].to_u64()
+    let end: u64 = s.calls_out_off[i + 1u64].to_u64()
+    let out: Vec<CallEdge> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.calls[s.calls_out[k].to_u64()]) }
+    out
+}
+
+pub fn GraphSnapshot.callers_of(s: GraphSnapshot, def_id: u32) -> Vec<CallEdge> {
+    let i: u64 = def_id.to_u64()
+    if i + 1u64 >= s.calls_in_off.len() { return [] }
+    let start: u64 = s.calls_in_off[i].to_u64()
+    let end: u64 = s.calls_in_off[i + 1u64].to_u64()
+    let out: Vec<CallEdge> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.calls[s.calls_in[k].to_u64()]) }
+    out
+}
+
+pub fn GraphSnapshot.parents_of(s: GraphSnapshot, def_id: u32) -> Vec<InheritEdge> {
+    let i: u64 = def_id.to_u64()
+    if i + 1u64 >= s.inherits_out_off.len() { return [] }
+    let start: u64 = s.inherits_out_off[i].to_u64()
+    let end: u64 = s.inherits_out_off[i + 1u64].to_u64()
+    let out: Vec<InheritEdge> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.inherits[s.inherits_out[k].to_u64()]) }
+    out
+}
+
+pub fn GraphSnapshot.children_of(s: GraphSnapshot, def_id: u32) -> Vec<InheritEdge> {
+    let i: u64 = def_id.to_u64()
+    if i + 1u64 >= s.inherits_in_off.len() { return [] }
+    let start: u64 = s.inherits_in_off[i].to_u64()
+    let end: u64 = s.inherits_in_off[i + 1u64].to_u64()
+    let out: Vec<InheritEdge> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.inherits[s.inherits_in[k].to_u64()]) }
+    out
+}
+
+pub fn GraphSnapshot.dependencies_of(s: GraphSnapshot, file_id: u32) -> Vec<FileDepEdge> {
+    let .Some(fidx) = s.file_id_to_idx.lookup(file_id) else { return [] }
+    let i: u64 = fidx.to_u64()
+    if i + 1u64 >= s.file_deps_out_off.len() { return [] }
+    let start: u64 = s.file_deps_out_off[i].to_u64()
+    let end: u64 = s.file_deps_out_off[i + 1u64].to_u64()
+    let out: Vec<FileDepEdge> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.file_deps[s.file_deps_out[k].to_u64()]) }
+    out
+}
+
+pub fn GraphSnapshot.importers_of(s: GraphSnapshot, file_id: u32) -> Vec<FileDepEdge> {
+    let .Some(fidx) = s.file_id_to_idx.lookup(file_id) else { return [] }
+    let i: u64 = fidx.to_u64()
+    if i + 1u64 >= s.file_deps_in_off.len() { return [] }
+    let start: u64 = s.file_deps_in_off[i].to_u64()
+    let end: u64 = s.file_deps_in_off[i + 1u64].to_u64()
+    let out: Vec<FileDepEdge> = Vec.with_capacity(end - start)
+    for k in start..end { out.push(s.file_deps[s.file_deps_in[k].to_u64()]) }
+    out
+}
+
+pub fn GraphSnapshot.in_degree_def(s: GraphSnapshot, def_id: u32) -> u64 {
+    let i: u64 = def_id.to_u64()
+    let c: u64 = if i + 1u64 < s.calls_in_off.len() {
+        (s.calls_in_off[i + 1u64] - s.calls_in_off[i]).to_u64()
+    } else { 0u64 }
+    let h: u64 = if i + 1u64 < s.inherits_in_off.len() {
+        (s.inherits_in_off[i + 1u64] - s.inherits_in_off[i]).to_u64()
+    } else { 0u64 }
+    c + h
+}
+
+pub fn GraphSnapshot.out_degree_def(s: GraphSnapshot, def_id: u32) -> u64 {
+    let i: u64 = def_id.to_u64()
+    let c: u64 = if i + 1u64 < s.calls_out_off.len() {
+        (s.calls_out_off[i + 1u64] - s.calls_out_off[i]).to_u64()
+    } else { 0u64 }
+    let h: u64 = if i + 1u64 < s.inherits_out_off.len() {
+        (s.inherits_out_off[i + 1u64] - s.inherits_out_off[i]).to_u64()
+    } else { 0u64 }
+    c + h
+}
+
+// ---------------- string interner ----------------
+
+pub struct Interner {
+    pub buf: std.bytes.Bytes,
+    pub table: Map<str, u32>,
+}
+
+pub fn Interner.new() -> Interner {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    // Offset 0 always holds the empty string `""` (length 0).
+    buf.push_u16_le(0u16)
+    let table: Map<str, u32> = Map.new()
+    table.insert("", 0u32)
+    Interner { buf: buf, table: table }
+}
+
+pub fn Interner.intern(mut it: Interner, s: str) -> u32 {
+    if s.len() == 0u64 { return 0u32 }
+    if it.table.lookup(s) is .Some(off) { return off }
+    let raw: [u8] = std.bytes.of_str(s)
+    let len: u64 = raw.len
+    let clipped: str = s.clone()
+    if len > 65535u64 {
+        len = 65535u64
+        while len > 0u64 && (raw[len] & 0xC0u8) == 0x80u8 { len -= 1u64 }
+        clipped = std.text.from_utf8_slice(raw[0u64..len]) ?? ""
+        if clipped.len() == 0u64 { return 0u32 }
+        if it.table.lookup(clipped) is .Some(off) { return off }
+    }
+    let off: u32 = it.buf.len().to_u32()
+    let slice: [u8] = std.bytes.of_str(clipped)
+    it.buf.push_u16_le(slice.len.to_u16())
+    it.buf.push_bytes(slice)
+    it.table.insert(clipped, off)
+    off
+}
+
+pub fn read_interned_str(
+    d: [u8],
+    strings_off: u64,
+    strings_end: u64,
+    str_off: u32,
+) -> str fails { spoor.index.Fault } {
+    let abs: u64 = strings_off + str_off.to_u64()
+    if abs < strings_off || abs + 2u64 > strings_end || abs + 2u64 > d.len {
+        fail spoor.index.Fault.Damaged
+    }
+    let slen: u64 = std.bytes.load_u16_le(d, abs).to_u64()
+    let sstart: u64 = abs + 2u64
+    let send: u64 = sstart + slen
+    if send < sstart || send > strings_end || send > d.len {
+        fail spoor.index.Fault.Damaged
+    }
+    if slen == 0u64 { return "" }
+    try { std.text.from_utf8_slice(d[sstart..send])? } catch {
+        std.Malformed { .. } => fail spoor.index.Fault.Damaged,
+    }
+}
+
+// ---------------- header hashing & parsing ----------------
+
+pub fn graph_header_hash(header_0_120: [u8], total_len: u64) -> u64 {
+    let h: u64 = std.hash.fnv1a(header_0_120)
+    let len_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    len_buf.push_u64_le(total_len)
+    std.hash.fnv1a_from(h, len_buf.view_of())
+}
+
+pub fn graph_delta_header_hash(header_0_72: [u8], total_len: u64) -> u64 {
+    let h: u64 = std.hash.fnv1a(header_0_72)
+    let len_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    len_buf.push_u64_le(total_len)
+    std.hash.fnv1a_from(h, len_buf.view_of())
+}
+
+pub fn parse_graph_header(d: [u8]) -> GraphHeader fails { spoor.index.Fault } {
+    let total: u64 = d.len
+    if total < GRAPH_HDR_LEN + TRAILER_LEN { fail spoor.index.Fault.Damaged }
+    if !std.bytes.eq(d[0u64..8u64], GRAPH_MAGIC) { fail spoor.index.Fault.OtherVersion }
+    if !std.bytes.eq(d[total - TRAILER_LEN..total], GRAPH_TRAILER) { fail spoor.index.Fault.Damaged }
+    let version: u32 = std.bytes.load_u32_le(d, 8u64)
+    if version != GRAPH_FORMAT_VERSION { fail spoor.index.Fault.OtherVersion }
+    let flags: u32 = std.bytes.load_u32_le(d, 12u64)
+    let base_tag: u64 = std.bytes.load_u64_le(d, 16u64)
+    let created_ms: u64 = std.bytes.load_u64_le(d, 24u64)
+    let file_count: u32 = std.bytes.load_u32_le(d, 32u64)
+    let def_count: u32 = std.bytes.load_u32_le(d, 36u64)
+    let call_count: u32 = std.bytes.load_u32_le(d, 40u64)
+    let file_dep_count: u32 = std.bytes.load_u32_le(d, 44u64)
+    let inherit_count: u32 = std.bytes.load_u32_le(d, 48u64)
+    let files_off: u64 = std.bytes.load_u64_le(d, 56u64)
+    let defs_off: u64 = std.bytes.load_u64_le(d, 64u64)
+    let calls_off: u64 = std.bytes.load_u64_le(d, 72u64)
+    let file_deps_off: u64 = std.bytes.load_u64_le(d, 80u64)
+    let inherits_off: u64 = std.bytes.load_u64_le(d, 88u64)
+    let strings_off: u64 = std.bytes.load_u64_le(d, 96u64)
+    let strings_end: u64 = std.bytes.load_u64_le(d, 104u64)
+    let stored_hash: u64 = std.bytes.load_u64_le(d, 120u64)
+
+    let body_end: u64 = total - TRAILER_LEN
+    if files_off != GRAPH_HDR_LEN { fail spoor.index.Fault.Damaged }
+    if defs_off < files_off || defs_off - files_off != file_count.to_u64() * FILE_NODE_LEN {
+        fail spoor.index.Fault.Damaged
+    }
+    if calls_off < defs_off || calls_off - defs_off != def_count.to_u64() * DEF_REC_LEN {
+        fail spoor.index.Fault.Damaged
+    }
+    if file_deps_off < calls_off || file_deps_off - calls_off != call_count.to_u64() * CALL_EDGE_LEN {
+        fail spoor.index.Fault.Damaged
+    }
+    if inherits_off < file_deps_off || inherits_off - file_deps_off != file_dep_count.to_u64() * FILE_DEP_LEN {
+        fail spoor.index.Fault.Damaged
+    }
+    if strings_off < inherits_off || strings_off - inherits_off != inherit_count.to_u64() * INHERIT_EDGE_LEN {
+        fail spoor.index.Fault.Damaged
+    }
+    if strings_end != body_end || strings_off > strings_end { fail spoor.index.Fault.Damaged }
+    if graph_header_hash(d[0u64..120u64], total) != stored_hash { fail spoor.index.Fault.Damaged }
+
+    GraphHeader {
+        version: version,
+        flags: flags,
+        base_tag: base_tag,
+        created_ms: created_ms,
+        file_count: file_count,
+        def_count: def_count,
+        call_count: call_count,
+        file_dep_count: file_dep_count,
+        inherit_count: inherit_count,
+        files_off: files_off,
+        defs_off: defs_off,
+        calls_off: calls_off,
+        file_deps_off: file_deps_off,
+        inherits_off: inherits_off,
+        strings_off: strings_off,
+        strings_end: strings_end,
+        header_hash: stored_hash,
+        total_len: total,
+    }
+}
+
+pub fn parse_graph_delta_header(d: [u8]) -> GraphDeltaHeader fails { spoor.index.Fault } {
+    let total: u64 = d.len
+    if total < GRAPH_DELTA_HDR_LEN + TRAILER_LEN { fail spoor.index.Fault.Damaged }
+    if !std.bytes.eq(d[0u64..8u64], GRAPH_DELTA_MAGIC) { fail spoor.index.Fault.OtherVersion }
+    if !std.bytes.eq(d[total - TRAILER_LEN..total], GRAPH_DELTA_TRAILER) { fail spoor.index.Fault.Damaged }
+    let version: u32 = std.bytes.load_u32_le(d, 8u64)
+    if version != GRAPH_FORMAT_VERSION { fail spoor.index.Fault.OtherVersion }
+    let flags: u32 = std.bytes.load_u32_le(d, 12u64)
+    let base_tag: u64 = std.bytes.load_u64_le(d, 16u64)
+    let updated_ms: u64 = std.bytes.load_u64_le(d, 24u64)
+    let tombstone_count: u32 = std.bytes.load_u32_le(d, 32u64)
+    let file_count: u32 = std.bytes.load_u32_le(d, 36u64)
+    let payload_off: u64 = std.bytes.load_u64_le(d, 40u64)
+    let payload_end: u64 = std.bytes.load_u64_le(d, 48u64)
+    let stored_hash: u64 = std.bytes.load_u64_le(d, 72u64)
+
+    let body_end: u64 = total - TRAILER_LEN
+    if payload_off != GRAPH_DELTA_HDR_LEN || payload_end != body_end || payload_off > payload_end {
+        fail spoor.index.Fault.Damaged
+    }
+    if tombstone_count.to_u64() * 4u64 > payload_end - payload_off {
+        fail spoor.index.Fault.Damaged
+    }
+    if graph_delta_header_hash(d[0u64..72u64], total) != stored_hash {
+        fail spoor.index.Fault.Damaged
+    }
+
+    GraphDeltaHeader {
+        version: version,
+        flags: flags,
+        base_tag: base_tag,
+        updated_ms: updated_ms,
+        tombstone_count: tombstone_count,
+        file_count: file_count,
+        payload_off: payload_off,
+        payload_end: payload_end,
+        header_hash: stored_hash,
+        total_len: total,
+    }
+}
+
+// ---------------- mmap openers ----------------
+
+/// Open and validate `graph.bgi` for `base_tag` as a read-only `ReadMap`.
+pub fn open_graph_map_in(idx_dir: str, base_tag: u64) -> (std.ReadMap, GraphHeader) needs { std.sys.Fs } fails { spoor.index.Fault } {
+    let map: std.ReadMap = spoor.index.mmap_file_ro(graph_path_in(idx_dir))?
+    errdefer { let _ = try std.ReadMap.close(move map) }
+    let hdr: GraphHeader = parse_graph_header(map.view_of())?
+    if hdr.base_tag != base_tag { fail spoor.index.Fault.OtherVersion }
+    (move map, hdr)
+}
+
+/// Open `graph_delta.bgi` if present, valid, and matching `base_tag`.
+pub fn open_graph_delta_map_in(idx_dir: str, base_tag: u64) -> Option<(std.ReadMap, GraphDeltaHeader)> needs { std.sys.Fs } {
+    let res: std.Result<std.ReadMap, spoor.index.Fault> = try spoor.index.mmap_file_ro(graph_delta_path_in(idx_dir))
+    match move res {
+        .Err(_) => .None,
+        .Ok(map) => {
+            match (try parse_graph_delta_header(map.view_of())) {
+                .Ok(hdr) => {
+                    if hdr.base_tag == base_tag {
+                        return .Some((move map, hdr))
+                    }
+                    let _ = try std.ReadMap.close(move map)
+                    .None
+                },
+                .Err(_) => {
+                    let _ = try std.ReadMap.close(move map)
+                    .None
+                },
+            }
+        },
+    }
+}
+
+// ---------------- CSR construction & snapshot loading ----------------
+
+/// Build CSR adjacency arrays and lookup maps from flat live file/def/edge lists.
+pub fn assemble_snapshot(
+    base_tag: u64,
+    valid: bool,
+    file_ids_in: Vec<u32>,
+    move file_paths: Map<u32, str>,
+    move file_langs: Map<u32, str>,
+    move defs: Vec<DefRec>,
+    move calls: Vec<CallEdge>,
+    move file_deps: Vec<FileDepEdge>,
+    move inherits: Vec<InheritEdge>,
+) -> GraphSnapshot {
+    let file_ids: Vec<u32> = file_ids_in.clone()
+    file_ids.sort()
+    let fcount: u64 = file_ids.len()
+    let dcount: u64 = defs.len()
+
+    let file_id_to_idx: Map<u32, u32> = Map.new()
+    let path_to_file: Map<str, u32> = Map.new()
+    for fi in 0u64..fcount {
+        let fid: u32 = file_ids[fi]
+        file_id_to_idx.insert(fid, fi.to_u32())
+        if file_paths.lookup(fid) is .Some(rel) {
+            if rel.len() > 0u64 { path_to_file.insert(rel, fid) }
+        }
+    }
+
+    // Group defs by file_idx and by name in O(D) without quadratic Vec cloning.
+    let fdef_counts: Vec<u32> = Vec.filled(fcount, 0u32)
+    let name_slot: Map<str, u64> = Map.new()
+    let name_order: Vec<str> = []
+    let name_buckets: Vec<Vec<u32>> = []
+    for di in 0u64..dcount {
+        let fid: u32 = defs[di].file_id
+        let dname: str = defs[di].name.clone()
+        let did: u32 = defs[di].def_id
+        if file_id_to_idx.lookup(fid) is .Some(fidx) {
+            let fi: u64 = fidx.to_u64()
+            fdef_counts[fi] = fdef_counts[fi] + 1u32
+        }
+        match name_slot.lookup(dname) {
+            .Some(slot) => name_buckets[slot].push(did),
+            .None => {
+                let slot: u64 = name_buckets.len()
+                name_slot.insert(dname.clone(), slot)
+                name_order.push(dname)
+                name_buckets.push([did])
+            },
+        }
+    }
+    let defs_by_name: Map<str, Vec<u32>> = Map.new()
+    for bi in 0u64..name_order.len() {
+        let ids: Vec<u32> = std.mem.take(mut name_buckets[bi])
+        defs_by_name.insert(name_order[bi].clone(), move ids)
+    }
+    let file_defs_off: Vec<u32> = prefix_offsets(fdef_counts)
+    let file_defs: Vec<u32> = Vec.filled(file_defs_off[fcount].to_u64(), 0u32)
+    let fdef_cur: Vec<u32> = file_defs_off.clone()
+    for di in 0u64..dcount {
+        let fid: u32 = defs[di].file_id
+        let did: u32 = defs[di].def_id
+        if file_id_to_idx.lookup(fid) is .Some(fidx) {
+            let fi: u64 = fidx.to_u64()
+            let pos: u32 = fdef_cur[fi]
+            file_defs[pos.to_u64()] = did
+            fdef_cur[fi] = pos + 1u32
+        }
+    }
+
+    // Call CSR (outgoing & incoming).
+    let cout_counts: Vec<u32> = Vec.filled(dcount, 0u32)
+    let cin_counts: Vec<u32> = Vec.filled(dcount, 0u32)
+    for ei in 0u64..calls.len() {
+        let e: CallEdge = calls[ei]
+        let f: u64 = e.from_def.to_u64()
+        let t: u64 = e.to_def.to_u64()
+        if f < dcount && t < dcount {
+            cout_counts[f] = cout_counts[f] + 1u32
+            cin_counts[t] = cin_counts[t] + 1u32
+        }
+    }
+    let calls_out_off: Vec<u32> = prefix_offsets(cout_counts)
+    let calls_in_off: Vec<u32> = prefix_offsets(cin_counts)
+    let calls_out: Vec<u32> = Vec.filled(calls_out_off[dcount].to_u64(), 0u32)
+    let calls_in: Vec<u32> = Vec.filled(calls_in_off[dcount].to_u64(), 0u32)
+    let cout_cur: Vec<u32> = calls_out_off.clone()
+    let cin_cur: Vec<u32> = calls_in_off.clone()
+    for ei in 0u64..calls.len() {
+        let e: CallEdge = calls[ei]
+        let f: u64 = e.from_def.to_u64()
+        let t: u64 = e.to_def.to_u64()
+        if f < dcount && t < dcount {
+            let po: u32 = cout_cur[f]
+            calls_out[po.to_u64()] = ei.to_u32()
+            cout_cur[f] = po + 1u32
+            let pi: u32 = cin_cur[t]
+            calls_in[pi.to_u64()] = ei.to_u32()
+            cin_cur[t] = pi + 1u32
+        }
+    }
+
+    // File dependency CSR (outgoing & incoming).
+    let fdout_counts: Vec<u32> = Vec.filled(fcount, 0u32)
+    let fdin_counts: Vec<u32> = Vec.filled(fcount, 0u32)
+    for ei in 0u64..file_deps.len() {
+        let e: FileDepEdge = file_deps[ei]
+        if file_id_to_idx.lookup(e.from_file) is .Some(fi) {
+            if file_id_to_idx.lookup(e.to_file) is .Some(ti) {
+                fdout_counts[fi.to_u64()] = fdout_counts[fi.to_u64()] + 1u32
+                fdin_counts[ti.to_u64()] = fdin_counts[ti.to_u64()] + 1u32
+            }
+        }
+    }
+    let file_deps_out_off: Vec<u32> = prefix_offsets(fdout_counts)
+    let file_deps_in_off: Vec<u32> = prefix_offsets(fdin_counts)
+    let file_deps_out: Vec<u32> = Vec.filled(file_deps_out_off[fcount].to_u64(), 0u32)
+    let file_deps_in: Vec<u32> = Vec.filled(file_deps_in_off[fcount].to_u64(), 0u32)
+    let fdout_cur: Vec<u32> = file_deps_out_off.clone()
+    let fdin_cur: Vec<u32> = file_deps_in_off.clone()
+    for ei in 0u64..file_deps.len() {
+        let e: FileDepEdge = file_deps[ei]
+        if file_id_to_idx.lookup(e.from_file) is .Some(fi) {
+            if file_id_to_idx.lookup(e.to_file) is .Some(ti) {
+                let po: u32 = fdout_cur[fi.to_u64()]
+                file_deps_out[po.to_u64()] = ei.to_u32()
+                fdout_cur[fi.to_u64()] = po + 1u32
+                let pi: u32 = fdin_cur[ti.to_u64()]
+                file_deps_in[pi.to_u64()] = ei.to_u32()
+                fdin_cur[ti.to_u64()] = pi + 1u32
+            }
+        }
+    }
+
+    // Inherit CSR (outgoing = child->parent, incoming = parent->child).
+    let hout_counts: Vec<u32> = Vec.filled(dcount, 0u32)
+    let hin_counts: Vec<u32> = Vec.filled(dcount, 0u32)
+    for ei in 0u64..inherits.len() {
+        let e: InheritEdge = inherits[ei]
+        let c: u64 = e.child_def.to_u64()
+        let p: u64 = e.parent_def.to_u64()
+        if c < dcount && p < dcount {
+            hout_counts[c] = hout_counts[c] + 1u32
+            hin_counts[p] = hin_counts[p] + 1u32
+        }
+    }
+    let inherits_out_off: Vec<u32> = prefix_offsets(hout_counts)
+    let inherits_in_off: Vec<u32> = prefix_offsets(hin_counts)
+    let inherits_out: Vec<u32> = Vec.filled(inherits_out_off[dcount].to_u64(), 0u32)
+    let inherits_in: Vec<u32> = Vec.filled(inherits_in_off[dcount].to_u64(), 0u32)
+    let hout_cur: Vec<u32> = inherits_out_off.clone()
+    let hin_cur: Vec<u32> = inherits_in_off.clone()
+    for ei in 0u64..inherits.len() {
+        let e: InheritEdge = inherits[ei]
+        let c: u64 = e.child_def.to_u64()
+        let p: u64 = e.parent_def.to_u64()
+        if c < dcount && p < dcount {
+            let po: u32 = hout_cur[c]
+            inherits_out[po.to_u64()] = ei.to_u32()
+            hout_cur[c] = po + 1u32
+            let pi: u32 = hin_cur[p]
+            inherits_in[pi.to_u64()] = ei.to_u32()
+            hin_cur[p] = pi + 1u32
+        }
+    }
+
+    GraphSnapshot {
+        base_tag: base_tag,
+        valid: valid,
+        file_ids: file_ids,
+        file_paths: file_paths,
+        path_to_file: path_to_file,
+        file_langs: file_langs,
+        file_id_to_idx: file_id_to_idx,
+        defs: defs,
+        defs_by_name: defs_by_name,
+        file_defs_off: file_defs_off,
+        file_defs: file_defs,
+        calls: calls,
+        calls_out_off: calls_out_off,
+        calls_out: calls_out,
+        calls_in_off: calls_in_off,
+        calls_in: calls_in,
+        file_deps: file_deps,
+        file_deps_out_off: file_deps_out_off,
+        file_deps_out: file_deps_out,
+        file_deps_in_off: file_deps_in_off,
+        file_deps_in: file_deps_in,
+        inherits: inherits,
+        inherits_out_off: inherits_out_off,
+        inherits_out: inherits_out,
+        inherits_in_off: inherits_in_off,
+        inherits_in: inherits_in,
+    }
+}
+
+priv fn prefix_offsets(counts: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(counts.len() + 1u64)
+    let acc: u32 = 0u32
+    out.push(0u32)
+    for c in counts {
+        acc += c
+        out.push(acc)
+    }
+    out
+}
+
+/// Decoded contents of a verified `graph.bgi` segment before overlay merging.
+pub struct DecodedBaseGraph {
+    pub file_ids: Vec<u32>,
+    pub file_paths: Map<u32, str>,
+    pub file_langs: Map<u32, str>,
+    pub defs: Vec<DefRec>,
+    pub calls: Vec<CallEdge>,
+    pub file_deps: Vec<FileDepEdge>,
+    pub inherits: Vec<InheritEdge>,
+}
+
+/// Decode and bounds-check all records from `graph.bgi` bytes bound to `base_tag`.
+pub fn decode_base_graph(d: [u8], base_tag: u64) -> DecodedBaseGraph fails { spoor.index.Fault } {
+    let h: GraphHeader = parse_graph_header(d)?
+    if h.base_tag != base_tag { fail spoor.index.Fault.OtherVersion }
+
+    let file_ids: Vec<u32> = Vec.with_capacity(h.file_count.to_u64())
+    let file_paths: Map<u32, str> = Map.new()
+    let file_langs: Map<u32, str> = Map.new()
+    for i in 0u64..h.file_count.to_u64() {
+        let off: u64 = h.files_off + i * FILE_NODE_LEN
+        let fid: u32 = std.bytes.load_u32_le(d, off)
+        let path_str: u32 = std.bytes.load_u32_le(d, off + 4u64)
+        let lang_id: u8 = d[off + 8u64]
+        let rel: str = read_interned_str(d, h.strings_off, h.strings_end, path_str)?
+        file_ids.push(fid)
+        file_paths.insert(fid, rel)
+        file_langs.insert(fid, id_to_lang(lang_id))
+    }
+
+    let defs: Vec<DefRec> = Vec.with_capacity(h.def_count.to_u64())
+    for i in 0u64..h.def_count.to_u64() {
+        let off: u64 = h.defs_off + i * DEF_REC_LEN
+        let sig_hash: u64 = std.bytes.load_u64_le(d, off)
+        let file_id: u32 = std.bytes.load_u32_le(d, off + 8u64)
+        if !file_paths.contains(file_id) { fail spoor.index.Fault.Damaged }
+        let name_str: u32 = std.bytes.load_u32_le(d, off + 12u64)
+        let enc_str: u32 = std.bytes.load_u32_le(d, off + 16u64)
+        let line: u32 = std.bytes.load_u32_le(d, off + 20u64)
+        let end_line: u32 = std.bytes.load_u32_le(d, off + 24u64)
+        let kind_id: u8 = d[off + 28u64]
+        let flags: u8 = d[off + 29u64]
+        let name: str = read_interned_str(d, h.strings_off, h.strings_end, name_str)?
+        let enclosing: str = read_interned_str(d, h.strings_off, h.strings_end, enc_str)?
+        defs.push(DefRec {
+            def_id: i.to_u32(),
+            file_id: file_id,
+            name: name,
+            kind: id_to_kind(kind_id),
+            enclosing: enclosing,
+            line: line,
+            end_line: end_line,
+            sig_hash: sig_hash,
+            exported: (flags & DEF_FLAG_EXPORTED) != 0u8,
+        })
+    }
+
+    let calls: Vec<CallEdge> = Vec.with_capacity(h.call_count.to_u64())
+    for i in 0u64..h.call_count.to_u64() {
+        let off: u64 = h.calls_off + i * CALL_EDGE_LEN
+        let from_def: u32 = std.bytes.load_u32_le(d, off)
+        let to_def: u32 = std.bytes.load_u32_le(d, off + 4u64)
+        let lc: u32 = std.bytes.load_u32_le(d, off + 8u64)
+        let conf: u8 = unpack_conf(lc)
+        if from_def >= h.def_count || to_def >= h.def_count || !is_valid_conf(conf) {
+            fail spoor.index.Fault.Damaged
+        }
+        calls.push(CallEdge { from_def: from_def, to_def: to_def, line: unpack_line(lc), confidence: conf })
+    }
+
+    let file_deps: Vec<FileDepEdge> = Vec.with_capacity(h.file_dep_count.to_u64())
+    for i in 0u64..h.file_dep_count.to_u64() {
+        let off: u64 = h.file_deps_off + i * FILE_DEP_LEN
+        let from_file: u32 = std.bytes.load_u32_le(d, off)
+        let to_file: u32 = std.bytes.load_u32_le(d, off + 4u64)
+        let conf: u8 = d[off + 8u64]
+        if !file_paths.contains(from_file) || !file_paths.contains(to_file) || !is_valid_conf(conf) {
+            fail spoor.index.Fault.Damaged
+        }
+        file_deps.push(FileDepEdge { from_file: from_file, to_file: to_file, confidence: conf })
+    }
+
+    let inherits: Vec<InheritEdge> = Vec.with_capacity(h.inherit_count.to_u64())
+    for i in 0u64..h.inherit_count.to_u64() {
+        let off: u64 = h.inherits_off + i * INHERIT_EDGE_LEN
+        let child_def: u32 = std.bytes.load_u32_le(d, off)
+        let parent_def: u32 = std.bytes.load_u32_le(d, off + 4u64)
+        let lc: u32 = std.bytes.load_u32_le(d, off + 8u64)
+        let conf: u8 = unpack_conf(lc)
+        if child_def >= h.def_count || parent_def >= h.def_count || !is_valid_conf(conf) {
+            fail spoor.index.Fault.Damaged
+        }
+        inherits.push(InheritEdge { child_def: child_def, parent_def: parent_def, line: unpack_line(lc), confidence: conf })
+    }
+
+    DecodedBaseGraph {
+        file_ids: file_ids,
+        file_paths: file_paths,
+        file_langs: file_langs,
+        defs: defs,
+        calls: calls,
+        file_deps: file_deps,
+        inherits: inherits,
+    }
+}
+
+/// Load `graph.bgi` + optional `graph_delta.bgi` (mmap'd) into a unified `GraphSnapshot`.
+/// Returns `GraphSnapshot.empty(base_tag)` (`valid: false`) if `graph.bgi` is missing,
+/// damaged, or bound to a different `base_tag`.
+pub fn load_snapshot(idx_dir: str, base_tag: u64) -> GraphSnapshot needs { std.sys.Fs } {
+    let base_res: std.Result<(std.ReadMap, GraphHeader), spoor.index.Fault> = try open_graph_map_in(idx_dir, base_tag)
+    match move base_res {
+        .Err(_) => GraphSnapshot.empty(base_tag),
+        .Ok((bm, _hdr)) => {
+            defer { let _ = try std.ReadMap.close(move bm) }
+            let ov: GraphOverlay = load_graph_overlay_in(idx_dir, base_tag)
+            let maybe_ov: Option<GraphOverlay> = if ov.tombstones.len() > 0u64 || ov.files.len() > 0u64 {
+                .Some(ov)
+            } else {
+                .None
+            }
+            match (try snapshot_from_bytes(bm.view_of(), base_tag, maybe_ov)) {
+                .Ok(snap) => snap,
+                .Err(_) => GraphSnapshot.empty(base_tag),
+            }
+        },
+    }
+}

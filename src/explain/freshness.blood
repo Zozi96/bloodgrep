@@ -17,7 +17,7 @@ pub struct Freshness {
 
 /// As told by the search itself, or by its explanation where that compared
 /// the index with the disk.
-pub fn freshness(found: spoor.search.Found, root: str, e: Explained) -> Freshness needs { std.sys.Fs, std.sys.Clock } {
+pub fn freshness(found: spoor.search.Found, root: str, e: Explained) -> Freshness needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let home: Option<(str, str)> = spoor.index.find_index_root(root)
     let f: Freshness = Freshness { index: if e.diagnostics is .Some(d) { d.index } else { state(found, home.is_some()) } }
     if f.index == .Missing || f.index == .Unused { return f }

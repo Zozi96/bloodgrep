@@ -135,7 +135,7 @@ priv fn format_section(mut out: str, sep: str, label: str, items: Vec<str>, limi
 
 /// Read `base.bgi` (+ optional `delta.bgi`) and return `(live_text_files, hot_map)`.
 /// Returns an empty `hot_map` when live text files < `HOTMAP_MIN_FILES` or budget is too small.
-pub fn build_hot_map(repo_root: str, max_bytes: u64) -> (u64, str) needs { std.sys.Fs } {
+pub fn build_hot_map(repo_root: str, max_bytes: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Env } {
     let (base_map, base_hdr) = try { spoor.index.open_base_map(repo_root)? } catch { _ => return (0u64, "") }
     defer { let _ = try std.ReadMap.close(move base_map) }
     let base_bytes: [u8] = base_map.view_of()

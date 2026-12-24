@@ -4,14 +4,17 @@ namespace spoor.hook
 // Claude Code, Antigravity, Codex, Grok Build, OpenCode, and Hermes Agent.
 //
 // Policy:
-// - PreToolUse: intercept compatible built-in grep calls and standalone
-//   rg/grep/egrep/fgrep/git-grep/ag/ack shell calls ONLY when the target repo
-//   has `.spoor/` or reaches >= 2,000 examinable files. Always fail open.
-// - SessionStart: never mutate repos. If `.spoor/` exists, warm the daemon
-//   and emit a brief context note. If unindexed and >= 2,000 files, emit a hint
-//   suggesting `spoor index` / `index_repo`.
+// - PreToolUse: intercept compatible built-in Grep/Glob calls and standalone
+//   rg/grep/egrep/fgrep/git-grep/ag/ack/find/fd/fdfind shell calls when the
+//   target repo is indexed (user-cache or `.spoor/`) or reaches >= 500
+//   examinable files. Emit strictly advisory (never blocking) fan-out and
+//   Dangling Reference notes on edits and `rm`/`git rm`/`apply_patch` deletes.
+//   Always fail open.
+// - SessionStart: never mutate repos or auto-index silently. If indexed, warm
+//   the daemon and emit a brief context note + hot map. If unindexed and
+//   >= 500 files, emit a hint suggesting `spoor index` / `index_manage`.
 
-priv const FILE_THRESHOLD: u64 = 2000u64
+priv const FILE_THRESHOLD: u64 = 500u64
 priv const PRE_TOOL_WALK_TIMEOUT_MS: u64 = 150u64
 priv const SESSION_WALK_TIMEOUT_MS: u64 = 200u64
 priv const MAX_STDIN_BYTES: u64 = 1_048_576u64
@@ -121,20 +124,66 @@ priv fn join_if_relative(base: str, path: str) -> str {
     if base.ends_with("/") { "$base$path" } else { "$base/$path" }
 }
 
+priv fn read_str_or_list(v: std.json.Value, keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        let f: std.json.Value = member(v, k)
+        if f.is_null() { continue }
+        if f.as_str() is .Some(s) && s.len() > 0u64 {
+            out.push(s)
+            continue
+        }
+        if f.is_array() {
+            for i in 0u64..f.len() {
+                let item: std.json.Value = try { f.at(i)? } catch { std.NotFound { .. } => continue }
+                if item.as_str() is .Some(s) && s.len() > 0u64 {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_u64_opt(v: std.json.Value, keys: Vec<str>) -> (bool, u64) {
+    for k in keys {
+        let f: std.json.Value = member(v, k)
+        if f.is_null() { continue }
+        if f.as_u64() is .Some(n) { return (true, n) }
+        if f.as_str() is .Some(s) && s.len() > 0u64 {
+            let parsed: Option<u64> = try std.num.parse_u64(s)
+            if parsed is .Some(n) { return (true, n) }
+        }
+    }
+    (false, 0u64)
+}
+
 priv fn parse_builtin_grep(tool_input: std.json.Value, cwd: str) -> Option<ParsedSearch> {
     if !tool_input.is_object() { return .None }
     let pattern: str = first_str(tool_input, ["pattern", "Query", "query", "regex"])
     if pattern.len() == 0u64 { return .None }
-    // Hermes `search_files` uses `target: "files"` for filename-glob search rather than content search.
+    // Hermes `search_files` uses `target: "files"` for filename-glob search (handled by parse_builtin_glob).
     if first_str(tool_input, ["target"]) == "files" { return .None }
-    // Incompatible filters/modes: pass through to native tool.
+    // Truly unsupported filters/modes: pass through to native tool.
     if has_nonempty_field(tool_input, [
-        "glob", "type", "include", "Includes", "file_pattern", "filePattern",
-        "multiline", "context", "-A", "-B", "-C", "before_context", "after_context",
-        "head_limit", "offset",
+        "head_limit", "offset", "iglob", "multiline_dotall", "invert_match", "only_matching",
     ]) {
         return .None
     }
+    let globs: Vec<str> = read_str_or_list(tool_input, ["glob", "globs", "include", "Includes", "file_pattern", "filePattern"])
+    let types: Vec<str> = read_str_or_list(tool_input, ["type", "types"])
+    for tv in types {
+        if !is_known_type(tv) { return .None }
+    }
+    let types_not: Vec<str> = read_str_or_list(tool_input, ["type_not", "types_not"])
+    for tv in types_not {
+        if !is_known_type(tv) { return .None }
+    }
+    let (has_ctx, ctx_both) = read_u64_opt(tool_input, ["context", "-C"])
+    let (has_b, b_val) = read_u64_opt(tool_input, ["before_context", "-B"])
+    let (has_a, a_val) = read_u64_opt(tool_input, ["after_context", "-A"])
+    let before_ctx: u64 = if has_b { b_val } else if has_ctx { ctx_both } else { 0u64 }
+    let after_ctx: u64 = if has_a { a_val } else if has_ctx { ctx_both } else { 0u64 }
     let output_mode: str = first_str(tool_input, ["output_mode", "outputMode"])
     let files_only: bool = output_mode == "count"
     let files_with_matches: bool = output_mode == "files_with_matches"
@@ -147,6 +196,8 @@ priv fn parse_builtin_grep(tool_input: std.json.Value, cwd: str) -> Option<Parse
         || (member(tool_input, "CaseInsensitive").as_bool() ?? false)
     let word: bool = (member(tool_input, "word").as_bool() ?? false)
         || (member(tool_input, "-w").as_bool() ?? false)
+    let multiline: bool = (member(tool_input, "multiline").as_bool() ?? false)
+        || (member(tool_input, "-U").as_bool() ?? false)
     let raw_path: str = first_str(tool_input, ["path", "SearchPath", "directory", "dir"])
     if !fixed && has_pcre_feature(pattern) { return .None }
     .Some(ParsedSearch {
@@ -155,8 +206,54 @@ priv fn parse_builtin_grep(tool_input: std.json.Value, cwd: str) -> Option<Parse
         fixed: fixed,
         icase: icase,
         word: word,
+        multiline: multiline,
         files_only: files_only,
         files_with_matches: files_with_matches,
+        hidden: member(tool_input, "hidden").as_bool() ?? false,
+        no_ignore: member(tool_input, "no_ignore").as_bool() ?? false,
+        globs: globs,
+        types: types,
+        types_not: types_not,
+        before_ctx: before_ctx,
+        after_ctx: after_ctx,
+    })
+}
+
+priv fn parse_builtin_glob(tool_input: std.json.Value, cwd: str) -> Option<ParsedFiles> {
+    if !tool_input.is_object() { return .None }
+    // Pass through directory-only or max-depth constrained calls.
+    if has_nonempty_field(tool_input, ["MaxDepth", "max_depth"]) { return .None }
+    let kind_filter: str = std.text.ascii_lower_str(first_str(tool_input, ["Type", "type"]))
+    if kind_filter.len() > 0u64 && kind_filter != "file" && kind_filter != "f" && kind_filter != "any" {
+        return .None
+    }
+    let globs: Vec<str> = []
+    let pat: str = first_str(tool_input, ["pattern", "Pattern", "glob_pattern", "glob"])
+    if pat.len() > 0u64 {
+        if pat.starts_with("/") { return .None }
+        globs.push(pat)
+    }
+    let exts: Vec<str> = read_str_or_list(tool_input, ["Extensions", "extensions"])
+    for ext in exts {
+        let clean: str = if ext.starts_with(".") {
+            let bs: [u8] = std.bytes.of_str(ext)
+            std.text.from_utf8_slice(bs[1u64..bs.len]) ?? ""
+        } else {
+            ext
+        }
+        if clean.len() > 0u64 { globs.push("*.$clean") }
+    }
+    let excludes: Vec<str> = read_str_or_list(tool_input, ["Excludes", "excludes"])
+    for ex in excludes {
+        globs.push(if ex.starts_with("!") { ex.clone() } else { "!$ex" })
+    }
+    let raw_path: str = first_str(tool_input, ["path", "SearchDirectory", "target_directory", "directory", "dir"])
+    .Some(ParsedFiles {
+        query: "",
+        path: join_if_relative(cwd, raw_path),
+        globs: globs,
+        types: [],
+        types_not: [],
         hidden: member(tool_input, "hidden").as_bool() ?? false,
         no_ignore: member(tool_input, "no_ignore").as_bool() ?? false,
     })
@@ -176,17 +273,43 @@ priv fn sh_quote(s: str) -> str {
     out.to_str() ?? "''"
 }
 
+priv fn write_json_str_array(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    if items.len() == 0u64 { return }
+    w.key(key)
+    w.begin_array()
+    for it in items { w.str(it) }
+    w.end_array()
+}
+
 priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) -> str {
-    let why: str = if indexed { "this repo has a spoor index" } else { "this repo has 2,000+ searchable files" }
+    let why: str = if indexed { "this repo has a spoor index" } else { "this repo has 500+ searchable files" }
     // Build CLI equivalent. Leading '-' patterns go after a `--`
-    // end-of-options separator (supported since the v0.2.0 CLI fix), in
-    // both regex and -F modes; the old suggestion rejected such patterns.
+    // end-of-options separator, in both regex and -F modes.
     let dash_pat: bool = s.pattern.starts_with("-")
     let cli_pat: str = s.pattern.clone()
     let cli: str = "spoor search"
     if s.fixed { cli.push(" -F") }
     if s.icase { cli.push(" -i") }
     if s.word { cli.push(" -w") }
+    if s.multiline { cli.push(" -U") }
+    for g in s.globs {
+        cli.push(" -g ")
+        cli.push(sh_quote(g))
+    }
+    for t in s.types {
+        cli.push(" -t ")
+        cli.push(sh_quote(t))
+    }
+    for tn in s.types_not {
+        cli.push(" -T ")
+        cli.push(sh_quote(tn))
+    }
+    if s.before_ctx > 0u64 && s.before_ctx == s.after_ctx {
+        cli.push(" -C ${s.before_ctx}")
+    } else {
+        if s.before_ctx > 0u64 { cli.push(" -B ${s.before_ctx}") }
+        if s.after_ctx > 0u64 { cli.push(" -A ${s.after_ctx}") }
+    }
     if s.files_with_matches { cli.push(" -l") }
     else if s.files_only { cli.push(" --files-only") }
     if s.hidden { cli.push(" --hidden") }
@@ -204,6 +327,16 @@ priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) 
     if s.fixed { w.field_bool("fixed", true) }
     if s.icase { w.field_bool("ignore_case", true) }
     if s.word { w.field_bool("word", true) }
+    if s.multiline { w.field_bool("multiline", true) }
+    write_json_str_array(mut w, "globs", s.globs)
+    write_json_str_array(mut w, "types", s.types)
+    write_json_str_array(mut w, "types_not", s.types_not)
+    if s.before_ctx > 0u64 && s.before_ctx == s.after_ctx {
+        w.field_u64("context", s.before_ctx)
+    } else {
+        if s.before_ctx > 0u64 { w.field_u64("before_context", s.before_ctx) }
+        if s.after_ctx > 0u64 { w.field_u64("after_context", s.after_ctx) }
+    }
     if s.files_with_matches { w.field_bool("files_with_matches", true) }
     else if s.files_only { w.field_bool("files_only", true) }
     if s.hidden { w.field_bool("hidden", true) }
@@ -211,6 +344,45 @@ priv fn format_redirect_reason(s: ParsedSearch, target_dir: str, indexed: bool) 
     w.end_object()
     let mcp_args: str = std.json.Writer.finish(move w)
     "Use spoor instead ($why) for faster, token-budgeted search. Call MCP tool search_code with $mcp_args, or run: $cli"
+}
+
+priv fn format_files_redirect_reason(f: ParsedFiles, target_dir: str, indexed: bool) -> str {
+    let why: str = if indexed { "this repo has a spoor index" } else { "this repo has 500+ searchable files" }
+    let cli: str = "spoor files"
+    for g in f.globs {
+        cli.push(" -g ")
+        cli.push(sh_quote(g))
+    }
+    for t in f.types {
+        cli.push(" -t ")
+        cli.push(sh_quote(t))
+    }
+    for tn in f.types_not {
+        cli.push(" -T ")
+        cli.push(sh_quote(tn))
+    }
+    if f.hidden { cli.push(" --hidden") }
+    if f.no_ignore { cli.push(" --no-ignore") }
+    if f.query.len() > 0u64 {
+        if f.query.starts_with("-") { cli.push(" --") }
+        cli.push(" ")
+        cli.push(sh_quote(f.query))
+    }
+    cli.push(" ")
+    cli.push(sh_quote(target_dir))
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if f.query.len() > 0u64 { w.field_str("query", f.query) }
+    w.field_str("path", target_dir)
+    write_json_str_array(mut w, "globs", f.globs)
+    write_json_str_array(mut w, "types", f.types)
+    write_json_str_array(mut w, "types_not", f.types_not)
+    if f.hidden { w.field_bool("hidden", true) }
+    if f.no_ignore { w.field_bool("no_ignore", true) }
+    w.end_object()
+    let mcp_args: str = std.json.Writer.finish(move w)
+    "Use spoor instead ($why) for zero-walk, ranked file discovery. Call MCP tool find_files with $mcp_args, or run: $cli"
 }
 
 priv fn emit_allow(agent: Agent) -> str {
@@ -380,51 +552,105 @@ pub fn eval_pre_tool(requested: Agent, stdin_json: str) -> str needs { std.sys.F
             .None => emit_allow(agent),
         }
     }
-    let parsed_opt: Option<ParsedSearch> = if lower_tool == "grep" || lower_tool == "grep_search" || lower_tool == "search_files" {
-        parse_builtin_grep(tool_input, cwd)
+    let search_opt: Option<ParsedSearch> = .None
+    let files_opt: Option<ParsedFiles> = .None
+    if lower_tool == "grep" || lower_tool == "grep_search" {
+        search_opt = parse_builtin_grep(tool_input, cwd)
+    } else if lower_tool == "search_files" {
+        if first_str(tool_input, ["target"]) == "files" {
+            files_opt = parse_builtin_glob(tool_input, cwd)
+        } else {
+            search_opt = parse_builtin_grep(tool_input, cwd)
+        }
+    } else if lower_tool == "glob" || lower_tool == "find_by_name" || lower_tool == "glob_file_search" {
+        files_opt = parse_builtin_glob(tool_input, cwd)
     } else if lower_tool == "bash" || lower_tool == "run_command" || lower_tool == "terminal" || lower_tool == "shell" {
         let cmd: str = first_str(tool_input, ["command", "CommandLine", "cmd"])
         match parse_shell_search(cmd) {
             .Some(s) => {
                 let resolved_path: str = join_if_relative(cwd, s.path)
-                .Some(ParsedSearch {
+                search_opt = .Some(ParsedSearch {
                     pattern: s.pattern,
                     path: resolved_path,
                     fixed: s.fixed,
                     icase: s.icase,
                     word: s.word,
+                    multiline: s.multiline,
                     files_only: s.files_only,
                     files_with_matches: s.files_with_matches,
                     hidden: s.hidden,
                     no_ignore: s.no_ignore,
+                    globs: s.globs,
+                    types: s.types,
+                    types_not: s.types_not,
+                    before_ctx: s.before_ctx,
+                    after_ctx: s.after_ctx,
                 })
             },
-            .None => .None,
+            .None => match parse_shell_files(cmd) {
+                .Some(f) => {
+                    let resolved_path: str = join_if_relative(cwd, f.path)
+                    files_opt = .Some(ParsedFiles {
+                        query: f.query,
+                        path: resolved_path,
+                        globs: f.globs,
+                        types: f.types,
+                        types_not: f.types_not,
+                        hidden: f.hidden,
+                        no_ignore: f.no_ignore,
+                    })
+                },
+                .None => {
+                    let del_paths: Vec<str> = parse_shell_deletes(cmd)
+                    if del_paths.len() > 0u64 {
+                        return match check_pre_delete(del_paths, cwd) {
+                            .Some(msg) => emit_pre_tool_note(agent, msg),
+                            .None => emit_allow(agent),
+                        }
+                    }
+                },
+            },
         }
-    } else {
-        .None
     }
-    let .Some(s) = parsed_opt else { return emit_allow(agent) }
-
-    // Skip if spoor itself would refuse the pattern.
-    let rules: spoor.query.Rules = spoor.query.Rules { fixed: s.fixed, icase: s.icase, word: s.word }
-    if (try spoor.query.compile(s.pattern, rules)) is .Err(_) {
-        return emit_allow(agent)
+    if search_opt is .Some(s) {
+        // Skip if spoor itself would refuse the pattern.
+        let rules: spoor.query.Rules = spoor.query.Rules {
+            fixed: s.fixed,
+            icase: s.icase,
+            word: s.word,
+            multiline: s.multiline,
+        }
+        if (try spoor.query.compile(s.pattern, rules)) is .Err(_) {
+            return emit_allow(agent)
+        }
+        // Single-file searches are already fast; only redirect directory searches.
+        let target_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(s.path)?) } catch { std.sys.IoError { .. } => .None }
+        match target_st {
+            .Some(st) if st.kind == std.sys.FileKind.Dir => {},
+            _ => return emit_allow(agent),
+        }
+        let target_dir: str = target_dir_of(s.path)
+        let indexed: bool = spoor.index.find_index_root(target_dir) is .Some(_)
+        let eligible: bool = indexed || spoor.files.reaches_file_threshold(target_dir, FILE_THRESHOLD, PRE_TOOL_WALK_TIMEOUT_MS)
+        if !eligible { return emit_allow(agent) }
+        return emit_pre_tool_deny(agent, format_redirect_reason(s, target_dir, indexed))
     }
-    // Single-file searches are already fast; only redirect directory searches.
-    let target_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(s.path)?) } catch { std.sys.IoError { .. } => .None }
-    match target_st {
-        .Some(st) if st.kind == std.sys.FileKind.Dir => {},
-        _ => return emit_allow(agent),
+    if files_opt is .Some(f) {
+        let target_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(f.path)?) } catch { std.sys.IoError { .. } => .None }
+        match target_st {
+            .Some(st) if st.kind == std.sys.FileKind.Dir => {},
+            _ => return emit_allow(agent),
+        }
+        let target_dir: str = target_dir_of(f.path)
+        let indexed: bool = spoor.index.find_index_root(target_dir) is .Some(_)
+        let eligible: bool = indexed || spoor.files.reaches_file_threshold(target_dir, FILE_THRESHOLD, PRE_TOOL_WALK_TIMEOUT_MS)
+        if !eligible { return emit_allow(agent) }
+        return emit_pre_tool_deny(agent, format_files_redirect_reason(f, target_dir, indexed))
     }
-    let target_dir: str = target_dir_of(s.path)
-    let indexed: bool = spoor.index.find_index_root(target_dir) is .Some(_)
-    let eligible: bool = indexed || spoor.files.reaches_file_threshold(target_dir, FILE_THRESHOLD, PRE_TOOL_WALK_TIMEOUT_MS)
-    if !eligible { return emit_allow(agent) }
-    emit_pre_tool_deny(agent, format_redirect_reason(s, target_dir, indexed))
+    emit_allow(agent)
 }
 
-/// Core `session-start` evaluation: never mutates the repository.
+/// Core `session-start` evaluation: never mutates the repository or auto-indexes.
 pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> str needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let payload: std.json.Value = try { std.json.Value.parse(stdin_json.trim())? } catch { std.json.Bad { .. } => .Null }
     let agent: Agent = if payload.is_object() { resolve_agent(requested, payload) } else { requested }
@@ -453,11 +679,11 @@ pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> st
     if repo_opt is .Some((repo_root, _)) {
         let _ = spoor.daemon.ensure_running(version, .None)
         let clean: str = spoor.budget.one_line(repo_root)
-        let base_head: str = "spoor index is active for $clean. Prefer search_code, explore, find_symbol, or find_references over grep."
+        let base_head: str = "spoor index is active for $clean. Prefer search_code, find_files, read_code, or graph over grep/find."
         let room: u64 = if HOTMAP_MAX_BYTES > base_head.len() + 25u64 { HOTMAP_MAX_BYTES - base_head.len() - 25u64 } else { 0u64 }
         let (live_files, hot) = build_hot_map(repo_root, room)
         let head: str = if live_files > 0u64 {
-            "spoor index is active for $clean ($live_files files). Prefer search_code, explore, find_symbol, or find_references over grep."
+            "spoor index is active for $clean ($live_files files). Prefer search_code, find_files, read_code, or graph over grep/find."
         } else {
             base_head
         }
@@ -469,7 +695,7 @@ pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> st
         return emit_session_context(agent, msg)
     }
     if spoor.files.reaches_file_threshold(dir, FILE_THRESHOLD, SESSION_WALK_TIMEOUT_MS) {
-        return emit_session_context(agent, "This repository has 2,000+ searchable files and no spoor index yet. Suggest or run `spoor index` (or the index_repo MCP tool) for fast indexed searches.")
+        return emit_session_context(agent, "This repository has 500+ searchable files and no spoor index yet. Suggest or run `spoor index` (or index_manage action='build') for fast indexed searches.")
     }
     emit_allow(agent)
 }

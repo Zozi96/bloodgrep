@@ -28,6 +28,18 @@ pub struct Options {
     /// Only lines that define this name; every definition if it is empty.
     /// The query then only picks the files to read (ADR-0005 §12).
     pub definitions: Option<str> = .None,
+    /// Lines of context before each matching line (`-B` / `-C`).
+    pub before_ctx: u64 = 0,
+    /// Lines of context after each matching line (`-A` / `-C`).
+    pub after_ctx: u64 = 0,
+    /// Boolean / proximity query expression (`--expr`).
+    pub expr: str = "",
+    /// Required co-occurring terms (`--and`).
+    pub must: Vec<str> = [],
+    /// Excluded terms (`--not`).
+    pub must_not: Vec<str> = [],
+    /// Maximum line distance for `--and` terms (`--near N`).
+    pub near_lines: u64 = 0,
 }
 
 @derive(Copy)
@@ -111,6 +123,8 @@ pub struct MatchRec {
     pub in_context: bool = false,
     /// What the line defines, if definitions were asked for.
     pub symbol: Option<Symbol> = .None,
+    /// True for `-A`/`-B`/`-C` context lines (excluded from match counts).
+    pub context: bool = false,
 }
 
 /// The text as it is shown, as a number to compare it by.
@@ -127,6 +141,8 @@ pub enum Sent {
     Changed
     /// Some lines, and nothing proves that they are still the same.
     Unproven
+    /// Some lines, and the file was deleted since.
+    Deleted
 }
 
 /// Whose memory a result was compared with.
@@ -193,6 +209,8 @@ pub struct Found {
     pub memory: Option<Memory> = .None,
     /// Only if definitions were asked for.
     pub mentions: Mentions = Mentions {},
+    /// Paths previously sent to this session that have since been deleted.
+    pub deleted_since_sent: Vec<str> = [],
 }
 
 /// Precomputed buffer classification flags stored in daemon LRU cache.
@@ -221,13 +239,25 @@ pub struct Plan {
     priv root: str,
     priv options: Options,
     priv files: spoor.index.Nomination,
+    priv pipeline: bool = false,
+    priv check_few: bool = false,
+    priv expr: Option<spoor.query.QueryExpr> = .None,
 }
 
 /// Pick the files. Reading them can take long, so whoever wants to tell
 /// the route first calls this and then `carry_out`; others call `run`.
-pub fn plan(root: str, q: spoor.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let (n, route, listing) = files_to_read(root, q, options.filters, options.use_index, options.fresh)
-    Plan { route: move route, listing: listing, root: root.clone(), options: options.clone(), files: move n }
+pub fn plan(root: str, q: spoor.query.Query, options: Options) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    plan_expr(root, q, .None, options)
+}
+
+/// Like `plan`, with an optional compiled boolean/proximity `QueryExpr`.
+pub fn plan_expr(root: str, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>, options: Options) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let groups: Vec<Vec<str>> = match maybe_expr.clone() {
+        .Some(qe) => spoor.query.expr_required_groups(qe),
+        .None => [spoor.query.required_text(q)],
+    }
+    let (n, route, listing, pipeline, check_few) = files_to_read_groups(root, groups, options.filters.clone(), options.use_index, options.fresh)
+    Plan { route: move route, listing: listing, root: root.clone(), options: options.clone(), files: move n, pipeline: pipeline, check_few: check_few, expr: maybe_expr.clone() }
 }
 
 /// Build a search `Plan` from `(abspath, display)` targets picked elsewhere,
@@ -258,11 +288,53 @@ pub fn plan_from_targets(
         root: root.clone(),
         options: options.clone(),
         files: spoor.index.Nomination { read: move rows, ruled_out: ruled_out, binary: binary },
+        pipeline: false,
+        check_few: false,
+    }
+}
+
+pub fn plan_from_targets_expr(
+    root: str,
+    targets: Vec<(str, str)>,
+    ruled_out: u64,
+    binary: u64,
+    route: Route,
+    listing: Listing,
+    options: Options,
+    maybe_expr: Option<spoor.query.QueryExpr>,
+) -> Plan {
+    let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(targets.len())
+    for (abspath, display) in targets {
+        rows.push(spoor.files.WalkRow {
+            abspath: abspath.clone(),
+            rel: display.clone(),
+            display: display.clone(),
+            mtime_ns: 0i64,
+            size: 0i64,
+        })
+    }
+    Plan {
+        route: route.clone(),
+        listing: listing,
+        root: root.clone(),
+        options: options.clone(),
+        files: spoor.index.Nomination { read: move rows, ruled_out: ruled_out, binary: binary },
+        pipeline: false,
+        check_few: false,
+        expr: maybe_expr.clone(),
     }
 }
 
 /// Extract `(abspath, display)` targets and nomination counts from a `Plan`.
-pub fn Plan.into_targets(move p: Plan) -> (Vec<(str, str)>, u64, u64, Route, Listing) {
+pub fn Plan.into_targets(move p: Plan) -> (Vec<(str, str)>, u64, u64, Route, Listing) needs { std.sys.Fs, std.tasks.Tasks } {
+    if p.pipeline {
+        let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(p.root, p.options.filters)
+        let targets: Vec<(str, str)> = Vec.with_capacity(scan_rows.len())
+        for sr in scan_rows {
+            targets.push((sr.abspath.clone(), sr.display.clone()))
+        }
+        return (move targets, 0u64, 0u64, p.route, p.listing)
+    }
     let targets: Vec<(str, str)> = Vec.with_capacity(p.files.read.len())
     for row in p.files.read {
         targets.push((row.abspath.clone(), row.display.clone()))
@@ -272,12 +344,16 @@ pub fn Plan.into_targets(move p: Plan) -> (Vec<(str, str)>, u64, u64, Route, Lis
 
 /// Read the files of a plan made for the same query, using parallel workers when worthwhile.
 pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if p.pipeline {
+        return scan_pipelined_expr(p.root, p.options.filters.clone(), p.options, q, p.expr, p.route, p.listing, p.check_few)
+    }
     let n: u64 = p.files.read.len()
     let options: Options = p.options
     let route: Route = p.route
     let listing: Listing = p.listing
     let root: str = p.root
     let ruled_out: u64 = p.files.ruled_out
+    let maybe_expr: Option<spoor.query.QueryExpr> = p.expr
     let tally: Tally = Tally { text: ruled_out, binary: p.files.binary }
     let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
     if n <= 8u64 || width <= 1u64 {
@@ -290,7 +366,7 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
                 tally.cut_short = true
                 break
             }
-            let (seen, maybe_rec) = read_and_search(f.abspath, f.display, options, q, mut sc, mut buf)
+            let (seen, maybe_rec) = read_and_search_mtime_expr(f.abspath, f.display, f.mtime_ns, options, q, maybe_expr, mut sc, mut buf)
             tally.add(seen)
             if move maybe_rec is .Some(rec) {
                 total += rec.total
@@ -304,7 +380,7 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
         }
     }
     let shared_files: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
-    let shared_q: std.sync.Shared<spoor.query.Query> = std.sync.Shared.new(q.clone())
+    let shared_q: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)> = std.sync.Shared.new((q.clone(), move maybe_expr))
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
     let results: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>> = std.sync.Shared.new_mutex((Tally {}, 0u64, []))
     let chunk: u64 = 16u64
@@ -337,10 +413,200 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
     }
 }
 
+/// True pipelined parallel walk+search: streams `ScanRow` batches from
+/// `spoor.files.walk_stream_parallel` through a bounded channel straight into
+/// worker tasks with zero pre-walk barrier, sorting only matched `FileRec`s.
+pub fn scan_pipelined(
+    root: str,
+    filters: spoor.files.Filters,
+    options: Options,
+    q: spoor.query.Query,
+    route: Route,
+    listing: Listing,
+    check_few: bool,
+) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    scan_pipelined_expr(root, filters, options, q, .None, route, listing, check_few)
+}
+
+pub fn scan_pipelined_expr(
+    root: str,
+    filters: spoor.files.Filters,
+    options: Options,
+    q: spoor.query.Query,
+    maybe_expr: Option<spoor.query.QueryExpr>,
+    route: Route,
+    listing: Listing,
+    check_few: bool,
+) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let width: u64 = std.num.max(std.tasks.Tasks.width(), 1u64)
+    let tally: Tally = Tally {}
+    let total: u64 = 0u64
+    let found: Vec<FileRec> = []
+    if width <= 1u64 {
+        let ch: std.sync.Channel<Vec<spoor.files.ScanRow>> = std.sync.Channel.new(16u64)
+        let sink: std.sync.Sink<Vec<spoor.files.ScanRow>> = ch.sink()
+        let sc: regex.Scratch = regex.Scratch.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sink_ch: std.sync.Channel<std.sync.Sink<Vec<spoor.files.ScanRow>>> = std.sync.Channel.new(1u64)
+        match move std.sync.Channel.send(sink_ch, move sink) {
+            .Ok(_) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sync.Sink.release(move item),
+        }
+        scope {
+            let wh: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if move (try sink_ch.recv()) is .Ok(ws) {
+                    pipeline_producer(root.clone(), filters.clone(), move ws, 32u64)
+                }
+            }
+            loop {
+                let batch: Vec<spoor.files.ScanRow> = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                for sr in batch {
+                    if out_of_time(options) {
+                        tally.cut_short = true
+                        break
+                    }
+                    let (seen, maybe_rec) = read_and_search_mtime_expr(sr.abspath, sr.display, 0i64, options, q, maybe_expr, mut sc, mut buf)
+                    tally.add(seen)
+                    if move maybe_rec is .Some(rec) {
+                        total += rec.total
+                        found.push(move rec)
+                    }
+                }
+                if tally.cut_short {
+                    std.sync.Channel.close(ch)
+                    break
+                }
+            }
+            std.tasks.Task.join_ok(move wh)
+        }
+        std.sync.Channel.close_drain(move sink_ch, { move s: std.sync.Sink<Vec<spoor.files.ScanRow>> => std.sync.Sink.release(move s) })
+        std.sync.Channel.close_drain(move ch, { move _b: Vec<spoor.files.ScanRow> => {} })
+    } else {
+        let cap: u64 = std.num.max(width * 8u64, 64u64)
+        let ch: std.sync.Channel<Vec<spoor.files.ScanRow>> = std.sync.Channel.new(cap)
+        let sink: std.sync.Sink<Vec<spoor.files.ScanRow>> = ch.sink()
+        let sink_ch: std.sync.Channel<std.sync.Sink<Vec<spoor.files.ScanRow>>> = std.sync.Channel.new(1u64)
+        match move std.sync.Channel.send(sink_ch, move sink) {
+            .Ok(_) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sync.Sink.release(move item),
+        }
+        let shared_q: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)> = std.sync.Shared.new((q.clone(), maybe_expr.clone()))
+        let results: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<FileRec>)>> = std.sync.Shared.new_mutex((Tally {}, 0u64, []))
+        let search_workers: u64 = std.num.max(width, 2u64)
+        scope {
+            let wh: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if move (try sink_ch.recv()) is .Ok(ws) {
+                    pipeline_producer(root.clone(), filters.clone(), move ws, 32u64)
+                }
+            }
+            spawn_pipeline_searchers(search_workers, ch, shared_q, results, options)
+            std.tasks.Task.join_ok(move wh)
+        }
+        results.with_mutex({ mut acc: (Tally, u64, Vec<FileRec>) =>
+            tally.join(acc.0)
+            total = acc.1
+            found = std.mem.take(mut acc.2)
+        })
+        std.sync.Shared.release_mutex(move results)
+        std.sync.Shared.release(move shared_q)
+        std.sync.Channel.close_drain(move sink_ch, { move s: std.sync.Sink<Vec<spoor.files.ScanRow>> => std.sync.Sink.release(move s) })
+        std.sync.Channel.close_drain(move ch, { move _b: Vec<spoor.files.ScanRow> => {} })
+    }
+    // Sort only matched files for deterministic output without pre-sorting every walked path.
+    found.sort_by_key({ (r: FileRec) -> str => r.path.clone() })
+    let final_route: Route = if check_few && !tally.cut_short {
+        let seen_files: u64 = tally.text + tally.binary + tally.unreadable
+        if seen_files < INDEX_THRESHOLD {
+            .FewFiles("$seen_files examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
+        } else {
+            .NoIndex("no index at $root; run `spoor index` to build it")
+        }
+    } else {
+        route
+    }
+    Found {
+        root: root.clone(), filters: options.filters.clone(), files: move found, total: total,
+        examined: tally.text, binary: tally.binary, unreadable: tally.unreadable, route: move final_route, listing: listing,
+        ruled_out: 0u64, cut_short: tally.cut_short,
+    }
+}
+
+priv fn pipeline_producer(
+    root: str,
+    filters: spoor.files.Filters,
+    move sink: std.sync.Sink<Vec<spoor.files.ScanRow>>,
+    batch_size: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    spoor.files.walk_stream_parallel(root, filters, sink, batch_size)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn spawn_pipeline_searchers(
+    rem: u64,
+    ch: std.sync.Channel<Vec<spoor.files.ScanRow>>,
+    sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
+    res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<FileRec>)>>,
+    options: Options,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            pipeline_search_worker(ch, sq.share(), res.share(), options)
+        }
+        spawn_pipeline_searchers(rem - 1u64, ch, sq, res, options)
+        std.tasks.Task.join_ok(move h)
+    }
+}
+
+priv fn pipeline_search_worker(
+    ch: std.sync.Channel<Vec<spoor.files.ScanRow>>,
+    move sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
+    move res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<FileRec>)>>,
+    options: Options,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let sc: regex.Scratch = regex.Scratch.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let local_tally: Tally = Tally {}
+    let local_tot: u64 = 0u64
+    let local_recs: Vec<FileRec> = []
+    loop {
+        let batch: Vec<spoor.files.ScanRow> = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if out_of_time(options) {
+            local_tally.cut_short = true
+            std.sync.Channel.close(ch)
+            break
+        }
+        sq.with({ qe: (spoor.query.Query, Option<spoor.query.QueryExpr>) =>
+            for sr in batch {
+                if out_of_time(options) {
+                    local_tally.cut_short = true
+                    std.sync.Channel.close(ch)
+                    break
+                }
+                let (seen, maybe_rec) = read_and_search_mtime_expr(sr.abspath, sr.display, 0i64, options, qe.0, qe.1, mut sc, mut buf)
+                local_tally.add(seen)
+                if move maybe_rec is .Some(rec) {
+                    local_tot += rec.total
+                    local_recs.push(move rec)
+                }
+            }
+        })
+        if local_tally.cut_short { break }
+    }
+    res.with_mutex({ mut acc: (Tally, u64, Vec<FileRec>) =>
+        acc.0.join(local_tally)
+        acc.1 += local_tot
+        Vec.append_move(mut acc.2, move local_recs)
+    })
+    std.sync.Shared.release(move sq)
+    std.sync.Shared.release_mutex(move res)
+}
+
 priv fn spawn_search_workers(
     rem: u64,
     sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
-    sq: std.sync.Shared<spoor.query.Query>,
+    sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
@@ -359,7 +625,7 @@ priv fn spawn_search_workers(
 
 priv fn search_worker(
     move sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
-    move sq: std.sync.Shared<spoor.query.Query>,
+    move sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
@@ -379,17 +645,17 @@ priv fn search_worker(
             break
         }
         let end: u64 = std.num.min(start + chunk, n)
-        let batch: Vec<(u64, str, str)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, str, str)> =>
-            let b: Vec<(u64, str, str)> = Vec.with_capacity(end - start)
+        let batch: Vec<(u64, str, str, i64)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, str, str, i64)> =>
+            let b: Vec<(u64, str, str, i64)> = Vec.with_capacity(end - start)
             for idx in start..end {
                 let row: spoor.files.WalkRow = fs[idx].clone()
-                b.push((idx, row.abspath.clone(), row.display.clone()))
+                b.push((idx, row.abspath.clone(), row.display.clone(), row.mtime_ns))
             }
             b
         })
-        sq.with({ qv: spoor.query.Query =>
-            for (idx, abspath, display) in batch {
-                let (seen, maybe_rec) = read_and_search(abspath, display, options, qv, mut sc, mut buf)
+        sq.with({ qe: (spoor.query.Query, Option<spoor.query.QueryExpr>) =>
+            for (idx, abspath, display, mtime_ns) in batch {
+                let (seen, maybe_rec) = read_and_search_mtime_expr(abspath, display, mtime_ns, options, qe.0, qe.1, mut sc, mut buf)
                 local_tally.add(seen)
                 if move maybe_rec is .Some(rec) {
                     local_tot += rec.total
@@ -414,36 +680,35 @@ priv fn search_worker(
     std.sync.Shared.release_mutex(move res)
 }
 
-pub fn run(root: str, q: spoor.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn run(root: str, q: spoor.query.Query, options: Options) -> Found needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     carry_out(plan(root, q, options), q)
 }
 
-/// What the index nominates, or every file when it cannot help.
-priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route, Listing) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_expr(root: str, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>, options: Options) -> Found needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    carry_out(plan_expr(root, q, maybe_expr, options), q)
+}
+
+/// What the index nominates, or a pipelined scan marker when it cannot help.
+priv fn files_to_read_groups(root: str, groups: Vec<Vec<str>>, filters: spoor.files.Filters, use_index: UseIndex, fresh: bool) -> (spoor.index.Nomination, Route, Listing, bool, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
         let rows: Vec<spoor.files.WalkRow> = []
-        if filters.include_noise || !spoor.files.is_noise_path(root) {
-            rows.push(spoor.files.WalkRow { abspath: root.clone(), rel: spoor.files.normalize_sep(root), display: root.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
+        let rel: str = spoor.files.normalize_sep(root)
+        if (filters.include_noise || !spoor.files.is_noise_path(root)) && filters.matches_rel(rel) {
+            rows.push(spoor.files.WalkRow { abspath: root.clone(), rel: rel, display: root.clone(), mtime_ns: s.modified.ns, size: s.len.to_i64() })
         }
-        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan, .Disk)
+        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan, .Disk, false, false)
     }
     if use_index is .Never {
-        let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
-        let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(scan_rows.len())
-        for sr in scan_rows {
-            rows.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
-        }
-        return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, .Scan, .Disk)
+        return (spoor.index.Nomination { read: [], ruled_out: 0u64 }, .Scan, .Disk, true, false)
     }
-    if !filters.hidden && !filters.no_ignore && !filters.include_noise {
+    if !filters.no_ignore && !filters.include_noise {
         if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
             let route: Route = .Index
-            let required: Vec<str> = spoor.query.required_text(q)
-            if !fresh && !spoor.index.can_nominate(required.clone()) {
+            if !fresh && !spoor.index.can_nominate_groups(groups.clone()) {
                 try {
-                    let nom: spoor.index.Nomination = spoor.index.all_live_mmap(repo_root, rel_prefix, root)?
-                    return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"), .Index)
+                    let nom: spoor.index.Nomination = spoor.index.all_live_mmap_filters(repo_root, rel_prefix, root, filters.clone())?
+                    return (move nom, .NoIndex("pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate"), .Index, false, false)
                 } catch {
                     spoor.index.Unusable { why: w } => {
                         route = .NoIndex(w.clone())
@@ -452,57 +717,80 @@ priv fn files_to_read(root: str, q: spoor.query.Query, filters: spoor.files.Filt
             } else {
                 try {
                     let nom: spoor.index.Nomination = if fresh {
-                        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, filters)
-                        spoor.index.nominate_fresh_scoped(repo_root, rel_prefix, walked, required)?
+                        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, filters.clone())
+                        spoor.index.nominate_fresh_scoped_groups(repo_root, rel_prefix, walked, groups, filters.hidden)?
                     } else {
-                        spoor.index.nominate_mmap(repo_root, rel_prefix, root, required)?
+                        spoor.index.nominate_mmap_filters(repo_root, rel_prefix, root, groups, filters.clone())?
                     }
                     // `fresh` compared every file on disk with the index.
-                    return (move nom, .Index, if fresh { .Disk } else { .Index })
+                    return (move nom, .Index, if fresh { .Disk } else { .Index }, false, false)
                 } catch {
                     spoor.index.Unusable { why: w } => {
                         route = .NoIndex(w.clone())
                     }
                 }
             }
-            let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
-            let rows: Vec<spoor.files.WalkRow> = Vec.with_capacity(scan_rows.len())
-            for sr in scan_rows {
-                rows.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
-            }
-            return (spoor.index.Nomination { read: move rows, ruled_out: 0u64 }, move route, .Disk)
+            return (spoor.index.Nomination { read: [], ruled_out: 0u64 }, move route, .Disk, true, false)
         }
     }
-    let scan_rows: Vec<spoor.files.ScanRow> = spoor.files.walk_paths_parallel(root, filters)
-    let all: Vec<spoor.files.WalkRow> = Vec.with_capacity(scan_rows.len())
-    for sr in scan_rows {
-        all.push(spoor.files.WalkRow { abspath: sr.abspath.clone(), rel: sr.rel.clone(), display: sr.display.clone(), mtime_ns: 0i64, size: 0i64 })
+    if filters.no_ignore || filters.include_noise {
+        return (spoor.index.Nomination { read: [], ruled_out: 0u64 }, .NoIndex("filters (--no-ignore/--include-noise) exceed index scope"), .Disk, true, false)
     }
-    let route: Route = if filters.hidden || filters.no_ignore || filters.include_noise {
-        .NoIndex("filters (--hidden/--no-ignore/--include-noise) exceed index scope")
-    } else if use_index is .WhenWorthIt && all.len() < INDEX_THRESHOLD {
-        .FewFiles("${all.len()} examinable files < $INDEX_THRESHOLD index threshold; an index would not pay for itself here")
-    } else {
-        .NoIndex("no index at $root/.spoor/base.bgi; run `spoor index` to build it")
+    if filters.hidden {
+        return (spoor.index.Nomination { read: [], ruled_out: 0u64 }, .NoIndex("no index covering hidden files; run `spoor index` to build it"), .Disk, true, false)
     }
-    (spoor.index.Nomination { read: move all, ruled_out: 0u64 }, move route, .Disk)
+    if use_index is .WhenWorthIt {
+        let route: Route = if spoor.files.reaches_file_threshold(root, INDEX_THRESHOLD, 50u64) {
+            .NoIndex("no index at $root; run `spoor index` to build it")
+        } else {
+            .FewFiles("fewer than $INDEX_THRESHOLD examinable files; an index would not pay for itself here")
+        }
+        return (spoor.index.Nomination { read: [], ruled_out: 0u64 }, move route, .Disk, true, true)
+    }
+    (spoor.index.Nomination { read: [], ruled_out: 0u64 }, .NoIndex("no index at $root; run `spoor index` to build it"), .Disk, true, false)
 }
 
 /// Read one file into reusable `buf` and search its bytes.
 pub fn read_and_search(path: str, display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
+    read_and_search_mtime_expr(path, display, 0i64, options, q, .None, mut sc, mut buf)
+}
+
+/// Read one file into reusable `buf` and search its bytes, skipping `stat()`
+/// when `known_mtime_ns != 0`.
+pub fn read_and_search_mtime(path: str, display: str, known_mtime_ns: i64, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
+    read_and_search_mtime_expr(path, display, known_mtime_ns, options, q, .None, mut sc, mut buf)
+}
+
+pub fn read_and_search_mtime_expr(path: str, display: str, known_mtime_ns: i64, options: Options, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>, mut sc: regex.Scratch, mut buf: std.bytes.Bytes) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
     buf.clear()
     let ok: bool = try {
         std.sys.Fs.read_into(path, mut buf)?
         true
     } catch { std.sys.IoError { .. } => false }
     if !ok { return (.Unreadable, .None) }
-    if options.definitions is .Some(name) { return with_mtime(define_bytes(buf.view_of(), display, options, name), path) }
-    let res: (Seen, Option<FileRec>) = search_bytes(buf.view_of(), display, options, q, mut sc, 0u8)
-    if wants_mtime(options) { with_mtime(move res, path) } else { move res }
+    if options.definitions is .Some(name) { return apply_mtime(define_bytes(buf.view_of(), display, options, name), path, known_mtime_ns) }
+    let res: (Seen, Option<FileRec>) = search_bytes_expr(buf.view_of(), display, options, q, maybe_expr, mut sc, 0u8)
+    if wants_mtime(options) { apply_mtime(move res, path, known_mtime_ns) } else { move res }
 }
 
-/// `res` with the time its file last changed, if it matched. Always asked
-/// of the disk, so that every route ranks the same files the same way.
+/// Public wrapper over `define_bytes` so `spoor.define` can analyze bytes read
+/// directly from the daemon's RAM cache without re-reading disk.
+pub fn define_from_bytes(d: [u8], display: str, options: Options, name: str) -> (Seen, Option<FileRec>) {
+    define_bytes(d, display, options, name)
+}
+
+/// Attach `known_mtime_ns` when non-zero (zero extra `stat()`), otherwise fall back to disk `stat()`.
+pub fn apply_mtime(move res: (Seen, Option<FileRec>), path: str, known_mtime_ns: i64) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
+    if known_mtime_ns != 0i64 {
+        let (seen, maybe_rec) = move res
+        let .Some(rec) = move maybe_rec else { return (seen, .None) }
+        rec.mtime_ns = known_mtime_ns
+        return (seen, .Some(move rec))
+    }
+    with_mtime(move res, path)
+}
+
+/// `res` with the time its file last changed, if it matched.
 pub fn with_mtime(move res: (Seen, Option<FileRec>), path: str) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
     let (seen, maybe_rec) = move res
     let .Some(rec) = move maybe_rec else { return (seen, .None) }
@@ -543,37 +831,198 @@ priv fn has_room(mut rec: FileRec, line: [u8], from: u64, to: u64, options: Opti
 /// No one writes lines longer than this by hand.
 priv const MACHINE_LINE_BYTES: u64 = 1000
 
+/// Chunk size for hoisted-LUT Teddy multi-match scanning (keeps peak span buffer bounded).
+priv const TEDDY_CHUNK_BYTES: u64 = 262_144u64
+
 /// Search one file's bytes in memory. Binary files (NUL in the
 /// first 8 KiB) are not searched.
 pub fn search_bytes(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch, known_flags: u8) -> (Seen, Option<FileRec>) {
+    search_bytes_expr(d, display, options, q, .None, mut sc, known_flags)
+}
+
+/// Search one file's bytes with optional boolean/proximity `QueryExpr`,
+/// multiline (`-U`), and `-A`/`-B`/`-C` context lines.
+pub fn search_bytes_expr(d: [u8], display: str, options: Options, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>, mut sc: regex.Scratch, known_flags: u8) -> (Seen, Option<FileRec>) {
     let flags: u8 = if (known_flags & FLAG_KNOWN) != 0u8 { known_flags } else { compute_buf_flags(d) }
     if (flags & FLAG_BINARY) != 0u8 { return (.Binary, .None) }
     let is_ascii: bool = (flags & FLAG_ASCII) != 0u8
     let valid_utf8: bool = (flags & FLAG_UTF8) != 0u8
-    // Non-UTF-8 files use lossy per-line decoding so bad bytes become U+FFFD, matching kit semantics.
-    if !is_ascii && !valid_utf8 {
-        return (.Text, search_bytes_lossy(d, display, options, q, mut sc))
-    }
-    if spoor.query.is_whole_buf_safe(q) {
+    let found: Option<FileRec> = if maybe_expr is .Some(qe) {
+        search_with_expr(d, display, options, qe)
+    } else if spoor.query.is_multiline(q) {
+        search_bytes_multiline(d, display, options, q, is_ascii, mut sc)
+    } else if !is_ascii && !valid_utf8 {
+        search_bytes_lossy(d, display, options, q, mut sc)
+    } else if spoor.query.is_whole_buf_safe(q) {
         if options.files_with_matches {
-            return match spoor.query.find_in_buf_from(q, d, 0u64, is_ascii, mut sc) {
-                .Some(_) => (.Text, .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })),
-                .None => (.Text, .None),
+            if spoor.query.is_match_bytes_at(q, d, 0u64, is_ascii, mut sc) {
+                .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
+            } else {
+                .None
+            }
+        } else {
+            match (try search_bytes_whole_buf(d, display, options, q, is_ascii, mut sc)) {
+                .Ok(rec) => move rec,
+                .Err(_) => search_bytes_lines(d, display, options, q, mut sc),
             }
         }
-        match (try search_bytes_whole_buf(d, display, options, q, is_ascii, mut sc)) {
-            .Ok(rec) => return (.Text, move rec),
-            .Err(_) => return (.Text, search_bytes_lines(d, display, options, q, mut sc)),
+    } else {
+        search_bytes_lines(d, display, options, q, mut sc)
+    }
+    if !options.files_with_matches && (options.before_ctx > 0u64 || options.after_ctx > 0u64) {
+        if move found is .Some(rec) {
+            return (.Text, .Some(attach_context(d, move rec, options)))
+        }
+        return (.Text, .None)
+    }
+    (.Text, move found)
+}
+
+priv fn search_with_expr(d: [u8], display: str, options: Options, qe: spoor.query.QueryExpr) -> Option<FileRec> {
+    let (matched, hits) = spoor.query.expr_verify_with_lines(qe, d)
+    if !matched { return .None }
+    if options.files_with_matches {
+        return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
+    }
+    let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
+    let spans: Vec<(u64, u64)> = collect_line_spans(d)
+    for (li, mlo, mhi) in hits {
+        if li >= spans.len() { continue }
+        let sp: (u64, u64) = spans[li]
+        let line_slice: [u8] = d[sp.0..sp.1]
+        rec.total += 1u64
+        if has_room(mut rec, line_slice, mlo, mhi, options) {
+            let line: str = decode_line_slice(line_slice)
+            rec.shown.push(match_rec(li + 1u64, line, mlo, mhi, display, options))
         }
     }
-    (.Text, search_bytes_lines(d, display, options, q, mut sc))
+    if rec.total > 0u64 { .Some(move rec) } else { .None }
+}
+
+priv fn search_bytes_multiline(d: [u8], display: str, options: Options, q: spoor.query.Query, is_ascii: bool, mut sc: regex.Scratch) -> Option<FileRec> {
+    let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
+    let pos: u64 = 0u64
+    let counted_off: u64 = 0u64
+    let cur_lineno: u64 = 1u64
+    let last_emitted_line: u64 = 0u64
+    while pos <= d.len {
+        let .Some((m_start, m_end)) = spoor.query.find_in_buf_from(q, d, pos, is_ascii, mut sc) else { break }
+        if options.files_with_matches {
+            return .Some(FileRec { path: display.clone(), total: 1u64, shown: [] })
+        }
+        // When a match ends immediately after `\n` (and is non-empty), the trailing
+        // line after `\n` is not part of the match span.
+        let eff_end: u64 = if m_end > m_start && d[m_end - 1u64] == '\n' { m_end - 1u64 } else { m_end }
+        let line_start: u64 = find_line_begin(d, m_start)
+        cur_lineno += std.bytes.count_byte(d[counted_off..line_start], '\n')
+        counted_off = line_start
+        let lpos: u64 = line_start
+        let lno: u64 = cur_lineno
+        loop {
+            let nl: u64 = find_nl(d, lpos, d.len)
+            let lend: u64 = if nl > lpos && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            if lno > last_emitted_line && (lend > lpos || nl < d.len || lpos == m_start) {
+                let line_slice: [u8] = d[lpos..lend]
+                let rel_lo: u64 = if m_start > lpos { std.num.min(m_start - lpos, line_slice.len) } else { 0u64 }
+                let rel_hi: u64 = if eff_end > lpos { std.num.min(eff_end - lpos, line_slice.len) } else { rel_lo }
+                rec.total += 1u64
+                if has_room(mut rec, line_slice, rel_lo, rel_hi, options) {
+                    let line: str = decode_line_slice(line_slice)
+                    rec.shown.push(match_rec(lno, line, rel_lo, rel_hi, display, options))
+                }
+                last_emitted_line = lno
+            }
+            if nl >= d.len || nl >= eff_end { break }
+            lpos = nl + 1u64
+            lno += 1u64
+        }
+        let next_pos: u64 = if m_end > m_start && d[m_end - 1u64] == '\n' {
+            m_end
+        } else {
+            let end_nl: u64 = find_nl(d, eff_end, d.len)
+            if end_nl < d.len { end_nl + 1u64 } else { d.len + 1u64 }
+        }
+        if next_pos <= pos {
+            let cur_nl: u64 = find_nl(d, pos, d.len)
+            pos = if cur_nl < d.len { cur_nl + 1u64 } else { d.len + 1u64 }
+        } else {
+            pos = next_pos
+        }
+    }
+    if rec.total > 0u64 { .Some(move rec) } else { .None }
+}
+
+priv fn collect_line_spans(d: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n: u64 = d.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl: u64 = find_nl(d, pos, n)
+        let lend: u64 = if nl > pos && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        out.push((pos, lend))
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+priv fn decode_line_slice(slice: [u8]) -> str {
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(slice) }
+}
+
+/// Merge `-B`/`-A`/`-C` context lines around `rec.shown` match lines without
+/// modifying `rec.total` or overwriting any match line.
+priv fn attach_context(d: [u8], move rec: FileRec, options: Options) -> FileRec {
+    if rec.shown.len() == 0u64 { return rec }
+    let spans: Vec<(u64, u64)> = collect_line_spans(d)
+    let total_lines: u64 = spans.len()
+    if total_lines == 0u64 { return rec }
+    let match_by_line: Map<u64, MatchRec> = Map.with_capacity(rec.shown.len())
+    let want_ctx: Set<u64> = Set.new()
+    for m in rec.shown {
+        let lno: u64 = m.line
+        match_by_line.insert(lno, m.clone())
+        let lo: u64 = if lno > options.before_ctx { lno - options.before_ctx } else { 1u64 }
+        let hi: u64 = std.num.min(lno + options.after_ctx, total_lines)
+        let k: u64 = lo
+        while k <= hi {
+            let _ = want_ctx.insert(k)
+            k += 1u64
+        }
+    }
+    let lines: Vec<u64> = []
+    want_ctx.for_each({ lno: u64 => lines.push(lno) })
+    lines.sort()
+    let merged: Vec<MatchRec> = Vec.with_capacity(lines.len())
+    for lno in lines {
+        if match_by_line.lookup(lno) is .Some(m) {
+            merged.push(m)
+        } else if lno >= 1u64 && lno <= total_lines {
+            let sp: (u64, u64) = spans[lno - 1u64]
+            let text: str = decode_line_slice(d[sp.0..sp.1])
+            let clipped: (str, bool) = clip_centered(text, 0u64, 0u64, options.max_line_chars)
+            merged.push(MatchRec {
+                line: lno,
+                text: clipped.0,
+                clipped: clipped.1,
+                context: true,
+            })
+        }
+    }
+    rec.shown = move merged
+    rec
 }
 
 priv struct CrBoundary {}
 
 /// Fast whole-buffer scan for queries that cannot cross newlines or match line anchors.
+/// Multi-literal alternations with Teddy route through `find_all_bytes_into_scratch`
+/// (hoisted-LUT fused SIMD `teddy_find_all_pf_into`).
 /// Returns `Err(CrBoundary)` if a rare regex matched `\r` right before `\n`, signaling line fallback.
 priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: spoor.query.Query, is_ascii: bool, mut sc: regex.Scratch) -> Option<FileRec> fails { CrBoundary } {
+    if !spoor.query.has_fast_literal(q) && spoor.query.has_teddy(q) {
+        return search_bytes_whole_buf_teddy(d, display, options, q, mut sc)?
+    }
     let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
     let pos: u64 = 0u64
     let counted_off: u64 = 0u64
@@ -581,7 +1030,6 @@ priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: spoor
     while pos < d.len {
         let .Some((m_start, m_end)) = spoor.query.find_in_buf_from(q, d, pos, is_ascii, mut sc) else { break }
         let nl: u64 = find_nl(d, m_end, d.len)
-        let lend: u64 = if nl > 0u64 && d[nl - 1u64] == '\r' && (m_end <= nl - 1u64 || nl - 1u64 == 0u64) { nl - 1u64 } else { nl }
         if nl > 0u64 && d[nl - 1u64] == '\r' && m_end > nl - 1u64 {
             fail CrBoundary {}
         }
@@ -597,6 +1045,50 @@ priv fn search_bytes_whole_buf(d: [u8], display: str, options: Options, q: spoor
         }
         if nl >= d.len { break }
         pos = nl + 1u64
+    }
+    if rec.total > 0u64 { .Some(move rec) } else { .None }
+}
+
+/// Single-pass hoisted-LUT SIMD Teddy scan chunked on `\n` boundaries so LUTs stay
+/// hoisted across dense files while bounding temporary `Span` storage.
+priv fn search_bytes_whole_buf_teddy(d: [u8], display: str, options: Options, q: spoor.query.Query, mut sc: regex.Scratch) -> Option<FileRec> fails { CrBoundary } {
+    let rec: FileRec = FileRec { path: display.clone(), total: 0u64, shown: [] }
+    let spans: buf<regex.Span> = std.buf.new()
+    let chunk_start: u64 = 0u64
+    let counted_off: u64 = 0u64
+    let cur_lineno: u64 = 1u64
+    let next_line_min: u64 = 0u64
+    while chunk_start < d.len {
+        let raw_end: u64 = std.num.min(chunk_start + TEDDY_CHUNK_BYTES, d.len)
+        let chunk_end: u64 = if raw_end < d.len { find_nl(d, raw_end, d.len) } else { d.len }
+        if chunk_end > chunk_start {
+            spans.clear()
+            spoor.query.find_all_bytes_into_scratch(q, d[chunk_start..chunk_end], mut sc, mut spans)
+            let sn: u64 = spans.len()
+            for si in 0u64..sn {
+                let sp: regex.Span = spans.get(si)
+                let m_start: u64 = chunk_start + sp.lo
+                if m_start < next_line_min || m_start >= d.len { continue }
+                let m_end: u64 = chunk_start + sp.hi
+                let nl: u64 = find_nl(d, m_end, chunk_end)
+                if nl > 0u64 && d[nl - 1u64] == '\r' && m_end > nl - 1u64 {
+                    fail CrBoundary {}
+                }
+                let line_start: u64 = find_line_begin(d, m_start)
+                let real_lend: u64 = if nl > line_start && d[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+                rec.total += 1u64
+                if has_room(mut rec, d[line_start..real_lend], m_start - line_start, m_end - line_start, options) {
+                    cur_lineno += std.bytes.count_byte(d[counted_off..line_start], '\n')
+                    counted_off = line_start
+                    let line_slice: [u8] = d[line_start..real_lend]
+                    let line: str = try { std.text.from_utf8_slice(line_slice)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(line_slice) }
+                    rec.shown.push(match_rec(cur_lineno, line, m_start - line_start, m_end - line_start, display, options))
+                }
+                next_line_min = if nl < d.len { nl + 1u64 } else { d.len + 1u64 }
+            }
+        }
+        if chunk_end >= d.len { break }
+        chunk_start = chunk_end + 1u64
     }
     if rec.total > 0u64 { .Some(move rec) } else { .None }
 }

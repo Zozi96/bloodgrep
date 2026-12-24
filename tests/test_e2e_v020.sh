@@ -5,6 +5,7 @@ set -u
 TRI="${1:-./spoor}"
 WORK="$(mktemp -d)"
 export SPOOR_RUNTIME_DIR="$WORK/rt"
+export SPOOR_CACHE_DIR="$WORK/cache"
 export HOME_ORIG="$HOME"
 FAIL=0; PASS=0
 say(){ printf '%s\n' "$*"; }
@@ -30,7 +31,7 @@ with open(os.path.join(root,"src","bin.dat"),"wb") as f: f.write(b"\x00\x01NEEDL
 PY
 
 # (a) mmap index: build, files exist, no-op reindex fast, incremental
-OUT=$("$TRI" index "$WORK/big" 2>&1); RC=$?
+OUT=$("$TRI" index --local "$WORK/big" 2>&1); RC=$?
 check "index big exit 0" 0 "$RC"
 [ -f "$WORK/big/.spoor/base.bgi" ] && ok "base.bgi exists" || bad "base.bgi exists"
 [ ! -f "$WORK/big/.spoor/index.db" ] && ok "no sqlite index.db" || bad "no sqlite index.db"

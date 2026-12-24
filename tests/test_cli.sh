@@ -7,6 +7,7 @@ set -u
 TRI="${1:-./spoor}"
 WORK="$(mktemp -d)"
 export SPOOR_RUNTIME_DIR="$WORK/rt"
+export SPOOR_CACHE_DIR="$WORK/cache"
 trap '"$TRI" daemon stop >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 FAIL=0
 say() { printf '%s\n' "$*"; }
@@ -119,7 +120,7 @@ let xAbar = 5;
 SRC
 cp "$WORK/latin/latin1.txt" "$BIG/pkg00/latin1.txt"
 printf 'real \357\277\275 char\n' > "$BIG/pkg00/replacement.txt"
-"$TRI" index "$BIG" >/dev/null 2>&1; RC=$?
+"$TRI" index --local "$BIG" >/dev/null 2>&1; RC=$?
 check "index exit 0" 0 "$RC"
 [ -f "$BIG/.spoor/base.bgi" ] && say "ok   index file inside repo" || { say "FAIL index file missing"; FAIL=1; }
 
@@ -204,7 +205,7 @@ printf '\000SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/b.bin"
 printf 'SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/locked.txt"
 chmod 000 "$WORK/spell/locked.txt"
 TRI_ABS="$(cd "$(dirname "$TRI")" && pwd)/$(basename "$TRI")"
-(cd "$WORK/spell" && "$TRI_ABS" index . >/dev/null 2>&1)
+(cd "$WORK/spell" && "$TRI_ABS" index --local . >/dev/null 2>&1)
 STATUS="$("$TRI" status "$WORK/spell" 2>/dev/null)"
 contains "binary file is remembered" "$STATUS" "files: 2 (1 binary), 0 stale entries"
 contains "only the unreadable file is pending" "$STATUS" "pending: +1 new, ~0 changed, -0 gone (2 unchanged)"
@@ -231,14 +232,14 @@ check "index runs that failed beside searches" 0 "$FAILED"
 
 # nor do runs that drop the index meanwhile
 (while [ ! -e "$WORK/stop2" ]; do "$TRI" drop "$WORK/spell" >/dev/null 2>&1; done) &
-(while [ ! -e "$WORK/stop2" ]; do "$TRI" index "$WORK/spell" >/dev/null 2>&1; done) &
+(while [ ! -e "$WORK/stop2" ]; do "$TRI" index --local "$WORK/spell" >/dev/null 2>&1; done) &
 I=0; FAILED=0
 while [ "$I" -lt 150 ]; do
-    I=$((I + 1)); "$TRI" index "$WORK/spell" >/dev/null 2>&1 || FAILED=$((FAILED + 1))
+    I=$((I + 1)); "$TRI" index --local "$WORK/spell" >/dev/null 2>&1 || FAILED=$((FAILED + 1))
 done
 : > "$WORK/stop2"; wait
 check "index runs that failed beside drops" 0 "$FAILED"
-"$TRI" index "$WORK/spell" >/dev/null 2>&1
+"$TRI" index --local "$WORK/spell" >/dev/null 2>&1
 
 chmod a-w "$WORK/spell/.spoor"
 "$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
@@ -262,7 +263,7 @@ chmod 755 "$WORK/spell/.spoor"
 # an index cannot vouch for a folder whose full path is unknown
 mkdir -p "$WORK/closed/repo"
 printf 'SPOOR_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
-"$TRI" index "$WORK/closed/repo" >/dev/null 2>&1
+"$TRI" index --local "$WORK/closed/repo" >/dev/null 2>&1
 OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search SPOOR_CLOSED_NEEDLE . --index 2>&1)"
 chmod 755 "$WORK/closed"
 contains "index with a made-up folder hides nothing" "$OUT" "a.txt"
@@ -283,7 +284,7 @@ contains "search beside a link scans" "$("$TRI" search SPOOR_LINK_NEEDLE "$WORK/
 # nor is a file that an unpacked archive linked under an index's names
 mkdir "$WORK/unpacked"
 printf 'SPOOR_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
-"$TRI" index "$WORK/unpacked" >/dev/null 2>&1
+"$TRI" index --local "$WORK/unpacked" >/dev/null 2>&1
 printf 'my notes\n' > "$WORK/notes.txt"
 for MODE in hard sym; do
     rm -f "$WORK/unpacked/.spoor/delta.bgi"
@@ -408,9 +409,10 @@ check "daemon watcher drops deleted file" 1 "$RC"
 contains "--no-daemon reads disk base.bgi" "$("$TRI" search LIVE_KEEP_TOK "$WORK/live" -l --no-daemon 2>/dev/null)" "keep.txt"
 contains "--fresh finds live file" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l --no-daemon --fresh 2>/dev/null)" "b.txt"
 
-# --hidden degrades explicitly to scan
-ERR="$("$TRI" search LIVE_EDIT_TOK "$WORK/live" --hidden -l 2>&1 >/dev/null)"
-contains "--hidden declares scanning" "$ERR" "spoor: scanning ("
+# --hidden uses BGIDX002 index without degrading to scan
+OUT="$("$TRI" search LIVE_EDIT_TOK "$WORK/live" --hidden -l 2>"$WORK/err")"
+check "--hidden uses index (empty stderr)" "" "$(cat "$WORK/err")"
+contains "--hidden finds edited file" "$OUT" "a.txt"
 
 # daemon stop flushes dirty overlay to delta.bgi and cleans up cleanly
 "$TRI" daemon stop >/dev/null 2>&1; RC=$?
@@ -686,8 +688,8 @@ def check(routes,index,by_index):
 check(([],["--scan"]),"none",False)
 subprocess.run([tri,"index",repo],capture_output=True,check=True)
 check(([],),"live",True); check((["--no-daemon"],["--no-daemon","--fresh"]),"current",True); check((["--scan"],),"unused",False)
-# a filter that is on skips nothing (the third binary file is the index itself)
-assert doc("get_user_name","--no-ignore","--hidden","--include-noise")[1]["diagnostics"]["skipped"]=={"binary":3}
+# a filter that is on skips nothing (the index lives in the user cache, not inside the repo)
+assert doc("get_user_name","--no-ignore","--hidden","--include-noise")[1]["diagnostics"]["skipped"]=={"binary":2}
 assert doc("fetchOnlyIgnored","--no-ignore")[1]["suggestions"]==[{"pattern":"fetch_only_ignored","kind":"style","matches":4,"files":4}]
 # a path counts what it leaves out of the repo
 g=doc("get_user_name",path=repo+"/lib")[1]["diagnostics"]; assert g["skipped"]=={"outside_path":3},g
@@ -826,9 +828,89 @@ subprocess.run([tri,"index",repo,"--rebuild"],capture_output=True,check=True); d
 assert rel(d)==["d40","moved","new"] and d["window"]["session"]["complete"] is False,d
 assert "earlier changes of the session are known by modification time only" in run(S).stderr
 # without a daemon there is no session, and none is made up
-for r in (["--no-daemon"],["--scan"],["--hidden"]):
+for r in (["--no-daemon"],["--scan"]):
     p=run(S,*r); assert p.returncode==2 and p.stdout=="" and "--modified-since" in p.stderr,p
     p=run(S,"--also","again",*r); assert p.returncode==2 and p.stdout=="",p
+# with BGIDX002, --hidden runs through the daemon and supports --changed-this-session
+p=run(S,"--hidden","--json"); assert p.returncode==0 and len(rel(json.loads(p.stdout)))==3,(p.returncode,p.stdout,p.stderr)
+PYEOF
+"$TRI" daemon stop >/dev/null 2>&1 || true
+
+# ---- user-cache default storage, .spoor auto-detection, and BGIDX002 --hidden coverage ----
+python3 - "$TRI" "$WORK/storage" "$SPOOR_CACHE_DIR" <<'PYEOF' && say "ok   user-cache storage, .spoor auto-detect, and BGIDX002 --hidden parity" || { say "FAIL user-cache storage / .spoor auto-detect / --hidden parity"; FAIL=1; }
+import json,os,subprocess,sys,time
+tri,repo,cache_dir=sys.argv[1],sys.argv[2],sys.argv[3]
+def write(rel,data):
+    p=os.path.join(repo,rel); os.makedirs(os.path.dirname(p),exist_ok=True)
+    with open(p,"w") as f: f.write(data)
+def run(*a): return subprocess.run([tri,*a],capture_output=True,text=True)
+
+write("src/a.rs","pub fn vis_fn() { let x = HIDDEN_PARITY_TOK; }\n")
+write("src/b.rs","pub fn filler_one() {}\n")
+write("src/c.rs","pub fn filler_two() {}\n")
+write(".env","SECRET=HIDDEN_PARITY_TOK\n")
+write(".config/app.toml","token = \"HIDDEN_PARITY_TOK\"\n")
+write(".config/only.toml","key = \"DOT_ONLY_TOK\"\n")
+
+# (a) default `spoor index` writes to SPOOR_CACHE_DIR leaving zero `<repo>/.spoor/`
+p=run("index",repo); assert p.returncode==0,(p.returncode,p.stdout,p.stderr)
+assert not os.path.exists(os.path.join(repo,".spoor")), "unexpected .spoor in repo"
+st=run("status",repo); assert st.returncode==0,st.stderr
+assert "pending: +0 new, ~0 changed, -0 gone" in st.stdout,st.stdout
+for line in st.stdout.splitlines():
+    if line.startswith("index: "):
+        idx_path=line[len("index: "):].strip()
+        assert idx_path.startswith(os.path.realpath(cache_dir)) or idx_path.startswith(cache_dir),(idx_path,cache_dir)
+        assert os.path.isfile(idx_path),idx_path
+        break
+else:
+    raise AssertionError(f"missing index line in status:\n{st.stdout}")
+# zero-hit default search (hidden=false) must report index current, not stale due to dotfiles
+z=run("search","ZZZ_NO_MATCH_TOK",repo,"--no-daemon","--json")
+assert z.returncode==1,(z.returncode,z.stderr)
+zd=json.loads(z.stdout)
+assert zd["diagnostics"]["index"]=="current" and "behind" not in zd["diagnostics"],zd["diagnostics"]
+
+# (c) --hidden returns identical results across daemon, --no-daemon, and --scan without degrading to scan
+def search_json(pat,*extra):
+    r=run("search",pat,repo,"--hidden","--json","--budget","0",*extra)
+    assert r.returncode==0,(pat,extra,r.returncode,r.stdout,r.stderr)
+    return r,json.loads(r.stdout)
+def norm(d): return sorted((f["path"],f["total_matches"]) for f in d["files"])
+
+for pat,expect_n in [("HIDDEN_PARITY_TOK",3),("DOT_ONLY_TOK",1)]:
+    rd,dd=search_json(pat)
+    rnd,dnd=search_json(pat,"--no-daemon","--index")
+    rs,ds=search_json(pat,"--scan")
+    assert norm(dd)==norm(dnd)==norm(ds),(pat,norm(dd),norm(dnd),norm(ds))
+    assert len(norm(dd))==expect_n,(pat,norm(dd))
+    assert rnd.stderr=="",f"--hidden --no-daemon --index degraded: {rnd.stderr!r}"
+    assert dd["freshness"]["index"]=="live",dd["freshness"]
+    assert dnd["freshness"]["index"]=="unchecked",dnd["freshness"]
+    assert dnd["usage"]["ruled_out_files"]>0 and dd["usage"]["ruled_out_files"]>0,(dd["usage"],dnd["usage"])
+    assert ds["freshness"]["index"]=="unused",ds["freshness"]
+
+# normal search (without --hidden) must still exclude dotfiles and report them in diagnostics
+p_vis=run("search","DOT_ONLY_TOK",repo,"--no-daemon","--index")
+assert p_vis.returncode==1 and "3 hidden (--hidden)" in p_vis.stderr and "scanning" not in p_vis.stderr,(p_vis.returncode,p_vis.stdout,p_vis.stderr)
+
+# (b) existing `<repo>/.spoor/` (created with --local) is auto-detected (and daemon reloads onto it)
+pl=run("index","--local",repo); assert pl.returncode==0,(pl.returncode,pl.stdout,pl.stderr)
+assert os.path.isfile(os.path.join(repo,".spoor","base.bgi"))
+st_local=run("status",repo); assert st_local.returncode==0,st_local.stderr
+assert os.path.join(repo,".spoor","base.bgi") in st_local.stdout,st_local.stdout
+assert "pending: +0 new, ~0 changed, -0 gone" in st_local.stdout,st_local.stdout
+write(".config/added.toml","extra = \"DOT_ADDED_TOK\"\n")
+assert run("index",repo).returncode==0
+assert os.path.isfile(os.path.join(repo,".spoor","delta.bgi")) or os.path.isfile(os.path.join(repo,".spoor","base.bgi"))
+assert "pending: +0 new, ~0 changed, -0 gone" in run("status",repo).stdout
+rd2,dd2=search_json("DOT_ADDED_TOK")
+assert dd2["freshness"]["index"]=="live" and len(norm(dd2))==1,dd2
+assert run("drop",repo).returncode==0
+assert not os.path.exists(os.path.join(repo,".spoor"))
+# after dropping local .spoor/, cached index is visible again
+assert run("status",repo).returncode==0
+assert cache_dir in run("status",repo).stdout
 PYEOF
 "$TRI" daemon stop >/dev/null 2>&1 || true
 

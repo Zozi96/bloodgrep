@@ -4,11 +4,35 @@ namespace spoor.files
 // what counts as binary. Ported from prometheus-kit.
 
 /// What the walk leaves out. By default all three kinds.
-@derive(Copy)
 pub struct Filters {
     pub include_noise: bool = false,
     pub hidden: bool = false,
     pub no_ignore: bool = false,
+    pub globs: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub types_not: Vec<str> = [],
+}
+
+pub fn Filters.has_path_filters(f: Filters) -> bool {
+    f.globs.len() > 0u64 || f.types.len() > 0u64 || f.types_not.len() > 0u64
+}
+
+pub fn Filters.matches_rel(f: Filters, rel: str) -> bool {
+    if !f.has_path_filters() { return true }
+    matches_path_filters(rel, f.globs, f.types, f.types_not)
+}
+
+/// Length-prefixed canonical serialization so `{a,b}` and `a`+`b` never collide in cursor fingerprints.
+pub fn canon_filter_list(items: Vec<str>) -> str {
+    if items.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for it in items {
+        out.push_u64(it.len())
+        out.push_byte(':')
+        out.push_str(it)
+        out.push_byte(';')
+    }
+    out.to_str() ?? ""
 }
 
 /// One walked file path with no `stat()` performed (for `--scan`).
@@ -34,8 +58,9 @@ pub fn walk_paths(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.F
     let out: Vec<ScanRow> = []
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        if filters.include_noise || !is_noise_path(root) {
-            out.push(ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() })
+        let rel: str = normalize_sep(root)
+        if (filters.include_noise || !is_noise_path(root)) && filters.matches_rel(rel) {
+            out.push(ScanRow { abspath: root.clone(), rel: rel, display: root.clone() })
         }
         return out
     }
@@ -51,6 +76,7 @@ pub fn walk_paths(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.F
                 let rel_bytes: [u8] = std.bytes.of_str(e.rel)
                 if !filters.include_noise && is_noise_bytes(rel_bytes) { continue }
                 let rel: str = normalize_sep(e.rel)
+                if !filters.matches_rel(rel) { continue }
                 let display: str = if root == "." { rel.clone() } else { e.path.clone() }
                 out.push(ScanRow { abspath: e.path, rel: rel, display: display })
             },
@@ -95,40 +121,493 @@ pub fn reaches_file_threshold(root: str, limit: u64, timeout_ms: u64) -> bool ne
     false
 }
 
-/// Walk paths in walk order without `stat()` calls; uses `walk.Options { sorted: false }`
-/// inside `walk`? Wait: keeps deterministic order by sorting only when parallel walk is used.
-pub fn walk_paths_parallel(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.Fs, std.tasks.Tasks } {
+/// Stream examinable file paths under `root` in batches into `out_sink` using
+/// parallel `std.sys.Fs.list` work-stealing and `walk.Ignore` (zero `stat()` per
+/// file, no pre-sort barrier, works on `SystemFs` and `MemFs`).
+/// Caller owns releasing `out_sink` / closing its channel after this returns.
+pub fn walk_stream_parallel(
+    root: str,
+    filters: Filters,
+    out_sink: std.sync.Sink<Vec<ScanRow>>,
+    batch_size: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let eff_batch: u64 = if batch_size == 0u64 { 32u64 } else { batch_size }
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
     if st is .Some(s) && s.kind == std.sys.FileKind.File {
-        let out: Vec<ScanRow> = []
-        if filters.include_noise || !is_noise_path(root) {
-            out.push(ScanRow { abspath: root.clone(), rel: normalize_sep(root), display: root.clone() })
+        let rel: str = normalize_sep(root)
+        if (filters.include_noise || !is_noise_path(root)) && filters.matches_rel(rel) {
+            let one: Vec<ScanRow> = [ScanRow { abspath: root.clone(), rel: rel, display: root.clone() }]
+            let _ = std.sync.Sink.send(out_sink, move one)
         }
-        return out
+        return
     }
-    // Single-pass walk with sorted: false + fast zero-alloc noise filter; sorting at the end
-    // avoids per-directory sorting allocations.
+    if st is .None { return }
+    let width: u64 = std.tasks.Tasks.width()
+    if width <= 1u64 {
+        walk_stream_serial(root, filters, out_sink, eff_batch)
+        return
+    }
+    let walkers: u64 = std.num.min(std.num.max(width / 2u64, 1u64), 4u64)
+    walk_stream_fs(root, filters, out_sink, eff_batch, walkers)
+}
+
+priv fn walk_stream_serial(
+    root: str,
+    filters: Filters,
+    out_sink: std.sync.Sink<Vec<ScanRow>>,
+    batch_size: u64,
+) needs { std.sys.Fs } {
     let opts: walk.Options = walk.Options.new([root.clone()])
     opts.hidden = filters.hidden
     opts.no_ignore = filters.no_ignore
     opts.sorted = false
     let w: walk.Walk = walk.Walk.new(opts)
-    let out: Vec<ScanRow> = []
+    let batch: Vec<ScanRow> = Vec.with_capacity(batch_size)
     loop {
         match w.next() {
             .Some(e) => {
                 if e.kind != std.sys.FileKind.File { continue }
                 if !filters.include_noise && is_noise_bytes(std.bytes.of_str(e.rel)) { continue }
                 let rel: str = normalize_sep(e.rel)
+                if !filters.matches_rel(rel) { continue }
                 let display: str = if root == "." { rel.clone() } else { e.path.clone() }
-                out.push(ScanRow { abspath: e.path, rel: rel, display: display })
+                batch.push(ScanRow { abspath: e.path, rel: rel, display: display })
+                if batch.len() >= batch_size {
+                    let full: Vec<ScanRow> = std.mem.take(mut batch)
+                    if std.sync.Sink.send(out_sink, move full) is .Err(_) { return }
+                }
             },
             .None => break,
         }
     }
+    if batch.len() > 0u64 {
+        let _ = std.sync.Sink.send(out_sink, move batch)
+    }
+}
+
+/// Walk paths in parallel without per-file `stat()`, returning deterministic
+/// `rel`-sorted `ScanRow`s.
+pub fn walk_paths_parallel(root: str, filters: Filters) -> Vec<ScanRow> needs { std.sys.Fs, std.tasks.Tasks } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => .None }
+    if st is .Some(s) && s.kind == std.sys.FileKind.File {
+        let out: Vec<ScanRow> = []
+        let rel: str = normalize_sep(root)
+        if (filters.include_noise || !is_noise_path(root)) && filters.matches_rel(rel) {
+            out.push(ScanRow { abspath: root.clone(), rel: rel, display: root.clone() })
+        }
+        return out
+    }
+    if st is .None { return [] }
+    let width: u64 = std.tasks.Tasks.width()
+    if width <= 1u64 {
+        let opts: walk.Options = walk.Options.new([root.clone()])
+        opts.hidden = filters.hidden
+        opts.no_ignore = filters.no_ignore
+        opts.sorted = true
+        let w: walk.Walk = walk.Walk.new(opts)
+        let out: Vec<ScanRow> = []
+        loop {
+            match w.next() {
+                .Some(e) => {
+                    if e.kind != std.sys.FileKind.File { continue }
+                    if !filters.include_noise && is_noise_bytes(std.bytes.of_str(e.rel)) { continue }
+                    let rel: str = normalize_sep(e.rel)
+                    if !filters.matches_rel(rel) { continue }
+                    let display: str = if root == "." { rel.clone() } else { e.path.clone() }
+                    out.push(ScanRow { abspath: e.path, rel: rel, display: display })
+                },
+                .None => break,
+            }
+        }
+        return out
+    }
+    let ch: std.sync.Channel<Vec<ScanRow>> = std.sync.Channel.new(std.num.max(width * 8u64, 64u64))
+    let sink: std.sync.Sink<Vec<ScanRow>> = ch.sink()
+    let walkers: u64 = std.num.min(width, 4u64)
+    let out: Vec<ScanRow> = []
+    let sink_ch: std.sync.Channel<std.sync.Sink<Vec<ScanRow>>> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(sink_ch, move sink) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => std.sync.Sink.release(move item),
+    }
+    scope {
+        let wh: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try sink_ch.recv()) is .Ok(ws) {
+                collect_walk_producer(root.clone(), filters, move ws, walkers)
+            }
+        }
+        loop {
+            match (try ch.recv()) {
+                .Ok(batch) => Vec.append_move(mut out, move batch),
+                .Err(_) => break,
+            }
+        }
+        std.tasks.Task.join_ok(move wh)
+    }
+    std.sync.Channel.close_drain(move sink_ch, { move s: std.sync.Sink<Vec<ScanRow>> => std.sync.Sink.release(move s) })
+    std.sync.Channel.close_drain(move ch, { move _b: Vec<ScanRow> => {} })
     out.sort_by_key(|r: ScanRow| -> str { r.rel.clone() })
     out
 }
+
+priv fn collect_walk_producer(
+    root: str,
+    filters: Filters,
+    move sink: std.sync.Sink<Vec<ScanRow>>,
+    walkers: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    walk_stream_fs(root, filters, sink, 64u64, walkers)
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv struct FsDirJob {
+    dir_path: str,
+    rel: str,
+    ig_id: u64,
+    in_repo: bool,
+}
+
+priv struct FsIgPool {
+    igs: Vec<walk.Ignore>,
+}
+
+priv fn trim_root_slash(root: str) -> str {
+    let b: [u8] = std.bytes.of_str(root)
+    let end: u64 = b.len
+    while end > 1u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') { end -= 1u64 }
+    if end == b.len { root.clone() } else { std.text.from_utf8_slice(b[0u64..end]) ?? root.clone() }
+}
+
+priv fn join_fs_rel(parent_rel: str, name: str) -> str {
+    if parent_rel.len() == 0u64 { name.clone() } else { "$parent_rel/$name" }
+}
+
+priv fn join_fs_path(dir_path: str, name: str) -> str {
+    if dir_path == "/" { "/$name" } else { "$dir_path/$name" }
+}
+
+priv fn load_ignore_file(mut ig: walk.Ignore, base: str, kind: walk.BaseKind, path: str, tier: walk.Tier) needs { std.sys.Fs } {
+    match walk.read_ignore_file_fs(path) {
+        .Ok { data } => ig.add_bytes_tiered(base, kind, data.view_of(), tier),
+        .Skipped | .Io { .. } => {},
+    }
+}
+
+priv fn is_hidden_name(name: str) -> bool {
+    let b: [u8] = std.bytes.of_str(name)
+    b.len >= 2u64 && b[0u64] == '.' && !(b.len == 2u64 && b[1u64] == '.')
+}
+
+priv fn load_dir_ignores(
+    mut ig: walk.Ignore,
+    dir_path: str,
+    rel: str,
+    base_kind: walk.BaseKind,
+    entries: Vec<std.sys.DirEntry>,
+    mut in_repo: bool,
+) -> bool needs { std.sys.Fs } {
+    let git_kind: Option<std.sys.FileKind> = .None
+    let has_gitignore: bool = false
+    let has_ignore: bool = false
+    let has_rgignore: bool = false
+    for e in entries {
+        if e.name == ".git" {
+            git_kind = .Some(e.kind)
+        } else if e.name == ".gitignore" && e.kind == std.sys.FileKind.File {
+            has_gitignore = true
+        } else if e.name == ".ignore" && e.kind == std.sys.FileKind.File {
+            has_ignore = true
+        } else if e.name == ".rgignore" && e.kind == std.sys.FileKind.File {
+            has_rgignore = true
+        }
+    }
+    let changed: bool = false
+    if git_kind is .Some(gk) {
+        in_repo = true
+        let _ = ig.enter_repo()
+        changed = true
+        if walk.git_exclude_path(std.bytes.of_str(dir_path), gk) is .Some(excl_bytes) {
+            if (try std.text.from_utf8_slice(excl_bytes.view_of())) is .Ok(excl_path) {
+                load_ignore_file(mut ig, rel, base_kind, excl_path, .Exclude)
+            }
+        }
+    }
+    if has_gitignore && in_repo {
+        load_ignore_file(mut ig, rel, base_kind, join_fs_path(dir_path, ".gitignore"), .Gitignore)
+        changed = true
+    }
+    if has_ignore {
+        load_ignore_file(mut ig, rel, base_kind, join_fs_path(dir_path, ".ignore"), .Ignore)
+        changed = true
+    }
+    if has_rgignore {
+        load_ignore_file(mut ig, rel, base_kind, join_fs_path(dir_path, ".rgignore"), .Rgignore)
+        changed = true
+    }
+    changed
+}
+
+/// Check `root` and ancestor directories for `.git` and collect ancestor ignore
+/// rules matching `walk.GitIgnorePolicy.RepoOnly` (`.ignore`/`.rgignore` load even
+/// outside a git repo; `.gitignore` and `.git/info/exclude` require `.git`).
+priv fn init_root_ignore(root_clean: str, filters: Filters) -> (walk.Ignore, bool) needs { std.sys.Fs } {
+    if filters.no_ignore { return (walk.Ignore.empty(), false) }
+    let ig: walk.Ignore = walk.Ignore.empty()
+    let abs: str = try { std.sys.Fs.resolve(root_clean)? } catch { std.sys.IoError { .. } => return (move ig, false) }
+    let cur: str = abs.clone()
+    let ancestors: Vec<str> = []
+    let found_repo: bool = false
+    for _step in 0u64..64u64 {
+        let gpath: str = join_fs_path(cur, ".git")
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(gpath)?) } catch { std.sys.IoError { .. } => .None }
+        if st is .Some(s) {
+            if cur != abs {
+                ancestors.push(cur.clone())
+            }
+            found_repo = true
+            let excl_base: str = ancestor_rel_base(cur, abs)
+            if walk.git_exclude_path(std.bytes.of_str(cur), s.kind) is .Some(excl_bytes) {
+                if (try std.text.from_utf8_slice(excl_bytes.view_of())) is .Ok(excl_path) {
+                    load_ignore_file(mut ig, excl_base, .Ancestor, excl_path, .Exclude)
+                }
+            }
+            break
+        }
+        if cur != abs {
+            ancestors.push(cur.clone())
+        }
+        let parent: str = parent_dir_str(cur)
+        if parent == cur { break }
+        cur = parent
+    }
+    let i: u64 = ancestors.len()
+    while i > 0u64 {
+        i -= 1u64
+        let anc: str = ancestors[i].clone()
+        let rel_prefix: str = ancestor_rel_base(anc, abs)
+        if found_repo {
+            load_ignore_file(mut ig, rel_prefix, .Ancestor, join_fs_path(anc, ".gitignore"), .Gitignore)
+        }
+        load_ignore_file(mut ig, rel_prefix, .Ancestor, join_fs_path(anc, ".ignore"), .Ignore)
+        load_ignore_file(mut ig, rel_prefix, .Ancestor, join_fs_path(anc, ".rgignore"), .Rgignore)
+    }
+    (move ig, found_repo)
+}
+
+priv fn parent_dir_str(path: str) -> str {
+    let b: [u8] = std.bytes.of_str(path)
+    let i: u64 = b.len
+    while i > 0u64 && b[i - 1u64] != '/' && b[i - 1u64] != '\\' { i -= 1u64 }
+    if i <= 1u64 {
+        if b.len > 0u64 && (b[0u64] == '/' || b[0u64] == '\\') { return "/" }
+        return path.clone()
+    }
+    std.text.from_utf8_slice(b[0u64..i - 1u64]) ?? path.clone()
+}
+
+priv fn ancestor_rel_base(anc: str, abs: str) -> str {
+    let prefix: str = if anc == "/" { "/" } else { "$anc/" }
+    if abs.starts_with(prefix) {
+        let ab: [u8] = std.bytes.of_str(abs)
+        std.text.from_utf8_slice(ab[prefix.len()..ab.len]) ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn walk_stream_fs(
+    root: str,
+    filters: Filters,
+    out_sink: std.sync.Sink<Vec<ScanRow>>,
+    batch_size: u64,
+    walkers: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let root_clean: str = trim_root_slash(root)
+    let (init_ig, in_repo) = init_root_ignore(root_clean, filters)
+    let jobs_ch: std.sync.Channel<FsDirJob> = std.sync.Channel.unbounded()
+    let pending: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(1u64)
+    let ig_pool: std.sync.Shared<std.sync.Mutex<FsIgPool>> = std.sync.Shared.new_mutex(FsIgPool { igs: [move init_ig] })
+    let _ = std.sync.Channel.send(jobs_ch, FsDirJob { dir_path: root_clean.clone(), rel: "", ig_id: 0u64, in_repo: in_repo })
+    scope {
+        spawn_fs_walk_workers(walkers, jobs_ch, pending, ig_pool, out_sink, root.clone(), filters, batch_size)
+    }
+    std.sync.Channel.close_drain(move jobs_ch, { move _j: FsDirJob => {} })
+    std.sync.Shared.release_mutex(move ig_pool)
+    std.sync.Shared.release_atomic(move pending)
+}
+
+priv fn spawn_fs_walk_workers(
+    rem: u64,
+    jobs_ch: std.sync.Channel<FsDirJob>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    ig_pool: std.sync.Shared<std.sync.Mutex<FsIgPool>>,
+    out_sink: std.sync.Sink<Vec<ScanRow>>,
+    root_orig: str,
+    filters: Filters,
+    batch_size: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    let s_ch: std.sync.Channel<std.sync.Sink<Vec<ScanRow>>> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(s_ch, out_sink.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => std.sync.Sink.release(move item),
+    }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try s_ch.recv()) is .Ok(ws) {
+                fs_walk_worker(jobs_ch, pending.share(), ig_pool.share(), move ws, root_orig.clone(), filters, batch_size)
+            }
+        }
+        spawn_fs_walk_workers(rem - 1u64, jobs_ch, pending, ig_pool, out_sink, root_orig, filters, batch_size)
+        std.tasks.Task.join_ok(move h)
+    }
+    std.sync.Channel.close_drain(move s_ch, { move s: std.sync.Sink<Vec<ScanRow>> => std.sync.Sink.release(move s) })
+}
+
+priv fn fs_walk_worker(
+    jobs_ch: std.sync.Channel<FsDirJob>,
+    move pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ig_pool: std.sync.Shared<std.sync.Mutex<FsIgPool>>,
+    move out_sink: std.sync.Sink<Vec<ScanRow>>,
+    root_orig: str,
+    filters: Filters,
+    batch_size: u64,
+) needs { std.sys.Fs } {
+    let local_stack: Vec<FsDirJob> = []
+    let batch: Vec<ScanRow> = Vec.with_capacity(batch_size)
+    let cur_ig_id: u64 = std.u64.MAX
+    let cur_ig: walk.Ignore = walk.Ignore.empty()
+    let stopped: bool = false
+    loop {
+        let job: FsDirJob = match (try local_stack.pop()) {
+            .Ok(j) => move j,
+            .Err(_) => {
+                match (try jobs_ch.recv()) {
+                    .Ok(j) => move j,
+                    .Err(_) => break,
+                }
+            },
+        }
+        let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(job.dir_path)) {
+            .Ok(es) => move es,
+            .Err(_) => {
+                if pending.with({ (a: std.sync.Atomic<u64>) -> u64 => a.fetch_sub(1u64, .AcqRel) }) == 1u64 {
+                    std.sync.Channel.close(jobs_ch)
+                }
+                continue
+            },
+        }
+        let active_ig_id: u64 = job.ig_id
+        let active_in_repo: bool = job.in_repo
+        if !filters.no_ignore {
+            if cur_ig_id != job.ig_id {
+                cur_ig = ig_pool.with_mutex({ (mut p: FsIgPool) -> walk.Ignore => p.igs[job.ig_id].clone() })
+                cur_ig_id = job.ig_id
+            }
+            let has_meta: bool = false
+            for e in entries {
+                if e.name == ".git" || e.name == ".gitignore" || e.name == ".ignore" || e.name == ".rgignore" {
+                    has_meta = true
+                    break
+                }
+            }
+            if has_meta {
+                let next_ig: walk.Ignore = cur_ig.clone()
+                if load_dir_ignores(mut next_ig, job.dir_path, job.rel, .UnderRoot, entries, mut active_in_repo) {
+                    active_ig_id = ig_pool.with_mutex({ (mut p: FsIgPool) -> u64 =>
+                        let nid: u64 = p.igs.len()
+                        p.igs.push(move next_ig)
+                        nid
+                    })
+                    cur_ig = ig_pool.with_mutex({ (mut p: FsIgPool) -> walk.Ignore => p.igs[active_ig_id].clone() })
+                    cur_ig_id = active_ig_id
+                }
+            }
+        }
+        let parent_rel_bytes: [u8] = std.bytes.of_str(job.rel)
+        let children: Vec<FsDirJob> = []
+        for e in entries {
+            if e.name == "." || e.name == ".." { continue }
+            let is_hidden: bool = e.hidden || is_hidden_name(e.name)
+            let name_bytes: [u8] = std.bytes.of_str(e.name)
+            if e.kind == std.sys.FileKind.File {
+                if !filters.include_noise && is_noise_base_bytes(name_bytes) { continue }
+                let rel: str = join_fs_rel(job.rel, e.name)
+                if !filters.no_ignore {
+                    let verdict: Option<bool> = cur_ig.verdict_bytes(std.bytes.of_str(rel), .File)
+                    if is_hidden && !filters.hidden && !walk.hidden_allowed(false, verdict) { continue }
+                    if verdict is .Some(true) { continue }
+                } else if is_hidden && !filters.hidden {
+                    continue
+                }
+                if !filters.matches_rel(rel) { continue }
+                let abspath: str = join_fs_path(job.dir_path, e.name)
+                let display: str = if root_orig == "." { rel.clone() } else { abspath.clone() }
+                batch.push(ScanRow { abspath: abspath, rel: rel, display: display })
+                if batch.len() >= batch_size {
+                    let full: Vec<ScanRow> = std.mem.take(mut batch)
+                    if std.sync.Sink.send(out_sink, move full) is .Err(_) {
+                        stopped = true
+                        break
+                    }
+                }
+            } else if e.kind == std.sys.FileKind.Dir {
+                if e.name == ".git" { continue }
+                if !filters.include_noise && is_noise_dir_bytes(parent_rel_bytes, name_bytes) { continue }
+                let rel: str = join_fs_rel(job.rel, e.name)
+                if !filters.no_ignore {
+                    let verdict: Option<bool> = cur_ig.verdict_bytes(std.bytes.of_str(rel), .Dir)
+                    if is_hidden && !filters.hidden && !walk.hidden_allowed(false, verdict) { continue }
+                    if verdict is .Some(true) { continue }
+                } else if is_hidden && !filters.hidden {
+                    continue
+                }
+                children.push(FsDirJob {
+                    dir_path: join_fs_path(job.dir_path, e.name),
+                    rel: rel,
+                    ig_id: active_ig_id,
+                    in_repo: active_in_repo,
+                })
+            }
+        }
+        if stopped {
+            std.sync.Channel.close(jobs_ch)
+            break
+        }
+        let n_children: u64 = children.len()
+        if n_children > 0u64 {
+            // Account for all new children before publishing them so `pending` never hits 0 prematurely.
+            pending.with({ a: std.sync.Atomic<u64> => let _ = a.fetch_add(n_children, .Relaxed) })
+            // Keep one child local (depth-first spine) and share siblings for stealing.
+            let kept_local: bool = false
+            while children.len() > 0u64 {
+                match (try children.pop()) {
+                    .Ok(ch) => {
+                        if !kept_local {
+                            local_stack.push(move ch)
+                            kept_local = true
+                        } else if std.sync.Channel.send(jobs_ch, move ch) is .Err(_) {
+                            // Channel closed; abandon remaining.
+                            break
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+        if pending.with({ (a: std.sync.Atomic<u64>) -> u64 => a.fetch_sub(1u64, .AcqRel) }) == 1u64 {
+            std.sync.Channel.close(jobs_ch)
+        }
+    }
+    if batch.len() > 0u64 && !stopped {
+        let _ = std.sync.Sink.send(out_sink, move batch)
+    }
+    std.sync.Sink.release(move out_sink)
+    std.sync.Shared.release_mutex(move ig_pool)
+    std.sync.Shared.release_atomic(move pending)
+}
+
 
 /// The examinable files under `root`, in walk order: the freshness sweep
 /// shared by the indexer, the search and `status`. Files that vanish
@@ -273,6 +752,29 @@ pub fn normalize_sep(path: str) -> str {
     path.replace("\\", "/")
 }
 
+/// True if any path segment begins with `.` (excluding `.` and `..`).
+pub fn is_hidden_rel(rel: str) -> bool {
+    is_hidden_rel_bytes(std.bytes.of_str(rel))
+}
+
+pub fn is_hidden_rel_bytes(rel: [u8]) -> bool {
+    let n: u64 = rel.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (rel[i] == '/' || rel[i] == '\\') { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && rel[i] != '/' && rel[i] != '\\' { i += 1u64 }
+        let len: u64 = i - start
+        if len >= 2u64 && rel[start] == '.' {
+            if !(len == 2u64 && rel[start + 1u64] == '.') {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // ---------- noise: zero-alloc 1:1 port of kit_util::is_noise_path ----------
 
 pub fn is_noise_path(rel: str) -> bool {
@@ -312,6 +814,26 @@ pub fn is_noise_bytes(rel: [u8]) -> bool {
     }
     if !have_base { return false }
     let base: [u8] = rel[base_start..base_end]
+    is_noise_base_bytes(base)
+}
+
+priv fn ends_with_src_seg(parent_rel: [u8]) -> bool {
+    if std.bytes.eq(parent_rel, b"src") { return true }
+    let n: u64 = parent_rel.len
+    if n < 4u64 { return false }
+    let sep: u8 = parent_rel[n - 4u64]
+    (sep == '/' || sep == '\\') && parent_rel[n - 3u64] == 's' && parent_rel[n - 2u64] == 'r' && parent_rel[n - 1u64] == 'c'
+}
+
+priv fn is_noise_dir_bytes(parent_rel: [u8], name: [u8]) -> bool {
+    if is_noise_seg_bytes(name) { return true }
+    if name.len == 3u64 && name[0] == 'b' && name[1] == 'i' && name[2] == 'n' {
+        return !ends_with_src_seg(parent_rel)
+    }
+    false
+}
+
+priv fn is_noise_base_bytes(base: [u8]) -> bool {
     if is_lock_name_bytes(base) { return true }
     if contains_icase_ascii(base, ".generated.") { return true }
     ends_with_icase_ascii(base, ".min.js")

@@ -31,6 +31,7 @@ pub struct Wanted {
     pub no_daemon: bool = false,
     pub mcp: bool = false,
     pub limit_ms: u64 = 0,
+    pub session: str = "",
 }
 
 pub struct RefLine {
@@ -60,6 +61,7 @@ pub struct FileEntry {
     pub prose: bool,
     pub defs: Vec<DefEntry>,
     pub refs: Vec<RefLine>,
+    pub version: u64 = 0,
 }
 
 pub struct Gathered {
@@ -69,6 +71,7 @@ pub struct Gathered {
     pub route: spoor.search.Route,
     pub listing: spoor.search.Listing,
     pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub repo_root: str = "",
     pub examined: u64,
     pub ruled_out: u64,
     pub binary: u64,
@@ -85,6 +88,7 @@ pub struct Answer {
     pub total: u64,
     pub stats: str,
     pub notes: Vec<str>,
+    pub served: Vec<spoor.search.Served> = [],
 }
 
 pub struct Refused {
@@ -126,6 +130,27 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
         killable: w.mcp,
     }, q)
 
+    let ver_by_display: Map<str, u64> = Map.new()
+    if nom.listing == .Daemon {
+        for i in 0..std.num.min(nom.targets.len(), nom.versions.len()) {
+            ver_by_display.insert(nom.targets[i].1.clone(), nom.versions[i])
+        }
+    }
+
+    let daemon_ctx: Option<(spoor.daemon.DaemonInfo, str)> = if nom.listing == .Daemon && !w.no_daemon {
+        if spoor.index.find_index_root(w.root) is .Some((repo_root, _prefix)) {
+            if spoor.daemon.read_info(spoor.daemon.runtime_dir()) is .Some(info) && info.version == w.version {
+                .Some((info, repo_root))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
     let examined: u64 = 0
     let binary: u64 = nom.binary
     let unreadable: u64 = 0
@@ -135,7 +160,7 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     if n < 32 {
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for (abspath, display) in nom.targets {
-            let (st, entry) = analyze_path(abspath, display, w.root, w.name, w.options.max_line_chars, want_callees, mut buf)
+            let (st, entry) = analyze_path(abspath, display, w.root, w.name, w.options.max_line_chars, want_callees, daemon_ctx, mut buf)
             if st == 1 { examined += 1 }
             if st == 2 { binary += 1 }
             if st == 3 { unreadable += 1 }
@@ -144,10 +169,11 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     } else {
         let width: u64 = std.num.min(std.num.max(std.tasks.Tasks.width(), 1u64), 8u64)
         let shared_t: std.sync.Shared<Vec<(str, str)>> = std.sync.Shared.new(move nom.targets)
+        let shared_d: std.sync.Shared<Option<(spoor.daemon.DaemonInfo, str)>> = std.sync.Shared.new(move daemon_ctx)
         let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
         let res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>> = std.sync.Shared.new_mutex((0u64, 0u64, 0u64, []))
         scope {
-            spawn_workers(width, shared_t, cur, res, n, w.root.clone(), w.name.clone(), w.options.max_line_chars, want_callees)
+            spawn_workers(width, shared_t, shared_d, cur, res, n, w.root.clone(), w.name.clone(), w.options.max_line_chars, want_callees)
         }
         res.with_mutex({ mut acc: (u64, u64, u64, Vec<FileEntry>) =>
             examined = acc.0
@@ -157,13 +183,15 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
         })
         std.sync.Shared.release_mutex(move res)
         std.sync.Shared.release_atomic(move cur)
+        std.sync.Shared.release(move shared_d)
         std.sync.Shared.release(move shared_t)
     }
 
     let defs_total: u64 = 0
     let def_files: u64 = 0
     let single_def_loc: str = ""
-    for fe in files {
+    for fe in mut files {
+        fe.version = ver_by_display.lookup(fe.path) ?? 0u64
         if fe.defs.len() > 0 {
             def_files += 1
             defs_total += fe.defs.len()
@@ -177,10 +205,11 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     Gathered {
         root: w.root.clone(),
         name: w.name.clone(),
-        filters: w.options.filters,
+        filters: w.options.filters.clone(),
         route: move nom.route,
         listing: nom.listing,
         watched: nom.watched,
+        repo_root: nom.repo_root,
         examined: examined,
         ruled_out: nom.ruled_out,
         binary: binary,
@@ -196,6 +225,7 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
 priv fn spawn_workers(
     rem: u64,
     st: std.sync.Shared<Vec<(str, str)>>,
+    sd: std.sync.Shared<Option<(spoor.daemon.DaemonInfo, str)>>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>>,
     n: u64,
@@ -203,19 +233,20 @@ priv fn spawn_workers(
     name: str,
     max_line_chars: u64,
     want_callees: bool,
-) needs { std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
     if rem == 0u64 { return }
     scope {
         let h: std.tasks.Task<(), std.tasks.NoError> = fork {
-            refs_worker(st.share(), cur.share(), res.share(), n, root.clone(), name.clone(), max_line_chars, want_callees)
+            refs_worker(st.share(), sd.share(), cur.share(), res.share(), n, root.clone(), name.clone(), max_line_chars, want_callees)
         }
-        spawn_workers(rem - 1u64, st, cur, res, n, root, name, max_line_chars, want_callees)
+        spawn_workers(rem - 1u64, st, sd, cur, res, n, root, name, max_line_chars, want_callees)
         std.tasks.Task.join_ok(move h)
     }
 }
 
 priv fn refs_worker(
     move st: std.sync.Shared<Vec<(str, str)>>,
+    move sd: std.sync.Shared<Option<(spoor.daemon.DaemonInfo, str)>>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>>,
     n: u64,
@@ -223,12 +254,13 @@ priv fn refs_worker(
     name: str,
     max_line_chars: u64,
     want_callees: bool,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, spoor.daemon.SockTimeoutSys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let ex: u64 = 0
     let bi: u64 = 0
     let un: u64 = 0
     let local: Vec<FileEntry> = []
+    let daemon_ctx: Option<(spoor.daemon.DaemonInfo, str)> = sd.with({ (d: Option<(spoor.daemon.DaemonInfo, str)>) -> Option<(spoor.daemon.DaemonInfo, str)> => d.clone() })
     loop {
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(16u64, .Relaxed) })
         if start >= n { break }
@@ -239,7 +271,7 @@ priv fn refs_worker(
             b
         })
         for (abspath, display) in batch {
-            let (code, entry) = analyze_path(abspath, display, root, name, max_line_chars, want_callees, mut buf)
+            let (code, entry) = analyze_path(abspath, display, root, name, max_line_chars, want_callees, daemon_ctx, mut buf)
             if code == 1 { ex += 1 }
             if code == 2 { bi += 1 }
             if code == 3 { un += 1 }
@@ -258,18 +290,54 @@ priv fn refs_worker(
         }
     })
     std.sync.Shared.release(move st)
+    std.sync.Shared.release(move sd)
     std.sync.Shared.release_atomic(move cur)
     std.sync.Shared.release_mutex(move res)
 }
 
+priv fn rel_under_repo(repo_root: str, abspath: str) -> Option<str> {
+    let norm_root: str = spoor.files.normalize_sep(repo_root)
+    let norm_abs: str = spoor.files.normalize_sep(abspath)
+    let prefix: str = if norm_root == "/" { "/" } else { "$norm_root/" }
+    if norm_abs.starts_with(prefix) {
+        let nb: [u8] = std.bytes.of_str(norm_abs)
+        if nb.len > prefix.len() {
+            return try { .Some(std.text.from_utf8_slice(nb[prefix.len()..nb.len])?) } catch { std.Malformed { .. } => .None }
+        }
+    }
+    .None
+}
+
 /// Status: 1 = text, 2 = binary, 3 = unreadable.
-priv fn analyze_path(abspath: str, display: str, root: str, name: str, max_line_chars: u64, want_callees: bool, mut buf: std.bytes.Bytes) -> (u8, Option<FileEntry>) needs { std.sys.Fs } {
-    buf.clear()
-    let ok: bool = try {
-        std.sys.Fs.read_into(abspath, mut buf)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !ok { return (3, .None) }
+priv fn analyze_path(
+    abspath: str,
+    display: str,
+    root: str,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+    daemon_ctx: Option<(spoor.daemon.DaemonInfo, str)>,
+    mut buf: std.bytes.Bytes,
+) -> (u8, Option<FileEntry>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let loaded: bool = false
+    if daemon_ctx is .Some((info, repo_root)) {
+        if rel_under_repo(repo_root, abspath) is .Some(rel) {
+            if move spoor.daemon.try_read_file_with(info, repo_root, rel) is .Ok(resp) {
+                if !resp.exists { return (3, .None) }
+                buf.clear()
+                buf.push_bytes(resp.bytes.view_of())
+                loaded = true
+            }
+        }
+    }
+    if !loaded {
+        buf.clear()
+        let ok: bool = try {
+            std.sys.Fs.read_into(abspath, mut buf)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !ok { return (3, .None) }
+    }
     let d: [u8] = buf.view_of()
     if spoor.files.is_binary(d) { return (2, .None) }
     if !spoor.symbols.mentions(d, name) { return (1, .None) }
@@ -344,11 +412,66 @@ priv fn best_rank(fe: FileEntry) -> u64 {
     best
 }
 
+/// Query daemon `Memory` for gathered daemon files and build a `Served` record
+/// so `refs` and `explore` share session awareness (`changed_since_sent` and
+/// remembered lines) with `search_code` and `read_code`.
+pub fn recall_and_build_served(g: Gathered, session: str) -> (Vec<str>, Vec<str>, Vec<spoor.search.Served>) needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    if session.len() == 0u64 || g.listing != .Daemon || g.repo_root.len() == 0u64 || g.files.len() == 0u64 {
+        return ([], [], [])
+    }
+    let recs: Vec<spoor.search.FileRec> = []
+    for fe in g.files {
+        if fe.version == 0u64 { continue }
+        let lines: Vec<spoor.search.MatchRec> = []
+        for d in fe.defs {
+            lines.push(spoor.search.MatchRec { line: d.line, text: d.text.clone(), clipped: d.clipped })
+        }
+        for r in fe.refs {
+            lines.push(spoor.search.MatchRec { line: r.line, text: r.text.clone(), clipped: r.clipped })
+        }
+        recs.push(spoor.search.FileRec { path: fe.path.clone(), total: lines.len(), shown: move lines, version: fe.version })
+    }
+    if recs.len() == 0u64 { return ([], [], []) }
+    let dummy: spoor.search.Found = spoor.search.Found {
+        root: g.root.clone(), filters: g.filters.clone(), files: move recs, total: 0u64,
+        examined: g.examined, route: g.route.clone(), listing: .Daemon, watched: g.watched,
+    }
+    spoor.daemon.recall(g.repo_root, session, mut dummy, spoor.search.Options {})
+    let changed_paths: Vec<str> = []
+    let deleted_paths: Vec<str> = dummy.deleted_since_sent.clone()
+    let served_files: Vec<(u64, Vec<(u64, u64)>)> = []
+    for f in dummy.files {
+        if f.sent == .Changed { changed_paths.push(f.path.clone()) }
+        if f.version == 0u64 || f.shown.len() == 0u64 { continue }
+        let pairs: Vec<(u64, u64)> = []
+        for m in f.shown {
+            pairs.push((m.line, m.fingerprint()))
+        }
+        served_files.push((f.version, move pairs))
+    }
+    let served: Vec<spoor.search.Served> = []
+    if dummy.memory is .Some(mem) && mem.watch != 0u64 && served_files.len() > 0u64 {
+        served.push(spoor.search.Served { memory: mem, asked_ms: g.watched.asked_ms, files: move served_files })
+    }
+    (move changed_paths, move deleted_paths, move served)
+}
+
 pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
     let g: Gathered = gather(w, w.mode == .Callees)?
     let notes: Vec<str> = []
     let mark: str = if w.mcp { "note: " } else { "spoor: " }
     let beside: u64 = 0
+    let (changed_paths, deleted_paths, served) = recall_and_build_served(g, w.session)
+    if changed_paths.len() > 0u64 {
+        let msg: str = spoor.budget.one_line("${mark}${changed_paths.len()} files changed since it was sent (${std.text.join(changed_paths, ", ")})")
+        beside += msg.len()
+        notes.push(msg)
+    }
+    if deleted_paths.len() > 0u64 {
+        let msg: str = spoor.budget.one_line("${mark}${deleted_paths.len()} files deleted since it was sent (${std.text.join(deleted_paths, ", ")})")
+        beside += msg.len()
+        notes.push(msg)
+    }
     match g.route {
         .NoIndex(why) => {
             let line: str = spoor.budget.one_line("${mark}read every file, without the index ($why)")
@@ -365,7 +488,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
         .Index | .Scan => (),
     }
     let dummy: spoor.search.Found = spoor.search.Found {
-        root: g.root.clone(), filters: g.filters, files: [], total: 0, examined: g.examined,
+        root: g.root.clone(), filters: g.filters.clone(), files: [], total: 0, examined: g.examined,
         route: g.route.clone(), listing: g.listing, watched: g.watched,
     }
     let t: spoor.budget.Telemetry = spoor.budget.Telemetry {
@@ -391,7 +514,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     } else {
         stats_line = spoor.budget.stats_of(t, body)
     }
-    Answer { text: final_text, total: total, stats: stats_line, notes: move notes }
+    Answer { text: final_text, total: total, stats: stats_line, notes: move notes, served: move served }
 }
 
 priv fn safe_path(path: str) -> str {

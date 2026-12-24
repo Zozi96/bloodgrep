@@ -54,3 +54,60 @@ test "whatever changes the order of a result changes its fingerprint" {
     others.push(s.clone())
     for o in others { assert fingerprint(o) != base }
 }
+
+test "v0.3 filter, context, multiline, expr, and schema fields change the fingerprint" {
+    let base: u64 = fingerprint(sample())
+    let default_v03: Search = sample()
+    default_v03.globs = ""
+    default_v03.types = ""
+    default_v03.types_not = ""
+    default_v03.before_ctx = 0
+    default_v03.after_ctx = 0
+    default_v03.multiline = false
+    default_v03.expr = ""
+    default_v03.schema = ""
+    assert fingerprint(default_v03) == base
+
+    let cases: Vec<u64> = []
+    let s: Search = sample()
+    s.globs = "*.rs"
+    cases.push(fingerprint(s))
+    s = sample()
+    s.types = "rs"
+    cases.push(fingerprint(s))
+    s = sample()
+    s.types_not = "md"
+    cases.push(fingerprint(s))
+    s = sample()
+    s.before_ctx = 2
+    cases.push(fingerprint(s))
+    s = sample()
+    s.after_ctx = 2
+    cases.push(fingerprint(s))
+    s = sample()
+    s.multiline = true
+    cases.push(fingerprint(s))
+    s = sample()
+    s.expr = "a AND b"
+    cases.push(fingerprint(s))
+    s = sample()
+    s.schema = "v2"
+    cases.push(fingerprint(s))
+    // None match base, and all distinct from each other (no tag collisions).
+    for i in 0..cases.len() {
+        assert cases[i] != base
+        for j in i + 1..cases.len() { assert cases[i] != cases[j] }
+    }
+    // Same value across distinct fields still yields distinct fingerprints.
+    let g: Search = sample()
+    g.globs = "rs"
+    let t: Search = sample()
+    t.types = "rs"
+    let tn: Search = sample()
+    tn.types_not = "rs"
+    let ex: Search = sample()
+    ex.expr = "rs"
+    assert fingerprint(g) != fingerprint(t)
+    assert fingerprint(t) != fingerprint(tn)
+    assert fingerprint(g) != fingerprint(ex)
+}

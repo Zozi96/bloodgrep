@@ -71,9 +71,13 @@ priv const LAST_RESORT: str = "if that does not pass, `spoor drop` deletes it"
 // ---------------- direct mmap opening (also used by daemon) ----------------
 
 /// Open and validate `base.bgi` for `root` as a read-only `ReadMap`.
-pub fn open_base_map(root: str) -> (std.ReadMap, BaseHeader) needs { std.sys.Fs } fails { Fault } {
-    if obstacle(root) is .Some(f) { fail f }
-    let map: std.ReadMap = mmap_file_ro(base_path_of(root))?
+pub fn open_base_map(root: str) -> (std.ReadMap, BaseHeader) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    open_base_map_in(root, dir_of(root))?
+}
+
+pub fn open_base_map_in(root: str, idx_dir: str) -> (std.ReadMap, BaseHeader) needs { std.sys.Fs } fails { Fault } {
+    if obstacle_in(idx_dir) is .Some(f) { fail f }
+    let map: std.ReadMap = mmap_file_ro(base_path_in(idx_dir))?
     errdefer { let _ = try std.ReadMap.close(move map) }
     let hdr: BaseHeader = parse_base_header(map.view_of())?
     let .Some(home) = resolved(root) else { fail Fault.NoPath }
@@ -82,8 +86,12 @@ pub fn open_base_map(root: str) -> (std.ReadMap, BaseHeader) needs { std.sys.Fs 
 }
 
 /// Open `delta.bgi` for `root` if present, valid, and matching `base_tag`.
-pub fn open_delta_map(root: str, base_tag: u64) -> Option<(std.ReadMap, DeltaHeader)> needs { std.sys.Fs } {
-    let res: std.Result<std.ReadMap, Fault> = try mmap_file_ro(delta_path_of(root))
+pub fn open_delta_map(root: str, base_tag: u64) -> Option<(std.ReadMap, DeltaHeader)> needs { std.sys.Fs, std.sys.Env } {
+    open_delta_map_in(dir_of(root), base_tag)
+}
+
+pub fn open_delta_map_in(idx_dir: str, base_tag: u64) -> Option<(std.ReadMap, DeltaHeader)> needs { std.sys.Fs } {
+    let res: std.Result<std.ReadMap, Fault> = try mmap_file_ro(delta_path_in(idx_dir))
     match move res {
         .Err(_) => .None,
         .Ok(map) => {
@@ -105,8 +113,12 @@ pub fn open_delta_map(root: str, base_tag: u64) -> Option<(std.ReadMap, DeltaHea
 }
 
 /// Load a `LiveOverlay` from disk `delta.bgi` (or empty overlay if absent/mismatched).
-pub fn load_overlay(root: str, base_tag: u64, base_next_id: u32) -> LiveOverlay needs { std.sys.Fs } {
-    match open_delta_map(root, base_tag) {
+pub fn load_overlay(root: str, base_tag: u64, base_next_id: u32) -> LiveOverlay needs { std.sys.Fs, std.sys.Env } {
+    load_overlay_in(dir_of(root), base_tag, base_next_id)
+}
+
+pub fn load_overlay_in(idx_dir: str, base_tag: u64, base_next_id: u32) -> LiveOverlay needs { std.sys.Fs } {
+    match open_delta_map_in(idx_dir, base_tag) {
         .Some((map, _)) => {
             defer { let _ = try std.ReadMap.close(move map) }
             match (try LiveOverlay.from_delta_bytes(map.view_of(), base_tag, base_next_id)) {
@@ -121,25 +133,59 @@ pub fn load_overlay(root: str, base_tag: u64, base_next_id: u32) -> LiveOverlay 
 // ---------------- operations ----------------
 
 /// Zero-walk nomination directly from mmap'd `base.bgi` + optional `delta.bgi`.
-/// `rel_prefix` restricts matches to a subdirectory (`""` = whole repo).
-/// `display_root` controls how returned `WalkRow.display` paths are formatted.
 pub fn nominate_mmap(
     repo_root: str,
     rel_prefix: str,
     display_root: str,
     required: Vec<str>,
-) -> Nomination needs { std.sys.Fs } fails { Unusable } {
-    if !can_nominate(required) {
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    nominate_mmap_opts(repo_root, rel_prefix, display_root, required, false)?
+}
+
+pub fn strip_rel_prefix(rel: str, rel_prefix: str) -> str {
+    if rel_prefix.len() == 0u64 { return rel.clone() }
+    let prefix: str = "$rel_prefix/"
+    if rel.starts_with(prefix) {
+        let rb: [u8] = std.bytes.of_str(rel)
+        return std.text.from_utf8_slice(rb[prefix.len()..rb.len]) ?? rel.clone()
+    }
+    rel.clone()
+}
+
+pub fn nominate_mmap_opts(
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    required: Vec<str>,
+    include_hidden: bool,
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    nominate_mmap_filters(repo_root, rel_prefix, display_root, [required.clone()], spoor.files.Filters { hidden: include_hidden })?
+}
+
+pub fn nominate_mmap_filters(
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    groups: Vec<Vec<str>>,
+    filters: spoor.files.Filters,
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    if !can_nominate_groups(groups.clone()) {
         fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
-    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+    let include_hidden: bool = filters.hidden
+    let has_pf: bool = filters.has_path_filters()
+    let idx_dir: str = dir_of(repo_root)
+    let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
+    if include_hidden && !base_hdr.has_hidden() {
+        fail Unusable { why: "index does not cover hidden files; rebuild with `spoor index`" }
+    }
     let base_bytes: [u8] = base_map.view_of()
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
     let prefix_bytes: [u8] = std.bytes.of_str(rel_prefix)
     let prefix_empty: bool = prefix_bytes.len == 0u64
 
-    let base_hits: Vec<u32> = try { base_hits_for(base_bytes, base_hdr, required.clone())? } catch { f => {
+    let base_hits: Vec<u32> = try { base_hits_for_groups(base_bytes, base_hdr, groups.clone())? } catch { f => {
         if move maybe_delta is .Some((dm, _)) { let _ = try std.ReadMap.close(move dm) }
         fail Unusable { why: advice(f, repo_root) }
     } }
@@ -157,14 +203,19 @@ pub fn nominate_mmap(
         let tombs: Vec<u32> = delta_tombstones(db, dh)
         for tid in tombs {
             if tomb_set.insert(tid) && tid < base_hdr.file_count {
-                if base_file_is_binary(base_bytes, base_hdr, tid) { base_binary_tombs += 1u64 } else { base_text_tombs += 1u64 }
+                let flags: u16 = base_file_flags(base_bytes, base_hdr, tid)
+                if include_hidden || (flags & FILE_FLAG_HIDDEN) == 0u16 {
+                    if (flags & FILE_FLAG_BINARY) != 0u16 { base_binary_tombs += 1u64 } else { base_text_tombs += 1u64 }
+                }
             }
         }
-        let dhits: Vec<u32> = try { delta_hits_for(db, dh, required)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        let dhits: Vec<u32> = try { delta_hits_for_groups(db, dh, groups)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
             if !tomb_set.contains(fe.id) {
+                if !include_hidden && fe.hidden { continue }
                 if prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes) {
+                    if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
                     if fe.binary {
                         delta_binary += 1u64
                         continue
@@ -183,10 +234,13 @@ pub fn nominate_mmap(
     let base_text_matched: u64 = 0u64
     for id in base_hits {
         if id >= base_hdr.file_count || tomb_set.contains(id) { continue }
-        if base_file_is_binary(base_bytes, base_hdr, id) { continue }
+        let flags: u16 = base_file_flags(base_bytes, base_hdr, id)
+        if (flags & FILE_FLAG_BINARY) != 0u16 { continue }
+        if !include_hidden && (flags & FILE_FLAG_HIDDEN) != 0u16 { continue }
         let rel_b: [u8] = base_file_path_bytes(base_bytes, base_hdr, id)
         if !prefix_empty && !matches_rel_prefix(rel_b, prefix_bytes) { continue }
         let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, id)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
         base_text_matched += 1u64
         read.push(make_row(repo_root, rel_prefix, display_root, fe.path, fe.mtime_ns, fe.size))
     }
@@ -200,12 +254,19 @@ pub fn nominate_mmap(
     if had_delta {
         read.sort_by_key({ (r: spoor.files.WalkRow) -> str => r.rel.clone() })
     }
-    // Exact live text count in O(1) when prefix is empty; scan only base headers when scoped to a subdir.
     let binary: u64 = delta_binary
-    let ruled_out: u64 = if prefix_empty {
-        let base_binary: u64 = base_hdr.binary_count.to_u64()
+    let ruled_out: u64 = if prefix_empty && !has_pf {
+        let base_binary: u64 = if include_hidden {
+            base_hdr.binary_count.to_u64()
+        } else {
+            (base_hdr.binary_count - base_hdr.hidden_binary_count).to_u64()
+        }
         if base_binary > base_binary_tombs { binary += base_binary - base_binary_tombs }
-        let base_text_total: u64 = (base_hdr.file_count - base_hdr.binary_count).to_u64()
+        let base_text_total: u64 = if include_hidden {
+            (base_hdr.file_count - base_hdr.binary_count).to_u64()
+        } else {
+            (base_hdr.file_count - base_hdr.binary_count - base_hdr.hidden_text_count).to_u64()
+        }
         let base_live_text: u64 = if base_text_total > base_text_tombs { base_text_total - base_text_tombs } else { 0u64 }
         let live_total: u64 = base_live_text + delta_live_text
         let matched: u64 = base_text_matched + delta_text_matched
@@ -213,8 +274,15 @@ pub fn nominate_mmap(
     } else {
         let base_live_prefix: u64 = 0u64
         for i in 0u32..base_hdr.file_count {
-            if tomb_set.contains(i) || !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
-            if base_file_is_binary(base_bytes, base_hdr, i) { binary += 1u64 } else { base_live_prefix += 1u64 }
+            if tomb_set.contains(i) { continue }
+            let flags: u16 = base_file_flags(base_bytes, base_hdr, i)
+            if !include_hidden && (flags & FILE_FLAG_HIDDEN) != 0u16 { continue }
+            if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
+            if has_pf {
+                let bp: str = std.text.from_utf8_slice(base_file_path_bytes(base_bytes, base_hdr, i)) ?? continue
+                if !filters.matches_rel(strip_rel_prefix(bp, rel_prefix)) { continue }
+            }
+            if (flags & FILE_FLAG_BINARY) != 0u16 { binary += 1u64 } else { base_live_prefix += 1u64 }
         }
         let live_total: u64 = base_live_prefix + delta_live_text
         let matched: u64 = base_text_matched + delta_text_matched
@@ -224,16 +292,39 @@ pub fn nominate_mmap(
 }
 
 /// List all live non-binary indexed files from `base.bgi` + `delta.bgi` matching `rel_prefix`.
-/// Used when a query has no usable required text (e.g. `[0-9]{4}`) to skip walking the filesystem.
 pub fn all_live_mmap(
     repo_root: str,
     rel_prefix: str,
     display_root: str,
-) -> Nomination needs { std.sys.Fs } fails { Unusable } {
-    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    all_live_mmap_opts(repo_root, rel_prefix, display_root, false)?
+}
+
+pub fn all_live_mmap_opts(
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    include_hidden: bool,
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    all_live_mmap_filters(repo_root, rel_prefix, display_root, spoor.files.Filters { hidden: include_hidden })?
+}
+
+pub fn all_live_mmap_filters(
+    repo_root: str,
+    rel_prefix: str,
+    display_root: str,
+    filters: spoor.files.Filters,
+) -> Nomination needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    let include_hidden: bool = filters.hidden
+    let has_pf: bool = filters.has_path_filters()
+    let idx_dir: str = dir_of(repo_root)
+    let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
+    if include_hidden && !base_hdr.has_hidden() {
+        fail Unusable { why: "index does not cover hidden files; rebuild with `spoor index`" }
+    }
     let base_bytes: [u8] = base_map.view_of()
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
     let prefix_bytes: [u8] = std.bytes.of_str(rel_prefix)
     let prefix_empty: bool = prefix_bytes.len == 0u64
     let tomb_set: Set<u32> = Set.new()
@@ -246,7 +337,9 @@ pub fn all_live_mmap(
         for i in 0u32..dh.file_count {
             let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
             if !tomb_set.contains(fe.id) {
+                if !include_hidden && fe.hidden { continue }
                 if prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes) {
+                    if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
                     if fe.binary {
                         binary += 1u64
                         continue
@@ -259,12 +352,15 @@ pub fn all_live_mmap(
     let read: Vec<spoor.files.WalkRow> = Vec.with_capacity(base_hdr.file_count.to_u64() + delta_read.len())
     for i in 0u32..base_hdr.file_count {
         if tomb_set.contains(i) { continue }
+        let flags: u16 = base_file_flags(base_bytes, base_hdr, i)
+        if !include_hidden && (flags & FILE_FLAG_HIDDEN) != 0u16 { continue }
         if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
-        if base_file_is_binary(base_bytes, base_hdr, i) {
+        let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+        if has_pf && !filters.matches_rel(strip_rel_prefix(fe.path, rel_prefix)) { continue }
+        if (flags & FILE_FLAG_BINARY) != 0u16 {
             binary += 1u64
             continue
         }
-        let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
         read.push(make_row(repo_root, rel_prefix, display_root, fe.path, fe.mtime_ns, fe.size))
     }
     let had_delta: bool = delta_read.len() > 0u64
@@ -287,36 +383,60 @@ priv fn make_row(repo_root: str, rel_prefix: str, display_root: str, rel: str, m
 }
 
 /// Which of `files` a search for `required` has to read, performing full freshness check.
-pub fn nominate(root: str, files: Vec<spoor.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn nominate(root: str, files: Vec<spoor.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
     nominate_fresh(root, files, required)?
 }
 
 /// Full walk+stat freshness nomination against `base.bgi` + `delta.bgi` (used by `--fresh`).
-pub fn nominate_fresh(root: str, files: Vec<spoor.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+pub fn nominate_fresh(root: str, files: Vec<spoor.files.WalkRow>, required: Vec<str>) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
     nominate_fresh_scoped(root, "", files, required)?
 }
 
 /// Full walk+stat freshness nomination scoped to `rel_prefix` (`""` = whole repo).
-/// Each `WalkRow.rel` is relative to the searched subdirectory and is matched against
-/// repo-relative index entries via `rel_prefix`.
 pub fn nominate_fresh_scoped(
     repo_root: str,
     rel_prefix: str,
     files: Vec<spoor.files.WalkRow>,
     required: Vec<str>,
-) -> Nomination needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
-    if !can_nominate(required) {
+) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    nominate_fresh_scoped_opts(repo_root, rel_prefix, files, required, false)?
+}
+
+/// Full walk+stat freshness nomination scoped to `rel_prefix` with hidden-file option.
+pub fn nominate_fresh_scoped_opts(
+    repo_root: str,
+    rel_prefix: str,
+    files: Vec<spoor.files.WalkRow>,
+    required: Vec<str>,
+    include_hidden: bool,
+) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    nominate_fresh_scoped_groups(repo_root, rel_prefix, files, [required.clone()], include_hidden)?
+}
+
+/// Full walk+stat freshness nomination supporting conjunction groups (`QueryExpr`).
+pub fn nominate_fresh_scoped_groups(
+    repo_root: str,
+    rel_prefix: str,
+    files: Vec<spoor.files.WalkRow>,
+    groups: Vec<Vec<str>>,
+    include_hidden: bool,
+) -> Nomination needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    if !can_nominate_groups(groups.clone()) {
         fail Unusable { why: "pattern has no literal run >= 3 bytes guaranteed in every branch; index cannot nominate" }
     }
-    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+    let idx_dir: str = dir_of(repo_root)
+    let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
+    if include_hidden && !base_hdr.has_hidden() {
+        fail Unusable { why: "index does not cover hidden files; rebuild with `spoor index`" }
+    }
     let base_bytes: [u8] = base_map.view_of()
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
-    let base_hits: Vec<u32> = try { base_hits_for(base_bytes, base_hdr, required.clone())? } catch { f => {
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
+    let base_hits: Vec<u32> = try { base_hits_for_groups(base_bytes, base_hdr, groups.clone())? } catch { f => {
         if move maybe_delta is .Some((dm, _)) { let _ = try std.ReadMap.close(move dm) }
         fail Unusable { why: advice(f, repo_root) }
     } }
-    let (rows, delta_hits) = load_all_live_rows(base_bytes, base_hdr, move maybe_delta, required, repo_root, rel_prefix)?
+    let (rows, delta_hits) = load_all_live_rows_groups(base_bytes, base_hdr, move maybe_delta, groups, idx_dir, rel_prefix, include_hidden)?
     let hits: Vec<u32> = union_sorted(base_hits, delta_hits)
     let known: Map<str, Row> = by_path(rows)
     let n: Nomination = Nomination { read: [], ruled_out: 0u64 }
@@ -345,8 +465,32 @@ priv fn load_all_live_rows(
     base_hdr: BaseHeader,
     move maybe_delta: Option<(std.ReadMap, DeltaHeader)>,
     required: Vec<str>,
-    root: str,
+    idx_dir: str,
     rel_prefix: str,
+) -> (Vec<Row>, Vec<u32>) needs { std.sys.Fs } fails { Unusable } {
+    load_all_live_rows_opts(base_bytes, base_hdr, move maybe_delta, required, idx_dir, rel_prefix, true)?
+}
+
+priv fn load_all_live_rows_opts(
+    base_bytes: [u8],
+    base_hdr: BaseHeader,
+    move maybe_delta: Option<(std.ReadMap, DeltaHeader)>,
+    required: Vec<str>,
+    idx_dir: str,
+    rel_prefix: str,
+    include_hidden: bool,
+) -> (Vec<Row>, Vec<u32>) needs { std.sys.Fs } fails { Unusable } {
+    load_all_live_rows_groups(base_bytes, base_hdr, move maybe_delta, [required.clone()], idx_dir, rel_prefix, include_hidden)?
+}
+
+priv fn load_all_live_rows_groups(
+    base_bytes: [u8],
+    base_hdr: BaseHeader,
+    move maybe_delta: Option<(std.ReadMap, DeltaHeader)>,
+    groups: Vec<Vec<str>>,
+    idx_dir: str,
+    rel_prefix: str,
+    include_hidden: bool,
 ) -> (Vec<Row>, Vec<u32>) needs { std.sys.Fs } fails { Unusable } {
     let tombs: Set<u32> = Set.new()
     let delta_rows: Vec<Row> = []
@@ -357,12 +501,12 @@ priv fn load_all_live_rows(
         defer { let _ = try std.ReadMap.close(move dm) }
         let db: [u8] = dm.view_of()
         for tid in delta_tombstones(db, dh) { let _ = tombs.insert(tid) }
-        if required.len() > 0u64 {
-            delta_hits = try { delta_hits_for(db, dh, required)? } catch { f => fail Unusable { why: advice(f, root) } }
+        if can_nominate_groups(groups.clone()) {
+            delta_hits = try { delta_hits_for_groups(db, dh, groups)? } catch { f => fail Unusable { why: advice_in(f, idx_dir) } }
         }
         for i in 0u32..dh.file_count {
-            let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, root) } }
-            if !tombs.contains(fe.id) && (prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes)) {
+            let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice_in(f, idx_dir) } }
+            if !tombs.contains(fe.id) && (include_hidden || !fe.hidden) && (prefix_empty || matches_rel_prefix(std.bytes.of_str(fe.path), prefix_bytes)) {
                 delta_rows.push(Row { id: fe.id.to_u64(), path: fe.path, mtime_ns: fe.mtime_ns, size: fe.size, binary: fe.binary })
             }
         }
@@ -370,8 +514,9 @@ priv fn load_all_live_rows(
     let rows: Vec<Row> = Vec.with_capacity(base_hdr.file_count.to_u64() + delta_rows.len())
     for i in 0u32..base_hdr.file_count {
         if tombs.contains(i) { continue }
+        if !include_hidden && (base_file_flags(base_bytes, base_hdr, i) & FILE_FLAG_HIDDEN) != 0u16 { continue }
         if !prefix_empty && !matches_rel_prefix(base_file_path_bytes(base_bytes, base_hdr, i), prefix_bytes) { continue }
-        let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice(f, root) } }
+        let fe: FileEntry = try { base_file_at(base_bytes, base_hdr, i)? } catch { f => fail Unusable { why: advice_in(f, idx_dir) } }
         rows.push(Row { id: fe.id.to_u64(), path: fe.path, mtime_ns: fe.mtime_ns, size: fe.size, binary: fe.binary })
     }
     while delta_rows.len() > 0u64 {
@@ -384,18 +529,30 @@ priv fn load_all_live_rows(
 }
 
 /// Bring the index up to date with `files`, or write it from scratch.
-pub fn refresh(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
+pub fn refresh(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
+    refresh_mode(root, files, rebuild, false)?
+}
+
+pub fn refresh_mode(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool, local: bool) -> Refreshed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
     if !exists(root) { fail Unusable { why: "no folder at $root" } }
-    let lock: std.os.Fd = take_lock(root)?
+    let idx_dir: str = dir_of_mode(root, local)
+    refresh_in(root, idx_dir, files, rebuild)?
+}
+
+/// Bring the index inside `idx_dir` up to date with `files` without reading `std.sys.Env`.
+pub fn refresh_in(root: str, idx_dir: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
+    if !exists(root) { fail Unusable { why: "no folder at $root" } }
+    let lock: std.os.Fd = take_lock_in(root, idx_dir)?
     defer release(move lock)
-    refresh_locked(root, files, rebuild)?
+    refresh_locked(root, idx_dir, files, rebuild)?
 }
 
 /// The state of the index, and how far `files` have moved on from it.
-pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
-    let (base_map, base_hdr) = try { open_base_map(root)? } catch { f => fail Unusable { why: advice(f, root) } }
+pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    let idx_dir: str = dir_of(root)
+    let (base_map, base_hdr) = try { open_base_map_in(root, idx_dir)? } catch { f => fail Unusable { why: advice(f, root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(root, base_hdr.header_hash)
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
     let next_id: u64 = base_hdr.next_id.to_u64()
     let updated_ms: u64 = base_hdr.updated_ms
     let tombstones: u64 = 0
@@ -404,14 +561,14 @@ pub fn describe(root: str, files: Vec<spoor.files.WalkRow>) -> Described needs {
         if dh.updated_ms > updated_ms { updated_ms = dh.updated_ms }
         tombstones = dh.tombstone_count.to_u64()
     }
-    let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], root, "")?
+    let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], idx_dir, "")?
     let d: Diff = compare(rows, files)
     let binary: u64 = 0u64
     for r in rows { if r.binary { binary += 1u64 } }
     let file_count: u64 = rows.len()
     Described {
-        bytes: stored_bytes(root),
-        path: base_path_of(root),
+        bytes: stored_bytes_in(idx_dir),
+        path: base_path_in(idx_dir),
         root: resolved(root) ?? root,
         files: file_count,
         binary: binary,
@@ -442,12 +599,16 @@ pub fn generation(base_tag: u64, next_id: u32, tombstones: u64) -> u64 {
 }
 
 /// The version of the index on disk.
-pub fn version_of(root: str) -> Option<Version> needs { std.sys.Fs } {
-    let opened: std.Result<(std.ReadMap, BaseHeader), Fault> = try open_base_map(root)
+pub fn version_of(root: str) -> Option<Version> needs { std.sys.Fs, std.sys.Env } {
+    version_of_in(root, dir_of(root))
+}
+
+pub fn version_of_in(root: str, idx_dir: str) -> Option<Version> needs { std.sys.Fs } {
+    let opened: std.Result<(std.ReadMap, BaseHeader), Fault> = try open_base_map_in(root, idx_dir)
     let .Ok((base_map, h)) = move opened else { return .None }
     defer { let _ = try std.ReadMap.close(move base_map) }
     let v: Version = Version { updated_ms: h.updated_ms, generation: generation(h.header_hash, h.next_id, 0) }
-    if move open_delta_map(root, h.header_hash) is .Some((dm, dh)) {
+    if move open_delta_map_in(idx_dir, h.header_hash) is .Some((dm, dh)) {
         defer { let _ = try std.ReadMap.close(move dm) }
         v.updated_ms = std.num.max(v.updated_ms, dh.updated_ms)
         v.generation = generation(h.header_hash, std.num.max(h.next_id, dh.next_id), dh.tombstone_count.to_u64())
@@ -465,11 +626,17 @@ pub struct Behind {
 }
 
 /// Compare the index with `files`, whose `rel` is under `rel_prefix`.
-pub fn behind(repo_root: str, rel_prefix: str, files: Vec<spoor.files.WalkRow>) -> Behind needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
-    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+pub fn behind(repo_root: str, rel_prefix: str, files: Vec<spoor.files.WalkRow>) -> Behind needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    behind_opts(repo_root, rel_prefix, files, false)?
+}
+
+/// Compare the index with `files`, whose `rel` is under `rel_prefix`, optionally including hidden files.
+pub fn behind_opts(repo_root: str, rel_prefix: str, files: Vec<spoor.files.WalkRow>, include_hidden: bool) -> Behind needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Unusable } {
+    let idx_dir: str = dir_of(repo_root)
+    let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
-    let (rows, _) = load_all_live_rows(base_map.view_of(), base_hdr, move maybe_delta, [], repo_root, rel_prefix)?
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
+    let (rows, _) = load_all_live_rows_opts(base_map.view_of(), base_hdr, move maybe_delta, [], idx_dir, rel_prefix, include_hidden)?
     let d: Diff = if rel_prefix.len() == 0 {
         compare(rows, files)
     } else {
@@ -487,14 +654,15 @@ pub fn behind(repo_root: str, rel_prefix: str, files: Vec<spoor.files.WalkRow>) 
 /// For every indexed file, how much of one of `texts` it can hold: the
 /// largest share of a text's trigrams that the file has, in thousandths.
 /// Binary files are left out.
-pub fn overlap(repo_root: str, texts: Vec<str>) -> Map<str, u64> needs { std.sys.Fs } fails { Unusable } {
-    let (base_map, base_hdr) = try { open_base_map(repo_root)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+pub fn overlap(repo_root: str, texts: Vec<str>) -> Map<str, u64> needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    let idx_dir: str = dir_of(repo_root)
+    let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
     defer { let _ = try std.ReadMap.close(move base_map) }
     let d: [u8] = base_map.view_of()
     let n: u64 = base_hdr.file_count.to_u64()
     let best: Vec<u64> = Vec.filled(n, 0u64)
     let delta_best: Map<u32, u64> = Map.new()
-    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(repo_root, base_hdr.header_hash)
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
     let tombs: Set<u32> = Set.new()
     let out: Map<str, u64> = Map.with_capacity(n)
     for text in texts {
@@ -538,38 +706,39 @@ pub fn overlap(repo_root: str, texts: Vec<str>) -> Map<str, u64> needs { std.sys
 }
 
 /// Delete the index. False when there was none.
-pub fn drop(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
-    let there: Option<std.sys.FileKind> = try { kind_of(dir_of(root))? } catch { std.sys.IoError { .. } => fail Unusable { why: reason(.Sealed, root) } }
+pub fn drop(root: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Unusable } {
+    let idx_dir: str = dir_of(root)
+    let there: Option<std.sys.FileKind> = try { kind_of(idx_dir)? } catch { std.sys.IoError { .. } => fail Unusable { why: reason_in(.Sealed, idx_dir) } }
     if there is .None { return false }
-    let lock: std.os.Fd = take_lock(root)?
+    let lock: std.os.Fd = take_lock_in(root, idx_dir)?
     defer release(move lock)
-    let had: bool = remove_files(root)?
-    let _ = remove(lock_of(root))
-    let _ = remove(dir_of(root))
+    let had: bool = remove_files_in(idx_dir)?
+    let _ = remove(lock_in(idx_dir))
+    let _ = remove(idx_dir)
     had
 }
 
 // ---------------- refreshing ----------------
 
-priv fn refresh_locked(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
+priv fn refresh_locked(root: str, idx_dir: str, files: Vec<spoor.files.WalkRow>, rebuild: bool) -> Refreshed needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Unusable } {
     let out: Refreshed = Refreshed { added: 0u64, changed: 0u64, gone: 0u64, unchanged: 0u64, built: .None, compacted: false, replaced: "" }
     let have_base: bool = false
     let base_tag: u64 = 0u64
     let base_next_id: u32 = 0u32
     let existing_rows: Vec<Row> = []
-    match (try open_base_map(root)) {
+    match (try open_base_map_in(root, idx_dir)) {
         .Ok((bm, bh)) => {
             defer { let _ = try std.ReadMap.close(move bm) }
             have_base = true
             base_tag = bh.header_hash
             base_next_id = bh.next_id
-            let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map(root, base_tag)
-            let loaded: (Vec<Row>, Vec<u32>) = load_all_live_rows(bm.view_of(), bh, move maybe_delta, [], root, "")?
+            let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_tag)
+            let loaded: (Vec<Row>, Vec<u32>) = load_all_live_rows(bm.view_of(), bh, move maybe_delta, [], idx_dir, "")?
             existing_rows = move loaded.0
         },
         .Err(f) => {
-            if f is .Busy || f is .Closed || f is .Sealed || f is .NoPath { fail Unusable { why: advice(f, root) } }
-            if !(f is .Missing) { out.replaced = reason(f, root) }
+            if f is .Busy || f is .Closed || f is .Sealed || f is .NoPath { fail Unusable { why: advice_in(f, idx_dir) } }
+            if !(f is .Missing) { out.replaced = reason_in(f, idx_dir) }
         },
     }
     if have_base {
@@ -579,33 +748,46 @@ priv fn refresh_locked(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool
             out.changed = d.changed
             out.gone = d.dropped.len() - d.changed
             if d.fold.len() == 0u64 && d.dropped.len() == 0u64 { return out }
-            let ov: LiveOverlay = load_overlay(root, base_tag, base_next_id)
+            let ov: LiveOverlay = load_overlay_in(idx_dir, base_tag, base_next_id)
             out.compacted = needs_compaction(base_next_id, ov.tombstones.len() + d.dropped.len(), ov.files.len(), d.fold.len())
             if !out.compacted {
+                let gov: spoor.graph.GraphOverlay = spoor.graph.load_graph_overlay_in(idx_dir, base_tag)
                 let known: Map<str, Row> = by_path(existing_rows)
                 let tset: TrigramSet = TrigramSet.new()
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
                 let now: u64 = wall_ms()
-                for id in d.dropped { ov.tombstone(id.to_u32(), now) }
+                for id in d.dropped {
+                    ov.tombstone(id.to_u32(), now)
+                    gov.tombstone(id.to_u32(), now)
+                }
                 for f in d.fold {
                     if !read_unchanged_into(f, mut buf) { continue }
                     let data: [u8] = buf.view_of()
                     let binary: bool = spoor.files.is_binary(data)
                     let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                     if !known.contains(f.rel) { out.added += 1u64 }
-                    let _ = ov.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now)
+                    let new_id: u32 = ov.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now)
+                    let facts: spoor.symbols.FileGraphFacts = if binary {
+                        spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                    } else {
+                        spoor.symbols.extract_file_graph(f.rel, data)
+                    }
+                    let raw: spoor.graph.RawFileGraph = raw_file_graph_from_facts(new_id, f.rel, move facts)
+                    gov.add_file(new_id, f.rel, raw, now)
                 }
                 try {
-                    ov.persist(root, std.sys.Process.pid())?
+                    let pid: u32 = std.sys.Process.pid()
+                    ov.persist_in(idx_dir, pid)?
+                    let _ = try gov.persist_in(idx_dir, pid)
                     return out
-                } catch { std.sys.IoError { .. } => fail Unusable { why: "cannot update delta at ${delta_path_of(root)}; $LAST_RESORT" } }
+                } catch { std.sys.IoError { .. } => fail Unusable { why: "cannot update delta at ${delta_path_in(idx_dir)}; $LAST_RESORT" } }
             }
         }
         out.added = d.fold.len() - d.changed
     }
-    if out.replaced != "" || !have_base { let _ = remove_files(root)? }
-    let .Some(home) = resolved(root) else { fail Unusable { why: reason(.NoPath, root) } }
-    let b: Built = try { build_base(home, root, files)? } catch { std.sys.IoError { .. } => fail Unusable { why: "cannot write the index at ${base_path_of(root)}; $LAST_RESORT" } }
+    if out.replaced != "" || !have_base { let _ = remove_files_in(idx_dir)? }
+    let .Some(home) = resolved(root) else { fail Unusable { why: reason_in(.NoPath, idx_dir) } }
+    let b: Built = try { build_base_in(home, idx_dir, files, true)? } catch { std.sys.IoError { .. } => fail Unusable { why: "cannot write the index at ${base_path_in(idx_dir)}; $LAST_RESORT" } }
     out.built = .Some(b)
     out
 }
@@ -615,23 +797,31 @@ priv fn refresh_locked(root: str, files: Vec<spoor.files.WalkRow>, rebuild: bool
 @derive(Copy)
 pub enum Fault { Missing, OtherVersion, OtherFolder, Damaged, Busy, Closed, Sealed, NotAFolder, Foreign, NoPath }
 
-pub fn reason(f: Fault, root: str) -> str {
+pub fn reason(f: Fault, root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    reason_in(f, dir_of(root))
+}
+
+pub fn reason_in(f: Fault, idx_dir: str) -> str {
     match f {
-        .Missing => "no index at ${base_path_of(root)}",
+        .Missing => "no index at ${base_path_in(idx_dir)}",
         .OtherVersion => "the index was not written by this version of spoor",
         .OtherFolder => "the index was built for another folder",
         .Damaged => "the index is damaged",
         .Busy => "the index is in use by another program",
-        .Closed => "cannot open the index at ${base_path_of(root)}",
-        .NotAFolder => "${dir_of(root)} is not a folder of its own; remove it to use an index",
-        .Sealed => "cannot look into ${dir_of(root)}; check its path and permissions",
+        .Closed => "cannot open the index at ${base_path_in(idx_dir)}",
+        .NotAFolder => "$idx_dir is not a folder of its own; remove it to use an index",
+        .Sealed => "cannot look into $idx_dir; check its path and permissions",
         .Foreign => "the index comes with a file that spoor did not make",
-        .NoPath => "cannot tell the full path of $root, which an index depends on",
+        .NoPath => "cannot tell the full path of $idx_dir, which an index depends on",
     }
 }
 
-priv fn advice(f: Fault, root: str) -> str {
-    let what: str = reason(f, root)
+priv fn advice(f: Fault, root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    advice_in(f, dir_of(root))
+}
+
+priv fn advice_in(f: Fault, idx_dir: str) -> str {
+    let what: str = reason_in(f, idx_dir)
     match f {
         .Missing => "$what; run `spoor index` to build it",
         .OtherVersion | .OtherFolder | .Damaged | .Foreign => "$what; run `spoor index` to rebuild it",

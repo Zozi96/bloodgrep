@@ -32,9 +32,10 @@ pub fn Journal.set_aside(j: Journal, now: u64) -> Journal {
     out
 }
 
-pub fn Journal.note(mut j: Journal, rel: str, now: u64) {
+/// False if older entries had to be forgotten for it.
+pub fn Journal.note(mut j: Journal, rel: str, now: u64) -> bool {
     j.changes.insert(rel.clone(), now)
-    if j.changes.len() <= JOURNAL_MAX { return }
+    if j.changes.len() <= JOURNAL_MAX { return true }
     // Forget the older half, and own up to it.
     let times: Vec<u64> = []
     for p in j.changes.keys() { times.push(j.changes.lookup(p) ?? 0) }
@@ -42,4 +43,5 @@ pub fn Journal.note(mut j: Journal, rel: str, now: u64) {
     let cut: u64 = times[times.len() / 2]
     for p in j.changes.keys() { if (j.changes.lookup(p) ?? 0) <= cut { let _ = j.changes.remove(p) } }
     j.since_ms = std.num.max(j.since_ms, cut + 1)
+    false
 }

@@ -4,14 +4,15 @@ namespace spoor.daemon
 
 test "a journal owns up to what it did not watch or forgot" {
     let j: Journal = Journal.start(.None, 100)
-    j.note("a.rs", 150)
-    j.note("a.rs", 160)
+    assert j.note("a.rs", 150) && j.note("a.rs", 160)
     assert j.changes.len() == 1 && j.changes.lookup("a.rs") == .Some(160) && j.began_ms == 100 && j.since_ms == 100
     // Going on after the index was replaced: old entries stay true, but the
     // time in between was not watched.
     let next: Journal = Journal.start(.Some(j.set_aside(200)), 300)
     assert next.changes.lookup("a.rs") == .Some(160) && next.began_ms == 100 && next.since_ms == 300 && next.closed_ms == 0
-    for i in 0..JOURNAL_MAX { next.note("f$i", 400 + i) }
+    let forgot: u64 = 0
+    for i in 0..JOURNAL_MAX { if !next.note("f$i", 400 + i) { forgot += 1 } }
+    assert forgot == 1
     assert next.changes.len() <= JOURNAL_MAX && next.changes.lookup("a.rs") is .None
     assert next.since_ms > 400 && next.changes.lookup("f${JOURNAL_MAX - 1}") is .Some(_)
     // Whatever is in the time it answers for is still there.

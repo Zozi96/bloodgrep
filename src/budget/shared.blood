@@ -88,6 +88,8 @@ pub fn present_batch(move parts: Vec<Part>, shape: Shape, whole: Telemetry) -> P
             continue
         }
         if pages[i].left_out { truncated = true }
+        paged.context.add(pages[i].context)
+        if !pages[i].cut && sheets[i].book.clone() is .Some(b) && served(b, pages[i].n) is .Some(s) { paged.served.push(move s) }
         texts.push(if shape.json { join_json(pages[i].text, sheets[i].tail).trim() } else { "${sheets[i].head}${pages[i].text}" })
     }
     if shape.json {
@@ -95,7 +97,11 @@ pub fn present_batch(move parts: Vec<Part>, shape: Shape, whole: Telemetry) -> P
         paged.text = stamped(doc, "", telemetry, true, "")
         return paged
     }
-    let text: str = finish_text(std.text.join(texts, ""), if budget == std.u64.MAX { budget } else { budget - std.num.min(stamp, budget) }, "")
+    for n in context_notes(paged.context, shape) { telemetry.beside += n.len() }
+    let whole: str = std.text.join(texts, "")
+    let text: str = finish_text(whole, if budget == std.u64.MAX { budget } else { budget - std.num.min(stamp, budget) }, "")
+    // Some lines are gone, and nobody knows which.
+    if text.len() != whole.len() { paged.served = [] }
     if telemetry.inline && (stamp > 0 || budget == std.u64.MAX) {
         paged.text = stamped(text, "", telemetry, false, "")
     } else {
@@ -147,7 +153,7 @@ priv fn lay_out(mut sheets: Vec<Sheet>, given: Vec<u64>) -> Vec<Fitted> {
             continue
         }
         for f in mut b.found.files {
-            for m in mut f.shown { m.same_as = if m.clipped { 0 } else { shown.lookup(spoor.contract.handle(f.path, m.line)) ?? 0 } }
+            for m in mut f.shown { m.same_as = if m.clipped || m.in_context { 0 } else { shown.lookup(spoor.contract.handle(f.path, m.line)) ?? 0 } }
         }
         let r: Request = sheets[i].request.clone()
         // Only the whole budget can be without limit, and 0 would be.
@@ -162,7 +168,7 @@ priv fn lay_out(mut sheets: Vec<Sheet>, given: Vec<u64>) -> Vec<Fitted> {
             let f: u64 = b.pieces[p].file
             for l in b.pieces[p].lines {
                 let m: spoor.search.MatchRec = b.found.files[f].shown[l.at].clone()
-                if m.same_as == 0 && !m.clipped { shown.insert(spoor.contract.handle(b.found.files[f].path, m.line), i + 1) }
+                if m.same_as == 0 && !m.clipped && !m.in_context { shown.insert(spoor.contract.handle(b.found.files[f].path, m.line), i + 1) }
             }
         }
         if bytes > 0 { spare = bytes - std.num.min(page.text.len(), bytes) }

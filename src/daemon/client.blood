@@ -9,6 +9,10 @@ priv const CLIENT_CTRL_TIMEOUT_MS: u64 = 2_000u64
 priv const CLIENT_NOMINATE_TIMEOUT_MS: u64 = 5_000u64
 priv const CLIENT_SEARCH_TIMEOUT_MS: u64 = 10_000u64
 priv const START_WAIT_MS: u64 = 5000u64
+/// A search does without the memory rather than wait for it any longer.
+priv const CLIENT_MEMORY_TIMEOUT_MS: u64 = 1_000u64
+/// Asked about at most. Larger results are not for reading anyway.
+priv const RECALL_FILES_MAX: u64 = 100000
 
 pub fn ensure_running(version: str, cache_mb_opt: Option<u64>) -> Option<DaemonInfo> needs { std.sys.Host, std.os.Libc, SockTimeoutSys } {
     ensure_running_skip(version, cache_mb_opt, 0u32, 0u16)
@@ -249,6 +253,32 @@ pub fn try_nominate(
         .Ok(n) => .Ok(move n),
         .Err(e) => .Err(e.why),
     }
+}
+
+/// Mark in a result of the daemon what `session` was sent before. Without
+/// an answer nothing is marked, and nothing will be remembered.
+pub fn recall(repo_root: str, session: str, mut found: spoor.search.Found, options: spoor.search.Options) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    if session.len() == 0 || found.listing != .Daemon { return }
+    let .Some(info) = read_info(runtime_dir()) else { return }
+    let .Ok(ms) = time_left(options, CLIENT_MEMORY_TIMEOUT_MS) else { return }
+    let req: RecallRequest = RecallRequest { repo_root: repo_root.clone(), session: session.clone(), versions: [] }
+    for f in found.files { if req.versions.len() < RECALL_FILES_MAX { req.versions.push(f.version) } }
+    let .Ok(resp) = move send_rpc_timeout(info, encode_recall_req(info.token, req), ms) else { return }
+    let .Ok(cur) = move check_status(move resp) else { return }
+    if (try decode_recalled(mut cur)) is .Ok(reply) { mark(mut found, session, repo_root, reply) }
+}
+
+/// Tell the daemon what a page sent. If that fails, it is sent again.
+pub fn remember(served: spoor.search.Served) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    if served.files.len() == 0 || served.memory.watch == 0 { return }
+    let .Some(info) = read_info(runtime_dir()) else { return }
+    let _ = send_rpc_timeout(info, encode_remember_req(info.token, served), CLIENT_MEMORY_TIMEOUT_MS)
+}
+
+/// Have a running daemon forget what was sent, to every session: some agent
+/// lost its context, and nobody can tell which one.
+pub fn forget_sent() needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {
+    if read_info(runtime_dir()) is .Some(info) { let _ = send_rpc_timeout(info, encode_forget_req(info.token), CLIENT_CTRL_TIMEOUT_MS) }
 }
 
 pub fn client_attach(info: DaemonInfo, repo_root: str, skip_reconcile: bool) -> std.Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc, SockTimeoutSys } {

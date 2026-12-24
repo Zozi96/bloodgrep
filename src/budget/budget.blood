@@ -36,6 +36,10 @@ pub struct Shape {
     /// 0 = unlimited, for both.
     pub max_files: u64 = 30,
     pub max_tokens: u64 = 2000,
+    /// What to do with lines that the session has.
+    pub seen: Seen = .Refs,
+    /// The caller named the session or said what to do, and gets an answer.
+    pub session: bool = false,
 }
 
 /// The output for `found`, ready to print.
@@ -228,6 +232,8 @@ priv struct Extras {
     pattern: str = "",
     /// The batch says what was searched and with which filters.
     bare: bool = false,
+    context: Context = Context {},
+    shape: Shape = Shape {},
 }
 
 /// The JSON output contract (ADR-0005): `spoor.contract.SCHEMA` says which.
@@ -246,10 +252,16 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
         w.begin_object()
         w.field_str("path", f.path)
         w.field_u64("total_matches", f.total)
+        if f.sent == .Changed { w.field_bool("changed_since_sent", true) }
         w.key("matches")
         w.begin_array()
         let elsewhere: bool = false
+        let known: Vec<u64> = []
         for m in f.shown {
+            if m.in_context {
+                known.push(m.line)
+                continue
+            }
             if m.same_as > 0 {
                 elsewhere = true
                 continue
@@ -263,11 +275,17 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
             w.end_object()
         }
         w.end_array()
+        if known.len() > 0 {
+            w.key("in_context")
+            w.begin_array()
+            for s in spans(known) { w.str(s) }
+            w.end_array()
+        }
         if elsewhere {
             w.key("shown_elsewhere")
             w.begin_array()
             for m in f.shown {
-                if m.same_as == 0 { continue }
+                if m.same_as == 0 || m.in_context { continue }
                 w.begin_object()
                 w.field_u64("line", m.line)
                 w.field_u64("query", m.same_as)
@@ -313,6 +331,7 @@ priv fn json_document(found: spoor.search.Found, work: Vec<spoor.search.FileRec>
         }
         w.end_array()
     }
+    if x.context.tells(x.shape) { json_context(mut w, x.context, x.shape) }
     if x.next.len() > 0 { w.field_str("next", x.next) }
     w.end_object()
     w.newline()

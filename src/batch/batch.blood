@@ -19,6 +19,8 @@ pub struct Shared {
     pub killable: bool,
     /// When all of them have to be done, on `spoor.index.now_ms` (0 = no limit).
     pub deadline_ms: u64,
+    /// See `spoor.ask.Wanted`.
+    pub session: str = "",
 }
 
 pub struct Answer {
@@ -106,7 +108,7 @@ priv fn wanted(b: Query, s: Shared, deadline_ms: u64) -> spoor.ask.Wanted needs 
     options.deadline_ms = deadline_ms
     spoor.ask.Wanted {
         version: s.version.clone(), pattern: b.pattern.clone(), rules: b.rules, root: b.root.clone(),
-        root_is_dir: kind(b.root) is .Some(.Dir), options: move options, no_daemon: s.no_daemon, killable: s.killable,
+        root_is_dir: kind(b.root) is .Some(.Dir), options: move options, no_daemon: s.no_daemon, killable: s.killable, session: s.session.clone(),
     }
 }
 

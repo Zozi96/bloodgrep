@@ -15,6 +15,9 @@ pub struct Wanted {
     /// This process can be killed when it takes too long, and the daemon
     /// cannot: match here what could take any time (the PikeVM).
     pub killable: bool = false,
+    /// Compare the result with what this session was sent before. Empty for
+    /// nobody's.
+    pub session: str = "",
 }
 
 /// The result, already narrowed to `options.window`. `cut_short` when the
@@ -42,7 +45,10 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found>
     let .Some((repo, prefix)) = spoor.index.find_index_root(w.root) else { return .None }
     if !(w.killable && spoor.query.uses_pike(q)) {
         return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
-            .Ok(f) => .Some(move f),
+            .Ok(f) => {
+                spoor.daemon.recall(repo, w.session, mut f, w.options)
+                .Some(move f)
+            },
             .Err(_) => .None,
         }
     }
@@ -52,8 +58,14 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query) -> Option<spoor.search.Found>
             let found: spoor.search.Found = spoor.search.carry_out(move p, q)
             let changed: Map<str, u64> = Map.new()
             for (display, at_ms) in n.changed { changed.insert(display.clone(), at_ms) }
-            for f in mut found.files { f.changed_ms = changed.lookup(f.path) ?? 0 }
+            let versions: Map<str, u64> = Map.new()
+            if w.session.len() > 0 { for i in 0..std.num.min(n.targets.len(), n.versions.len()) { versions.insert(n.targets[i].1.clone(), n.versions[i]) } }
+            for f in mut found.files {
+                f.changed_ms = changed.lookup(f.path) ?? 0
+                f.version = versions.lookup(f.path) ?? 0
+            }
             found.watched = n.watched
+            spoor.daemon.recall(repo, w.session, mut found, w.options)
             .Some(move found)
         },
         .Err(_) => .None,

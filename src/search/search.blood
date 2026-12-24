@@ -103,6 +103,43 @@ pub struct MatchRec {
     /// Set when shown in a batch: the number of the query that already
     /// shows this very line, or 0.
     pub same_as: u64 = 0,
+    /// The session was sent this very line before, and the daemon can prove
+    /// that it did not change since.
+    pub in_context: bool = false,
+}
+
+/// The text as it is shown, as a number to compare it by.
+pub fn MatchRec.fingerprint(m: MatchRec) -> u64 { spoor.contract.hash_text(spoor.contract.HASH_START, m.text) }
+
+/// What a session was sent of a file before (ADR-0005 §11).
+@derive(Copy, Eq)
+pub enum Sent {
+    /// Nothing, as far as anyone remembers.
+    Never
+    /// Some lines, and the file is proven to be the same.
+    Same
+    /// Some lines, and the file changed since.
+    Changed
+    /// Some lines, and nothing proves that they are still the same.
+    Unproven
+}
+
+/// Whose memory a result was compared with.
+pub struct Memory {
+    pub session: str,
+    pub repo: str,
+    pub era: u64,
+    /// `Watched.watch` of the result, or 0 if nothing can be proven.
+    pub watch: u64,
+}
+
+/// What a page sent, for the daemon to remember.
+pub struct Served {
+    pub memory: Memory,
+    /// `Watched.asked_ms` of the result.
+    pub asked_ms: u64,
+    /// `FileRec.version`, and for each line its number and fingerprint.
+    pub files: Vec<(u64, Vec<(u64, u64)>)>,
 }
 
 pub struct FileRec {
@@ -116,6 +153,10 @@ pub struct FileRec {
     /// When the daemon last saw the file change, in milliseconds since
     /// 1970; 0 if it did not.
     pub changed_ms: u64 = 0,
+    /// The daemon's number for this content of the file, 0 without it. A
+    /// file that changes gets another one. Only for one `Watched.watch`.
+    pub version: u64 = 0,
+    pub sent: Sent = .Never,
 }
 
 pub struct Found {
@@ -141,6 +182,8 @@ pub struct Found {
     pub older: Older = Older {},
     /// Set by the daemon.
     pub watched: Watched = Watched {},
+    /// None if nobody was asked what the session has in context.
+    pub memory: Option<Memory> = .None,
 }
 
 /// Precomputed buffer classification flags stored in daemon LRU cache.

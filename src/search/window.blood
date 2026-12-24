@@ -36,6 +36,11 @@ pub struct Watched {
     pub updated_ms: u64 = 0,
     /// `spoor.index.generation` of the index.
     pub generation: u64 = 0,
+    /// Stands for the time that the daemon has watched without a gap. After
+    /// a gap it is another one, and 0 if parts of the repo are not watched.
+    pub watch: u64 = 0,
+    /// When the files to read were picked: every change before is known.
+    pub asked_ms: u64 = 0,
 }
 
 pub fn Window.active(w: Window) -> bool { w.since_ns > 0 || w.session }

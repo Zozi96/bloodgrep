@@ -73,7 +73,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
+    w.field_str("instructions", "Prefer search_code over built-in or shell grep in indexed or large repositories (2,000+ files). Always pass path as an absolute directory or file path. A search that finds nothing says how many files it skipped and why, and which similar names do match. Before concluding something does not exist, re-run with hidden=true, no_ignore=true, and include_noise=true. Lines that this session was already sent and that did not change come back as [in context: path:lines, unchanged]; if you no longer have them, for instance in a subagent, pass seen=full. Use index_status to check index health, index_repo to build or refresh an index for a large repository, and drop_index to remove it.")
     w.end_object()
     sent(move w)
 }
@@ -171,6 +171,8 @@ priv fn tools(id: std.json.Value) -> str {
         ("also", "array", "Up to 9 more searches to run in this call; they share the budget and the time limit. Each has a pattern, and its own path, fixed, ignore_case or word where they differ"),
         ("modified_since", "string", "Only files modified since then: an age such as 90m, 2h or 3d, or a UTC time such as 2026-12-24T18:30Z"),
         ("changed_this_session", "boolean", "Only files that changed since this server started"),
+        ("seen", "string", "Lines that this session was sent before and that are proven unchanged: refs (default) names them without their text, delta only counts them and shows what is new or changed, full sends them again"),
+        ("session", "string", "Name of the context that reads the results, if several share this server, such as one per subagent (default: this server)"),
     ]
     write_props(mut w, search_props, ["pattern"])
     w.end_object()
@@ -234,7 +236,12 @@ priv fn mcp_handle(line: str, mut searcher: Searcher, version: str) -> Option<st
     let v: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return .Some(rpc_error(.Null, -32700, "parse error: not valid JSON, or nested too deep")) }
     if !v.is_object() { return .Some(rpc_error(.Null, -32600, "invalid request: not a JSON object; send one request per line")) }
     // A request without an id is a notification, which gets no reply.
-    if member(v, "id").is_null() { return .None }
+    if member(v, "id").is_null() {
+        // Requests are answered one by one, so by now this one was, or it
+        // was never asked. Better to send something twice than never.
+        if member(v, "method").as_str() is .Some(m) && m == "notifications/cancelled" { searcher.dropped = true }
+        return .None
+    }
     let id: std.json.Value = id_of(v)
     let params: std.json.Value = member(v, "params")
     let method: str = member(v, "method").as_str() ?? ""
@@ -308,8 +315,18 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("\n"))? } catch { std.sys.IoError { .. } => () }
 }
 
+/// Whose context the results go to: what the host says, or else this very
+/// process and nobody else.
+priv fn session_name() -> str needs { std.sys.Env, std.sys.Random } {
+    if std.sys.Env.var("SPOOR_SESSION") is .Some(s) && s.len() > 0 && s.len() <= spoor.daemon.SESSION_MAX { return s }
+    match (try std.sys.Random.bytes(16)) {
+        .Ok(b) => "mcp-${std.enc.hex_str(b.view_of())}",
+        .Err(_) => "",
+    }
+}
+
 pub fn run(limit_s: u64, version: str) -> u8 needs { std.sys.Host } {
-    let searcher: Searcher = new_searcher(limit_s, wall_ms())
+    let searcher: Searcher = new_searcher(limit_s, wall_ms(), session_name())
     let input: Lines = new_lines()
     while next_line(mut input) is .Some(line) {
         if mcp_handle(line, mut searcher, version) is .Some(r) { write_line(r) }

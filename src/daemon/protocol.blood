@@ -12,9 +12,15 @@ pub const OP_RELOAD: u8 = 4u8
 pub const OP_DETACH: u8 = 5u8
 /// The number changes with the layout of the reply: 6 lacked the ranking
 /// signals, 7 the counts of binary and unreadable files, 8 the changes and
-/// the freshness. A client and a daemon that disagree get "unknown op", and
-/// the client searches itself.
-pub const OP_SEARCH: u8 = 9u8
+/// the freshness, 9 the versions of the files. A client and a daemon that
+/// disagree get "unknown op", and the client searches itself.
+pub const OP_SEARCH: u8 = 10u8
+/// What a session was sent before (ADR-0005 §11).
+pub const OP_RECALL: u8 = 11u8
+/// What a page sent.
+pub const OP_REMEMBER: u8 = 12u8
+/// Forget what every session was sent.
+pub const OP_FORGET: u8 = 13u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -131,6 +137,8 @@ pub struct PingResponse {
 
 pub struct NominateResponse {
     pub targets: Vec<(str, str)>, // (abspath, display)
+    /// `FileRec.version` of each target.
+    pub versions: Vec<u64> = [],
     pub ruled_out: u64,
     pub binary: u64 = 0,
     pub route: spoor.search.Route,
@@ -410,11 +418,11 @@ pub fn decode_route(mut c: Cursor) -> spoor.search.Route fails { ProtoError } {
 }
 
 priv fn encode_watched(mut b: std.bytes.Bytes, w: spoor.search.Watched) {
-    for v in [w.began_ms, w.since_ms, w.updated_ms, w.generation] { b.push_u64_le(v) }
+    for v in [w.began_ms, w.since_ms, w.updated_ms, w.generation, w.watch, w.asked_ms] { b.push_u64_le(v) }
 }
 
 priv fn decode_watched(mut c: Cursor) -> spoor.search.Watched fails { ProtoError } {
-    spoor.search.Watched { began_ms: c.u64()?, since_ms: c.u64()?, updated_ms: c.u64()?, generation: c.u64()? }
+    spoor.search.Watched { began_ms: c.u64()?, since_ms: c.u64()?, updated_ms: c.u64()?, generation: c.u64()?, watch: c.u64()?, asked_ms: c.u64()? }
 }
 
 pub fn encode_found(found: spoor.search.Found) -> Vec<u8> {
@@ -434,6 +442,7 @@ pub fn encode_found(found: spoor.search.Found) -> Vec<u8> {
         b.push_u64_le(f.total)
         b.push_u64_le(f.mtime_ns.to_u64())
         b.push_u64_le(f.changed_ms)
+        b.push_u64_le(f.version)
         b.push_u32_le(f.shown.len().to_u32())
         for m in f.shown {
             b.push_u64_le(m.line)
@@ -462,6 +471,7 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
         let ftotal: u64 = c.u64()?
         let mtime_ns: i64 = c.u64()?.to_i64()
         let changed_ms: u64 = c.u64()?
+        let version: u64 = c.u64()?
         let mcount: u64 = c.u32()?.to_u64()
         let shown: Vec<spoor.search.MatchRec> = Vec.with_capacity(mcount)
         for _j in 0u64..mcount {
@@ -476,7 +486,7 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
                 machine: (bits & LINE_MACHINE) != 0u8,
             })
         }
-        files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown, mtime_ns: mtime_ns, changed_ms: changed_ms })
+        files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown, mtime_ns: mtime_ns, changed_ms: changed_ms, version: version })
     }
     spoor.search.Found {
         root: root.clone(), filters: filters, files: move files, total: total,
@@ -502,6 +512,8 @@ pub fn encode_nominate(resp: NominateResponse) -> Vec<u8> {
         put_str(mut b, display)
         b.push_u64_le(at_ms)
     }
+    b.push_u32_le(resp.versions.len().to_u32())
+    for v in resp.versions { b.push_u64_le(v) }
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -520,7 +532,10 @@ pub fn decode_nominate(mut c: Cursor) -> NominateResponse fails { ProtoError } {
     let m: u64 = c.u32()?.to_u64()
     let changed: Vec<(str, u64)> = Vec.with_capacity(m)
     for _i in 0u64..m { changed.push((c.str()?, c.u64()?)) }
-    NominateResponse { targets: move targets, ruled_out: ruled_out, binary: binary, route: move route, changed: move changed, watched: watched }
+    let k: u64 = c.u32()?.to_u64()
+    let versions: Vec<u64> = Vec.with_capacity(k)
+    for _i in 0u64..k { versions.push(c.u64()?) }
+    NominateResponse { targets: move targets, versions: move versions, ruled_out: ruled_out, binary: binary, route: move route, changed: move changed, watched: watched }
 }
 
 pub fn encode_ping(resp: PingResponse) -> Vec<u8> {
@@ -567,6 +582,104 @@ pub fn decode_ping(mut c: Cursor) -> PingResponse fails { ProtoError } {
         cache_max_bytes: cache_max,
         repos: move repos,
     }
+}
+
+// ---------------- what a session was sent ----------------
+
+pub struct RecallRequest {
+    pub repo_root: str,
+    pub session: str,
+    /// `FileRec.version` of the files in question.
+    pub versions: Vec<u64>,
+}
+
+priv fn put_lines(mut b: std.bytes.Bytes, lines: Vec<(u64, u64)>) {
+    b.push_u32_le(lines.len().to_u32())
+    for (line, print) in lines {
+        b.push_u64_le(line)
+        b.push_u64_le(print)
+    }
+}
+
+priv fn Cursor.lines(mut c: Cursor) -> Vec<(u64, u64)> fails { ProtoError } {
+    let n: u64 = c.u32()?.to_u64()
+    let out: Vec<(u64, u64)> = []
+    for _i in 0..n { out.push((c.u64()?, c.u64()?)) }
+    out
+}
+
+pub fn encode_recall_req(token: Vec<u8>, req: RecallRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_RECALL)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.session)
+    b.push_u32_le(req.versions.len().to_u32())
+    for v in req.versions { b.push_u64_le(v) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_recall_req(mut c: Cursor) -> RecallRequest fails { ProtoError } {
+    let out: RecallRequest = RecallRequest { repo_root: c.str()?, session: c.str()?, versions: [] }
+    let n: u64 = c.u32()?.to_u64()
+    for _i in 0..n { out.versions.push(c.u64()?) }
+    out
+}
+
+pub fn encode_recalled(r: RecallReply) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(STATUS_OK)
+    b.push_u64_le(r.era)
+    b.push_u64_le(r.watch)
+    b.push_u32_le(r.files.len().to_u32())
+    for f in r.files {
+        b.push_u64_le(f.version)
+        b.push_byte(match f.state { .Never => 0u8, .Same => 1u8, .Changed => 2u8, .Unproven => 3u8 })
+        put_lines(mut b, f.lines)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_recalled(mut c: Cursor) -> RecallReply fails { ProtoError } {
+    let out: RecallReply = RecallReply { era: c.u64()?, watch: c.u64()?, files: [] }
+    let n: u64 = c.u32()?.to_u64()
+    for _i in 0..n {
+        let version: u64 = c.u64()?
+        let state: spoor.search.Sent = match c.u8()? {
+            0u8 => .Never,
+            1u8 => .Same,
+            2u8 => .Changed,
+            3u8 => .Unproven,
+            _ => fail ProtoError { why: "bad state" },
+        }
+        out.files.push(Recalled { version: version, state: state, lines: c.lines()? })
+    }
+    out
+}
+
+pub fn encode_remember_req(token: Vec<u8>, s: spoor.search.Served) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_REMEMBER)
+    put_str(mut b, s.memory.repo)
+    put_str(mut b, s.memory.session)
+    for v in [s.memory.era, s.memory.watch, s.asked_ms] { b.push_u64_le(v) }
+    b.push_u32_le(s.files.len().to_u32())
+    for (version, lines) in s.files {
+        b.push_u64_le(version)
+        put_lines(mut b, lines)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_remember_req(mut c: Cursor) -> spoor.search.Served fails { ProtoError } {
+    let repo: str = c.str()?
+    let session: str = c.str()?
+    let memory: spoor.search.Memory = spoor.search.Memory { session: session, repo: repo, era: c.u64()?, watch: c.u64()? }
+    let out: spoor.search.Served = spoor.search.Served { memory: move memory, asked_ms: c.u64()?, files: [] }
+    let n: u64 = c.u32()?.to_u64()
+    for _i in 0..n { out.files.push((c.u64()?, c.lines()?)) }
+    out
+}
+
+pub fn encode_forget_req(token: Vec<u8>) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(begin_req(token, OP_FORGET))
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

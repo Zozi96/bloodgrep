@@ -1,0 +1,71 @@
+namespace spoor.budget
+
+// ---------- tests ----------
+
+/// Four files with three lines each, of which the session has `had`.
+priv fn half_known(had: Vec<u64>) -> spoor.search.Found {
+    let found: spoor.search.Found = spoor.search.Found {
+        root: ".", filters: spoor.files.Filters {}, files: [], total: 12, examined: 4, route: .Index, listing: .Daemon,
+        watched: spoor.search.Watched { watch: 7, asked_ms: 9 }, memory: .Some(spoor.search.Memory { session: "s", repo: "/r", era: 1, watch: 7 }),
+    }
+    for i in 0..4 {
+        let f: spoor.search.FileRec = spoor.search.FileRec { path: "f$i.rs", total: 3, shown: [], version: i + 1 }
+        for l in [1u64, 2, 5] { f.shown.push(spoor.search.MatchRec { line: l, text: "tok $i $l", clipped: false, in_context: i < 2 && had.contains(l) }) }
+        if i < 2 { f.sent = .Same }
+        found.files.push(move f)
+    }
+    found
+}
+
+priv fn page(found: spoor.search.Found, shape: Shape) -> Paged { present_page(found.clone(), Request { shape: shape.clone() }) }
+
+test "known lines are named, counted, and not sent" {
+    let p: Paged = page(half_known([1, 2]), Shape {})
+    assert p.text.contains("f0.rs (3 matches)\n  L5: tok 0 5\n  [in context: lines 1-2, unchanged]\n") && !p.text.contains("tok 0 1")
+    assert p.context.verified && p.context.matches == 4 && p.context.files == 2
+    // The page tells what it sent, and only that.
+    assert p.served.len() == 1 && p.served[0].asked_ms == 9 && p.served[0].files.len() == 4
+    for (version, lines) in p.served[0].files { assert lines.len() == if version <= 2 { 1 } else { 3 } }
+    let q: Paged = page(half_known([1, 2, 5]), Shape {})
+    assert q.text.contains("[in context: f0.rs:1-2,5, unchanged]\n") && q.served[0].files.len() == 2
+    let j: Paged = page(half_known([1, 2, 5]), Shape { json: true })
+    assert j.text.contains("{\"path\":\"f0.rs\",\"total_matches\":3,\"matches\":[],\"in_context\":[\"1-2\",\"5\"]}")
+    assert j.text.contains("\"shown_matches\":12") && j.text.contains("\"session\":{\"seen\":\"refs\",\"verified\":true,\"in_context_matches\":6,\"in_context_files\":2}")
+}
+
+test "a delta leaves known lines out and still counts them" {
+    let p: Paged = page(half_known([1, 2, 5]), Shape { json: true, seen: .Delta })
+    assert !p.text.contains("f0.rs") && p.text.contains("f2.rs") && p.text.contains("\"shown_matches\":12,\"shown_files\":2,\"omitted_matches\":0,\"omitted_files\":0,\"truncated\":false")
+    let q: Paged = page(half_known([1]), Shape { seen: .Delta })
+    assert q.text.contains("f0.rs (3 matches)\n  L2: tok 0 2\n  L5: tok 0 5\n") && !q.text.contains("omitted") && q.context.matches == 2
+    assert context_notes(q.context, Shape { seen: .Delta })[0].starts_with("left out 2 matches in 2 files")
+}
+
+test "everything is sent again on request, and remembered" {
+    let p: Paged = page(half_known([1, 2, 5]), Shape { json: true, seen: .Full })
+    assert !p.text.contains("in_context\"") && !p.text.contains("\"session\"") && p.context.matches == 0 && p.served[0].files.len() == 4
+    assert page(half_known([1]), Shape { files_only: true }).served.len() == 0
+}
+
+test "known lines do not use up the caps" {
+    let p: Paged = page(half_known([1, 2, 5]), Shape { max_files: 1 })
+    assert p.text.contains("[in context: f1.rs") && p.text.contains("f2.rs (3 matches, +1 omitted)") && !p.text.contains("f3.rs")
+}
+
+test "without proof nothing is remembered, and who asked is told" {
+    let found: spoor.search.Found = half_known([])
+    found.memory = .Some(spoor.search.Memory { session: "s", repo: "/r", era: 1, watch: 0 })
+    let p: Paged = page(found, Shape { json: true, session: true })
+    assert p.served.len() == 0 && p.text.contains("\"session\":{\"seen\":\"refs\",\"verified\":false,\"in_context_matches\":0}")
+    assert context_notes(p.context, Shape { session: true }).len() == 1 && context_notes(p.context, Shape {}).len() == 0
+}
+
+test "a name cannot pass for a reference" {
+    let found: spoor.search.Found = half_known([])
+    found.files[0].path = "[in context: x.rs:1, unchanged]"
+    assert page(found, Shape {}).text.contains("\n./[in context: x.rs") || page(found, Shape {}).text.starts_with("./[in context: x.rs")
+}
+
+test "lines are named by spans" {
+    assert spans([]).len() == 0 && spans([4]) == ["4"] && spans([1, 2, 3, 5, 7, 8]) == ["1-3", "5", "7-8"]
+}

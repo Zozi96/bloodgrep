@@ -13,6 +13,9 @@ pub struct TargetFile {
     pub changed_ms: u64 = 0,
 }
 
+/// `FileRec.version`: the id, which no other content of the file gets.
+pub fn TargetFile.version(t: TargetFile) -> u64 { t.file_id.to_u64() + 1 }
+
 pub struct PlanResult {
     pub repo_id: u64,
     pub targets: Vec<TargetFile>,
@@ -37,6 +40,8 @@ pub linear struct RepoState {
     pub journal: Journal,
     /// When the index last changed, in milliseconds since 1970.
     updated_ms: u64,
+    /// `Watched.watch`, as long as the watcher has no blind spot.
+    watch: u64,
 }
 
 priv fn watch_ignore_list() -> Vec<str> {
@@ -54,7 +59,7 @@ pub fn RepoState.close(move r: RepoState) needs { std.sys.Fs } {
     let RepoState {
         repo_id: _, root: _, base_map, base_hdr: _, base_stamp: _,
         overlay: _, path_to_id: _, watcher, watch_root_id: _,
-        last_used_ms: _, dirty_since_ms: _, journal: _, updated_ms: _,
+        last_used_ms: _, dirty_since_ms: _, journal: _, updated_ms: _, watch: _,
     } = move r
     watch.Watch.close(move watcher)
     let _ = try std.ReadMap.close(move base_map)
@@ -67,6 +72,7 @@ pub fn RepoState.attach(
     root: str,
     skip_reconcile: bool,
     before: Option<Journal>,
+    watch_id: u64,
     cache: GlobalCache,
 ) -> RepoState needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { spoor.index.Unusable } {
     let .Some(home) = spoor.index.resolved(root) else {
@@ -113,9 +119,10 @@ pub fn RepoState.attach(
         dirty_since_ms: 0u64,
         journal: Journal.start(.None, 0),
         updated_ms: if spoor.index.version_of(root) is .Some(v) { v.updated_ms } else { 0 },
+        watch: watch_id,
     }
     if !skip_reconcile {
-        state.reconcile(cache)
+        let _ = state.reconcile(cache)
     }
     // What changed before this is not news of the daemon's own.
     state.journal = Journal.start(before, spoor.index.wall_ms())
@@ -165,8 +172,10 @@ pub fn RepoState.summary(r: RepoState, now: u64) -> RepoSummary {
 pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let evs: Vec<watch.Event> = []
     let ovs: Vec<watch.Overflow> = []
-    let _ = try r.watcher.next_batch(mut evs, 0u64)
+    let dead: bool = (try r.watcher.next_batch(mut evs, 0u64)).is_err()
     let _ = r.watcher.take_overflow(mut ovs)
+    // Changes may have gone by unseen.
+    if dead || ovs.len() > 0u64 { r.lose_track() }
     if evs.len() == 0u64 && ovs.len() == 0u64 { return }
 
     let need_reconcile: bool = ovs.len() > 0u64
@@ -201,7 +210,7 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
         }
     }
     if need_reconcile {
-        r.reconcile(cache)
+        let _ = r.reconcile(cache)
         let _ = r.watcher.rescan()
         return
     }
@@ -241,6 +250,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         }
                         if r.path_to_id.lookup(rel) is .Some(old_id) {
                             if entry_fresh(r.base_map.view_of(), r.base_hdr, r.overlay, rel, old_id, s.modified.ns, s.len.to_i64()) {
+                                // Written to, whatever its time says.
+                                cache.invalidate(r.repo_id, old_id)
                                 continue
                             }
                             r.overlay.tombstone(old_id, now_wall)
@@ -261,7 +272,7 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         let binary: bool = spoor.files.is_binary(data)
                         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                         let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
-                        r.journal.note(rel, now_wall)
+                        if !r.journal.note(rel, now_wall) { r.lose_track() }
                         r.path_to_id.insert(rel, new_id)
                     },
                 }
@@ -275,7 +286,8 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
 
 /// Full walk+stat reconcile against disk, folding changes into `r.overlay` and
 /// invalidating modified/deleted entries in `cache`.
-pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Returns how many files it found new or changed.
+pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let files: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(r.root, spoor.files.Filters {})
     let base_bytes: [u8] = r.base_map.view_of()
     let seen: Set<str> = Set.new()
@@ -284,6 +296,7 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys
     let tset: spoor.index.TrigramSet = spoor.index.TrigramSet.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
     let was_dirty: bool = r.overlay.dirty_count > 0u64
+    let changes: u64 = 0
     for f in files {
         let _ = seen.insert(f.rel.clone())
         if r.path_to_id.lookup(f.rel) is .Some(old_id) {
@@ -301,7 +314,8 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys
         let binary: bool = spoor.files.is_binary(data)
         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
         let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
-        r.journal.note(f.rel, now_wall)
+        if !r.journal.note(f.rel, now_wall) { r.lose_track() }
+        changes += 1
         r.path_to_id.insert(f.rel.clone(), new_id)
     }
     let existing_keys: Vec<str> = r.path_to_id.keys()
@@ -316,7 +330,11 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) needs { std.sys
     if !was_dirty && r.overlay.dirty_count > 0u64 {
         r.dirty_since_ms = now_mono
     }
+    changes
 }
+
+/// From here on, nothing from before can be proven unchanged.
+priv fn RepoState.lose_track(mut r: RepoState) { r.watch = spoor.contract.hash_u64(r.watch, 1) }
 
 priv fn entry_fresh(
     base_bytes: [u8],
@@ -356,10 +374,10 @@ pub fn RepoState.plan_query(
     q: spoor.query.Query,
     cache: GlobalCache,
 ) -> PlanResult needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let asked_ms: u64 = spoor.index.wall_ms()
     r.drain_watcher(cache)
-    if req.fresh {
-        r.reconcile(cache)
-    }
+    // The watcher was just asked. What it did not know, it has missed.
+    if req.fresh && r.reconcile(cache) > 0 { r.lose_track() }
     r.last_used_ms = spoor.index.now_ms()
     let base_bytes: [u8] = r.base_map.view_of()
     let prefix_bytes: [u8] = std.bytes.of_str(req.rel_prefix)
@@ -427,7 +445,7 @@ pub fn RepoState.plan_query(
             targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
         }
         r.note_changes(mut targets, req)
-        return PlanResult { repo_id: r.repo_id, targets: move targets, ruled_out: ruled_out, binary: binary, route: .Index, watched: r.watched() }
+        return PlanResult { repo_id: r.repo_id, targets: move targets, ruled_out: ruled_out, binary: binary, route: .Index, watched: r.watched(asked_ms) }
     }
 
     // No usable required text: return all live non-binary indexed files to scan from RAM LRU.
@@ -463,7 +481,7 @@ pub fn RepoState.plan_query(
     r.note_changes(mut targets, req)
     PlanResult {
         repo_id: r.repo_id,
-        watched: r.watched(),
+        watched: r.watched(asked_ms),
         targets: move targets,
         ruled_out: 0u64,
         binary: binary,
@@ -472,13 +490,62 @@ pub fn RepoState.plan_query(
 }
 
 /// What a client gets to know about the index and the journal.
-priv fn RepoState.watched(r: RepoState) -> spoor.search.Watched {
+priv fn RepoState.watched(r: RepoState, asked_ms: u64) -> spoor.search.Watched {
     spoor.search.Watched {
         began_ms: r.journal.began_ms,
         since_ms: r.journal.since_ms,
         updated_ms: std.num.max(r.updated_ms, r.overlay.last_dirty_ms),
         generation: spoor.index.generation(r.overlay.base_tag, r.overlay.next_id, r.overlay.tombstones.len()),
+        watch: r.seamless(),
+        asked_ms: asked_ms,
     }
+}
+
+/// `Watched.watch`: 0 if there are folders that the watcher cannot watch.
+priv fn RepoState.seamless(r: RepoState) -> u64 { if r.watcher.watch_errors() > 0 { 0 } else { r.watch } }
+
+/// What became of the files in `sent` whose version is in `versions`. Asked
+/// after a search has read them, this covers changes during the search too.
+pub fn RepoState.recall(mut r: RepoState, sent: Map<str, SentFile>, versions: Vec<u64>, era: u64, cache: GlobalCache) -> RecallReply needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    r.drain_watcher(cache)
+    let wanted: Set<u64> = Set.with_capacity(versions.len())
+    for v in versions { let _ = wanted.insert(v) }
+    let watch: u64 = r.seamless()
+    let out: RecallReply = RecallReply { era: era, watch: watch, files: [] }
+    for rel in sent.keys() {
+        let .Some(id) = r.path_to_id.lookup(rel) else { continue }
+        let version: u64 = id.to_u64() + 1
+        let .Some(f) = sent.lookup(rel) else { continue }
+        if !wanted.contains(version) { continue }
+        let st: Option<std.sys.Stat> = r.stat_of(rel)
+        let ident: Option<Ident> = if st is .Some(s) { .Some(ident_of(s)) } else { .None }
+        let indexed: bool = if st is .Some(s) { entry_fresh(r.base_map.view_of(), r.base_hdr, r.overlay, rel, id, s.modified.ns, s.len.to_i64()) } else { false }
+        let state: spoor.search.Sent = judge(f, version, watch, ident, indexed)
+        out.files.push(Recalled { version: version, state: state, lines: if state == .Same { f.lines.clone() } else { [] } })
+    }
+    out
+}
+
+/// Put into `memory` what a page sent. Versions of another watch cannot be
+/// told any more, so that page is as good as never sent.
+pub fn RepoState.remember(r: RepoState, served: spoor.search.Served, mut memory: Memory) needs { std.sys.Fs, std.sys.Clock } {
+    if served.memory.watch == 0 || served.memory.watch != r.seamless() { return }
+    let now: u64 = spoor.index.now_ms()
+    let added: Map<u64, str> = Map.new()
+    for f in r.overlay.files { added.insert(f.id.to_u64() + 1, f.path.clone()) }
+    for (version, lines) in served.files {
+        let rel: str = added.lookup(version) ?? ""
+        if rel.len() == 0 && version > 0 && version <= r.base_hdr.file_count.to_u64() {
+            if (try spoor.index.base_file_at(r.base_map.view_of(), r.base_hdr, (version - 1).to_u32())) is .Ok(fe) { rel = fe.path }
+        }
+        if rel.len() == 0 { continue }
+        let ident: Option<Ident> = if r.stat_of(rel) is .Some(s) { ident_since(s, served.asked_ms) } else { .None }
+        memory.note(served.memory.session, r.root, rel, SentFile { version: version, watch: served.memory.watch, ident: ident, at_ms: now, lines: lines.clone() }, now)
+    }
+}
+
+priv fn RepoState.stat_of(r: RepoState, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(join_repo_path(r.root, rel))?) } catch { std.sys.IoError { .. } => .None }
 }
 
 /// Look the targets up in the journal.
@@ -514,6 +581,8 @@ pub fn RepoState.persist_or_compact(mut r: RepoState, cache: GlobalCache, pid: u
                     r.path_to_id = build_path_map(r.base_map.view_of(), r.base_hdr, r.overlay)
                     r.dirty_since_ms = 0u64
                     r.updated_ms = spoor.index.wall_ms()
+                    // The ids start over.
+                    r.lose_track()
                     cache.invalidate_repo(r.repo_id)
                     return
                 }
@@ -616,6 +685,7 @@ pub fn execute_plan(
             tally.add(seen)
             if move maybe_rec is .Some(rec) {
                 rec.changed_ms = t.changed_ms
+                rec.version = t.version()
                 total += rec.total
                 found.push(move rec)
             }
@@ -741,6 +811,7 @@ priv fn daemon_search_worker(
                 local_tally.add(seen)
                 if move maybe_rec is .Some(rec) {
                     rec.changed_ms = t.changed_ms
+                    rec.version = t.version()
                     local_tot += rec.total
                     local_recs.push((idx, move rec))
                 }

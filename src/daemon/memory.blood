@@ -1,0 +1,182 @@
+namespace spoor.daemon
+
+// Which lines each session was already sent, so that they need not be sent
+// again (ADR-0005 §11). It is kept for a session and a repo, in memory only,
+// and forgetting is always safe: what is not in here is sent.
+//
+// To call a line unchanged takes two proofs that do not depend on each
+// other: the watcher was there the whole time and saw no change of the file,
+// and the file's status on disk, with the time that only the system can set,
+// is what it was. Whatever is not proven is sent again.
+
+/// What a file looks like on disk. `status_ns` moves with every write, also
+/// where the modification time is set back.
+@derive(Copy, Eq)
+pub struct Ident {
+    pub status_ns: i64,
+    pub modified_ns: i64,
+    pub len: u64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+pub struct SentFile {
+    /// `FileRec.version`, among those of `watch`.
+    pub version: u64,
+    /// `Watched.watch` at the time.
+    pub watch: u64,
+    /// None if the file changed while it was being searched.
+    pub ident: Option<Ident>,
+    pub at_ms: u64,
+    /// Line numbers and `MatchRec.fingerprint`.
+    pub lines: Vec<(u64, u64)>,
+}
+
+priv struct Seat {
+    session: str,
+    repo: str,
+    used_ms: u64,
+    files: Map<str, SentFile>,
+}
+
+pub struct Memory {
+    /// Another one after every `forget`. What was sent before must not be
+    /// noted after.
+    pub era: u64,
+    seats: Vec<Seat>,
+}
+
+/// One file that a session was sent lines of, as it is now.
+pub struct Recalled {
+    pub version: u64,
+    pub state: spoor.search.Sent,
+    /// Only when `state` is `.Same`.
+    pub lines: Vec<(u64, u64)>,
+}
+
+pub struct RecallReply {
+    pub era: u64,
+    /// What `version` in `files` is counted by; 0 if nothing can be proven.
+    pub watch: u64,
+    pub files: Vec<Recalled>,
+}
+
+/// Sessions times repos kept at most; the one not used for longest goes.
+priv const SEATS_MAX: u64 = 64
+/// Files kept for each; then the half that was sent first goes.
+priv const SENT_FILES_MAX: u64 = 2000
+/// Lines kept for each file. Whoever wants more than that wants the file.
+priv const SENT_LINES_MAX: u64 = 2000
+
+/// The clock of file times is behind by up to one tick of the system.
+priv const TICK_MS: u64 = 20
+
+/// The longest name of a session.
+pub const SESSION_MAX: u64 = 200
+
+pub fn Memory.new(era: u64) -> Memory { Memory { era: era, seats: [] } }
+
+/// Nobody has anything in context any more.
+pub fn Memory.forget(mut m: Memory) {
+    m.era = spoor.contract.hash_u64(m.era, 1)
+    m.seats = []
+}
+
+pub fn Memory.forget_repo(mut m: Memory, repo: str) {
+    let seats: Vec<Seat> = std.mem.take(mut m.seats)
+    for s in move seats { if s.repo != repo { m.seats.push(move s) } }
+}
+
+/// Drop what was not used for `idle_ms`: those sessions are over.
+pub fn Memory.expire(mut m: Memory, now: u64, idle_ms: u64) {
+    let seats: Vec<Seat> = std.mem.take(mut m.seats)
+    for s in move seats { if now < s.used_ms + idle_ms { m.seats.push(move s) } }
+}
+
+/// What `session` was sent of `repo`, by path in the repo.
+pub fn Memory.of(mut m: Memory, session: str, repo: str, now: u64) -> Map<str, SentFile> {
+    for s in mut m.seats {
+        if s.session == session && s.repo == repo {
+            s.used_ms = now
+            return s.files.clone()
+        }
+    }
+    Map.new()
+}
+
+/// Note that `session` was sent `lines` of the file `rel`.
+pub fn Memory.note(mut m: Memory, session: str, repo: str, rel: str, move sent: SentFile, now: u64) {
+    let at: Option<u64> = .None
+    for i in 0..m.seats.len() { if m.seats[i].session == session && m.seats[i].repo == repo { at = .Some(i) } }
+    if at is .None {
+        if m.seats.len() >= SEATS_MAX {
+            let oldest: u64 = m.seats[0].used_ms
+            for s in m.seats { oldest = std.num.min(oldest, s.used_ms) }
+            let seats: Vec<Seat> = std.mem.take(mut m.seats)
+            for s in move seats { if s.used_ms != oldest { m.seats.push(move s) } }
+        }
+        at = .Some(m.seats.len())
+        m.seats.push(Seat { session: session.clone(), repo: repo.clone(), used_ms: now, files: Map.new() })
+    }
+    let i: u64 = at ?? return
+    m.seats[i].used_ms = now
+    // Lines from before stay only if they were lines of this very file.
+    if m.seats[i].files.lookup(rel) is .Some(had) && had.version == sent.version && had.watch == sent.watch && had.ident == sent.ident {
+        let known: Set<(u64, u64)> = Set.new()
+        for l in sent.lines { let _ = known.insert(l) }
+        for l in had.lines { if known.insert(l) { sent.lines.push(l) } }
+    }
+    if sent.lines.len() > SENT_LINES_MAX { sent.lines = sent.lines.slice(0, SENT_LINES_MAX) }
+    m.seats[i].files.insert(rel.clone(), move sent)
+    if m.seats[i].files.len() <= SENT_FILES_MAX { return }
+    let times: Vec<u64> = []
+    m.seats[i].files.for_each({ _rel, f => times.push(f.at_ms) })
+    times.sort()
+    let cut: u64 = times[times.len() / 2]
+    m.seats[i].files.retain({ (_rel: str, f: SentFile) -> bool => f.at_ms > cut })
+}
+
+/// Whether what was sent of a file is still what is there. `version` and
+/// `watch` are those of now, `ident` is None if the file cannot be told, and
+/// `indexed` says that the disk has the very version that the daemon knows.
+pub fn judge(f: SentFile, version: u64, watch: u64, ident: Option<Ident>, indexed: bool) -> spoor.search.Sent {
+    let watched: bool = watch != 0 && f.watch == watch
+    if watched && f.version != version { return .Changed }
+    if f.ident is .Some(then) && ident is .Some(now) {
+        if then.modified_ns != now.modified_ns || then.len != now.len { return .Changed }
+        if watched && indexed && then == now { return .Same }
+    }
+    .Unproven
+}
+
+/// `st` as it goes into the memory, if the file did not change since
+/// `searched_ms`, in milliseconds since 1970: only then is it the file that
+/// was searched. None too where the system does not tell.
+pub fn ident_since(st: std.sys.Stat, searched_ms: u64) -> Option<Ident> {
+    if st.changed.ns <= 0 || (st.changed.ns / 1000000).to_u64() + TICK_MS >= searched_ms { return .None }
+    .Some(ident_of(st))
+}
+
+pub fn ident_of(st: std.sys.Stat) -> Ident {
+    Ident { status_ns: st.changed.ns, modified_ns: st.modified.ns, len: st.len, inode: st.inode, dev: st.dev }
+}
+
+/// Put what the daemon remembers into a result. `reply` is from after the
+/// files were read, so a change in between is in it.
+pub fn mark(mut found: spoor.search.Found, session: str, repo: str, reply: RecallReply) {
+    // Versions of another watch say nothing about the files of this result.
+    let watch: u64 = if reply.watch == found.watched.watch { reply.watch } else { 0 }
+    found.memory = .Some(spoor.search.Memory { session: session.clone(), repo: repo.clone(), era: reply.era, watch: watch })
+    if watch == 0 { return }
+    let by_version: Map<u64, u64> = Map.new()
+    for i in 0..reply.files.len() { by_version.insert(reply.files[i].version, i) }
+    for f in mut found.files {
+        let .Some(i) = by_version.lookup(f.version) else { continue }
+        f.sent = reply.files[i].state
+        if f.sent != .Same { continue }
+        let known: Set<(u64, u64)> = Set.new()
+        for l in reply.files[i].lines { let _ = known.insert(l) }
+        // The line itself has to be the same too, whatever else is proven.
+        for m in mut f.shown { m.in_context = known.contains((m.line, m.fingerprint())) }
+    }
+}

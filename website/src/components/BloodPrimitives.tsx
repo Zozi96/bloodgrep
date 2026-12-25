@@ -1,6 +1,7 @@
-import type {ReactNode} from 'react';
+import {useRef, type CSSProperties, type ReactNode} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
+import {useSeen} from '@site/src/lib/motion';
 
 /** The bare paw shapes on their 0–100 grid, for use inside another SVG. */
 export function PawShapes() {
@@ -16,10 +17,17 @@ export function PawShapes() {
 }
 
 /** Canonical spoor geometric paw-print mark (matching docs/assets/spoor.svg). */
-export function SpoorPaw({className}: {className?: string}) {
+export function SpoorPaw({
+  className,
+  style,
+}: {
+  className?: string;
+  style?: CSSProperties;
+}) {
   return (
     <svg
       className={className}
+      style={style}
       viewBox="8 10 84 80"
       fill="currentColor"
       aria-hidden="true">
@@ -69,8 +77,8 @@ type BloodStampProps = {
 
 /**
  * Blood's signature rubber-stamp inline highlight: bold uppercase ink-black
- * text over a separate crimson ink plate worn by an SVG displacement filter
- * (#sp-stamp-ink-1..4) so glyphs remain crisp.
+ * text over a separate crimson ink plate with worn edges (--sp-cut-1..4), so
+ * glyphs remain crisp.
  */
 export function BloodStamp({
   children,
@@ -112,26 +120,41 @@ export function BloodStamp({
 }
 
 const PRINTS = Array.from({length: 13}, (_, i) => i);
+const DRIPS = [0, 1, 2, 3, 4, 5, 6] as const;
 
-/** A line of tracks between sections that walks as the page scrolls. */
+const index = (i: number) => ({'--i': i}) as CSSProperties;
+
+/** A line of tracks between sections that walks across once it is in view. */
 export function TrackLine({reverse = false}: {reverse?: boolean}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const seen = useSeen(ref);
   return (
     <div
+      ref={ref}
       className={clsx('sp-trackline', reverse && 'sp-trackline--reverse')}
+      data-seen={seen ? '' : undefined}
       aria-hidden="true">
       {PRINTS.map((i) => (
-        <SpoorPaw key={i} />
+        <SpoorPaw key={i} style={index(i)} />
       ))}
     </div>
   );
 }
 
-/** Ink running off the lower edge of a crimson band. Lengthens with scroll. */
+/** Ink running off the lower edge of a crimson band, once it is in view. */
 export function BloodDrips({className}: {className?: string}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const seen = useSeen(ref, 0.1);
   return (
-    <div className={clsx('sp-drips', className)} aria-hidden="true">
-      {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-        <i key={i} />
+    <div
+      ref={ref}
+      className={clsx('sp-drips', className)}
+      data-seen={seen ? '' : undefined}
+      aria-hidden="true">
+      {DRIPS.map((i) => (
+        <i key={i} style={index((i * 3) % DRIPS.length)}>
+          <b />
+        </i>
       ))}
     </div>
   );

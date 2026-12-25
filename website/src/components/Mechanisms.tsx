@@ -118,6 +118,36 @@ function Mechanism({
   );
 }
 
+const FIGURES = {
+  trigrams: TrigramFigure,
+  daemon: DaemonFigure,
+  budget: BudgetFigure,
+} as const;
+
+/** One of the home page drawings on its own, for the docs page that explains it. */
+export function MechanismFigure({
+  name,
+  caption,
+}: {
+  name: keyof typeof FIGURES;
+  caption: string;
+}): ReactNode {
+  const ref = useRef<HTMLElement>(null);
+  const seen = useSeen(ref, 0.45);
+  const Drawing = FIGURES[name];
+  return (
+    <figure
+      ref={ref}
+      className={clsx(styles.cell, styles.plate)}
+      data-seen={seen ? '' : undefined}>
+      <div className={styles.figure}>
+        <Drawing />
+      </div>
+      <figcaption>{caption}</figcaption>
+    </figure>
+  );
+}
+
 /** Four moving parts, each drawn doing the thing its caption says. */
 export function Mechanisms(): ReactNode {
   return (

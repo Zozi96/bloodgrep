@@ -3,12 +3,23 @@
  *
  * Kept free of React. It owns one requestAnimationFrame loop that stops as soon
  * as every stroke is at rest and nothing is walking, and while off screen.
+ *
+ * Stroking 2,502 lines is the expensive part on a phone, so the grass is painted
+ * on a sheet of its own and only while it moves. Prints and labels go over a
+ * copy of that sheet. Motion follows the clock, not the frame count: a slow
+ * phone sees fewer frames, not a longer animation.
  */
 
 const FILE_COUNT = 2502;
 const STEP_PX = 30;
 const WALK_MS = 1050;
 const FADE_MS = 1500;
+/** Frames closer together than this are skipped (120 Hz screens). */
+const MIN_FRAME_MS = 12;
+
+/** The share of the way to go in `dt` ms, given the share per 60 Hz frame. */
+const ease = (perFrame: number, dt: number) =>
+  1 - (1 - perFrame) ** (dt / (1000 / 60));
 
 type Point = {x: number; y: number};
 
@@ -70,6 +81,8 @@ function buildPaw(): Path2D {
 
 export function createTrackField(canvas: HTMLCanvasElement): TrackField {
   const ctx = canvas.getContext('2d');
+  const sheet = document.createElement('canvas');
+  const grass = sheet.getContext('2d');
   const paw = buildPaw();
 
   const x = new Float32Array(FILE_COUNT);
@@ -100,6 +113,8 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
   let frame = 0;
   let visible = true;
   let laidOut = false;
+  let grassMoves = true;
+  let lastFrame = 0;
 
   const readInks = () => {
     const css = getComputedStyle(canvas);
@@ -125,9 +140,11 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     width = box.width;
     height = box.height;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    canvas.width = sheet.width = Math.round(width * dpr);
+    canvas.height = sheet.height = Math.round(height * dpr);
     ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    grass?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    grassMoves = true;
 
     const cols = Math.max(1, Math.round(Math.sqrt((FILE_COUNT * width) / height)));
     const rows = Math.ceil(FILE_COUNT / cols);
@@ -194,12 +211,14 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
     return out;
   };
 
-  const draw = (now: number): boolean => {
-    if (!ctx) return false;
+  /** Moves and paints every stroke. False once they are all at rest. */
+  const drawGrass = (now: number, dt: number): boolean => {
+    if (!grass) return false;
     let busy = false;
-    ctx.clearRect(0, 0, width, height);
-    ctx.lineCap = 'round';
-    ctx.lineWidth = Math.max(1.1, Math.min(1.7, width / 460));
+    const comb = ease(0.13, dt);
+    const swing = ease(0.2, dt);
+    grass.clearRect(0, 0, width, height);
+    grass.lineWidth = Math.max(1.1, Math.min(1.7, width / 460));
 
     const dim = new Path2D();
     const mid = new Path2D();
@@ -216,7 +235,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
         if (!want) busy = true;
       }
       const o = order[i]!;
-      const nextO = Math.abs(want - o) < 0.004 ? want : o + (want - o) * 0.13;
+      const nextO = Math.abs(want - o) < 0.004 ? want : o + (want - o) * comb;
       if (nextO !== want) busy = true;
       order[i] = nextO;
 
@@ -236,7 +255,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
       }
       const delta = target - angle[i]!;
       if (Math.abs(delta) > 0.003) {
-        angle[i] = angle[i]! + delta * 0.2;
+        angle[i] = angle[i]! + delta * swing;
         busy = true;
       } else {
         angle[i] = target;
@@ -249,12 +268,21 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
       path.moveTo(xi - dx, yi - dy);
       path.lineTo(xi + dx, yi + dy);
     }
-    ctx.strokeStyle = inks.dim;
-    ctx.stroke(dim);
-    ctx.strokeStyle = inks.mid;
-    ctx.stroke(mid);
-    ctx.strokeStyle = inks.ink;
-    ctx.stroke(lit);
+    grass.strokeStyle = inks.dim;
+    grass.stroke(dim);
+    grass.strokeStyle = inks.mid;
+    grass.stroke(mid);
+    grass.strokeStyle = inks.ink;
+    grass.stroke(lit);
+    return busy;
+  };
+
+  const draw = (now: number, dt: number): boolean => {
+    if (!ctx) return false;
+    if (grassMoves) grassMoves = drawGrass(now, dt);
+    let busy = grassMoves;
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(sheet, 0, 0, width, height);
 
     prints = prints.filter((p) => !p.fades || now - p.born < FADE_MS);
     for (const p of prints) {
@@ -336,10 +364,22 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
   const tick = (now: number) => {
     frame = 0;
     if (!visible || !laidOut) return;
-    if (draw(now)) wake();
+    const dt = now - lastFrame;
+    if (dt < MIN_FRAME_MS) {
+      wake();
+      return;
+    }
+    lastFrame = now;
+    // After a rest the first step is one ordinary frame, not the whole pause.
+    if (draw(now, dt > 250 ? 1000 / 60 : dt)) wake();
   };
   const wake = () => {
     if (!frame && visible) frame = requestAnimationFrame(tick);
+  };
+
+  const stir = () => {
+    grassMoves = true;
+    wake();
   };
 
   const clearTimers = () => {
@@ -364,12 +404,12 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
       hitAt = [Infinity, Infinity];
       settled = false;
       clearTimers();
-      wake();
+      stir();
     },
     comb() {
       combed = true;
       combedAt = performance.now();
-      wake();
+      stir();
     },
     track(onHit) {
       const now = performance.now();
@@ -388,11 +428,11 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
     },
     settle() {
       finish();
-      wake();
+      stir();
     },
     repaint() {
       readInks();
-      wake();
+      stir();
     },
     destroy() {
       cancelAnimationFrame(frame);
@@ -433,15 +473,17 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
         lastPrint = {x: pointer.x, y: pointer.y};
       }
     }
-    wake();
+    stir();
   };
   const leave = () => {
     pointer.on = false;
     lastPrint = null;
-    wake();
+    stir();
   };
 
   const resize = new ResizeObserver(() => {
+    const box = canvas.getBoundingClientRect();
+    if (laidOut && box.width === width && box.height === height) return;
     layout();
     laidOut = width > 0;
     if (settled) finish();

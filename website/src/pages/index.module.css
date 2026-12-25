@@ -69,11 +69,12 @@
 .titleLast em::before {
   content: '';
   position: absolute;
-  inset: 0.04em 0 -0.02em;
+  font-size: 0.25em; /* sets how deep the edge is worn */
+  inset: 0.16em 0 -0.08em;
   z-index: -1;
   border-radius: 3px;
   background: var(--sp-stamp-bg);
-  filter: url(#sp-stamp-ink-2);
+  clip-path: var(--sp-cut-2);
 }
 
 @keyframes lineUp {

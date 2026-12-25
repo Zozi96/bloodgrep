@@ -89,20 +89,20 @@
   inset: 0 -0.2ch;
   border-radius: 2px;
   background: var(--sp-stamp-bg);
-  filter: url(#sp-stamp-ink-1);
+  clip-path: var(--sp-cut-1);
   pointer-events: none;
 }
 
 .codeMark[data-cut='2']::before {
-  filter: url(#sp-stamp-ink-2);
+  clip-path: var(--sp-cut-2);
 }
 
 .codeMark[data-cut='3']::before {
-  filter: url(#sp-stamp-ink-3);
+  clip-path: var(--sp-cut-3);
 }
 
 .codeMark[data-cut='4']::before {
-  filter: url(#sp-stamp-ink-4);
+  clip-path: var(--sp-cut-4);
 }
 
 /* Margin annotation (Blood italic aside) */
@@ -312,7 +312,6 @@
   }
 
   .codeMark::before {
-    filter: none;
     background: Highlight;
   }
 

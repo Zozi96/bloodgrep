@@ -53,5 +53,10 @@ uses it regardless of repo size. When no index exists and the repo is small,
 or when broadened filters exceed the index scope, spoor degrades to a
 scan and says so on stderr. Degradation is always declared, never silent.
 
-Next: [Install](./install.md) · [Commands](./commands.md) ·
-[How it works](./how-it-works.md)
+<NextPages
+  pages={[
+    {title: 'Install', sub: 'Prebuilt binary or source build', to: '/docs/install'},
+    {title: 'Commands', sub: 'Flags, defaults and exit codes', to: '/docs/commands'},
+    {title: 'How it works', sub: 'Index, daemon and budget', to: '/docs/how-it-works'},
+  ]}
+/>

@@ -65,7 +65,10 @@ export function HeroScene({
       timers.current.push(window.setTimeout(fn, ms));
     };
     const type = (start: number, text: string, set: (n: number) => void) => {
-      for (let i = 1; i <= text.length; i += 1) at(start + i * 17, () => set(i));
+      // Two letters at a time: each step is a render, and phones feel them.
+      for (let i = 2; i < text.length + 2; i += 2) {
+        at(start + i * 17, () => set(Math.min(i, text.length)));
+      }
       return start + text.length * 17;
     };
 

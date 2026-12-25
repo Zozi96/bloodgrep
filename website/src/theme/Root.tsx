@@ -1,5 +1,4 @@
 import {useEffect, type ReactNode} from 'react';
-import {SheetInk} from '@site/src/components/SheetInk';
 
 const LIGHT_THEME_COLOR = '#f5f2ec';
 const DARK_THEME_COLOR = '#0a0a0a';
@@ -80,7 +79,7 @@ export default function Root({children}: {children: ReactNode}): ReactNode {
 
   return (
     <div className="sp-sheet-root">
-      <SheetInk />
+      <div className="sp-scroll-progress" aria-hidden="true" />
       {children}
     </div>
   );

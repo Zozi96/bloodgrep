@@ -13,10 +13,16 @@ No Blood or Clang required:
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh
 ```
 
-This downloads the latest release for macOS arm64, Linux x86-64, or Linux
-arm64, verifies its SHA-256 checksum against `SHA256SUMS.txt`, installs
-`spoor` to `~/.local/bin/spoor`, and automatically runs
-`spoor setup` for any detected agents. Pass `--no-setup` or set
+<Trail
+  stops={[
+    {title: 'Download', body: 'The latest release for macOS arm64, Linux x86-64 or Linux arm64'},
+    {title: 'Verify', body: <>Its SHA-256 checksum, against <code>SHA256SUMS.txt</code></>},
+    {title: 'Install', body: <>To <code>~/.local/bin/spoor</code></>},
+    {title: 'Set up', body: <>Runs <code>spoor setup</code> for any detected agents</>},
+  ]}
+/>
+
+Pass `--no-setup` or set
 `SPOOR_NO_SETUP=1` to install only the binary.
 
 Customize version, destination, or setup behavior:

@@ -42,6 +42,8 @@ spoor setup --remove                          # undo exactly what setup recorded
 
 ## What the hooks do
 
+<HookFigure />
+
 | Event | Behavior |
 |---|---|
 | Before a search | In a repo with an index, or with 500+ examinable files, sends the agent's own search tools and standalone `rg`, `grep`, `egrep`, `fgrep`, `git grep`, `ag`, `ack`, `find` and `fd` commands to spoor, when spoor finds what they would find |

@@ -1,0 +1,433 @@
+/* Drawings for the docs pages. They play once, on transform and opacity only. */
+
+.plate {
+  container-type: inline-size;
+  margin: 1.5rem 0 2rem;
+  padding: 1.5rem 1.5rem 1.25rem;
+  border-radius: 6px;
+  background: var(--sp-surface);
+}
+
+.plate figcaption {
+  max-width: 62ch;
+  margin-top: 1.1rem;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--sp-ink-3);
+}
+
+/* --- Nomination --- */
+.field {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.field path {
+  fill: none;
+  stroke-width: 2.5;
+}
+
+.rest {
+  stroke: var(--sp-field);
+  opacity: 0.45;
+  animation: recede 0.8s 0.7s ease-out backwards;
+}
+
+.field .candidates {
+  stroke: var(--sp-ink-1);
+  stroke-width: 4;
+  animation: show 0.5s 0.9s ease-out backwards;
+}
+
+.field .hits {
+  stroke: var(--sp-red);
+  stroke-width: 7;
+  animation: show 0.35s 1.8s ease-out backwards;
+}
+
+.plate .key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.75rem;
+  margin: 1rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-weight: 600;
+  color: var(--sp-ink-1);
+}
+
+.key li {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0;
+  animation: show 0.4s calc(var(--i) * 0.9s) ease-out backwards;
+}
+
+.key li::before {
+  content: '';
+  width: 3px;
+  height: 1.05rem;
+  background: var(--sp-field);
+  transform: rotate(9deg);
+}
+
+.key li:nth-child(2)::before {
+  width: 4px;
+  background: var(--sp-ink-1);
+}
+
+.key li:nth-child(3)::before {
+  width: 6px;
+  background: var(--sp-red);
+}
+
+@keyframes recede {
+  from {
+    opacity: 1;
+  }
+}
+
+@keyframes show {
+  from {
+    opacity: 0;
+  }
+}
+
+/* --- Session memory --- */
+.replies {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1.5rem 2.5rem;
+}
+
+.reply {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.reply b {
+  margin-bottom: 0.3rem;
+  color: var(--sp-ink-1);
+}
+
+.line {
+  height: 11px;
+  border-radius: 2px;
+  background: var(--sp-ink-1);
+  transform-origin: 0 50%;
+  animation: printLine 0.35s calc(var(--i) * 0.14s) ease-out backwards;
+}
+
+.fresh {
+  background: var(--sp-red);
+  animation-delay: calc(1.5s + var(--i) * 0.14s);
+}
+
+.reference {
+  max-width: 100%;
+  font-size: 0.8125rem;
+  transform-origin: 0 50%;
+  animation: fold 0.5s 0.9s cubic-bezier(0.2, 1, 0.3, 1) backwards;
+}
+
+@keyframes printLine {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes fold {
+  from {
+    opacity: 0;
+    transform: scaleY(2.4);
+  }
+}
+
+/* --- Hook --- */
+.plate .calls {
+  display: grid;
+  gap: 0.9rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.calls li {
+  display: grid;
+  grid-template-columns: minmax(0, 15rem) minmax(2rem, 1fr) 7.5rem;
+  align-items: center;
+  gap: 1rem;
+  margin: 0;
+}
+
+.calls code {
+  justify-self: start;
+  font-size: 0.875rem;
+}
+
+.wire {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  background: linear-gradient(var(--sp-border-strong), var(--sp-border-strong)) 0 50% / 100%
+    2px no-repeat;
+}
+
+.wire::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--sp-wait);
+  transform-origin: 0 50%;
+  animation: printLine 0.7s calc(0.2s + var(--i) * 0.45s) cubic-bezier(0.5, 0, 0.3, 1) backwards;
+}
+
+.redirected .wire::after {
+  background: var(--sp-red);
+}
+
+.end {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  color: var(--sp-ink-3);
+  animation: arrive 0.3s calc(0.8s + var(--i) * 0.45s) cubic-bezier(0.2, 1.3, 0.4, 1) backwards;
+}
+
+.redirected .end {
+  color: var(--sp-red-ink);
+}
+
+.end svg {
+  width: 1.3rem;
+  height: 1.25rem;
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: scale(1.5);
+  }
+}
+
+@container (max-width: 560px) {
+  .replies {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .calls li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.4rem 1rem;
+  }
+
+  .calls .wire {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+}
+
+/* --- Numbers --- */
+.numbers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem clamp(1.75rem, 5vw, 3.25rem);
+  margin: 1.5rem 0 2rem;
+}
+
+.numbers > div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+}
+
+.numbers dd {
+  margin: 0;
+  font-family: var(--sp-font-display);
+  font-size: clamp(3rem, 2.2rem + 3.4vw, 5rem);
+  line-height: 1.12;
+  color: var(--sp-ink-1);
+  animation: slam 0.45s calc(var(--i) * 0.11s) cubic-bezier(0.2, 1.1, 0.3, 1) backwards;
+}
+
+.numbers > div:first-child dd {
+  color: var(--sp-red-ink);
+}
+
+.numbers dt {
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--sp-ink-1);
+}
+
+.numbers small {
+  display: block;
+  margin-top: 0.15rem;
+  font-size: 0.875rem;
+  font-weight: 400;
+}
+
+@keyframes slam {
+  from {
+    opacity: 0;
+    transform: translateY(0.3em) scale(1.1);
+  }
+}
+
+/* --- Next pages --- */
+.next {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 2px;
+  max-width: none !important; /* over the prose measure in custom.css */
+  margin: 1.5rem 0 2rem;
+  padding: 0;
+  list-style: none;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.next li {
+  margin: 0;
+}
+
+.nextCell {
+  height: 100%;
+  min-height: 7.5rem;
+  padding: 1.1rem 1.25rem;
+  background: var(--sp-surface);
+}
+
+.nextCell b,
+.nextCell > span:not([aria-hidden]) {
+  display: block;
+}
+
+.nextCell b {
+  color: var(--sp-ink-1);
+  font-size: 1.375rem;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+.nextCell > span:not([aria-hidden]) {
+  max-width: 24ch;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  color: var(--sp-ink-3);
+}
+
+.nextPaw {
+  position: absolute;
+  right: 0.9rem;
+  bottom: 0.8rem;
+  width: 2.1rem;
+  height: 2rem;
+  color: var(--sp-border-strong);
+  transform: rotate(24deg);
+  transition: transform 0.45s cubic-bezier(0.2, 1.3, 0.4, 1), color 0.2s ease;
+}
+
+@media (hover: hover) {
+  .nextCell:hover b,
+  .nextCell:hover > span:not([aria-hidden]) {
+    color: var(--sp-on-blood);
+  }
+
+  .nextCell:hover .nextPaw {
+    transform: rotate(8deg) scale(1.3);
+  }
+}
+
+/* --- Glossary --- */
+.terms {
+  margin: 0 0 2.5rem;
+}
+
+.terms > div {
+  display: grid;
+  grid-template-columns: minmax(0, 13rem) minmax(0, 1fr);
+  gap: 0.35rem 2rem;
+  align-items: baseline;
+  padding: 1.35rem 0;
+  border-top: 1px solid var(--sp-border-strong);
+  scroll-margin-top: calc(var(--ifm-navbar-height) + 1rem);
+}
+
+.terms > div:last-child {
+  border-bottom: 1px solid var(--sp-border-strong);
+}
+
+.terms dt {
+  font-family: var(--sp-font-display);
+  font-size: clamp(1.75rem, 1.5rem + 1vw, 2.25rem);
+  font-weight: 400;
+  line-height: 1.15;
+  text-transform: uppercase;
+  color: var(--sp-ink-1);
+}
+
+.terms dd {
+  max-width: 62ch;
+  margin: 0;
+}
+
+.terms dd > :last-child {
+  margin-bottom: 0;
+}
+
+.terms > div:target dt {
+  color: var(--sp-red-ink);
+}
+
+@media screen and (max-width: 640px) {
+  .terms > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .plate {
+    padding: 1.15rem 1.1rem 1rem;
+  }
+}
+
+/* --- Playback --- */
+.plate:not([data-seen]) *,
+.plate:not([data-seen]) *::after,
+.numbers:not([data-seen]) dd {
+  animation-play-state: paused !important;
+}
+
+@media print, (scripting: none), (prefers-reduced-motion: reduce) {
+  .plate *,
+  .plate *::after,
+  .numbers dd {
+    animation: none !important;
+  }
+
+  .nextPaw {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .plate,
+  .nextCell {
+    border: 1px solid CanvasText;
+  }
+
+  .line,
+  .wire::after {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+
+  .fresh,
+  .redirected .wire::after {
+    background: Highlight;
+  }
+}

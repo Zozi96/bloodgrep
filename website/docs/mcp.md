@@ -58,6 +58,8 @@ proven unchanged come back as references, such as
 Files that changed since then are flagged and their lines sent again.
 Without proof, for instance after a daemon restart, everything is sent.
 
+<SessionMemoryFigure />
+
 - `seen`: `refs` (default), `delta` (known lines are only counted) or
   `full` (send everything again). `SPOOR_SEEN` in the server's environment
   sets the default; `full` turns this off.

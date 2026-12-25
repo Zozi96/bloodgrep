@@ -65,8 +65,18 @@ spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 Patterns that start with a dash work two ways:
 `spoor search -- '-foo' <repo>` or `spoor search '[-]foo' <repo>`.
 
-Defaults: `--budget 2000`, `--max-per-file 5`, `--max-files 30`,
-`--max-line-chars 180`; `0` means unlimited for each. Passing `--scan`
+## Defaults
+
+<Numbers
+  items={[
+    {value: '2,000', label: 'tokens', note: <code>--budget</code>},
+    {value: '5', label: 'matches per file', note: <code>--max-per-file</code>},
+    {value: '30', label: 'files', note: <code>--max-files</code>},
+    {value: '180', label: 'characters per line', note: <code>--max-line-chars</code>},
+  ]}
+/>
+
+`0` means unlimited for each. Passing `--scan`
 together with `--index` is a usage error (exit 2), and so is a missing
 search path: a nonexistent root is never silently treated as an empty
 result.
@@ -75,10 +85,15 @@ When nothing matches, notes on stderr (with `--json`, the keys `diagnostics`
 and `suggestions`) say how many files were skipped and why, and which
 similar names do match.
 
-Exit codes: search `0` = matches found, `1` = no matches, `2` = error.
-Other commands: `0` = ok, `1` = failed / nothing to report, `2` = usage error.
+## Exit codes
 
-Environment variables:
+| Code | Search | Other commands |
+|---|---|---|
+| `0` | Matches found | Ok |
+| `1` | No matches | Failed, or nothing to report |
+| `2` | Error | Usage error |
+
+## Environment variables
 
 | Variable | Meaning | Default |
 |---|---|---|

@@ -26,6 +26,14 @@
   /* The brand paw as a mask */
   --sp-paw: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='8 10 84 80'%3E%3Cellipse cx='17.5' cy='43' rx='8.2' ry='12.2' transform='rotate(-26 17.5 43)'/%3E%3Cellipse cx='38' cy='25.5' rx='8.6' ry='13.2' transform='rotate(-10 38 25.5)'/%3E%3Cellipse cx='62' cy='25.5' rx='8.6' ry='13.2' transform='rotate(10 62 25.5)'/%3E%3Cellipse cx='82.5' cy='43' rx='8.2' ry='12.2' transform='rotate(26 82.5 43)'/%3E%3Cpath d='M50 45C62 45 71 57 75 71C78 81.5 71 89 61 87C56 86 54 83 50 83C46 83 44 86 39 87C29 89 22 81.5 25 71C29 57 38 45 50 45Z'/%3E%3C/svg%3E");
 
+  /* Worn rubber-stamp edges, one per cut. Depth is in em, so it follows the type.
+     Clip paths, not SVG turbulence filters: WebKit runs those on the CPU, again
+     for every frame the stamp is part of. */
+  --sp-cut-1: polygon(0% 0.091em, 2.5% 0, 6.8% 0.018em, 9.4% 0.018em, 12.5% 0.035em, 15.8% 0.035em, 20.3% 0, 23.5% 0, 25.8% 0, 29.6% 0, 33.5% 0, 36.0% 0.07em, 39.4% 0.07em, 42.5% 0.07em, 46.7% 0, 49.9% 0.018em, 53.1% 0.018em, 57.1% 0, 59.6% 0.053em, 63.8% 0.018em, 65.9% 0, 69.3% 0.018em, 74.3% 0, 76.8% 0.053em, 79.6% 0.053em, 83.5% 0.053em, 85.8% 0.035em, 89.9% 0.018em, 92.5% 0.018em, 97.0% 0.018em, 100% 0.091em, calc(100% - 0.053em) 14.0%, calc(100% - 0.053em) 29.4%, calc(100% - 0.053em) 42.5%, calc(100% - 0.053em) 56.3%, calc(100% - 0.053em) 71.5%, calc(100% - 0.053em) 85.4%, 100% calc(100% - 0.091em), 96.4% calc(100% - 0.07em), 93.0% calc(100% - 0.035em), 91.0% calc(100% - 0.035em), 85.9% calc(100% - 0.035em), 84.2% calc(100% - 0.018em), 80.2% 100%, 76.9% 100%, 73.4% 100%, 69.1% calc(100% - 0.053em), 66.5% 100%, 62.5% calc(100% - 0.035em), 59.8% calc(100% - 0.035em), 57.3% calc(100% - 0.07em), 53.8% calc(100% - 0.053em), 50.9% calc(100% - 0.053em), 46.3% calc(100% - 0.053em), 43.2% 100%, 39.4% calc(100% - 0.053em), 37.0% 100%, 32.6% 100%, 30.4% calc(100% - 0.018em), 26.2% 100%, 24.0% 100%, 19.9% 100%, 17.5% calc(100% - 0.035em), 12.6% calc(100% - 0.035em), 9.1% calc(100% - 0.035em), 6.4% calc(100% - 0.035em), 4.1% calc(100% - 0.035em), 0% calc(100% - 0.091em), 0.018em 86.3%, 0.018em 71.9%, 0 56.6%, 0 43.5%, 0 29.1%, 0 14.5%);
+  --sp-cut-2: polygon(0% 0.091em, 3.4% 0, 6.4% 0.035em, 9.3% 0.053em, 13.2% 0.018em, 17.3% 0.018em, 20.8% 0.018em, 22.7% 0.053em, 25.9% 0, 29.1% 0.07em, 32.5% 0, 37.2% 0, 41.0% 0.07em, 44.0% 0.053em, 47.6% 0.053em, 50.2% 0.053em, 53.1% 0, 56.7% 0.07em, 59.0% 0.035em, 63.5% 0.035em, 66.7% 0.053em, 70.7% 0.053em, 72.8% 0.053em, 76.6% 0.035em, 80.3% 0.035em, 83.3% 0.035em, 87.1% 0.018em, 89.6% 0.018em, 92.5% 0.018em, 95.9% 0.035em, 100% 0.091em, 100% 13.6%, 100% 28.7%, 100% 42.9%, 100% 57.3%, calc(100% - 0.07em) 70.7%, calc(100% - 0.053em) 86.2%, 100% calc(100% - 0.091em), 96.4% calc(100% - 0.07em), 93.2% calc(100% - 0.018em), 89.1% calc(100% - 0.053em), 87.0% calc(100% - 0.07em), 84.3% 100%, 79.9% 100%, 77.0% calc(100% - 0.035em), 72.9% 100%, 70.0% 100%, 66.6% 100%, 64.1% calc(100% - 0.035em), 60.7% calc(100% - 0.035em), 56.2% calc(100% - 0.07em), 53.6% calc(100% - 0.07em), 50.5% calc(100% - 0.07em), 47.3% calc(100% - 0.053em), 42.6% calc(100% - 0.053em), 39.6% 100%, 37.0% calc(100% - 0.018em), 33.4% calc(100% - 0.018em), 29.7% calc(100% - 0.053em), 27.5% calc(100% - 0.07em), 23.6% calc(100% - 0.035em), 20.3% calc(100% - 0.035em), 15.8% calc(100% - 0.035em), 14.1% calc(100% - 0.035em), 10.7% 100%, 6.5% 100%, 2.9% calc(100% - 0.07em), 0% calc(100% - 0.091em), 0.053em 85.6%, 0.018em 71.3%, 0 57.5%, 0.035em 43.0%, 0 29.0%, 0 14.5%);
+  --sp-cut-3: polygon(0% 0.091em, 2.6% 0, 6.7% 0, 9.3% 0, 12.4% 0, 16.7% 0, 19.4% 0.035em, 22.4% 0, 26.5% 0, 29.8% 0.018em, 32.8% 0, 37.0% 0.053em, 40.7% 0, 42.6% 0, 46.4% 0, 50.7% 0.053em, 52.8% 0.053em, 57.1% 0.053em, 60.6% 0.07em, 63.0% 0.018em, 66.6% 0.035em, 69.6% 0.035em, 74.3% 0.07em, 76.3% 0.07em, 80.9% 0.053em, 82.9% 0.053em, 87.5% 0, 90.9% 0.07em, 92.9% 0.07em, 95.9% 0, 100% 0.091em, calc(100% - 0.07em) 14.0%, calc(100% - 0.035em) 28.3%, 100% 42.5%, calc(100% - 0.018em) 56.4%, 100% 72.2%, 100% 86.5%, 100% calc(100% - 0.091em), 95.7% calc(100% - 0.018em), 93.8% calc(100% - 0.018em), 89.6% 100%, 86.1% 100%, 82.8% 100%, 79.2% calc(100% - 0.07em), 76.8% calc(100% - 0.053em), 74.2% calc(100% - 0.053em), 70.6% calc(100% - 0.053em), 66.3% calc(100% - 0.035em), 63.6% calc(100% - 0.07em), 59.8% calc(100% - 0.053em), 57.1% calc(100% - 0.053em), 53.7% calc(100% - 0.053em), 50.9% calc(100% - 0.053em), 47.4% calc(100% - 0.053em), 43.5% 100%, 39.4% calc(100% - 0.035em), 35.9% 100%, 34.3% 100%, 29.5% 100%, 26.9% 100%, 23.3% 100%, 20.0% calc(100% - 0.053em), 16.2% calc(100% - 0.053em), 13.3% 100%, 9.4% 100%, 6.9% 100%, 2.9% 100%, 0% calc(100% - 0.091em), 0 85.2%, 0.018em 71.6%, 0.018em 56.7%, 0.035em 42.4%, 0.035em 29.2%, 0 14.3%);
+  --sp-cut-4: polygon(0% 0.091em, 4.3% 0.07em, 7.3% 0.07em, 10.2% 0.035em, 13.1% 0.053em, 16.8% 0.053em, 19.9% 0.053em, 24.0% 0, 26.0% 0, 29.3% 0, 32.9% 0.053em, 35.8% 0, 40.7% 0, 43.4% 0, 47.0% 0.053em, 49.1% 0.053em, 53.2% 0.053em, 57.1% 0.053em, 60.4% 0.07em, 63.9% 0, 66.2% 0.053em, 70.3% 0.053em, 73.7% 0.053em, 77.6% 0.07em, 79.1% 0.07em, 83.5% 0.07em, 87.0% 0, 90.5% 0, 92.6% 0.018em, 96.8% 0.035em, 100% 0.091em, 100% 14.9%, calc(100% - 0.018em) 27.9%, calc(100% - 0.07em) 42.3%, calc(100% - 0.07em) 56.4%, calc(100% - 0.035em) 71.0%, calc(100% - 0.035em) 85.3%, 100% calc(100% - 0.091em), 95.8% 100%, 92.6% calc(100% - 0.053em), 89.5% calc(100% - 0.018em), 86.0% 100%, 82.7% calc(100% - 0.035em), 79.4% calc(100% - 0.07em), 76.0% calc(100% - 0.035em), 72.8% calc(100% - 0.018em), 70.9% calc(100% - 0.053em), 67.4% calc(100% - 0.053em), 64.1% calc(100% - 0.053em), 59.1% calc(100% - 0.053em), 56.4% 100%, 54.3% 100%, 49.4% calc(100% - 0.053em), 47.0% calc(100% - 0.053em), 43.7% calc(100% - 0.053em), 39.4% calc(100% - 0.053em), 36.5% calc(100% - 0.053em), 33.2% calc(100% - 0.053em), 30.2% calc(100% - 0.07em), 26.5% calc(100% - 0.07em), 22.7% calc(100% - 0.07em), 19.2% calc(100% - 0.035em), 16.6% calc(100% - 0.07em), 13.4% calc(100% - 0.07em), 10.8% 100%, 7.6% 100%, 2.6% 100%, 0% calc(100% - 0.091em), 0.07em 86.1%, 0.07em 70.5%, 0 57.6%, 0 43.1%, 0.053em 28.6%, 0.053em 14.5%);
+
   /* Support both schemes at root so System mode and no-JS follow the OS */
   color-scheme: light dark;
   scrollbar-color: var(--sp-scroll-thumb) var(--sp-scroll-track);
@@ -79,7 +87,6 @@ html[data-theme='light'] {
   --sp-void-hatch: #d6d0c5;
 
   /* Chrome, surfaces, shadows & textures */
-  --sp-navbar-bg: rgba(245, 242, 236, 0.92);
   --sp-drawer-bg: #f2eee7;
   --sp-drawer-backdrop: rgba(17, 16, 16, 0.42);
   --sp-drawer-shadow: 12px 0 36px rgba(17, 16, 16, 0.16);
@@ -121,9 +128,6 @@ html[data-theme='light'] {
   --sp-wait: #b3aa9c;
   --sp-field-dim: #cbc3b6;
   --sp-field: #a89e90;
-
-  --sp-grain-opacity: 0.05;
-  --sp-paper-opacity: 0;
 
   /* Infima mappings (light) */
   --ifm-color-primary: #b5122b;
@@ -212,7 +216,6 @@ html[data-theme='light'] {
     --sp-void-hatch: #1f1c1c;
 
     /* Chrome, surfaces, shadows & textures */
-    --sp-navbar-bg: rgba(10, 10, 10, 0.9);
     --sp-drawer-bg: #0d0c0c;
     --sp-drawer-backdrop: rgba(0, 0, 0, 0.78);
     --sp-drawer-shadow: 12px 0 40px rgba(0, 0, 0, 0.75);
@@ -254,9 +257,6 @@ html[data-theme='light'] {
     --sp-wait: #4b4341;
     --sp-field-dim: #332e2d;
     --sp-field: #5d5551;
-
-    --sp-grain-opacity: 0;
-    --sp-paper-opacity: 0.022;
 
     /* Infima mappings (dark) */
     --ifm-color-primary: #f03e56;
@@ -347,7 +347,6 @@ html[data-theme='dark'] {
   --sp-void-hatch: #1f1c1c;
 
   /* Chrome, surfaces, shadows & textures */
-  --sp-navbar-bg: rgba(10, 10, 10, 0.9);
   --sp-drawer-bg: #0d0c0c;
   --sp-drawer-backdrop: rgba(0, 0, 0, 0.78);
   --sp-drawer-shadow: 12px 0 40px rgba(0, 0, 0, 0.75);
@@ -389,9 +388,6 @@ html[data-theme='dark'] {
   --sp-wait: #4b4341;
   --sp-field-dim: #332e2d;
   --sp-field: #5d5551;
-
-  --sp-grain-opacity: 0;
-  --sp-paper-opacity: 0.022;
 
   /* Infima mappings (dark) */
   --ifm-color-primary: #f03e56;
@@ -463,12 +459,29 @@ html[data-theme='dark'] {
 }
 
 html {
-  background: var(--sp-ground);
   scroll-padding-top: calc(var(--ifm-navbar-height) + 1.25rem);
 }
 
+/* Paper tooth: one small opaque tile per scheme with the ground colour printed in
+   (--sp-ground ± a few levels). It is the page background, so scrolling moves
+   pixels that exist already. Fixed noise layers here cost Safari most of a frame.
+   It sits on the root because Docusaurus holds <body> to one screen of height. */
+html {
+  background: var(--sp-ground) url('./grain-light.png') 0 0 / 128px;
+}
+
+html[data-theme='dark'] {
+  background-image: url('./grain-dark.png');
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme]) {
+    background-image: url('./grain-dark.png');
+  }
+}
+
 body {
-  background: var(--sp-ground);
+  background: none;
   color: var(--sp-ink-2);
   font-variant-ligatures: none;
   font-feature-settings: 'calt' 0;
@@ -519,7 +532,7 @@ h3 {
 }
 
 /* ==========================================================================
-   Global Printed-Sheet Grain, SVG Ink Filters & Scroll Progress Bar
+   Page Root & Scroll Progress Bar
    ========================================================================== */
 
 .sp-sheet-root {
@@ -530,30 +543,8 @@ h3 {
   isolation: isolate;
 }
 
-.sp-ink-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.sp-ink-grain {
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  opacity: var(--sp-grain-opacity);
-  background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='260' height='260'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' seed='4'/><feColorMatrix type='saturate' values='0'/><feComponentTransfer><feFuncR type='linear' slope='4' intercept='-1.1'/><feFuncG type='linear' slope='4' intercept='-1.1'/><feFuncB type='linear' slope='4' intercept='-1.1'/></feComponentTransfer></filter><rect width='100%' height='100%' filter='url(%23g)'/></svg>")
-    0 0 / 260px 260px;
-}
-
-.sp-ink-paper {
-  opacity: var(--sp-paper-opacity);
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='260' height='260'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' seed='9'/><feColorMatrix type='saturate' values='0'/><feComponentTransfer><feFuncR type='linear' slope='-4' intercept='2.6'/><feFuncG type='linear' slope='-4' intercept='2.6'/><feFuncB type='linear' slope='-4' intercept='2.6'/></feComponentTransfer></filter><rect width='100%' height='100%' filter='url(%23g)'/></svg>");
-}
-
-/* Scroll-driven crimson ink reading progress bar (progressive enhancement) */
+/* Scroll-driven crimson ink reading progress bar. A desktop extra: on touch
+   screens nothing on the page may be tied to the scroll position. */
 .sp-scroll-progress {
   position: fixed;
   inset: 0 0 auto 0;
@@ -566,7 +557,7 @@ h3 {
   pointer-events: none;
 }
 
-@media (prefers-reduced-motion: no-preference) {
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: scroll()) {
     @keyframes sp-grow-progress {
       from {
@@ -601,7 +592,7 @@ h3 {
 }
 
 .sp-stamp {
-  --sp-stamp-filter: url(#sp-stamp-ink-1);
+  --sp-stamp-cut: var(--sp-cut-1);
   position: relative;
   display: inline-block;
   z-index: 0;
@@ -622,17 +613,17 @@ h3 {
 
 .sp-stamp:nth-of-type(4n + 2),
 .sp-stamp[data-cut='2'] {
-  --sp-stamp-filter: url(#sp-stamp-ink-2);
+  --sp-stamp-cut: var(--sp-cut-2);
 }
 
 .sp-stamp:nth-of-type(4n + 3),
 .sp-stamp[data-cut='3'] {
-  --sp-stamp-filter: url(#sp-stamp-ink-3);
+  --sp-stamp-cut: var(--sp-cut-3);
 }
 
 .sp-stamp:nth-of-type(4n + 4),
 .sp-stamp[data-cut='4'] {
-  --sp-stamp-filter: url(#sp-stamp-ink-4);
+  --sp-stamp-cut: var(--sp-cut-4);
 }
 
 .sp-stamp::before {
@@ -640,9 +631,8 @@ h3 {
   position: absolute;
   z-index: -1;
   inset: 0;
-  border-radius: 2px;
   background: var(--sp-stamp-bg);
-  filter: var(--sp-stamp-filter);
+  clip-path: var(--sp-stamp-cut);
   transition: background-color 0.15s ease;
 }
 
@@ -664,8 +654,8 @@ a.sp-stamp:active::before {
   transition: none;
 }
 
-/* Tracks between sections. Each print lands as the page scrolls past it;
-   without scroll timelines the whole trail is simply there. */
+/* Tracks between sections. The prints land one after another, once, when the line
+   scrolls into view. With no scripting the whole trail is simply there. */
 .sp-trackline {
   display: flex;
   justify-content: space-between;
@@ -709,78 +699,23 @@ a.sp-stamp:active::before {
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  @supports (animation-timeline: view()) {
-    @keyframes sp-print {
-      from {
-        opacity: 0;
-        scale: 2.1;
-      }
-      40% {
-        opacity: 1;
-      }
-    }
+@keyframes sp-print {
+  from {
+    opacity: 0;
+    scale: 2.1;
+  }
+  40% {
+    opacity: 1;
+  }
+}
 
-    .sp-trackline {
-      view-timeline: --sp-track block;
-    }
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .sp-trackline svg {
+    animation: sp-print 0.36s calc(var(--i) * 0.13s) ease-out backwards;
+  }
 
-    .sp-trackline svg {
-      animation: sp-print 1s ease-out both;
-      animation-timeline: --sp-track;
-    }
-
-    .sp-trackline svg:nth-child(1) {
-      animation-range: cover 8% cover 14%;
-    }
-
-    .sp-trackline svg:nth-child(2) {
-      animation-range: cover 11% cover 17%;
-    }
-
-    .sp-trackline svg:nth-child(3) {
-      animation-range: cover 15% cover 21%;
-    }
-
-    .sp-trackline svg:nth-child(4) {
-      animation-range: cover 18% cover 24%;
-    }
-
-    .sp-trackline svg:nth-child(5) {
-      animation-range: cover 22% cover 28%;
-    }
-
-    .sp-trackline svg:nth-child(6) {
-      animation-range: cover 25% cover 31%;
-    }
-
-    .sp-trackline svg:nth-child(7) {
-      animation-range: cover 28% cover 34%;
-    }
-
-    .sp-trackline svg:nth-child(8) {
-      animation-range: cover 32% cover 38%;
-    }
-
-    .sp-trackline svg:nth-child(9) {
-      animation-range: cover 35% cover 41%;
-    }
-
-    .sp-trackline svg:nth-child(10) {
-      animation-range: cover 39% cover 45%;
-    }
-
-    .sp-trackline svg:nth-child(11) {
-      animation-range: cover 42% cover 48%;
-    }
-
-    .sp-trackline svg:nth-child(12) {
-      animation-range: cover 45% cover 51%;
-    }
-
-    .sp-trackline svg:nth-child(13) {
-      animation-range: cover 49% cover 55%;
-    }
+  .sp-trackline:not([data-seen]) svg {
+    animation-play-state: paused;
   }
 }
 
@@ -802,6 +737,11 @@ a.sp-stamp:active::before {
   left: var(--x);
   width: var(--w);
   height: var(--h);
+}
+
+.sp-drips b {
+  position: absolute;
+  inset: 0;
   background: currentColor;
   border-radius: 0 0 calc(var(--w) / 2) calc(var(--w) / 2);
 }
@@ -842,23 +782,20 @@ a.sp-stamp:active::before {
   .sp-drips i:nth-child(7) { display: none; }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  @supports (animation-timeline: view()) {
-    @keyframes sp-run {
-      from {
-        height: 18px;
-      }
-    }
+/* Each run slides out from behind the band: the box above clips it */
+@keyframes sp-run {
+  from {
+    transform: translateY(calc(18px - 100%));
+  }
+}
 
-    .sp-drips i {
-      animation: sp-run linear both;
-      animation-timeline: view();
-      animation-range: entry 0% cover 55%;
-    }
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .sp-drips b {
+    animation: sp-run 2.6s calc(var(--i) * 0.17s) cubic-bezier(0.3, 0, 0.15, 1) backwards;
+  }
 
-    .sp-drips {
-      overflow: clip;
-    }
+  .sp-drips:not([data-seen]) b {
+    animation-play-state: paused;
   }
 }
 
@@ -965,9 +902,7 @@ a.sp-stamp:active::before {
   position: absolute;
   inset: 0;
   z-index: -1;
-  background: var(--sp-navbar-bg);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
+  background: var(--sp-ground);
   pointer-events: none;
 }
 
@@ -1073,8 +1008,6 @@ a.sp-stamp:active::before {
   height: 100dvh;
   z-index: 1;
   background: var(--sp-drawer-backdrop);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
 }
 
 .navbar-sidebar {
@@ -1272,7 +1205,11 @@ a.sp-stamp:active::before {
   letter-spacing: -0.02em;
 }
 
-/* Rule above each section, inked in as it scrolls into view */
+.theme-doc-markdown > header + h2 {
+  margin-top: 1.5rem;
+}
+
+/* Rule above each section, inked in when it scrolls into view */
 .theme-doc-markdown h2::before {
   content: '';
   position: absolute;
@@ -1290,29 +1227,125 @@ a.sp-stamp:active::before {
     }
   }
 
-  .theme-doc-markdown > header,
-  .theme-doc-markdown > h1,
   .theme-doc-markdown > header ~ :nth-child(-n + 4) {
-    animation: sp-page-in 0.45s cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
+    animation: sp-page-in 0.45s 0.07s cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
   }
+}
 
-  .theme-doc-markdown > header ~ :nth-child(-n + 4) {
-    animation-delay: 0.07s;
-  }
-
-  @supports (animation-timeline: view()) {
-    @keyframes sp-rule {
-      from {
-        transform: scaleX(0);
-      }
-    }
-
-    .theme-doc-markdown h2::before {
-      animation: sp-rule linear both;
-      animation-timeline: view();
-      animation-range: entry 0% cover 28%;
+/* Marks ink in once, when lib/motion.ts says they are in view */
+@media screen and (prefers-reduced-motion: no-preference) {
+  @keyframes sp-rule {
+    from {
+      transform: scaleX(0);
     }
   }
+
+  @keyframes sp-draw-down {
+    from {
+      transform: scaleY(0);
+    }
+  }
+
+  @keyframes sp-land {
+    from {
+      opacity: 0;
+      transform: scale(1.9) rotate(-40deg);
+    }
+  }
+
+  @keyframes sp-row {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+  }
+
+  @keyframes sp-stamp {
+    from {
+      opacity: 0;
+      transform: scale(1.8) rotate(-7deg);
+    }
+    60% {
+      opacity: 1;
+      transform: scale(0.95);
+    }
+  }
+
+  [data-ink='wait']:is(h2)::before,
+  [data-ink='wait'].rtTable tbody tr:nth-child(-n + 11),
+  [data-ink='wait'].alert [class*='admonitionIcon'],
+  [data-ink='wait'].archStep::before,
+  [data-ink='wait'].archStep .archBadge,
+  [data-ink='wait'].sp-stamp {
+    opacity: 0;
+  }
+
+  [data-ink='in']:is(h2)::before {
+    animation: sp-rule 0.7s cubic-bezier(0.3, 0, 0.1, 1) backwards;
+  }
+
+  /* The rows further down are below the fold when the table arrives */
+  [data-ink='in'].rtTable tbody tr:nth-child(-n + 11) {
+    animation: sp-row 0.35s calc(var(--row) * 0.045s) ease-out backwards;
+  }
+
+  [data-ink='in'].alert [class*='admonitionIcon'] {
+    animation: sp-land 0.45s 0.1s cubic-bezier(0.2, 1.2, 0.4, 1) backwards;
+  }
+
+  [data-ink='in'].archStep::before {
+    animation: sp-draw-down 0.5s 0.25s ease-out backwards;
+  }
+
+  [data-ink='in'].archStep .archBadge {
+    animation: sp-land 0.4s ease-out backwards;
+  }
+
+  [data-ink='in'].sp-stamp {
+    animation: sp-stamp 0.42s 0.12s cubic-bezier(0.2, 1.2, 0.4, 1) backwards;
+  }
+
+  .rtTable tbody tr:nth-child(1) { --row: 0; }
+  .rtTable tbody tr:nth-child(2) { --row: 1; }
+  .rtTable tbody tr:nth-child(3) { --row: 2; }
+  .rtTable tbody tr:nth-child(4) { --row: 3; }
+  .rtTable tbody tr:nth-child(5) { --row: 4; }
+  .rtTable tbody tr:nth-child(6) { --row: 5; }
+  .rtTable tbody tr:nth-child(7) { --row: 6; }
+  .rtTable tbody tr:nth-child(8) { --row: 7; }
+  .rtTable tbody tr:nth-child(9) { --row: 8; }
+  .rtTable tbody tr:nth-child(10) { --row: 9; }
+  .rtTable tbody tr:nth-child(11) { --row: 10; }
+}
+
+/* Prints instead of bullets */
+.theme-doc-markdown > ul:not([class]) {
+  padding-inline-start: 1.75rem;
+  list-style: none;
+}
+
+.theme-doc-markdown > ul:not([class]) > li {
+  position: relative;
+}
+
+.theme-doc-markdown > ul:not([class]) > li + li {
+  margin-top: 0.7rem;
+}
+
+.theme-doc-markdown > ul:not([class]) > li::before {
+  content: '';
+  position: absolute;
+  left: -1.75rem;
+  top: 0.42em;
+  width: 1rem;
+  height: 1rem;
+  background: var(--sp-red);
+  mask: var(--sp-paw) center / contain no-repeat;
+  transform: rotate(82deg);
+}
+
+.theme-doc-markdown > ul:not([class]) > li:nth-child(2n)::before {
+  transform: rotate(98deg) translateX(0.15rem);
 }
 
 .hash-link {
@@ -1389,6 +1422,45 @@ a.sp-stamp:active::before {
   transform: none;
 }
 
+/* A print on the side you are heading to */
+.pagination-nav__link::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  right: 1.1rem;
+  top: calc(50% - 1.15rem);
+  width: 2.3rem;
+  height: 2.3rem;
+  background: var(--sp-border-strong);
+  mask: var(--sp-paw) center / contain no-repeat;
+  transform: rotate(76deg);
+  transition: transform 0.45s cubic-bezier(0.2, 1.3, 0.4, 1), background-color 0.2s ease;
+}
+
+.pagination-nav__link--next {
+  padding-inline-end: 4.25rem;
+  text-align: start;
+}
+
+.pagination-nav__link--prev {
+  padding-inline-start: 4.25rem;
+}
+
+.pagination-nav__link--prev::after {
+  right: auto;
+  left: 1.1rem;
+  transform: rotate(-76deg);
+}
+
+.pagination-nav__link:is(:hover, :focus-visible)::after {
+  background: var(--sp-on-blood);
+  transform: translateX(0.35rem) rotate(90deg) scale(1.2);
+}
+
+.pagination-nav__link--prev:is(:hover, :focus-visible)::after {
+  transform: translateX(-0.35rem) rotate(-90deg) scale(1.2);
+}
+
 .pagination-nav__sublabel,
 .pagination-nav__label {
   transition: color 0.2s ease;
@@ -1418,6 +1490,10 @@ a.sp-stamp:active::before {
   .pagination-nav {
     grid-template-columns: 1fr;
     gap: 0.75rem;
+  }
+
+  .pagination-nav__link--next {
+    grid-column: 1;
   }
 }
 
@@ -1794,7 +1870,7 @@ pre code {
   padding-bottom: 0;
 }
 
-/* The run between two stops draws itself as you read down */
+/* The run between two stops draws itself when you reach it */
 .archStep:not(:last-child)::before {
   content: '';
   position: absolute;
@@ -1847,32 +1923,39 @@ pre code {
   line-height: 1.6;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  @supports (animation-timeline: view()) {
-    @keyframes sp-draw-down {
-      from {
-        transform: scaleY(0);
-      }
-    }
+/* The same trail laid across the column (install steps) */
+@media screen and (min-width: 768px) {
+  .archFlow--across {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
 
-    @keyframes sp-land {
-      from {
-        opacity: 0;
-        transform: scale(1.9) rotate(-40deg);
-      }
-    }
+  .archFlow--across .archStep {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 0.5rem;
+    padding: 0 1.25rem 0 0;
+  }
 
-    .archStep::before {
-      animation: sp-draw-down linear both;
-      animation-timeline: view();
-      animation-range: entry 60% cover 40%;
-    }
+  .archFlow--across .archStep:not(:last-child)::before {
+    left: 2.75rem;
+    right: 0;
+    top: 1.375rem;
+    bottom: auto;
+    width: auto;
+    height: 3px;
+    margin: -1.5px 0 0;
+    transform-origin: 0 50%;
+  }
 
-    .archBadge {
-      animation: sp-land ease-out both;
-      animation-timeline: view();
-      animation-range: entry 0% cover 16%;
-    }
+  .archFlow--across .archStep[data-ink='in']::before {
+    animation-name: sp-rule;
+    animation-delay: calc(0.25s + var(--i) * 0.3s);
+  }
+
+  .archFlow--across .archStep[data-ink='in'] .archBadge {
+    animation-delay: calc(var(--i) * 0.3s);
   }
 }
 
@@ -1950,20 +2033,18 @@ html[data-ink-spread]::view-transition-new(root) {
   .navbar__logo,
   .table-of-contents__link,
   .pagination-nav__link::before,
+  .pagination-nav__link::after,
   .sp-stamp::before {
     transition: none !important;
   }
 }
 
 @media (forced-colors: active) {
-  .sp-ink-grain,
-  .sp-ink-paper,
   .sp-scroll-progress {
     display: none;
   }
 
   .sp-stamp::before {
-    filter: none;
     background: Highlight;
   }
 
@@ -1995,8 +2076,6 @@ html[data-ink-spread]::view-transition-new(root) {
 }
 
 @media print {
-  .sp-ink-grain,
-  .sp-ink-paper,
   .sp-scroll-progress {
     display: none;
   }

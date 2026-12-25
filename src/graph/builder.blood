@@ -623,35 +623,49 @@ priv fn EdgeList.record(mut l: EdgeList, from: u32, to: u32, line: u32, conf: u8
     l.items.push((edge_key(from, to), (confidence_rank(conf).to_u64() << 40) | (line.to_u64() << 8) | conf.to_u64()))
 }
 
-/// Sort the edges after the first `from`, and keep the best of those between
+/// Sort the edges after the first `start`, and keep the best of those between
 /// the same two.
-priv fn EdgeList.settle(mut l: EdgeList, from: u64) {
+priv fn EdgeList.settle(mut l: EdgeList, start: u64) {
     let n: u64 = l.items.len()
-    let clean: u64 = from + 1u64
-    while clean < n && l.items[clean].0 > l.items[clean - 1u64].0 { clean += 1u64 }
-    if clean >= n { return }
-    if n - from <= 32u64 {
-        for i in clean..n {
-            let e: (u64, u64) = l.items[i]
-            let k: u64 = i
-            while k > from && (l.items[k - 1u64].0 > e.0 || l.items[k - 1u64].0 == e.0 && l.items[k - 1u64].1 > e.1) {
-                l.items[k] = l.items[k - 1u64]
-                k -= 1u64
-            }
-            l.items[k] = e
+    // They come in the order of the calls, so those from one definition are
+    // mostly together, and one definition after the other.
+    let lo: u64 = start
+    while lo < n {
+        let from: u64 = l.items[lo].0 >> 32
+        let hi: u64 = lo + 1u64
+        while hi < n && l.items[hi].0 >> 32 == from { hi += 1u64 }
+        if hi < n && l.items[hi].0 >> 32 < from {
+            std.slice.sort(mut l.items.slice_mut(start, n))
+            break
         }
-    } else {
-        std.slice.sort(mut l.items.slice_mut(from, n))
+        l.sort_few(lo, hi)
+        lo = hi
     }
-    let w: u64 = from + 1u64
-    for i in from + 1u64..n {
+    let w: u64 = start
+    for i in start..n {
         let e: (u64, u64) = l.items[i]
-        if e.0 != l.items[w - 1u64].0 {
+        if w == start || e.0 != l.items[w - 1u64].0 {
             l.items[w] = e
             w += 1u64
         }
     }
     l.items.truncate(w)
+}
+
+priv fn EdgeList.sort_few(mut l: EdgeList, lo: u64, hi: u64) {
+    if hi - lo > 32u64 {
+        std.slice.sort(mut l.items.slice_mut(lo, hi))
+        return
+    }
+    for i in lo + 1u64..hi {
+        let e: (u64, u64) = l.items[i]
+        let k: u64 = i
+        while k > lo && (l.items[k - 1u64].0 > e.0 || l.items[k - 1u64].0 == e.0 && l.items[k - 1u64].1 > e.1) {
+            l.items[k] = l.items[k - 1u64]
+            k -= 1u64
+        }
+        l.items[k] = e
+    }
 }
 
 /// `(from, to, line, confidence)`
@@ -1036,7 +1050,7 @@ priv struct NodeBytes {
 
 priv fn encode_nodes(files: Vec<RawFileGraph>, order: Vec<u64>, idx: ResolverIndex) -> NodeBytes {
     let def_count: u64 = idx.keys.len()
-    let intern: Interner = Interner.new()
+    let intern: Interner = Interner.with_room(files.len() + idx.names.len())
     let files_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(files.len() * FILE_NODE_LEN)
     for i in order {
         let path_off: u32 = intern.intern(norm_rel_path(files[i].rel))

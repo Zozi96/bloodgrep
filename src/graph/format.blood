@@ -515,11 +515,12 @@ pub struct Interner {
     at: Vec<u32>,
 }
 
-pub fn Interner.new() -> Interner {
+/// For about so many strings.
+pub fn Interner.with_room(strings: u64) -> Interner {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     // Offset 0 always holds the empty string `""` (length 0).
     buf.push_u16_le(0u16)
-    Interner { buf: buf, names: spoor.symbols.NameTable {}, at: [0u32] }
+    Interner { buf: buf, names: spoor.symbols.NameTable.with_room(strings), at: [0u32] }
 }
 
 pub fn Interner.intern(mut it: Interner, s: str) -> u32 {

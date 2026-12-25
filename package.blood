@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "spoor.main"
     ffi: Ffi {
-        symbols: ["setsockopt"]
+        symbols: ["mallopt", "setsockopt"]
     }
     deps: [Dep { name: "regex", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }, Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }]
 }

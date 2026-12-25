@@ -64,7 +64,7 @@ jobs:
 
       - name: Test what works
         run: |
-          set -u
+          set +e -u
           logs="$RUNNER_TEMP/logs"; mkdir -p "$logs"
           tmp=$(cygpath -m "$RUNNER_TEMP"); repo="$tmp/small"
           { echo "| Check | Result | Last line |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"

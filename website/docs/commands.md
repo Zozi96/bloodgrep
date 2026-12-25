@@ -22,10 +22,10 @@ spoor drop <repo>
     detach from daemon and delete the index
 spoor daemon start [--cache-mb N] | stop | status
 spoor setup [--agent LIST|all] [--scope user|project]
-                [--dir PATH] [--dry-run] [--remove]
+                [--dir PATH] [--allow-tools] [--dry-run] [--remove]
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
-    grep redirect, advisory pre-edit fan-out check, scoped compact forget, and <250-token hot map
+    search redirect, notes on edits and deletes, scoped compact forget, and <250-token hot map
 spoor mcp [--timeout 30]
     MCP server on stdio (7 tools)
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
@@ -56,7 +56,7 @@ spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 | `--files-only` | File paths with counts and an omitted-matches notice |
 | `-l`, `--files-with-matches` | Plain path per line, early exit |
 | `--scan` | Force a plain parallel scan |
-| `--index` | Use the index even below the 2,000-file threshold |
+| `--index` | Use the index even below the 500-file threshold |
 | `--no-daemon` | Read `base.bgi` + `delta.bgi` directly, no daemon |
 | `--fresh` | Force a parallel walk+stat freshness check |
 | `--hidden`, `--no-ignore`, `--include-noise` | Broaden scope beyond index defaults (declares a scan) |

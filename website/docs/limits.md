@@ -19,13 +19,12 @@ README, upfront, on purpose.
   Windows uses portable Blood APIs but has no prebuilt binary and is
   untested in CI.
 - **Line-based text search, not AST and not a full `rg` replacement.**
-  No `--symbols` annotations yet, no context lines (`-A`/`-B`/`-C`), no
-  glob/type filters (`-g`/`--glob`, `-t`/`--type`), no multiline (`-U`),
-  and no PCRE lookaround/backreferences. The regex cap is 4,096 bytes and
-  the `-F` literal cap is 1 MiB. Agent hooks pass unsupported
-  `grep`/`rg` commands through untouched.
+  No replacement output (`--replace`), inverted matches (`-v`) or PCRE
+  lookaround/backreferences. The regex cap is 4,096 bytes and the `-F`
+  literal cap is 1 MiB. Agent hooks pass `grep`/`rg` commands without an
+  equivalent through untouched.
 - **Index, freshness, and cache boundaries.** Unindexed repos below
-  2,000 examinable files scan directly; once indexed, the index is
+  500 examinable files scan directly; once indexed, the index is
   always used. Freshness relies on mtime + size, so an edit that
   preserves both needs `spoor index --rebuild`. Broadened filters
   (`--hidden`, `--no-ignore`, `--include-noise`) and queries without

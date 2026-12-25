@@ -1,5 +1,5 @@
 ---
-description: "The spoor MCP server: search_code, find_symbol, find_references, explore, index_repo, index_status, drop_index, host config, and timeout behavior."
+description: "The spoor MCP server: search_code, find_files, read_code, graph, workspace_changes, edit_code, index_manage, host config, and timeout behavior."
 sidebar_position: 6
 ---
 
@@ -10,13 +10,13 @@ annotated tools:
 
 | Tool | Annotations | Purpose |
 |---|---|---|
-| `search_code` | read-only, idempotent | Full CLI parity: pattern, path, and every search flag (`files_only`, `files_with_matches`, `max_per_file`, `max_files`, `max_line_chars`, `hidden`, `no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`) |
-| `find_symbol` | read-only, idempotent | Where a plain name is defined at query time (0 index bytes), or `outline: true` with a file `path` to list all definitions in order (`spoor.symbols/v1` with `json: true`) |
-| `find_references` | read-only, idempotent | Classified references (`mode: "refs"`), approximate callers (`"callers"`), or approximate callees (`"callees"`) by name with ambiguity disclosed (`spoor.refs/v1` with `json: true`) |
-| `explore` | read-only, idempotent | One-call symbol exploration (default 1,000 tokens / 4,000 B): definitions, callable callees, approximate callers, and key references (`spoor.explore/v1` with `json: true`) |
-| `index_repo` | read-write, idempotent | Build or update `<repo>/.spoor/` and notify the daemon (60 s minimum timeout) |
-| `index_status` | read-only | Index state, pending changes, daemon attachment |
-| `drop_index` | destructive, idempotent | Detach from the daemon and delete `<repo>/.spoor/` |
+| `search_code` | read-only, idempotent | Regex, literal, boolean and proximity search, with every search flag of the CLI |
+| `find_files` | read-only, idempotent | File names, paths, globs and types, straight from daemon memory (`spoor.files/v1` with `json: true`) |
+| `read_code` | read-only, idempotent | One definition, a line window or an outline of a file, with content hashes (`spoor.read/v1`) |
+| `graph` | read-only, idempotent | Symbols and the code graph, by `mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map` |
+| `workspace_changes` | read-only, idempotent | What changed, by `mode`: `files`, `symbols`, or `dangling` references (`spoor.changes/v1`) |
+| `edit_code` | destructive | Rename, replace, edit or insert (`op`); edits of several files are a dry-run diff first |
+| `index_manage` | destructive, idempotent | The index, by `action`: `status`, `build` or `drop` (60 s minimum timeout) |
 
 The `initialize` response carries `instructions` that steer hosts to prefer
 `search_code` with absolute paths on indexed or large repositories, and to
@@ -32,9 +32,11 @@ Point any MCP host at the binary:
 
 `search_code` takes the full parameter set: `pattern`, `path`, `fixed`,
 `ignore_case`, `word`, `budget`, `max_per_file`, `max_files`,
-`max_line_chars`, `files_only`, `files_with_matches`, `hidden`,
-`no_ignore`, `include_noise`, `scan`, `index`, `no_daemon`, `fresh`,
-`json`, `cursor`, `order`, `overview`, `also`, `modified_since`,
+`max_line_chars`, `files_only`, `files_with_matches`, `globs`, `types`,
+`types_not`, `before_context`, `after_context`, `context`, `multiline`,
+`must`, `must_not`, `near_lines`, `expr`, `hidden`, `no_ignore`,
+`include_noise`, `scan`, `index`, `no_daemon`, `fresh`, `json`, `schema`
+(`v2` by default), `cursor`, `order`, `overview`, `also`, `modified_since`,
 `changed_this_session`, `seen`, `session`.
 
 Results are ranked: definitions first, then other code, docs, tests, and
@@ -67,8 +69,8 @@ hook forgets that matching `session_id` (via `SPOOR_SESSION` when set),
 falling back to that repository's seats when anonymous, or all sessions
 if unindexed. In indexed repos with 20+ files, `SessionStart` also emits
 a compact `hot map` (< 250 tokens), and editing a Tier 1 definition
-referenced in 15+ other files emits an advisory (non-blocking) note
-suggesting `explore`. An agent that loses its context without telling
+referenced in 15+ other files adds a note that points to `graph`. It
+neither blocks nor approves the edit. An agent that loses its context without telling
 should pass `seen: "full"`.
 
 ## Timeout protection

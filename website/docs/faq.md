@@ -8,12 +8,11 @@ description: "spoor FAQ: ripgrep scope, stale indexes, the daemon, platforms, th
 ## Is spoor a ripgrep replacement?
 
 For agent-driven search in indexed or large repositories, that is the
-point. It is not a full `rg` replacement: no context lines
-(`-A`/`-B`/`-C`), no glob/type filters, no multiline, no PCRE
-lookaround. See [Status and limits](./limits.md). For one-off searches
+point. It is not a full `rg` replacement: no `--replace`, no inverted
+matches, no PCRE lookaround. See [Status and limits](./limits.md). For one-off searches
 in small unindexed directories it deliberately steps aside and scans
 (or lets your existing tools work: the hook only redirects when an
-index exists or the repo has 2,000+ files).
+index exists or the repo has 500+ files).
 
 ## Can a stale index hide a match?
 No. The index only nominates candidates from stored facts (paths, mtimes,

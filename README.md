@@ -118,27 +118,29 @@ codex plugin marketplace add Zozi96/spoor && codex plugin add spoor@spoor
 npx skills add Zozi96/spoor      # the skill alone
 ```
 
-Hooks send compatible `grep`, `rg` and `find` calls to the index, and session start warms the daemon. They never block an edit and **never index silently**. Setup is reversible with `spoor setup --remove`.
+Hooks send `grep`, `rg` and `find` calls to the index when spoor finds what they would find, and session start warms the daemon. They never block or approve an edit and **never index silently**. Setup is reversible with `spoor setup --remove`.
+
+**Claude Code** asks before each spoor call until you allow it, so until then the hook leaves searches with `Grep`. To allow the five tools that only read, run `spoor setup --agent claude --allow-tools`. Note that `Read(...)` deny rules do not apply to MCP tools. **Codex** runs new hooks only after you approve them in `/hooks`.
 
 <details>
 <summary><strong>What each integration installs, and when hooks activate</strong></summary>
 
 <br>
 
-`spoor` ships embedded offline templates, intelligent `PreToolUse` redirection in indexed repos (any size) or unindexed repos with **≥500 examinable files** (down from 2,000), `Glob`/`find`/`fd` → `find_files` redirection, full `Grep`/`rg` flag capture (`-g`, `-t`, `-T`, `-A/-B/-C`, `-U`), strictly advisory pre-edit fan-out and **Dangling Reference** warnings on file deletion or removed/renamed **Definitions** (never blocks edits), and non-mutating `SessionStart` hooks that warm the daemon and emit a `<250`-token hot map or index hint — **never auto-indexing silently**.
+`spoor` ships embedded offline templates, `PreToolUse` redirection in indexed repos (any size) or unindexed repos with **≥500 examinable files**, `Glob`/`find`/`fd` → `find_files` redirection, full `Grep`/`rg` flag capture (`-g`, `-t`, `-T`, `-A/-B/-C`, `-U`), fan-out and **Dangling Reference** notes on file deletion or removed/renamed **Definitions** (advice that neither blocks nor approves the call), and non-mutating `SessionStart` hooks that warm the daemon and emit a `<250`-token hot map or index hint — **never auto-indexing silently**.
 
 | Agent | MCP (7 tools) | Skill | Rules | `PreToolUse` Redirect & Guardrail | `SessionStart` | Native Bundle |
 |---|:---:|:---:|:---:|---|---|---|
-| **Claude Code** | `~/.claude.json` (`.mcp.json`) | `~/.claude/skills/spoor/` | `~/.claude/rules/spoor.md` | `Grep`, `Glob`, `Bash`, `Edit\|MultiEdit` (advisory) | Warm / hot map / hint | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json` |
-| **Antigravity** | `mcp_config.json` | Plugin skill | `rules/AGENTS.md` | `run_command`, `grep_search`, `replace_file_content` (advisory) | `injectSteps` + hot map | `integrations/antigravity/` (root `hooks.json`) |
-| **Codex** | `config.toml` | `~/.codex/skills/spoor/` | `AGENTS.md` block | `Bash`, `apply_patch` (advisory) | Warm / hot map / hint | `.codex-plugin/`, `.agents/plugins/`, `hooks/codex-hooks.json` |
-| **OpenCode** | `opencode.json(c)` (auto V2/V1) | `skills/spoor/` | Skill + MCP instructions | `tool.execute.before` (JS, advisory edit) | `session.created` | `integrations/opencode/` (`index.js`, zero deps) |
-| **Grok Build** *(TUI + Desktop)* | `config.toml` (+ `~/.cursor/mcp.json`) | `~/.grok/skills/spoor/` | `spoor.md` (+ `.mdc`) | `Bash\|Grep\|Glob\|Edit\|edit_file` (dedup guard) | Silent warm (TUI) | `.cursor-plugin/`, `plugin.json`, `mcp.json` |
-| **Hermes Agent** | `config.yaml` | `$HERMES_HOME/skills/spoor/` | Project `AGENTS.md` block | `pre_tool_call` (Python, advisory edit) | `on_session_start` | `integrations/hermes/` (`__init__.py`, stdlib only) |
+| **Claude Code** | `~/.claude.json` (`.mcp.json`) | `~/.claude/skills/spoor/` | `~/.claude/rules/spoor.md` | `Grep`, `Glob`, `Bash`, `Edit\|MultiEdit\|Write` (note) | Warm / hot map / hint | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json` |
+| **Antigravity** | `mcp_config.json` | Plugin skill | `rules/AGENTS.md` | `run_command`, `grep_search`, `find_by_name`, edits (note) | `injectSteps` + hot map | `integrations/antigravity/` (root `hooks.json`) |
+| **Codex** | `config.toml` | `~/.codex/skills/spoor/` | `AGENTS.md` block | `Bash`, `apply_patch` (note) | Warm / hot map / hint | `.codex-plugin/`, `.agents/plugins/`, `hooks/codex-hooks.json` |
+| **OpenCode** | `opencode.json(c)` (auto V2/V1) | `skills/spoor/` | Skill + MCP instructions | `tool.execute.before` in V1, `ctx.tool.hook` in V2 (note in the tool result) | Hot map in the system prompt | `integrations/opencode/` (`index.js`, zero deps) |
+| **Grok Build** *(TUI + Desktop)* | `config.toml` (+ `~/.cursor/mcp.json`) | `~/.grok/skills/spoor/` | `spoor.md` (+ `.mdc`) | Shell, `grep`, edits (note); searches only in Desktop | Silent warm (TUI), hot map (Desktop) | `.cursor-plugin/`, `hooks/cursor-hooks.json` |
+| **Hermes Agent** | `config.yaml` | `$HERMES_HOME/skills/spoor/` | Project `AGENTS.md` block | `pre_tool_call` (note through `transform_tool_result`) | Silent warm | `integrations/hermes/` (`__init__.py`, stdlib only) |
 
 </details>
 
-Guides: [capability matrix](docs/integrations/README.md) · [let your agent do the setup](docs/integrations/agent-setup.md) · [manual setup](docs/integrations/manual-setup.md) · [design (ADR-0003)](docs/adr/0003-agent-integrations.md) · [Claude Code evals](evals/README.md)
+Guides: [capability matrix](docs/integrations/README.md) · [let your agent do the setup](docs/integrations/agent-setup.md) · [manual setup](docs/integrations/manual-setup.md) · design ([ADR-0003](docs/adr/0003-agent-integrations.md), [ADR-0007](docs/adr/0007-hooks-that-do-not-decide.md)) · [Claude Code evals](evals/README.md)
 
 ## Benchmarks
 
@@ -229,7 +231,7 @@ spoor search <pattern> <repo>                           # ranked/walk search
 spoor search <pattern> <repo> -g '*.py' -T test -C 2    # glob, type, budgeted context
 spoor search -U 'SPAN_START\nSPAN_END' <repo>           # multiline search
 spoor search --expr 'ALPHA AND BETA NOT SKIP' <repo>    # boolean/proximity (--and/--not/--near)
-spoor search <pattern> <repo> --json [--schema v1|v2]   # compact v2 default (or v1 compat)
+spoor search <pattern> <repo> --json [--schema v1|v2]   # v1 default on the CLI, compact v2 in MCP
 spoor search <pattern> <repo> -l | --scan | --no-daemon | --fresh
 spoor files [query] [repo] [-g GLOB] [-t TYPE] [--json] # zero-walk daemon RAM file finder
 spoor read <file[#Lline|:start-end]> [--symbol NAME | --enclosing | --outline] [-C N] [--json]
@@ -274,7 +276,7 @@ spoor edit <file> <symbol> --expected-hash H --body CODE [--insert-after] [--dry
 
 ```sh
 spoor daemon start [--cache-mb N] | stop | status
-spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]
+spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--allow-tools] [--dry-run] [--remove]
 spoor doctor [--agent LIST|all] [--scope user|project] [--dir PATH]
 spoor hook <pre-tool|session-start> [--agent NAME]
 spoor uninstall [--keep-integrations] [--dry-run] [--yes]
@@ -342,8 +344,8 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 - `--include-noise` — also search files excluded by the noise filter (lockfiles, generated files, `node_modules`, …).
 - `--hidden` — also search hidden files and folders (indexed directly in `BGIDX002`).
 - `--no-ignore` — do not apply `.gitignore` rules.
-- `--json` — emit versioned JSON instead of text (`spoor.search/v2` by default; pass `--schema v1` for `spoor.search/v1`), best matches first.
-- `--schema v1|v2` — select JSON output schema (`v2` compact default, `v1` legacy compat with per-match `id`).
+- `--json` — emit versioned JSON instead of text (`spoor.search/v1`; pass `--schema v2` for compact `spoor.search/v2`, the default in MCP), best matches first.
+- `--schema v1|v2` — select JSON output schema (`v1` with per-match `id`, the CLI default, or compact `v2`).
 - `--order ranked|walk|recent` — best matches first, by path, or newest files first. Default: `ranked` for `--json` and MCP, `walk` for plain text.
 - `--also PATTERN` — one more search in the same call and budget, up to 10 in all. `--timeout S` limits such a call.
 - `--modified-since AGE|TIME` — only files changed since then, such as `2h`.
@@ -492,6 +494,7 @@ spoor is a personal project by [Zozi](https://github.com/Zozi96), designed and w
 | **[ADR-0003](docs/adr/0003-agent-integrations.md)** | Multi-agent integration architecture, offline templates, and reversible state |
 | **[ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md)** | Agent output contract, ranking, **Session** memory, and query-time symbols |
 | **[ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md)** | v0.3 architecture: `BGIDX002`, **Code Graph** (`BGGPH001`), **Surgical Read**, **Structured Edits**, and 7-tool MCP consolidation |
+| **[ADR-0007](docs/adr/0007-hooks-that-do-not-decide.md)** | Hooks redirect only to an equivalent search the agent may run, and notes never decide |
 | **[evals/README.md](evals/README.md)** | Claude Code skill evaluation suite |
 
 MIT licensed. See [LICENSE](LICENSE).

@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Hook notes no longer approve the call they are about:** a **Dangling Reference** or fan-out note answered `permissionDecision: "allow"`, which made Claude Code run that `rm` or edit without its permission prompt. Notes now carry no decision in any agent ([ADR-0007](docs/adr/0007-hooks-that-do-not-decide.md)).
+
+### Added
+
+- **`spoor setup --agent claude --allow-tools`** allows the five read-only MCP tools in Claude Code; `--remove` takes the rules away. `Read(...)` deny rules do not apply to MCP tools, so it is opt-in.
+- **`spoor hook --agent cursor`** and `hooks/cursor-hooks.json`, in the hook format of the Grok Build desktop app.
+- `spoor setup` and `spoor doctor` print the steps that only you can take (allow rules in Claude Code, `/hooks` in Codex, project plugins in Hermes) and notice when the spoor plugin is enabled, so that nothing is installed twice.
+
 ### Fixed
 
+- **Redirected searches find what the original would:** `grep 'a\|b'` and other basic patterns are translated, dotfiles are included when the original reads them, and the message says when ignored or generated files are left out. Searches without an equivalent run as they are: ignored or generated folders, `find` and `fd` calls that also list folders, `find -path`, `rg --replace`, and several commands on separate lines.
+- **Claude Code:** a search is redirected only once spoor may run without asking. Before, `grep`, which needs no approval, became a call that did. Setup and doctor follow `CLAUDE_CONFIG_DIR`.
+- **Codex:** the plugin's hooks and MCP server load, and `apply_patch` edits are read from the key Codex sends.
+- **OpenCode:** the plugin works in V1, which refused it, and in V2, where it registered no hooks. It is now one file, `plugins/spoor.js`, that needs no config entry. Setup removes the old folder and entry.
+- **Hermes Agent:** a redirect blocks the call (`message`, not `reason`), notes reach the model through the tool's result, and the plugin reads `TERMINAL_CWD` and `file_glob`.
+- **Grok Build:** `run_terminal_command` and `search_replace` are recognized, and the desktop app gets hooks in its own format, once.
+- **File types** match ripgrep's more closely (`js` includes `.vue`, `shell` includes `.bashrc`, `java` includes `.properties`, and others).
+- Documentation that still named the four MCP tools of 0.2.0 or the 2,000-file threshold, and the default `--json` schema on the CLI (`v1`).
 - **Index crash on C#, C++ and PowerShell corpora (#12):** a type name not followed by `<` sent the generics scanner below zero (`integer_overflow` in `past_angles_in`). Aspnetcore, PowerShell, Blood, Linux and LLVM now index. A `typedef` whose body is longer than 20 KB no longer hangs the build.
 - **Benchmark harnesses against v0.3.0 (#15):** `bench/bench_v020.py` measures the index wherever the binary keeps it (`<repo>/.spoor/` or the user cache), fails if there is none, gives each binary its own corpus copy, cache and daemon, and labels results with the versions measured. `bench/agent_eval.py` asks its questions through the consolidated `graph` tool (6/6), or through the older tools on older binaries.
 

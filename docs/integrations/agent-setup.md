@@ -19,11 +19,11 @@ Steps:
    - Then apply them with:
      spoor setup
    - (Do NOT overwrite or delete any unrelated MCP servers, hooks, rules, or settings.)
-3. Verify the MCP server responds with all four tools (`search_code`, `index_repo`, `index_status`, `drop_index`):
+   - Tell me every follow-up step that setup prints (allow rules in Claude Code, `/hooks` in Codex). Do not take them for me.
+3. Verify the MCP server responds with its seven tools (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, `index_manage`):
    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | spoor mcp
-4. Confirm whether the current repository is large (2,000+ files) or already has `.spoor/`.
-   - Do NOT create `.spoor/` without asking me first.
-   - If it is large and unindexed, ask if I want you to run `spoor index` (and ensure `.spoor/` is in `.gitignore`).
+4. Run `spoor status .` to see whether the current repository has an index.
+   - If it has none and is large (500+ files), ask if I want you to run `spoor index`. It writes to the user cache, not to the repository.
 5. Summarize what was installed/configured, show the output of `spoor doctor`, and remind me to restart my agent/host if it only loads new MCP servers or plugins at startup.
 ```
 
@@ -33,5 +33,5 @@ After the agent finishes, confirm:
 
 - [ ] `spoor --version` prints the installed version.
 - [ ] `spoor doctor` exits `0` with `ok` for each configured agent.
-- [ ] `tools/list` from `spoor mcp` lists `search_code`, `index_repo`, `index_status`, and `drop_index`.
+- [ ] `tools/list` from `spoor mcp` lists `search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, and `index_manage`.
 - [ ] If you want to undo everything later, run `spoor setup --remove` (or `spoor uninstall`).

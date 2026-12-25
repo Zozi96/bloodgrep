@@ -53,6 +53,14 @@ claude plugin install spoor@spoor
 3. **Skill**: Copy `skills/spoor/` to `~/.claude/skills/spoor/` (or `.claude/skills/spoor/`), or run `npx skills add Zozi96/spoor`.
 4. **Rule**: Copy `integrations/antigravity/rules/AGENTS.md` to `~/.claude/rules/spoor.md` (or `.claude/rules/spoor.md`).
 
+5. **Allow rules** (optional, `permissions.allow` in the same `settings.json`): Claude Code asks before each spoor call until a rule allows it, and the hook redirects searches only once one does.
+   ```json
+   ["mcp__spoor__search_code", "mcp__spoor__find_files", "mcp__spoor__read_code", "mcp__spoor__graph", "mcp__spoor__workspace_changes"]
+   ```
+   With the plugin (option A), the names start with `mcp__plugin_spoor_spoor__`. `Read(...)` deny rules do not apply to MCP tools.
+
+Use option A or option B, not both: with both, every hook runs twice. If `CLAUDE_CONFIG_DIR` is set, use that folder in place of `~/.claude`, and the `.claude.json` inside it.
+
 **Removal:** Remove the `spoor` entry from `mcpServers`, remove the `spoor hook` handlers from `settings.json`, and delete `skills/spoor/` and `rules/spoor.md` (or run `claude plugin uninstall spoor@spoor`).
 
 ---
@@ -101,13 +109,15 @@ codex plugin add spoor@spoor
 3. **Skill**: Copy `skills/spoor/` to `~/.codex/skills/spoor/` (or project `.agents/skills/spoor/`).
 4. **Rule block**: Append the contents of `integrations/antigravity/rules/AGENTS.md` inside `<!-- spoor:start -->` / `<!-- spoor:end -->` markers in `~/.codex/AGENTS.md` (or project `AGENTS.md`).
 
+With either option, open `/hooks` in Codex and approve the spoor hooks: Codex skips them until then.
+
 **Removal:** Delete `[mcp_servers.spoor]` from `config.toml`, remove `spoor hook` entries from `hooks.json`, delete `skills/spoor/`, and remove the `<!-- spoor:start --> ... <!-- spoor:end -->` block from `AGENTS.md`.
 
 ---
 
 ## 4. OpenCode
 
-1. **Plugin**: Copy `integrations/opencode/` (`package.json`, `index.js`) to `~/.config/opencode/plugins/spoor/` (or project `.opencode/plugins/spoor/`). In `index.js`, replace `"spoor"` in `const SPOOR_BIN = process.env.SPOOR_BIN || "spoor";` with your absolute binary path.
+1. **Plugin**: Copy `integrations/opencode/index.js` to `~/.config/opencode/plugins/spoor.js` (or project `.opencode/plugins/spoor.js`). OpenCode V1 and V2 load it from there without an entry in the config. In it, replace `"spoor"` in `const SPOOR_BIN = process.env.SPOOR_BIN || "spoor";` with your absolute binary path.
 2. **Config** (`~/.config/opencode/opencode.json` or `opencode.jsonc`; project `opencode.json`):
    - **V2 schema (default):**
      ```json
@@ -120,8 +130,7 @@ codex plugin add spoor@spoor
              "codemode": false
            }
          }
-       },
-       "plugins": ["/ABS/HOME/.config/opencode/plugins/spoor"]
+       }
      }
      ```
    - **V1 schema (legacy):**
@@ -133,13 +142,12 @@ codex plugin add spoor@spoor
            "command": ["/ABS/PATH/TO/spoor", "mcp"],
            "enabled": true
          }
-       },
-       "plugin": ["/ABS/HOME/.config/opencode/plugins/spoor"]
+       }
      }
      ```
 3. **Skill**: Copy `skills/spoor/` to `~/.config/opencode/skills/spoor/` (or `.opencode/skills/spoor/`).
 
-**Removal:** Remove `spoor` from `mcp.servers` (or `mcp`) and `plugins` (or `plugin`), and delete `plugins/spoor/` and `skills/spoor/`.
+**Removal:** Remove `spoor` from `mcp.servers` (or `mcp`), and delete `plugins/spoor.js` and `skills/spoor/`.
 
 ---
 
@@ -160,7 +168,7 @@ codex plugin add spoor@spoor
      "hooks": {
        "PreToolUse": [
          {
-           "matcher": "Bash|Grep",
+           "matcher": "Bash|Grep|Glob|glob_file_search|Edit|edit_file|Write",
            "hooks": [
              { "type": "command", "command": "'/ABS/PATH/TO/spoor' hook pre-tool --agent grok", "timeout": 5 }
            ]
@@ -181,8 +189,8 @@ codex plugin add spoor@spoor
 
 ### Desktop App / Agents Window (`~/.cursor/`, when installed)
 
-1. Copy `.cursor-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`, and `skills/spoor/` into `~/.cursor/plugins/local/spoor/` (replacing `spoor` with the absolute binary path and `--agent grok`).
-2. Alternatively, add `spoor` to `~/.cursor/mcp.json` and hooks to `~/.cursor/hooks.json`.
+1. Add `spoor` to `~/.cursor/mcp.json`.
+2. Merge [`hooks/cursor-hooks.json`](../../hooks/cursor-hooks.json) into `~/.cursor/hooks.json`, replacing `spoor` with `'/ABS/PATH/TO/spoor'`. The desktop app has its own hook format; Claude Code's does not work there.
 3. For project scope inside a repo using `.cursor/`, add `.cursor/mcp.json` and `.cursor/rules/spoor.mdc`.
 
 > **Deduplication:** Grok also reads Claude Code hooks automatically. When `${GROK_HOME:-$HOME/.grok}/hooks/spoor.json` exists and `GROK_HOOK_EVENT` is set, the Claude hook exits silently so hooks do not fire twice.
@@ -209,6 +217,7 @@ Hermes runs the zero-dependency Python plugin across CLI, TUI, and gateway surfa
        - spoor
    ```
 3. **Skill**: Copy `skills/spoor/` to `$HERMES_HOME/skills/spoor/`.
+   In a project (`.hermes/plugins/spoor/`), Hermes loads the plugin only with `HERMES_ENABLE_PROJECT_PLUGINS=1` in its environment.
 4. **Project rules (optional)**: Add `integrations/antigravity/rules/AGENTS.md` inside `<!-- spoor:start -->` / `<!-- spoor:end -->` markers in the repo's `AGENTS.md`.
 
 **Removal:** Remove `spoor:` under `mcp_servers:` and `- spoor` under `plugins.enabled:` in `config.yaml`, then delete `plugins/spoor/` and `skills/spoor/`.

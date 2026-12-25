@@ -95,7 +95,7 @@ One daemon per user serves all attached repos:
 
 spoor degrades transparently, and always says so on stderr, when:
 
-- no index exists and the repo is below 2,000 examinable files,
+- no index exists and the repo is below 500 examinable files,
 - broadened filters (`--hidden`, `--no-ignore`, `--include-noise`) exceed
   the index scope,
 - the pattern has no literal run of 3+ bytes (for example `[0-9]{4}`);

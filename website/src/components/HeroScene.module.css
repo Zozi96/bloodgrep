@@ -1,0 +1,175 @@
+.field {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.terminal {
+  min-width: 0;
+  background: var(--sp-code-bg);
+  border: 1px solid var(--sp-border-strong);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  height: 42px;
+  padding: 0 0.5rem 0 1.1rem;
+  border-bottom: 1px solid var(--sp-border);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--sp-ink-2);
+}
+
+.title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.replay {
+  appearance: none;
+  position: relative;
+  height: 30px;
+  padding: 0 0.65rem;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--sp-ink-3);
+  font: inherit;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.replay::after {
+  content: '';
+  position: absolute;
+  inset: -7px 0;
+}
+
+.replay:hover {
+  color: var(--sp-ink-1);
+  background: var(--sp-hover-bg);
+}
+
+.body {
+  margin: 0;
+  padding: 0.95rem 1.1rem 1.05rem;
+  border: 0;
+  background: transparent;
+  font-family: var(--sp-font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.7;
+  color: var(--sp-ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* One block per output line; soft-wrapped continuations hang-indent */
+.line,
+.match {
+  display: block;
+  padding-left: 4ch;
+  text-indent: -4ch;
+}
+
+.match {
+  padding-left: 6ch;
+  text-indent: -6ch;
+}
+
+.prompt,
+.body b {
+  color: var(--sp-red-ink);
+  font-weight: 600;
+}
+
+.hit {
+  color: var(--sp-brass);
+}
+
+.dim {
+  color: var(--sp-ink-3);
+}
+
+.stamp {
+  display: inline-block;
+  padding: 0 0.4ch;
+  text-indent: 0;
+  line-height: 1.45;
+  border-radius: 2px;
+  background: var(--sp-stamp-bg);
+  color: var(--sp-stamp-fg);
+  font-weight: 700;
+}
+
+.untyped {
+  visibility: hidden;
+}
+
+/* Lines keep their space while pending so the sheet never reflows */
+@media (prefers-reduced-motion: no-preference) {
+  .line,
+  .match {
+    transition: opacity 0.18s ease, transform 0.28s cubic-bezier(0.2, 0.8, 0.3, 1);
+  }
+
+  .stamp {
+    transition: transform 0.36s 0.1s cubic-bezier(0.2, 1.5, 0.4, 1);
+  }
+
+  .pending {
+    opacity: 0;
+    transform: translateY(5px);
+    transition: none;
+  }
+
+  .pending .stamp {
+    transform: scale(2.2) rotate(-8deg);
+    transition: none;
+  }
+}
+
+/* Before hydration the final frame would flash, then clear, then type.
+   With no scripting it simply stays. */
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .terminal:not([data-ready]) .body {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .replay {
+    display: none;
+  }
+}
+
+@media screen and (max-width: 640px) {
+  .body {
+    font-size: 0.75rem;
+    padding-inline: 0.9rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .terminal {
+    border-color: CanvasText;
+  }
+
+  .stamp {
+    background: Highlight;
+    color: HighlightText;
+  }
+}

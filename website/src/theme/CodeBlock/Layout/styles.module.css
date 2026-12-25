@@ -1,0 +1,202 @@
+.block {
+  position: relative;
+  border: 1px solid var(--sp-border-strong);
+  border-radius: 5px;
+  background: var(--sp-code-bg);
+  box-shadow: none;
+  overflow: hidden;
+  transition: border-color 0.2s ease;
+}
+
+.block:hover {
+  border-color: var(--sp-sep);
+}
+
+/* Multi-line listing: slim named header */
+.head {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  height: 42px;
+  padding: 0 0.4rem 0 1.1rem;
+  border-bottom: 1px solid var(--sp-border);
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--sp-font-sans);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--sp-ink-3);
+}
+
+.wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 30px;
+  padding: 0 0.6rem;
+  border-radius: 3px;
+  color: var(--sp-ink-3);
+  font-family: var(--sp-font-sans);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1;
+  transition: color 0.16s ease, background-color 0.16s ease;
+}
+
+.wrap::after {
+  content: '';
+  position: absolute;
+  inset: -7px 0;
+}
+
+.wrap:hover,
+.wrap[aria-pressed='true'] {
+  color: var(--sp-ink-1);
+}
+
+.wrap:hover {
+  background: var(--sp-hover-bg);
+}
+
+.wrap svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.wrapTurn {
+  transition: transform 0.24s ease, stroke 0.16s ease;
+}
+
+.wrap:hover .wrapTurn {
+  transform: translateX(-1px);
+}
+
+.wrap[aria-pressed='true'] .wrapTurn {
+  stroke: var(--sp-red-ink);
+}
+
+.body {
+  position: relative;
+  min-width: 0;
+  direction: ltr;
+}
+
+.body pre {
+  background: transparent !important;
+  border-radius: 0;
+  line-height: 1.7;
+}
+
+.body pre > code {
+  padding: 0.95rem 1.1rem 1.05rem;
+}
+
+/* One-line command: prompt, command, copy */
+.command {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  padding-inline-end: 0.5rem;
+}
+
+.command > button {
+  margin-top: 0.72rem;
+}
+
+.command .body pre > code {
+  float: none;
+  display: block;
+  padding: 0.95rem 0.75rem 0.95rem 2.35rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.command .body::before {
+  content: '$';
+  position: absolute;
+  left: 1.1rem;
+  top: 0.95rem;
+  font-family: var(--sp-font-mono);
+  font-size: var(--ifm-code-font-size);
+  font-weight: 600;
+  line-height: 1.7;
+  color: var(--sp-red-ink);
+  user-select: none;
+}
+
+/* Ink sweeps across the lines that were just copied */
+.body::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--sp-sweep) 72%,
+    var(--sp-red) 99%,
+    transparent
+  );
+  transform: translateX(-101%);
+}
+
+.body[data-sweep] {
+  overflow: hidden;
+  animation: hold 0.7s;
+}
+
+.body[data-sweep]::after {
+  animation: sweep 0.7s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+@keyframes hold {
+  to {
+    visibility: visible;
+  }
+}
+
+@keyframes sweep {
+  to {
+    transform: translateX(101%);
+  }
+}
+
+@media screen and (max-width: 640px) {
+  .command .body pre > code {
+    padding-inline-end: 0.25rem;
+  }
+
+  .body pre {
+    font-size: 0.84rem;
+  }
+
+  .command .body::before {
+    font-size: 0.84rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .block,
+  .wrap,
+  .wrapTurn {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .block {
+    border-color: CanvasText;
+  }
+}

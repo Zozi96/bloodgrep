@@ -1,0 +1,53 @@
+.link {
+  position: relative;
+  isolation: isolate;
+  display: block;
+  overflow: hidden;
+  text-decoration: none !important;
+  color: var(--sp-ink-1);
+}
+
+.link > * {
+  transition: color 0.2s ease;
+}
+
+.ink {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--sp-blood);
+  clip-path: circle(0 at var(--ink-x, 0) var(--ink-y, 50%));
+  transition: clip-path 0.55s cubic-bezier(0.3, 0, 0.1, 1);
+}
+
+.link:focus-visible {
+  outline-offset: -4px;
+}
+
+@media (hover: hover) {
+  .link:hover .ink {
+    clip-path: circle(140% at var(--ink-x, 0) var(--ink-y, 50%));
+  }
+
+  .link:hover,
+  .link:hover > * {
+    color: var(--sp-on-blood);
+  }
+}
+
+.link:focus-visible .ink,
+.link:active .ink {
+  clip-path: circle(140% at var(--ink-x, 0) var(--ink-y, 50%));
+}
+
+.link:focus-visible > *,
+.link:active > * {
+  color: var(--sp-on-blood);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink,
+  .link > * {
+    transition: none;
+  }
+}

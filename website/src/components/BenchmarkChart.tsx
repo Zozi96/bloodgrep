@@ -1,7 +1,9 @@
-import {useId, useRef, useState, type KeyboardEvent} from 'react';
+import {useId, useRef, useState, type CSSProperties} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
-import {OutArrow} from './BloodPrimitives';
+import {useSeen} from '@site/src/lib/motion';
+import {OutArrow, SpoorPaw} from './BloodPrimitives';
+import {InkTabs} from './InkTabs';
 import styles from './BenchmarkChart.module.css';
 
 type CorpusKey = 'synthetic' | 'django';
@@ -16,25 +18,26 @@ type BenchRow = {
   rgMs: number;
 };
 
+/** A spoor-vs-tgrep measurement with the published ratio. */
+type Versus = {ratio: string; spoor: string; tgrep: string};
+
 type CorpusData = {
   id: CorpusKey;
-  tabLabel: string;
+  label: string;
   meta: string;
   rows: readonly BenchRow[];
-  indexStat: string;
-  buildStat: string;
-  parityStat: string;
+  index: Versus;
+  build: Versus;
 };
 
 // Exact measured numbers from website/docs/benchmarks.md (Linux x86-64, median of 7, warm cache, -l).
 const CORPORA: readonly CorpusData[] = [
   {
     id: 'synthetic',
-    tabLabel: 'synthetic-51k',
-    meta: '51,008 files · 168 MB',
-    indexStat: 'Index: 6.1 MB vs 133.9 MB (22.0× smaller)',
-    buildStat: 'Cold build: 935 ms vs 5,964 ms (6.4× faster)',
-    parityStat: 'Exact 3-way parity',
+    label: 'Synthetic 51k',
+    meta: '51,008 files, 168 MB',
+    index: {ratio: '22.0×', spoor: '6.1 MB', tgrep: '133.9 MB'},
+    build: {ratio: '6.4×', spoor: '935 ms', tgrep: '5,964 ms'},
     rows: [
       {
         id: 'q1',
@@ -80,11 +83,10 @@ const CORPORA: readonly CorpusData[] = [
   },
   {
     id: 'django',
-    tabLabel: 'Django',
-    meta: '7,109 files · 110 MB',
-    indexStat: 'Index: 7.2 MB vs 43.0 MB (6.0× smaller)',
-    buildStat: 'Cold build: 401 ms vs 2,131 ms (5.3× faster)',
-    parityStat: 'Exact 3-way parity',
+    label: 'Django',
+    meta: '7,109 files, 110 MB',
+    index: {ratio: '6.0×', spoor: '7.2 MB', tgrep: '43.0 MB'},
+    build: {ratio: '5.3×', spoor: '401 ms', tgrep: '2,131 ms'},
     rows: [
       {
         id: 'q1',
@@ -142,10 +144,11 @@ function formatMs(ms: number): string {
 }
 
 function formatSpeedup(rivalMs: number, spoorMs: number): string {
-  const ratio = rivalMs / spoorMs;
-  const digits = ratio >= 10 ? 1 : 1;
-  return `${ratio.toFixed(digits)}× faster`;
+  return `${(rivalMs / spoorMs).toFixed(1)}×`;
 }
+
+const rivalTime = (row: BenchRow, rival: RivalKey): number =>
+  rival === 'tgrep' ? row.tgrepMs : row.rgMs;
 
 export function BenchmarkChart({
   showDetailsLink = false,
@@ -157,139 +160,138 @@ export function BenchmarkChart({
   const baseId = useId();
   const [corpusId, setCorpusId] = useState<CorpusKey>('synthetic');
   const [rivalId, setRivalId] = useState<RivalKey>('tgrep');
-  const corpusRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [lap, setLap] = useState(0);
+  const cardRef = useRef<HTMLElement>(null);
+  const seen = useSeen(cardRef);
 
   const corpus = CORPORA.find((c) => c.id === corpusId) ?? CORPORA[0]!;
   const rival = RIVALS.find((r) => r.id === rivalId) ?? RIVALS[0]!;
-
-  const handleCorpusKey = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
-    const count = CORPORA.length;
-    let next = -1;
-    if (e.key === 'ArrowRight') next = (idx + 1) % count;
-    else if (e.key === 'ArrowLeft') next = (idx - 1 + count) % count;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = count - 1;
-    if (next < 0) return;
-    e.preventDefault();
-    const target = CORPORA[next];
-    if (!target) return;
-    setCorpusId(target.id);
-    corpusRefs.current[next]?.focus();
-  };
+  const best = corpus.rows.reduce((a, b) =>
+    rivalTime(b, rivalId) / b.spoorMs > rivalTime(a, rivalId) / a.spoorMs ? b : a,
+  );
 
   return (
     <figure
+      ref={cardRef}
       className={clsx(styles.card, className)}
-      aria-label={`Search latency benchmark on ${corpus.tabLabel}, spoor daemon versus ${rival.col}`}>
-      <div className={styles.head}>
-        <div
-          className={styles.corpusTabs}
-          role="tablist"
-          aria-label="Benchmark corpus">
-          {CORPORA.map((item, idx) => {
-            const selected = item.id === corpusId;
-            return (
-              <button
-                key={item.id}
-                ref={(el) => {
-                  corpusRefs.current[idx] = el;
-                }}
-                type="button"
-                role="tab"
-                id={`${baseId}-corpus-${item.id}`}
-                aria-selected={selected}
-                tabIndex={selected ? 0 : -1}
-                className={styles.tab}
-                onClick={() => setCorpusId(item.id)}
-                onKeyDown={(e) => handleCorpusKey(e, idx)}>
-                {item.tabLabel}
-              </button>
-            );
-          })}
+      data-seen={seen ? '' : undefined}
+      aria-label={`Search latency benchmark on ${corpus.label}, spoor daemon versus ${rival.col}`}>
+      <div key={`${corpusId}-${rivalId}`} className={styles.figures}>
+        <div className={styles.figure}>
+          <span className={styles.big}>
+            {formatSpeedup(rivalTime(best, rivalId), best.spoorMs)}
+          </span>
+          <span className={styles.bigLabel}>faster than {rival.col}</span>
+          <span className={styles.bigNote}>
+            best case, {best.query}: {formatMs(best.spoorMs)} vs{' '}
+            {formatMs(rivalTime(best, rivalId))}
+          </span>
         </div>
+        <div className={styles.figure}>
+          <span className={styles.big}>{corpus.index.ratio}</span>
+          <span className={styles.bigLabel}>smaller index than tgrep</span>
+          <span className={styles.bigNote}>
+            {corpus.index.spoor} vs {corpus.index.tgrep}
+          </span>
+        </div>
+        <div className={styles.figure}>
+          <span className={styles.big}>{corpus.build.ratio}</span>
+          <span className={styles.bigLabel}>faster cold build than tgrep</span>
+          <span className={styles.bigNote}>
+            {corpus.build.spoor} vs {corpus.build.tgrep}
+          </span>
+        </div>
+      </div>
 
-        <div className={styles.rivalToggle} role="group" aria-label="Comparison baseline">
-          {RIVALS.map((item) => {
-            const active = item.id === rivalId;
-            return (
+      <div className={styles.head}>
+        <InkTabs
+          tabs={CORPORA}
+          active={corpusId}
+          onChange={setCorpusId}
+          label="Benchmark corpus"
+          idBase={baseId}
+        />
+        <div className={styles.controls}>
+          <div className={styles.rivalToggle} role="group" aria-label="Comparison baseline">
+            {RIVALS.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                aria-pressed={active}
-                className={clsx(styles.rivalBtn, active && styles.rivalActive)}
+                aria-pressed={item.id === rivalId}
+                className={styles.rivalBtn}
                 onClick={() => setRivalId(item.id)}>
                 {item.label}
               </button>
-            );
-          })}
+            ))}
+          </div>
+          <button
+            type="button"
+            className={styles.again}
+            onClick={() => setLap((n) => n + 1)}>
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.2 8.2a5.2 5.2 0 1 1-1.6-3.9M11.9 1.6v3h-3" />
+            </svg>
+            Race again
+          </button>
         </div>
       </div>
 
       <div
         role="tabpanel"
         id={`${baseId}-panel-${corpus.id}`}
-        aria-labelledby={`${baseId}-corpus-${corpus.id}`}
-        tabIndex={0}
+        aria-labelledby={`${baseId}-tab-${corpus.id}`}
         className={styles.stage}>
-        <div className={styles.colHead} aria-hidden="true">
-          <span>query</span>
-          <span className={styles.barHead}>
-            <span className={styles.barHeadBlood}>spoor daemon</span>
-            <span>{rival.col} (100%)</span>
-          </span>
-          <span className={styles.right}>speedup</span>
-          <span className={clsx(styles.right, styles.msCol)}>spoor</span>
-          <span className={clsx(styles.right, styles.msCol)}>{rivalId === 'tgrep' ? 'tgrep' : 'rg'}</span>
-        </div>
-
-        <ul className={styles.rows}>
+        {/* Remounting restarts the race for a new corpus, rival or lap. */}
+        <ul key={`${corpusId}-${rivalId}-${lap}`} className={styles.rows}>
           {corpus.rows.map((row) => {
-            const rivalMs = rivalId === 'tgrep' ? row.tgrepMs : row.rgMs;
-            const pct = Math.max(2, Math.min(100, (row.spoorMs / rivalMs) * 100));
+            const rivalMs = rivalTime(row, rivalId);
+            const share = Math.max(0.02, Math.min(1, row.spoorMs / rivalMs));
+            const speedup = formatSpeedup(rivalMs, row.spoorMs);
             return (
-              <li key={row.id} className={styles.row}>
+              <li
+                key={row.id}
+                className={styles.row}
+                style={{'--share': share.toFixed(4)} as CSSProperties}>
                 <span className={styles.label}>
                   <span className={styles.labelName}>{row.label}</span>
                   <code className={styles.query}>{row.query}</code>
                 </span>
                 <span
-                  className={styles.track}
+                  className={styles.lane}
                   role="img"
-                  aria-label={`spoor takes ${formatMs(row.spoorMs)} versus ${formatMs(rivalMs)} for ${rival.col}, ${formatSpeedup(rivalMs, row.spoorMs)}`}>
-                  <span
-                    className={styles.fill}
-                    style={{width: `${pct.toFixed(2)}%`}}
-                  />
-                  <span className={styles.void} />
+                  aria-label={`spoor takes ${formatMs(row.spoorMs)} versus ${formatMs(rivalMs)} for ${rival.col}, ${speedup} faster`}>
+                  <span className={styles.track}>
+                    <span className={styles.wait} />
+                    <span className={styles.fill} />
+                  </span>
+                  <span className={styles.runner}>
+                    <SpoorPaw />
+                  </span>
                 </span>
-                <span className={clsx(styles.right, styles.gain)}>
-                  {formatSpeedup(rivalMs, row.spoorMs)}
-                </span>
-                <span className={clsx(styles.right, styles.spoorVal, styles.msCol)}>
-                  {formatMs(row.spoorMs)}
-                </span>
-                <span className={clsx(styles.right, styles.rivalVal, styles.msCol)}>
-                  {formatMs(rivalMs)}
+                <span className={styles.gain}>{speedup}</span>
+                <span className={styles.times}>
+                  <b>{formatMs(row.spoorMs)}</b> vs {formatMs(rivalMs)}
                 </span>
               </li>
             );
           })}
         </ul>
+        <p className={styles.key}>
+          <span className={styles.keyFill} aria-hidden="true" /> spoor, done
+          <span className={styles.keyWait} aria-hidden="true" /> {rival.col},
+          still searching
+        </p>
       </div>
 
       <figcaption className={styles.foot}>
-        <div className={styles.footStats}>
-          <span>{corpus.meta}</span>
-          <span className={styles.sep} aria-hidden="true">·</span>
-          <span>{corpus.indexStat}</span>
-          <span className={styles.sep} aria-hidden="true">·</span>
-          <span>{corpus.buildStat}</span>
-          <span className={styles.sep} aria-hidden="true">·</span>
-          <span>{corpus.parityStat}</span>
-        </div>
+        <span>
+          {corpus.meta}. Median of 7 runs, warm cache, <code>-l</code> mode.
+          Daemon, disk
+          and scan modes return identical matches.
+        </span>
         {showDetailsLink ? (
           <Link className={styles.detailLink} to="/docs/benchmarks">
-            Full results <span aria-hidden="true">→</span>
+            Full results
           </Link>
         ) : (
           <a

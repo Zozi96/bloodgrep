@@ -1,6 +1,8 @@
-import {useId, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {useId, useRef, useState, type CSSProperties, type ReactNode} from 'react';
 import clsx from 'clsx';
+import {useSeen} from '@site/src/lib/motion';
 import {OutArrow} from './BloodPrimitives';
+import {InkTabs} from './InkTabs';
 import styles from './BloodAnatomy.module.css';
 
 type TabId = 'effects' | 'mmap' | 'manifest';
@@ -24,7 +26,7 @@ type AnatomyTab = {
 const ANATOMY_TABS: readonly AnatomyTab[] = [
   {
     id: 'effects',
-    label: 'typed effects',
+    label: 'Typed effects',
     sourcePath: 'src/main.blood',
     githubUrl: 'https://github.com/Zozi96/spoor/blob/main/src/main.blood',
     caption: 'Capabilities live in function signatures; live OS services swap cleanly via provide.',
@@ -91,7 +93,7 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
   },
   {
     id: 'manifest',
-    label: 'zero C/Rust',
+    label: 'Zero C or Rust',
     sourcePath: 'package.blood',
     githubUrl: 'https://github.com/Zozi96/spoor/blob/main/package.blood',
     caption: 'Every dependency — regex, directory walk, and filesystem watch — is a pinned Blood package.',
@@ -249,25 +251,11 @@ function renderCodeWithMark(line: AnnotatedLine): ReactNode {
 export function BloodAnatomy({className}: {className?: string}) {
   const baseId = useId();
   const [active, setActive] = useState<TabId>('effects');
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const seen = useSeen(cardRef);
 
   const currentTab =
     ANATOMY_TABS.find((t) => t.id === active) ?? ANATOMY_TABS[0]!;
-
-  const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
-    const count = ANATOMY_TABS.length;
-    let next = -1;
-    if (e.key === 'ArrowRight') next = (idx + 1) % count;
-    else if (e.key === 'ArrowLeft') next = (idx - 1 + count) % count;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = count - 1;
-    if (next < 0) return;
-    e.preventDefault();
-    const target = ANATOMY_TABS[next];
-    if (!target) return;
-    setActive(target.id);
-    tabRefs.current[next]?.focus();
-  };
 
   let noteCounter = 0;
   const annotatedLines = currentTab.lines.map((line) => {
@@ -278,33 +266,18 @@ export function BloodAnatomy({className}: {className?: string}) {
   const footnotes = annotatedLines.filter((l) => l.note && l.noteNum);
 
   return (
-    <div className={clsx(styles.card, className)}>
+    <div
+      ref={cardRef}
+      className={clsx(styles.card, className)}
+      data-seen={seen ? '' : undefined}>
       <div className={styles.head}>
-        <div
-          className={styles.tabs}
-          role="tablist"
-          aria-label="Blood source code exhibits">
-          {ANATOMY_TABS.map((tab, idx) => {
-            const selected = tab.id === active;
-            return (
-              <button
-                key={tab.id}
-                ref={(el) => {
-                  tabRefs.current[idx] = el;
-                }}
-                type="button"
-                role="tab"
-                id={`${baseId}-tab-${tab.id}`}
-                aria-selected={selected}
-                tabIndex={selected ? 0 : -1}
-                className={styles.tab}
-                onClick={() => setActive(tab.id)}
-                onKeyDown={(e) => handleKeyDown(e, idx)}>
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
+        <InkTabs
+          tabs={ANATOMY_TABS}
+          active={active}
+          onChange={setActive}
+          label="Blood source code exhibits"
+          idBase={baseId}
+        />
         <span className={styles.fileTag}>{currentTab.sourcePath}</span>
       </div>
 
@@ -316,9 +289,12 @@ export function BloodAnatomy({className}: {className?: string}) {
         className={styles.stage}>
         <p className={styles.caption}>{currentTab.caption}</p>
 
-        <pre className={styles.codeBlock}>
+        <pre key={currentTab.id} className={styles.codeBlock}>
           {annotatedLines.map((line, i) => (
-            <span key={`${currentTab.id}-${i}`} className={styles.row}>
+            <span
+              key={i}
+              className={styles.row}
+              style={{'--i': i} as CSSProperties}>
               <code className={styles.code}>
                 {renderCodeWithMark(line)}
                 {line.noteNum ? (
@@ -348,7 +324,7 @@ export function BloodAnatomy({className}: {className?: string}) {
 
       <div className={styles.foot}>
         <span>
-          Source: {currentTab.sourcePath} · Blood 0.0.22 (pre-alpha) · Zero GC · 0 custom C/Rust files
+          Blood 0.0.22 (pre-alpha), no garbage collector, no custom C or Rust files
         </span>
         <a
           className={styles.sourceLink}

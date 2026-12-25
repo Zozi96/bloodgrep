@@ -1,8 +1,9 @@
 .card {
   container-type: inline-size;
-  border: 1px solid var(--sp-border-strong);
-  border-radius: 3px;
+  border-radius: 6px;
   background: var(--sp-code-bg);
+  color: var(--sp-ink-2);
+  overflow: hidden;
   font-family: var(--sp-font-mono);
   min-width: 0;
 }
@@ -10,78 +11,28 @@
 .head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 0.5rem 1.25rem;
-  padding-inline: 1.1rem;
-  background: var(--sp-surface-2);
+  gap: 0.25rem 1.25rem;
+  padding: 0.35rem 1.25rem 0;
   border-bottom: 1px solid var(--sp-border);
 }
 
-.tabs {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 1.3rem;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  min-width: 0;
-}
-
-.tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.tab {
-  position: relative;
-  flex: none;
-  appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 0.78rem 0 0.68rem;
-  min-block-size: 40px;
-  font-family: var(--sp-font-mono);
-  font-size: 0.78rem;
-  font-weight: 500;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--sp-ink-3);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.15s ease;
-}
-
-.tab:hover {
-  color: var(--sp-ink-1);
-}
-
-.tab[aria-selected='true'] {
-  color: var(--sp-ink-1);
-}
-
-.tab[aria-selected='true']::after {
-  content: '';
-  position: absolute;
-  inset: auto 0 -1px;
-  border-block-end: 2px solid var(--sp-red);
-}
-
 .fileTag {
-  font-size: 0.72rem;
+  font-size: 0.8125rem;
   color: var(--sp-ink-3);
   white-space: nowrap;
-  padding-bottom: 0.65rem;
 }
 
 .stage {
-  padding: 1rem 1.15rem 1.15rem;
+  padding: 1.15rem 1.25rem 1.35rem;
   min-width: 0;
 }
 
 .caption {
   margin: 0 0 0.9rem;
   font-family: var(--sp-font-sans);
-  font-size: 0.88rem;
+  font-size: 1rem;
   line-height: 1.5;
   color: var(--sp-ink-3);
 }
@@ -93,7 +44,7 @@
   border: 0;
   color: var(--sp-code-ink);
   font-family: var(--sp-font-mono);
-  font-size: 0.78rem;
+  font-size: 0.84rem;
   line-height: 1.85;
   overflow-x: auto;
   font-variant-ligatures: contextual common-ligatures;
@@ -158,7 +109,7 @@
 .note {
   color: var(--sp-ink-3);
   font-style: italic;
-  font-size: 0.73rem;
+  font-size: 0.8125rem;
   white-space: nowrap;
   user-select: none;
   justify-self: end;
@@ -187,7 +138,7 @@
   display: flex;
   gap: 0.55rem;
   font-family: var(--sp-font-mono);
-  font-size: 0.74rem;
+  font-size: 0.8125rem;
   font-style: italic;
   color: var(--sp-ink-3);
   line-height: 1.45;
@@ -227,10 +178,10 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 0.5rem 1.25rem;
-  padding: 0.72rem 1.15rem;
+  padding: 0.8rem 1.25rem;
   border-top: 1px solid var(--sp-border);
-  background: var(--sp-surface);
-  font-size: 0.72rem;
+  font-family: var(--sp-font-sans);
+  font-size: 0.875rem;
   color: var(--sp-ink-3);
   line-height: 1.45;
 }
@@ -246,6 +197,62 @@
 .sourceLink:hover {
   color: var(--sp-ink-1);
   text-decoration-color: var(--sp-red);
+}
+
+/* Lines print top to bottom; once the sheet is down, the stamps land on it.
+   Until the card scrolls into view everything holds at the first frame. */
+.row {
+  animation: print 0.4s calc(var(--i) * 45ms) cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
+}
+
+.codeMark {
+  animation: thump 0.42s calc(650ms + var(--i) * 60ms) cubic-bezier(0.2, 1.2, 0.4, 1) backwards;
+}
+
+.note,
+.footnotes {
+  animation: noteIn 0.5s calc(850ms + var(--i, 0) * 60ms) ease-out backwards;
+}
+
+.card:not([data-seen]) .row,
+.card:not([data-seen]) .codeMark,
+.card:not([data-seen]) .note,
+.card:not([data-seen]) .footnotes {
+  animation-play-state: paused;
+}
+
+@media (scripting: none) {
+  .card .row,
+  .card .codeMark,
+  .card .note,
+  .card .footnotes {
+    animation: none;
+  }
+}
+
+@keyframes print {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+}
+
+@keyframes thump {
+  from {
+    opacity: 0;
+    transform: scale(1.9) rotate(-7deg);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(0.95);
+  }
+}
+
+@keyframes noteIn {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
 }
 
 /* Collapse margin annotations to numbered footnotes on narrower containers */
@@ -282,7 +289,7 @@
   }
 
   .codeBlock {
-    font-size: 0.71rem;
+    font-size: 0.75rem;
   }
 
   .foot {
@@ -291,18 +298,17 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tab {
-    transition: none;
+  .card .row,
+  .card .note,
+  .card .codeMark,
+  .card .footnotes {
+    animation: none;
   }
 }
 
 @media (forced-colors: active) {
   .card {
     border-color: CanvasText;
-  }
-
-  .tab[aria-selected='true']::after {
-    border-block-end-color: Highlight;
   }
 
   .codeMark::before {

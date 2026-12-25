@@ -1,8 +1,6 @@
-/* ==========================================================================
-   ColorModeToggle — Architectural 3-State Segmented Control (System/Light/Dark)
-   Uses ONLY --sp-* design tokens defined in custom.css and pre-hydration
-   [data-theme-choice] selectors for zero-flicker state rendering.
-   ========================================================================== */
+/* Three states (system, light, dark) in one track with a sliding thumb.
+   State comes from html[data-theme-choice], set before hydration, so the thumb
+   is in place on first paint. */
 
 .wrapper {
   flex-shrink: 0;
@@ -10,57 +8,55 @@
 }
 
 .group {
+  --size: 32px;
+  --at: 0;
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
-  align-items: stretch;
-  background: var(--sp-surface);
-  border: 1px solid var(--sp-border-strong);
-  border-radius: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--sp-surface-2);
+}
+
+.group::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 2px auto 2px 2px;
+  width: var(--size);
+  border-radius: 4px;
+  background: var(--sp-ink-1);
+  transform: translateX(calc(var(--at) * 100%));
+  transition: transform 0.35s cubic-bezier(0.3, 0, 0.1, 1);
+}
+
+:global([data-theme-choice='light']) .group {
+  --at: 1;
+}
+
+:global([data-theme-choice='dark']) .group {
+  --at: 2;
 }
 
 .option {
   appearance: none;
-  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.32rem;
-  min-height: 32px;
-  min-width: 30px;
-  padding: 0 0.52rem;
+  width: var(--size);
+  height: 30px;
   margin: 0;
+  padding: 0;
   border: 0;
-  border-radius: 0;
+  border-radius: 4px;
   background: transparent;
   color: var(--sp-ink-3);
-  font-family: var(--sp-font-mono);
-  font-size: 0.68rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  line-height: 1;
-  white-space: nowrap;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.option + .option {
-  border-inline-start: 1px solid var(--sp-border-strong);
-}
-
-.option::after {
-  content: '';
-  position: absolute;
-  inset-inline: 0;
-  inset-block-end: 0;
-  height: 2px;
-  background: transparent;
-  pointer-events: none;
-  transition: background-color 0.15s ease;
+  transition: color 0.2s ease;
 }
 
 .option:hover:not(:disabled) {
-  background: var(--sp-surface-2);
   color: var(--sp-ink-1);
 }
 
@@ -68,132 +64,66 @@
   cursor: default;
 }
 
-.option:focus-visible {
-  position: relative;
-  z-index: 2;
-  outline: 2px solid var(--sp-ink-1);
-  outline-offset: 2px;
-}
-
 .icon {
-  width: 13px;
-  height: 13px;
+  width: 16px;
+  height: 16px;
   flex: none;
   display: block;
+  transition: transform 0.35s cubic-bezier(0.2, 1.4, 0.4, 1);
 }
 
-.optionLabel {
-  display: inline-block;
+.option:hover:not(:disabled) .icon {
+  transform: rotate(-14deg) scale(1.1);
 }
 
-/* Pre-hydration zero-flicker active state synced directly with html[data-theme-choice] */
 :global(html:not([data-theme-choice])) .optionSystem,
 :global([data-theme-choice='system']) .optionSystem,
 :global([data-theme-choice='light']) .optionLight,
-:global([data-theme-choice='dark']) .optionDark {
-  background: var(--sp-surface-2);
-  color: var(--sp-ink-1);
+:global([data-theme-choice='dark']) .optionDark,
+:global(html:not([data-theme-choice])) .optionSystem:hover:not(:disabled),
+:global([data-theme-choice='system']) .optionSystem:hover:not(:disabled),
+:global([data-theme-choice='light']) .optionLight:hover:not(:disabled),
+:global([data-theme-choice='dark']) .optionDark:hover:not(:disabled) {
+  color: var(--sp-ground);
 }
 
-:global(html:not([data-theme-choice])) .optionSystem::after,
-:global([data-theme-choice='system']) .optionSystem::after,
-:global([data-theme-choice='light']) .optionLight::after,
-:global([data-theme-choice='dark']) .optionDark::after {
-  background: var(--sp-red);
-}
-
-/* Compact icon-only presentation inside mobile sidebar drawer & narrow viewports */
 :global(.navbar-sidebar__brand) .wrapper {
   margin-inline-start: 0;
   margin-right: 0.4rem !important;
 }
 
-:global(.navbar-sidebar__brand) .optionLabel {
-  display: none;
-}
-
-:global(.navbar-sidebar__brand) .option {
-  min-height: 36px;
-  min-width: 32px;
-  padding: 0 0.45rem;
-}
-
-:global(.navbar-sidebar__brand) .icon {
-  width: 15px;
-  height: 15px;
-}
-
-@media (max-width: 996px) {
-  .optionLabel {
-    display: none;
+@media (pointer: coarse) {
+  .group {
+    --size: 38px;
   }
 
   .option {
-    min-height: 36px;
-    min-width: 32px;
-    padding: 0 0.45rem;
-  }
-
-  .icon {
-    width: 15px;
-    height: 15px;
+    height: 38px;
   }
 }
 
-@media (pointer: coarse) {
-  .option,
-  :global(.navbar-sidebar__brand) .option {
-    min-height: 40px;
-    min-width: 34px;
-  }
-}
-
-/* Ensure zero overflow inside 85vw drawer on 320px viewports (272px drawer) */
+/* Keep the 272px drawer of a 320px phone free of overflow */
 @media (max-width: 359px) {
-  :global(.navbar-sidebar__brand) .option {
-    min-width: 28px;
-    padding: 0 0.35rem;
+  .group {
+    --size: 30px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .group::before,
   .option,
-  .option::after {
+  .icon {
     transition: none;
   }
 }
 
 @media (forced-colors: active) {
   .group {
-    border-color: ButtonBorder;
-    background: Canvas;
+    border: 1px solid ButtonBorder;
   }
 
-  .option {
-    color: ButtonText;
-    background: Canvas;
-  }
-
-  .option + .option {
-    border-inline-start-color: ButtonBorder;
-  }
-
-  :global(html:not([data-theme-choice])) .optionSystem,
-  :global([data-theme-choice='system']) .optionSystem,
-  :global([data-theme-choice='light']) .optionLight,
-  :global([data-theme-choice='dark']) .optionDark {
+  .group::before {
     background: Highlight;
-    color: HighlightText;
-  }
-
-  :global(html:not([data-theme-choice])) .optionSystem::after,
-  :global([data-theme-choice='system']) .optionSystem::after,
-  :global([data-theme-choice='light']) .optionLight::after,
-  :global([data-theme-choice='dark']) .optionDark::after {
-    background: HighlightText;
-  }
-
-  .option:focus-visible {
-    outline-color: Highlight;
+    forced-color-adjust: none;
   }
 }

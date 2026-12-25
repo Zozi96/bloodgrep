@@ -2,7 +2,20 @@ import type {ReactNode} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 
-/** Canonical spoor geometric paw-print mark (0–100 grid, matching docs/assets/spoor.svg). */
+/** The bare paw shapes on their 0–100 grid, for use inside another SVG. */
+export function PawShapes() {
+  return (
+    <>
+      <ellipse cx="17.5" cy="43" rx="8.2" ry="12.2" transform="rotate(-26 17.5 43)" />
+      <ellipse cx="38" cy="25.5" rx="8.6" ry="13.2" transform="rotate(-10 38 25.5)" />
+      <ellipse cx="62" cy="25.5" rx="8.6" ry="13.2" transform="rotate(10 62 25.5)" />
+      <ellipse cx="82.5" cy="43" rx="8.2" ry="12.2" transform="rotate(26 82.5 43)" />
+      <path d="M 50 45 C 62 45 71 57 75 71 C 78 81.5 71 89 61 87 C 56 86 54 83 50 83 C 46 83 44 86 39 87 C 29 89 22 81.5 25 71 C 29 57 38 45 50 45 Z" />
+    </>
+  );
+}
+
+/** Canonical spoor geometric paw-print mark (matching docs/assets/spoor.svg). */
 export function SpoorPaw({className}: {className?: string}) {
   return (
     <svg
@@ -10,11 +23,7 @@ export function SpoorPaw({className}: {className?: string}) {
       viewBox="8 10 84 80"
       fill="currentColor"
       aria-hidden="true">
-      <ellipse cx="17.5" cy="43" rx="8.2" ry="12.2" transform="rotate(-26 17.5 43)" />
-      <ellipse cx="38" cy="25.5" rx="8.6" ry="13.2" transform="rotate(-10 38 25.5)" />
-      <ellipse cx="62" cy="25.5" rx="8.6" ry="13.2" transform="rotate(10 62 25.5)" />
-      <ellipse cx="82.5" cy="43" rx="8.2" ry="12.2" transform="rotate(26 82.5 43)" />
-      <path d="M 50 45 C 62 45 71 57 75 71 C 78 81.5 71 89 61 87 C 56 86 54 83 50 83 C 46 83 44 86 39 87 C 29 89 22 81.5 25 71 C 29 57 38 45 50 45 Z" />
+      <PawShapes />
     </svg>
   );
 }
@@ -102,71 +111,28 @@ export function BloodStamp({
   );
 }
 
-/**
- * Hero lockup combining the canonical crimson spoor paw mark (printed edge
- * via #sp-ink), bold typographic wordmark, hairline divider, and an interactive
- * Blood chop-stamp linking to blood-lang.org.
- */
-export function SpoorLockup({className}: {className?: string}) {
+const PRINTS = Array.from({length: 13}, (_, i) => i);
+
+/** A line of tracks between sections that walks as the page scrolls. */
+export function TrackLine({reverse = false}: {reverse?: boolean}) {
   return (
-    <div className={clsx('sp-lockup', className)}>
-      <div className="sp-lockup-brand">
-        <SpoorPaw className="sp-lockup-paw" />
-        <span className="sp-lockup-word">spoor</span>
-      </div>
-      <span className="sp-lockup-sep" aria-hidden="true" />
-      <a
-        className="sp-chop-stamp"
-        href="https://blood-lang.org/"
-        target="_blank"
-        rel="noopener noreferrer"
-        aria-label="Written in Blood — visit blood-lang.org">
-        <BloodDrop className="sp-chop-drop" />
-        <span className="sp-chop-label">IN BLOOD</span>
-      </a>
+    <div
+      className={clsx('sp-trackline', reverse && 'sp-trackline--reverse')}
+      aria-hidden="true">
+      {PRINTS.map((i) => (
+        <SpoorPaw key={i} />
+      ))}
     </div>
   );
 }
 
-/**
- * Subtle decorative ascending stride of four fading paw prints echoing
- * social-card.png without adding visual clutter.
- */
-export function PawTrail({className}: {className?: string}) {
+/** Ink running off the lower edge of a crimson band. Lengthens with scroll. */
+export function BloodDrips({className}: {className?: string}) {
   return (
-    <svg
-      className={clsx('sp-paw-trail', className)}
-      viewBox="0 0 380 420"
-      fill="currentColor"
-      aria-hidden="true">
-      <g transform="translate(24 316) rotate(-26) scale(0.82)" opacity="0.22">
-        <ellipse cx="17.5" cy="43" rx="8.2" ry="12.2" transform="rotate(-26 17.5 43)" />
-        <ellipse cx="38" cy="25.5" rx="8.6" ry="13.2" transform="rotate(-10 38 25.5)" />
-        <ellipse cx="62" cy="25.5" rx="8.6" ry="13.2" transform="rotate(10 62 25.5)" />
-        <ellipse cx="82.5" cy="43" rx="8.2" ry="12.2" transform="rotate(26 82.5 43)" />
-        <path d="M 50 45 C 62 45 71 57 75 71 C 78 81.5 71 89 61 87 C 56 86 54 83 50 83 C 46 83 44 86 39 87 C 29 89 22 81.5 25 71 C 29 57 38 45 50 45 Z" />
-      </g>
-      <g transform="translate(128 214) rotate(-18) scale(0.72)" opacity="0.16">
-        <ellipse cx="17.5" cy="43" rx="8.2" ry="12.2" transform="rotate(-26 17.5 43)" />
-        <ellipse cx="38" cy="25.5" rx="8.6" ry="13.2" transform="rotate(-10 38 25.5)" />
-        <ellipse cx="62" cy="25.5" rx="8.6" ry="13.2" transform="rotate(10 62 25.5)" />
-        <ellipse cx="82.5" cy="43" rx="8.2" ry="12.2" transform="rotate(26 82.5 43)" />
-        <path d="M 50 45 C 62 45 71 57 75 71 C 78 81.5 71 89 61 87 C 56 86 54 83 50 83 C 46 83 44 86 39 87 C 29 89 22 81.5 25 71 C 29 57 38 45 50 45 Z" />
-      </g>
-      <g transform="translate(216 116) rotate(-28) scale(0.62)" opacity="0.11">
-        <ellipse cx="17.5" cy="43" rx="8.2" ry="12.2" transform="rotate(-26 17.5 43)" />
-        <ellipse cx="38" cy="25.5" rx="8.6" ry="13.2" transform="rotate(-10 38 25.5)" />
-        <ellipse cx="62" cy="25.5" rx="8.6" ry="13.2" transform="rotate(10 62 25.5)" />
-        <ellipse cx="82.5" cy="43" rx="8.2" ry="12.2" transform="rotate(26 82.5 43)" />
-        <path d="M 50 45 C 62 45 71 57 75 71 C 78 81.5 71 89 61 87 C 56 86 54 83 50 83 C 46 83 44 86 39 87 C 29 89 22 81.5 25 71 C 29 57 38 45 50 45 Z" />
-      </g>
-      <g transform="translate(302 28) rotate(-20) scale(0.54)" opacity="0.06">
-        <ellipse cx="17.5" cy="43" rx="8.2" ry="12.2" transform="rotate(-26 17.5 43)" />
-        <ellipse cx="38" cy="25.5" rx="8.6" ry="13.2" transform="rotate(-10 38 25.5)" />
-        <ellipse cx="62" cy="25.5" rx="8.6" ry="13.2" transform="rotate(10 62 25.5)" />
-        <ellipse cx="82.5" cy="43" rx="8.2" ry="12.2" transform="rotate(26 82.5 43)" />
-        <path d="M 50 45 C 62 45 71 57 75 71 C 78 81.5 71 89 61 87 C 56 86 54 83 50 83 C 46 83 44 86 39 87 C 29 89 22 81.5 25 71 C 29 57 38 45 50 45 Z" />
-      </g>
-    </svg>
+    <div className={clsx('sp-drips', className)} aria-hidden="true">
+      {[0, 1, 2, 3, 4, 5, 6].map((i) => (
+        <i key={i} />
+      ))}
+    </div>
   );
 }

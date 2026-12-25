@@ -5,11 +5,13 @@ import React, {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import {flushSync} from 'react-dom';
 import clsx from 'clsx';
 import useIsBrowser from '@docusaurus/useIsBrowser';
 import {translate} from '@docusaurus/Translate';
 import type {ColorMode} from '@docusaurus/theme-common';
 import type {Props} from '@theme/ColorModeToggle';
+import {prefersReducedMotion} from '@site/src/lib/motion';
 import styles from './styles.module.css';
 
 type ThemeChoice = ColorMode | null;
@@ -161,6 +163,41 @@ function getAccessibleLabel(
   return getVisibleLabel(key);
 }
 
+/**
+ * Apply a theme change behind a circle of the new sheet growing out of the
+ * button. Falls back to an instant change where view transitions are missing,
+ * motion is reduced, or the page would look the same afterwards.
+ */
+function spreadInk(origin: HTMLElement, apply: () => void, repaints: boolean): void {
+  if (
+    !repaints ||
+    typeof document.startViewTransition !== 'function' ||
+    prefersReducedMotion()
+  ) {
+    apply();
+    return;
+  }
+
+  const root = document.documentElement;
+  const box = origin.getBoundingClientRect();
+  const x = box.left + box.width / 2;
+  const y = box.top + box.height / 2;
+  const radius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y),
+  );
+  root.style.setProperty('--sp-ink-x', `${x}px`);
+  root.style.setProperty('--sp-ink-y', `${y}px`);
+  root.style.setProperty('--sp-ink-r', `${radius}px`);
+  root.setAttribute('data-ink-spread', '');
+
+  const transition = document.startViewTransition(() => {
+    flushSync(apply);
+  });
+  const clean = () => root.removeAttribute('data-ink-spread');
+  transition.finished.then(clean, clean);
+}
+
 function ColorModeToggle({
   className,
   buttonClassName,
@@ -196,6 +233,11 @@ function ColorModeToggle({
   const activeIndex = options.findIndex((option) => option.value === value);
   const tabbableIndex = activeIndex >= 0 ? activeIndex : 0;
 
+  const choose = (next: ThemeChoice, origin: HTMLElement) => {
+    const shown = document.documentElement.getAttribute('data-theme');
+    spreadInk(origin, () => onChange(next), (next ?? systemScheme) !== shown);
+  };
+
   const handleKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
     currentIndex: number,
@@ -227,7 +269,7 @@ function ColorModeToggle({
     event.preventDefault();
     const nextOption = options[nextIndex];
     if (nextOption) {
-      onChange(nextOption.value);
+      choose(nextOption.value, event.currentTarget);
       buttonRefs.current[nextIndex]?.focus();
     }
   };
@@ -244,7 +286,6 @@ function ColorModeToggle({
         })}>
         {options.map((option, index) => {
           const isSelected = value === option.value;
-          const visibleLabel = getVisibleLabel(option.key);
           const accessibleLabel = getAccessibleLabel(option.key, systemScheme);
 
           return (
@@ -265,12 +306,9 @@ function ColorModeToggle({
                 option.className,
                 buttonClassName,
               )}
-              onClick={() => onChange(option.value)}
+              onClick={(event) => choose(option.value, event.currentTarget)}
               onKeyDown={(event) => handleKeyDown(event, index)}>
               {renderOptionIcon(option.key)}
-              <span className={styles.optionLabel} aria-hidden="true">
-                {visibleLabel}
-              </span>
             </button>
           );
         })}

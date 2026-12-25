@@ -1,619 +1,427 @@
+/* ==========================================================================
+   Hero: headline and field share the first screen, copy and terminal below
+   ========================================================================== */
+
 .hero {
+  --gutter: max(1.5rem, calc((100vw - 1240px) / 2));
   position: relative;
-  overflow: hidden;
-  border-bottom: 1px solid var(--sp-border);
-  padding: clamp(2.75rem, 5vw, 4.25rem) 0 clamp(2.5rem, 4.5vw, 3.75rem);
-}
-
-.heroTrail {
-  position: absolute;
-  top: -1.5rem;
-  right: max(-3.5rem, calc(50% - 760px));
-  width: min(360px, 34vw);
-  height: auto;
-  opacity: 0.72;
-  z-index: 0;
-}
-
-:global(html[data-theme='light']) .heroTrail {
-  opacity: 0.48;
-}
-
-@media screen and (max-width: 900px) {
-  .heroTrail {
-    opacity: 0.35;
-    width: 240px;
-    right: -2rem;
-  }
-
-  :global(html[data-theme='light']) .heroTrail {
-    opacity: 0.26;
-  }
-}
-
-.heroInner {
-  position: relative;
-  z-index: 1;
-  max-width: 1220px;
-  margin: 0 auto;
-  padding-inline: 1.5rem;
-}
-
-.heroGrid {
   display: grid;
-  grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr);
-  gap: 2.75rem 3.25rem;
-  align-items: start;
-}
-
-.heroCopy {
-  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+  grid-template-rows: minmax(0, auto) minmax(0, auto);
+  grid-template-areas:
+    'title field'
+    'copy terminal';
+  column-gap: clamp(2rem, 4vw, 4rem);
+  padding: 0 var(--gutter) clamp(2.5rem, 5vw, 4rem);
+  overflow: hidden;
 }
 
 .heroTitle {
-  font-family: var(--sp-font-mono);
-  font-size: clamp(1.9rem, 1.4rem + 2.4vw, 3.15rem);
-  font-weight: 700;
-  line-height: 1.08;
-  letter-spacing: -0.04em;
+  grid-area: title;
+  align-self: center;
+  margin: 0;
+  padding-block: clamp(2rem, 3.6vw, 3.25rem) clamp(1.5rem, 2.4vw, 2.25rem);
+  font-family: var(--sp-font-display);
+  font-size: clamp(4rem, 7.5vw, 6.9rem);
+  font-weight: 400;
+  line-height: 1.06;
+  text-transform: uppercase;
   color: var(--sp-ink-1);
-  margin: 0 0 1.15rem;
-  text-wrap: balance;
 }
 
-.heroTitle em {
+.titleLine {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.titleLine > span {
+  display: inline-block;
+  animation: lineUp 0.7s cubic-bezier(0.15, 0.9, 0.25, 1) backwards;
+}
+
+.titleLine:nth-of-type(2) > span {
+  animation-delay: 0.08s;
+}
+
+.titleLast {
+  overflow: visible;
+  padding-top: 0.05em;
+}
+
+.titleLast > span {
+  animation: none;
+}
+
+/* The one word that is stamped rather than set */
+.titleLast em {
+  position: relative;
+  isolation: isolate;
+  display: inline-block;
+  margin-inline-start: 0.06em;
+  padding-inline: 0.13em;
   font-style: normal;
-  color: var(--sp-red-ink);
+  color: var(--sp-stamp-fg);
+  transform: rotate(-2deg);
+  animation: stampDown 0.5s 0.45s cubic-bezier(0.2, 1.2, 0.35, 1) backwards;
+}
+
+.titleLast em::before {
+  content: '';
+  position: absolute;
+  inset: 0.04em 0 -0.02em;
+  z-index: -1;
+  border-radius: 3px;
+  background: var(--sp-stamp-bg);
+  filter: url(#sp-stamp-ink-2);
+}
+
+@keyframes lineUp {
+  from {
+    transform: translateY(105%);
+  }
+}
+
+@keyframes stampDown {
+  from {
+    opacity: 0;
+    transform: rotate(7deg) scale(1.7);
+  }
+  55% {
+    opacity: 1;
+    transform: rotate(-3deg) scale(0.965);
+  }
+}
+
+.heroField {
+  grid-area: field;
+  margin-inline: -2rem calc(var(--gutter) * -1);
+  mask-image: linear-gradient(90deg, transparent, #000 7rem);
+}
+
+.heroCopy {
+  grid-area: copy;
+  min-width: 0;
+}
+
+.heroTerminal {
+  grid-area: terminal;
+  align-self: start;
 }
 
 .heroLead {
-  font-family: var(--sp-font-sans);
-  font-size: clamp(0.98rem, 0.92rem + 0.25vw, 1.08rem);
-  line-height: 1.72;
+  max-width: 54ch;
+  margin: 0 0 1.1rem;
+  font-size: clamp(1.0625rem, 1rem + 0.3vw, 1.1875rem);
+  line-height: 1.55;
   color: var(--sp-ink-2);
-  max-width: 56ch;
-  margin: 0 0 1rem;
   text-wrap: pretty;
 }
 
 .heroWarning {
-  font-family: var(--sp-font-mono);
-  font-size: 0.76rem;
+  max-width: 62ch;
+  margin: 1.1rem 0 0;
+  font-size: 0.875rem;
   line-height: 1.55;
   color: var(--sp-ink-3);
-  margin: 0 0 1.45rem;
-  padding-inline-start: 0.75rem;
-  border-inline-start: 2px solid var(--sp-brass);
-  max-width: 58ch;
 }
 
-.heroWarning strong {
-  color: var(--sp-brass);
-  font-weight: 600;
-}
-
-.heroWarning a {
-  color: var(--sp-red-ink);
-  text-decoration: underline;
-  text-decoration-color: var(--sp-red-underline);
-  text-underline-offset: 3px;
-  white-space: nowrap;
-}
-
-.heroWarning a:hover {
+.heroLead a,
+.heroWarning a,
+.bandCopy a {
   color: var(--sp-ink-1);
-}
-
-/* Field Trace Panel (replaces fake macOS traffic-light terminal) */
-.tracePanel {
-  min-width: 0;
-  border: 1px solid var(--sp-border-strong);
-  border-radius: 3px;
-  background: var(--sp-code-bg);
-  margin-top: 0.35rem;
-}
-
-.traceBar {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  padding: 0.62rem 0.95rem;
-  background: var(--sp-surface-2);
-  border-bottom: 1px solid var(--sp-border);
-  font-family: var(--sp-font-mono);
-}
-
-.traceDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 1px;
-  background: var(--sp-red);
-  flex: none;
-}
-
-.traceTitle {
-  font-size: 0.7rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  color: var(--sp-ink-2);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-decoration: none;
+  background: linear-gradient(var(--sp-red), var(--sp-red)) 0 100% / 100% 2px no-repeat;
+  transition: background-size 0.28s cubic-bezier(0.3, 0, 0.1, 1), color 0.2s ease;
 }
 
-.traceStamp {
-  margin-inline-start: auto;
-  flex: none;
-  padding: 0.06rem 0.4rem;
-  background: var(--sp-stamp-bg);
+/* The underline floods up into a stamp */
+.heroLead a:hover,
+.heroWarning a:hover,
+.bandCopy a:hover {
   color: var(--sp-stamp-fg);
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  border-radius: 2px;
-  font-variant-numeric: tabular-nums;
-}
-
-.traceBody {
-  margin: 0;
-  padding: 1.05rem 1.15rem;
-  font-family: var(--sp-font-mono);
-  font-size: 0.79rem;
-  line-height: 1.72;
-  color: var(--sp-ink-2);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  background: transparent;
-  border: 0;
-}
-
-/* One block per output line; soft-wrapped continuations hang-indent cleanly */
-.termLine,
-.termMatch {
-  display: block;
-  padding-left: 4ch;
-  text-indent: -4ch;
-}
-
-.termMatch {
-  padding-left: 6ch;
-  text-indent: -6ch;
-}
-
-.prompt {
-  color: var(--sp-ink-3);
-}
-
-.cmdSpoor {
-  color: var(--sp-red-ink);
-  font-weight: 600;
-}
-
-.hit {
-  color: var(--sp-brass);
-}
-
-.dim {
-  color: var(--sp-ink-dim);
-}
-
-.traceFoot {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0.35rem 1rem;
-  padding: 0.56rem 0.95rem;
-  border-top: 1px solid var(--sp-border);
-  background: var(--sp-surface);
-  font-family: var(--sp-font-mono);
-  font-size: 0.69rem;
-  color: var(--sp-ink-3);
-  letter-spacing: 0.02em;
-  font-variant-numeric: tabular-nums;
+  background-size: 100% 100%;
 }
 
 /* ==========================================================================
-   Blood Two-Column Editorial Bands
+   Bands
    ========================================================================== */
 
-.main {
-  max-width: 1220px;
-  margin: 0 auto;
-  padding-inline: 1.5rem;
-}
-
 .band {
+  position: relative;
+  padding-inline: max(1.5rem, calc((100vw - 1240px) / 2));
+  padding-block: clamp(3.5rem, 7vw, 6.5rem);
+  scroll-margin-top: var(--ifm-navbar-height);
+}
+
+.hero + main > .band:first-child {
+  border-top: 1px solid var(--sp-border);
+}
+
+.bandHead {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
-  gap: 1.5rem 3.5rem;
-  padding: clamp(3.25rem, 6vw, 5.25rem) 0;
-  border-bottom: 1px solid var(--sp-border);
-  align-items: start;
-  scroll-margin-top: calc(var(--ifm-navbar-height) + 1.5rem);
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  align-items: end;
+  gap: 0.75rem clamp(2rem, 5vw, 5rem);
+  margin-bottom: clamp(2rem, 4vw, 3.25rem);
 }
 
-.rail {
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
-  min-width: 0;
-}
-
-.bandNum {
-  font-family: var(--sp-font-mono);
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--sp-red-ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.bandTitle {
-  font-family: var(--sp-font-mono);
-  font-size: 1.15rem;
-  font-weight: 700;
-  line-height: 1.28;
-  letter-spacing: -0.02em;
-  color: var(--sp-ink-1);
+.band h2 {
   margin: 0;
+  font-family: var(--sp-font-display);
+  font-size: clamp(2.6rem, 5.4vw, 4.75rem);
+  font-weight: 400;
+  line-height: 1.08;
+  text-transform: uppercase;
 }
 
-.bandCopy {
-  font-family: var(--sp-font-sans);
-  font-size: 0.9rem;
-  line-height: 1.62;
-  color: var(--sp-ink-3);
+.bandCopy p {
+  max-width: 54ch;
   margin: 0;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  color: var(--sp-ink-2);
+  text-wrap: pretty;
 }
 
-.bandCopy a {
-  color: var(--sp-red-ink);
-  text-decoration: underline;
-  text-decoration-color: var(--sp-red-underline);
-  text-underline-offset: 3px;
+/* Flat crimson, edge to edge */
+.bloodBand {
+  background: var(--sp-blood);
 }
 
-.bandCopy a:hover {
-  color: var(--sp-ink-1);
+.bloodBand h2,
+.bloodBand .bandCopy p,
+.bloodBand .bandCopy a {
+  color: var(--sp-on-blood);
 }
 
-.bandCopy code {
-  font-size: 0.8em;
+.bloodBand .bandCopy a {
+  background-image: linear-gradient(var(--sp-on-blood), var(--sp-on-blood));
 }
 
-.railLinks {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.35rem;
-  margin-top: 0.25rem;
+.bloodBand .bandCopy a:hover {
+  color: var(--sp-blood);
 }
 
-.railLink,
-.railLinkMuted {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  font-family: var(--sp-font-mono);
-  font-size: 0.78rem;
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  align-self: flex-start;
+.afterDrips {
+  padding-top: clamp(8rem, 13vw, 12rem);
 }
 
-.railLink {
-  color: var(--sp-red-ink);
-  text-decoration-color: var(--sp-red-underline);
-  margin-top: 0.25rem;
-}
-
-.railLink:hover {
-  color: var(--sp-ink-1);
-  text-decoration-color: var(--sp-red);
-}
-
-.railLinks .railLink {
-  margin-top: 0;
-}
-
-.railLinkMuted {
-  color: var(--sp-ink-3);
-  text-decoration-color: var(--sp-muted-underline);
-}
-
-.railLinkMuted:hover {
-  color: var(--sp-ink-1);
-  text-decoration-color: var(--sp-ink-2);
-}
-
-.stage {
-  min-width: 0;
-}
-
-/* 2x2 Hairline Spec Grid (#architecture) */
-.specGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  border-top: 1px solid var(--sp-border-strong);
-  border-inline-start: 1px solid var(--sp-border);
-}
-
-.specCell {
-  min-width: 0;
-  padding: 1.3rem 1.35rem 1.35rem;
-  background: var(--sp-ground);
-  border-inline-end: 1px solid var(--sp-border);
-  border-bottom: 1px solid var(--sp-border);
-}
-
-.specTop {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.4rem 0.75rem;
-  margin-bottom: 0.65rem;
-  font-family: var(--sp-font-mono);
-}
-
-.specIndex {
-  font-size: 0.72rem;
-  font-weight: 700;
-  color: var(--sp-red-ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.specTag {
-  font-size: 0.7rem;
-  color: var(--sp-slate);
-  border: 1px solid var(--sp-border-strong);
-  padding: 0.08rem 0.42rem;
-  border-radius: 2px;
-  background: var(--sp-surface);
-  white-space: nowrap;
-}
-
-.specTitle {
-  font-family: var(--sp-font-mono);
-  font-size: 0.96rem;
-  font-weight: 700;
-  color: var(--sp-ink-1);
-  margin: 0 0 0.48rem;
-}
-
-.specBody {
-  font-family: var(--sp-font-sans);
-  font-size: 0.9rem;
-  line-height: 1.62;
-  color: var(--sp-ink-3);
-  margin: 0;
-}
-
-.specBody code {
-  font-size: 0.8em;
-  overflow-wrap: anywhere;
-}
-
-.nobr {
-  white-space: nowrap;
-}
-
-/* 3x2 Hairline Agents Grid (#integrations) */
+/* Agents */
 .agentGrid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  list-style: none;
+  gap: 2px;
   margin: 0;
   padding: 0;
-  border-top: 1px solid var(--sp-border-strong);
-  border-inline-start: 1px solid var(--sp-border);
+  list-style: none;
+  border-radius: 6px;
+  overflow: hidden;
 }
 
 .agentGrid li {
+  margin: 0;
   min-width: 0;
 }
 
 .agentCell {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
   height: 100%;
-  min-block-size: 86px;
-  padding: 1.05rem 1.15rem;
-  background: var(--sp-ground);
-  border-inline-end: 1px solid var(--sp-border);
-  border-bottom: 1px solid var(--sp-border);
-  text-decoration: none !important;
-  transition: background-color 0.15s ease;
-}
-
-.agentCell:hover {
+  min-height: 10.5rem;
+  padding: 1.4rem 1.6rem;
   background: var(--sp-surface);
 }
 
-.agentHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
+.agentName,
+.agentSummary {
+  display: block;
 }
 
 .agentName {
-  font-family: var(--sp-font-mono);
-  font-size: 0.88rem;
+  font-size: clamp(1.375rem, 2vw, 1.75rem);
   font-weight: 700;
-  color: var(--sp-ink-1);
-}
-
-.agentArrow {
-  font-family: var(--sp-font-mono);
-  font-size: 0.85rem;
-  color: var(--sp-red-ink);
-  transition: transform 0.15s ease;
-}
-
-.agentCell:hover .agentArrow {
-  transform: translateX(3px);
+  line-height: 1.25;
+  letter-spacing: -0.015em;
 }
 
 .agentSummary {
-  font-family: var(--sp-font-mono);
-  font-size: 0.74rem;
-  color: var(--sp-ink-3);
-  line-height: 1.45;
-}
-
-/* Band 05: Compact Field Manual Index */
-.manualBand {
-  padding: clamp(2.75rem, 5vw, 4rem) 0 clamp(3rem, 5vw, 4.5rem);
-}
-
-.manualHead {
-  display: flex;
-  align-items: baseline;
-  gap: 0.85rem;
-  margin-bottom: 1.1rem;
-}
-
-.manualTitle {
-  font-family: var(--sp-font-mono);
+  margin-top: 0.25rem;
   font-size: 1rem;
-  font-weight: 700;
-  color: var(--sp-ink-1);
-  margin: 0;
+  color: var(--sp-ink-3);
 }
 
-.manualGrid {
+.agentPaw {
+  position: absolute;
+  right: 1.1rem;
+  bottom: 1rem;
+  width: 3.4rem;
+  height: 3.25rem;
+  color: var(--sp-border-strong);
+  transform: rotate(24deg);
+  transition: transform 0.45s cubic-bezier(0.2, 1.3, 0.4, 1), color 0.2s ease;
+}
+
+@media (hover: hover) {
+  .agentCell:hover .agentPaw {
+    transform: rotate(8deg) scale(1.3) translateY(-0.15rem);
+  }
+}
+
+/* Field manual */
+.manualBand {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  list-style: none;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr);
+  gap: 1.5rem clamp(2rem, 5vw, 5rem);
+  align-items: start;
+}
+
+.manualList {
   margin: 0;
   padding: 0;
-  border-top: 1px solid var(--sp-border-strong);
-  border-inline-start: 1px solid var(--sp-border);
+  list-style: none;
 }
 
-.manualGrid li {
-  min-width: 0;
+.manualList li {
+  margin: 0;
+  border-top: 1px solid var(--sp-border-strong);
+}
+
+.manualList li:last-child {
+  border-bottom: 1px solid var(--sp-border-strong);
 }
 
 .manualLink {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  height: 100%;
-  padding: 0.95rem 1rem;
-  background: var(--sp-ground);
-  border-inline-end: 1px solid var(--sp-border);
-  border-bottom: 1px solid var(--sp-border);
-  text-decoration: none !important;
-  transition: background-color 0.15s ease;
-}
-
-.manualLink:hover {
-  background: var(--sp-surface);
-}
-
-.manualIndex {
-  font-family: var(--sp-font-mono);
-  font-size: 0.68rem;
-  font-weight: 700;
-  color: var(--sp-red-ink);
-  font-variant-numeric: tabular-nums;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  align-items: baseline;
+  gap: 0.1rem 1.5rem;
+  padding: 1.05rem 0.25rem;
 }
 
 .manualName {
-  font-family: var(--sp-font-mono);
-  font-size: 0.86rem;
+  font-size: clamp(1.25rem, 2vw, 1.625rem);
   font-weight: 700;
-  color: var(--sp-ink-1);
+  line-height: 1.3;
+  letter-spacing: -0.015em;
 }
 
 .manualSub {
-  font-family: var(--sp-font-sans);
-  font-size: 0.78rem;
+  font-size: 1rem;
   color: var(--sp-ink-3);
-  line-height: 1.4;
+}
+
+.manualName,
+.manualSub {
+  transition: transform 0.35s cubic-bezier(0.3, 0, 0.1, 1), color 0.2s ease;
+}
+
+@media (hover: hover) {
+  .manualLink:hover .manualName,
+  .manualLink:hover .manualSub {
+    transform: translateX(1rem);
+  }
 }
 
 /* ==========================================================================
-   Responsive Breakpoints
+   Narrow screens: the field moves up under the headline
    ========================================================================== */
 
-@media screen and (max-width: 1024px) {
-  .heroGrid {
+@media screen and (max-width: 996px) {
+  .hero {
     grid-template-columns: minmax(0, 1fr);
-    gap: 2.25rem;
+    grid-template-rows: none;
+    grid-template-areas:
+      'title'
+      'field'
+      'copy'
+      'terminal';
   }
 
-  .band {
+  .heroTitle {
+    padding-block: 1.5rem 1rem;
+    font-size: min(17.4vw, 8rem);
+  }
+
+  .heroField {
+    height: clamp(200px, 44vw, 380px);
+    margin-inline: calc(var(--gutter) * -1);
+    margin-bottom: 1.5rem;
+    mask-image: none;
+  }
+
+  .heroTerminal {
+    margin-top: 2rem;
+  }
+
+  .bandHead,
+  .manualBand {
     grid-template-columns: minmax(0, 1fr);
-    gap: 1.4rem;
   }
 
   .agentGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-
-  .manualGrid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 @media screen and (max-width: 640px) {
-  .heroInner,
-  .main {
+  .hero {
+    --gutter: 1.1rem;
+  }
+
+  .band {
     padding-inline: 1.1rem;
   }
 
-  .specGrid {
+  .afterDrips {
+    padding-top: 8rem;
+  }
+
+  .agentGrid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .traceBody {
-    font-size: 0.73rem;
-    padding: 0.85rem 0.9rem;
+  .agentCell {
+    min-height: 6.25rem;
+    padding: 1.1rem 1.2rem;
   }
 
-  .manualGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .agentPaw {
+    width: 2.6rem;
+    height: 2.5rem;
   }
-}
 
-@media screen and (max-width: 440px) {
-  .agentGrid,
-  .manualGrid {
+  .manualLink {
     grid-template-columns: minmax(0, 1fr);
+    padding-block: 0.85rem;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .agentCell,
-  .agentArrow,
-  .manualLink {
-    transition: none;
+  .titleLine > span,
+  .titleLast em {
+    animation: none;
   }
 
-  .agentCell:hover .agentArrow {
-    transform: none;
+  .heroLead a,
+  .heroWarning a,
+  .bandCopy a,
+  .agentPaw,
+  .manualName,
+  .manualSub {
+    transition: none;
   }
 }
 
 @media (forced-colors: active) {
-  .tracePanel,
-  .specGrid,
-  .specCell,
-  .agentGrid,
-  .agentCell,
-  .manualGrid,
-  .manualLink {
-    border-color: CanvasText;
+  .agentCell {
+    border: 1px solid CanvasText;
   }
 
-  .traceStamp {
+  .titleLast em::before {
     background: Highlight;
+  }
+
+  .titleLast em {
     color: HighlightText;
   }
 }

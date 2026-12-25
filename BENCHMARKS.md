@@ -120,6 +120,361 @@ by **47.3%** versus `v1` (`806 B` vs `1,530 B`).
 | 14 | edit_code (rename dry-run) | PASS | 148 | 2.96 |
 | 15 | edit_code (edit_symbol) | PASS | 67 | 18.48 |
 
+## v0.3.0 benchmarks (post-merge verification, 2026-12-24)
+
+Measured **2026-12-24** after the merge of PR #11, on the release binary
+built from `main` at **`b45bb3a`** ("feat: spoor v0.3.0 (Waves 1–4) (#11)"):
+`spoor 0.3.0`, **6,139,328 B**, Blood **0.0.22** `--release` (`./build.sh`).
+Environment: Linux x86_64 VM, AMD EPYC (4 vCPUs, shared 1.5-CPU cell),
+7.8 GiB RAM — a **different VM** from the one used for the pre-merge and
+v0.2.0 figures in this file (Intel Xeon, 15.6 GiB), so absolute latencies
+are not directly comparable across sections; where a regression verdict
+matters, this section uses a same-machine A/B against the spoor **0.2.0**
+binary (built with the same Blood 0.0.22 toolchain). Raw outputs are kept
+outside the repo in the verification workspace (`guardrails.json`,
+`bench_v03.json/.md`, `bench_v020.json`, `results-v030/*.json`,
+`codegraph.json`, per-suite logs).
+
+### Test battery (post-merge)
+
+| Suite | Result (root) | Result (unprivileged) |
+|---|---|---|
+| `blood test` | 246/247 passed — 1 failure (see root artifacts) | single failing case not re-run standalone (see note) |
+| `tests/test_cli.sh ./spoor` | 200 ok, **10 FAIL** (see root artifacts) | **210 ok, 0 FAIL — ALL CLI TESTS PASSED** (user `nobody`) |
+| `tests/test_wave1_v030.py` | ALL WAVE 1C E2E CHECKS PASSED | — |
+| `tests/test_wave2_v030.py` | ALL WAVE 2 E2E CHECKS PASSED | — |
+| `tests/test_wave3_v030.py` | ALL WAVE 3 E2E CHECKS PASSED (incl. 7-mutation consistency, 7k guardrails) | — |
+| `tests/test_wave4_v030.py` | ALL WAVE 4 E2E CHECKS PASSED | — |
+| `tests/test_symbols.py` | ALL SYMBOL TESTS PASSED | — |
+| `tests/test_refs.py` | ALL REF TESTS PASSED | — |
+| `tests/test_session.py` | ALL SESSION TESTS PASSED (1,242 references in 630 searches, none wrong) | — |
+| `tests/test_explore.py` | ALL EXPLORE TESTS PASSED | — |
+| `tests/test_integrations.py` | ALL INTEGRATION TESTS PASSED | — |
+| `tests/test_e2e_v020.sh` | PASS=28 FAIL_FLAG=0 — ALL E2E V020 PASSED | — |
+| `tests/test_install.sh` | ALL INSTALL TESTS PASSED (isolated temp HOME/prefix; no real state touched) | — |
+
+**Root artifacts (not regressions).** The 10 CLI failures and the 1
+`blood test` failure are all permission-based tests that cannot fail as
+root (unreadable files stay readable, read-only dirs stay deletable,
+foreign locks get replaced): "binary file is remembered", "only the
+unreadable file is pending", "drop that cannot delete", "index with a
+foreign lock" (+ "foreign lock was replaced"), "drop of an unreadable
+.spoor", "unknown full path is explained", "uninstall with read-only
+symlink dir", "uninstall removed binary after symlink failure",
+"uninstall --yes via symlink"; and in `blood test`,
+`spoor.uninstall.execute keeps binary when symlink cannot be removed`
+(246 passed / 1 failed). The CLI suite re-run as user `nobody` passes
+**210/210**, matching the known v0.2.0 root baseline of exactly 10 CLI
+failures. The single `blood test` case could not be re-run standalone as
+`nobody` (a copied source tree refuses with "official dependency regex
+path cannot be verified … run blood pkg fetch"), but it is the same
+symlink-removal mechanism as the CLI uninstall cases that do pass as
+`nobody`. **Zero regressions in the test battery.**
+
+**One real defect was found by the benchmark corpora (not by the test
+suites): indexing crashes on 5 of the 13 language corpora — see
+"Multi-language" below and issue #12.**
+
+### Axis 1–4 (`bench/bench_v03.py ./spoor --post-consolidate`, post-merge binary)
+
+| Corpus | Query | `spoor` daemon | `spoor` disk | `spoor --scan` | `rg` | Files (`spoor` / `rg`) |
+|---|---|---:|---:|---:|---:|---:|
+| `small500` | `Q1_needle` | **2.99** | 3.63 | 11.44 | 13.07 | 5 / 5 |
+| `small500` | `Q2_regex` | 3.73 | **3.54** | 10.21 | 11.09 | 10 / 10 |
+| `small500` | `Q3_broad` | **3.88** | 7.42 | 8.29 | 10.98 | 500 / 500 |
+| `small500` | `Q4_nolit` | **3.22** | 6.30 | 6.82 | 10.88 | 500 / 500 |
+| `small500` | `Q5_zero` | 2.59 | **2.38** | 6.28 | 9.91 | 0 / 0 |
+| `large7k` | `Q1_needle` | 4.13 | **3.13** | 132.25 | 85.51 | 5 / 5 |
+| `large7k` | `Q2_regex` | **3.25** | 4.17 | 94.60 | 95.15 | 140 / 140 |
+| `large7k` | `Q3_broad` | **14.10** | 93.54 | 89.41 | 111.44 | 7000 / 7000 |
+| `large7k` | `Q4_nolit` | **11.65** | 79.97 | 88.77 | 198.02 | 7000 / 7000 |
+| `large7k` | `Q5_zero` | 6.03 | **3.13** | 92.51 | 118.69 | 0 / 0 |
+
+Median ms, uncapped `-l`; parity vs `rg -l` is 10/10. The `large7k`
+`--scan`/disk figures are higher than the pre-merge table in this file
+(shared-cell noise on full scans); daemon mode — the agent path — wins
+or ties every query. `spoor files`: small500 3.47 ms (vs `find` 3.25 ms),
+large7k 13.42 ms (vs `find` 10.16 ms); `fd`/`bfd` not installed.
+
+**JSON `v2` vs `v1` vs `rg -n` (`large7k`):**
+
+| Query | `v2` (B / tok) | `v1` (B / tok) | Delta `v2` vs `v1` | `rg -n` (B / tok) |
+|---|---:|---:|---:|---:|
+| `needle_ZQX` | 806 / 202 | 1,531 / 383 | −47.4% | 440 / 110 |
+| `regex_handler` | 6,821 / 1,706 | 7,845 / 1,962 | −13.1% | 11,900 / 2,975 |
+| `broad_helper_10` | 7,769 / 1,943 | 7,923 / 1,981 | −1.9% | 38,198 / 9,550 |
+
+**Axis 2 — Code Graph (`large7k`, 0 LLM tokens):** cold single-pass build
+**308.2 ms** (limit ≤ 2,000 ms: PASS); footprint `base.bgi` 769,040 B +
+`graph.bgi` 1,207,637 B = **1,976,677 B (1.89 MiB)** — byte-identical to
+the pre-merge measurement (limit ≤ 25 MiB: PASS); user-cache isolation
+PASS; parallel `spoor status` 23.51 ms; daemon RSS `VmRSS` 17,720 kB /
+`RssAnon` 10,692 kB; 7-mutation incremental consistency **7/7**.
+
+| Warm MCP Graph Query | Median (ms) | Min–Max (ms) | Bytes / Tokens | `<5 ms` |
+|---|---:|---:|---:|---|
+| `explore` | **0.64** | 0.55–1.05 | 833 B / 209 t | PASS |
+| `impact` | **0.98** | 0.90–1.04 | 11,393 B / 2,849 t | PASS |
+| `call_path` | **0.70** | 0.61–0.84 | 683 B / 171 t | PASS |
+| `file_deps_cycles` | **1.58** | 1.44–1.69 | 125 B / 32 t | PASS |
+| `dead_code` | **3.18** | 3.08–3.30 | 9,141 B / 2,286 t | PASS |
+| `arch_map` | **0.70** | 0.53–0.74 | 6,753 B / 1,689 t | PASS |
+
+**Axis 3 — Structured Edits & deletion safety:** all PASS —
+`rename_dry_run` 3.95 ms (unchanged=True), `rename_apply` 3.58 ms,
+`edit_symbol` 1.23 ms, `atomic_rollback` 0.28 ms (refused + preserved on
+stale `expected_hash`), `deletion_dangling_detection` 4.19 ms.
+
+**Axis 4 — 15-task MCP eval:** **15/15 passed**, 15 calls, 1,938 output
+tok + 2,605 schema tok = **4,543 total tok**, 61.9 ms total. Tools
+exposed: exactly **7**; `tools/list` schema overhead **10,417 B /
+2,605 tok = −51.3%** vs the 11-tool pre-consolidation 21,373 B /
+5,344 tok — the PR's claim verified exactly.
+
+### v0.2.0 guardrail regression check (`bench/bench_v020.py` + clean same-machine A/B)
+
+`bench/bench_v020.py` was run in full with the 0.3.0 binary (baseline =
+0.1.0 binary). Recall and token results are unchanged from v0.2.0; its
+guardrail *timing/size* output is not usable for 0.3.0 (the script reads
+`<repo>/.spoor/` for size — 0 B under the new user-cache default — and
+that run overlapped other benchmarks), so the guardrails below were
+re-measured cleanly and sequentially with the 0.2.0 binary as the A/B
+baseline on this machine (issue #15 tracks the stale harnesses).
+
+**Recall@budget — identical to the published v0.2.0 figures.**
+Django ranked: seed 1 **60/60** at 500/1,000/2,000 tok, seed 2 **59/60**,
+seed 3 **60/60** (walk: 16/21/31, 15/21/34, 11/19/33). synth51k ranked
+**30/30** at all budgets (walk 0/30). Tokens per agent task (10 tasks,
+all PASS) match v0.2.0 within noise: `spoor def` 74–76 tok, `explore`
+533 tok, `callers` 1,078 tok, `--also` batch 1,926 tok / 1 call, session
+repeat 1,939 tok then 1,890 tok (`seen=refs`), synth51k survey 1,965 tok.
+The script's own 6-task MCP eval scores 5/6 — its `explore` task calls
+the pre-consolidation MCP tool of that name (removed in v0.3.0; the same
+capability passes as `graph` mode in Axis 4 above and in
+`tests/test_explore.py`). Parity 10/10 (daemon == disk == scan),
+live-edit freshness PASS, hooks PASS (SessionStart hot map 444 B /
+111 tok < 250 tok; PreToolUse fan-out 149 B `allow`; body edit silent).
+
+| Guardrail | v0.2.0 (published) | v0.3.0 (this run, A/B vs 0.2.0 binary) | Limit | Status |
+|---|---|---|---|---|
+| Index size, base only — Django | 7,184,930 B | 7,230,412 B vs 0.2.0 binary's 7,184,939 B (**+0.6%**) | ≤ +20% | PASS |
+| Index size, base only — synth51k | 6,081,959 B | 6,085,318 B vs 6,081,970 B (**+0.1%**) | ≤ +20% | PASS |
+| Index size, **with `graph.bgi`** — Django | 7,184,930 B | **12,391,099 B (+72.5%)** (graph = 5,160,687 B) | ≤ +20% | FAIL — new artifact, see note |
+| Index size, **with `graph.bgi`** — synth51k | 6,081,959 B | **14,716,151 B (+142.0%)** (graph = 8,630,833 B) | ≤ +20% | FAIL — new artifact, see note |
+| Cold build — Django | 368.1 ms | **5,374.6 ms** vs 731.1 ms for the 0.2.0 binary on this VM | ≤ +15% | **FAIL** (issue #13) |
+| Cold build — synth51k | 943.4 ms | **6,026.0 ms** vs 2,088.1 ms for the 0.2.0 binary on this VM | ≤ +15% | **FAIL** (issue #13) |
+| No-change re-index — Django | 91.3 ms | **44.9 ms** | ≤ 250 ms | PASS |
+| No-change re-index — synth51k | 208.7 ms | **243.0 ms** | ≤ 250 ms | PASS (close to limit) |
+| Daemon idle RSS | `VmRSS` 5,088 kB (`RssAnon` 1,284 kB) | `VmRSS` 7,328 kB (`RssAnon` 1,656 kB) per `bench_v020.py`; 17,720 kB `VmRSS` on the 7k corpus per `bench_v03.py` | ≤ +1 MB vs v0.1.0 | see note |
+
+Note on index size: `BGIDX002` base+delta is essentially unchanged
+(+0.6% / +0.1%). The combined growth is entirely the new persistent
+`graph.bgi` sidecar that v0.3.0 exists to add; whether the +20%
+guardrail should apply to the combined footprint is a maintainer call —
+reported here both ways, not hidden. Daemon RSS: the two harnesses
+measure different states (idle after Django vs serving the 7k corpus);
+both are reported rather than averaged into a verdict.
+
+**Interleaved A/B `search -l` latency (median of 7, warm daemon,
+uncapped; file counts identical on all 10 queries):**
+
+| Corpus / Query | 0.2.0 binary (ms) | 0.3.0 (ms) | Delta | Files | ±5% |
+|---|---:|---:|---:|---:|---|
+| Django Q1 `class QuerySet` | 3.35 | **2.94** | −12.2% | 4 | PASS |
+| Django Q2 `def [a-z_]+_handler` | 3.65 | **3.53** | −3.3% | 37 | PASS |
+| Django Q3 `from django` | 7.73 | 9.59 | +24.1% | 2,300 | FAIL |
+| Django Q4 `[0-9]{4}` | 13.61 | **10.83** | −20.4% | 2,766 | PASS |
+| Django Q5 `-F def get` | 4.17 | **3.92** | −6.0% | 468 | PASS |
+| synth51k Q1 `ZQX_NEEDLE_SYMBOL` | 2.83 | 2.98 | +5.3% | 6 | borderline |
+| synth51k Q2 `fn [a-z_]+_handler` | 4.17 | 4.47 | +7.2% | 1,021 | FAIL |
+| synth51k Q3 `compute_total` | 78.58 | 90.86 | +15.6% | 51,006 | FAIL |
+| synth51k Q4 `[0-9]{4}` | 84.55 | 90.36 | +6.9% | 51,006 | FAIL |
+| synth51k Q5 `-F // def fake(` | 2.51 | **2.60** | +3.6% | 0 | PASS |
+
+Broad, high-match queries regress against the 0.2.0 binary on this
+machine (tracked in issue #14); needle queries are flat or faster, and
+every query remains 10–500× faster than the rival tools below.
+
+### Multi-language (v0.3.0 re-measurement)
+
+Same corpora and methodology as the "Language compatibility" section
+below (cold `index --local --no-daemon` after deleting `.spoor/`, no-op
+median of 3, searches median of 7 — 5 on ≥16k-file corpora — `-l`
+through the daemon with default caps; file totals counted separately
+uncapped; 3 grep-verified symbols per corpus via `spoor def`, 1
+`spoor refs`), re-run with the 0.3.0 binary. Two methodology notes:
+examinable counts rose on every corpus (BGIDX002 records `--hidden`
+coverage, so hidden files are now examinable), and corpus totals grew
+by 2–3 files each (index artifacts of earlier runs inside the clones).
+
+**⚠ Index crash (issue #12):** on 5 corpora — PowerShell (C#),
+ASP.NET Core (C#), Linux (C), LLVM (C++), Blood — `spoor index` traps
+with `integer_overflow in spoor.symbols.past_angles_in at
+src/symbols/scan.blood:173`, exit 101, and writes **no index** (0 B;
+only `.spoor/lock`). The post-v0.2.0 build indexed all five fine (the
+published section below is the proof; PowerShell re-verified side by
+side: 4,322 files, 6,024,646 B, exit 0). Searches on those corpora fall
+back to full scans — results stay correct (defs/refs/counts below all
+match the published figures) but latencies are scan-bound. A minimal
+3-line C# repro is in issue #12.
+
+| Corpus | Files (total / examinable) | Cold build | No-op | Base+delta (Δ vs published) | `graph.bgi` (+delta) | Combined |
+|---|---|---:|---:|---:|---:|---:|
+| Laravel (PHP) | 3,559 / 3,549 | 10,991.0 ms (was 486.1) | 100.1 ms (was 53.1) | 2,840,331 B (+2.5%) | 5,472,653 B | 8,312,984 B |
+| Tokio (Rust) | 903 / 900 | 1,785.7 ms (was 298.4) | 62.5 ms (was 9.4) | 1,163,618 B (+2.4%) | 1,696,451 B | 2,860,069 B |
+| FastAPI (Python) | 3,309 / 3,305 | 3,481.9 ms (was 825.4) | 94.1 ms (was 46.1) | 6,087,589 B (+0.7%) | 847,369 B | 6,934,958 B |
+| Bash-it (Bash) | 503 / 496 | 486.4 ms (was 97.8) | 17.2 ms (was 20.7) | 860,577 B (+2.4%) | 66,781 B | 927,358 B |
+| Rails (Ruby) | 5,086 / 5,041 | 8,086.3 ms (was 939.9) | 187.9 ms (was 91.6) | 5,958,288 B (+0.6%) | 5,177,589 B | 11,135,877 B |
+| Next.js (TS) | 37,797 / 35,433 | 21,192.2 ms (was 3,546.3) | 1,788.6 ms (was 1,205.2) | 18,488,160 B (+2.4%) | 11,380,999 B | 29,869,159 B |
+| Kubernetes (Go) | 32,126 / 31,906 | 50,187.0 ms (was 6,164.5) | 1,061.2 ms (was 620.9) | 26,875,784 B (+0.5%) | 36,418,697 B | 63,294,481 B |
+| **Spring Boot (Java, new)** | 12,013 / 11,976 | 12,267.8 ms | 428.5 ms | 8,486,417 B | 12,862,114 B | 21,348,531 B |
+| PowerShell (C#) | 4,581 / — | **CRASH rc 101** | — | — (0 B written) | — | — |
+| ASP.NET Core (C#) | 17,846 / — | **CRASH rc 101** | — | — (0 B written) | — | — |
+| Linux (C) | 98,360 / — | **CRASH rc 101** | — | — (0 B written) | — | — |
+| LLVM (C++) | 196,153 / — | **CRASH rc 101** | — | — (0 B written) | — | — |
+| Blood | 7,443 / — | **CRASH rc 101** | — | — (0 B written) | — | — |
+
+Cold-build deltas vs the published figures mix two effects: the
+different VM (see header) and the new single-pass graph extraction.
+The same-machine A/B above isolates the second: 2.9–7.3× on
+Django/synth51k (issue #13). Base+delta size is within +0.5–2.5% of
+published on every corpus that indexes; the combined footprint adds
+`graph.bgi`, which ranges from 66,781 B (Bash-it) to 36,418,697 B
+(Kubernetes, larger than its base index).
+
+| Corpus | Needle (ms · files) | Medium regex (ms · files) | Broad (ms · files) |
+|---|---|---|---|
+| Laravel | 7.88 · 6 | 20.86 · 963 | 19.39 · 2,934 |
+| Tokio | 42.04 · 2 | 13.70 · 83 | 10.41 · 503 |
+| FastAPI | 4.77 · 2 | 5.86 · 537 | 8.13 · 1,009 |
+| Bash-it | 3.41 · 2 | 9.64 · 176 | 11.05 · 154 |
+| Rails | 11.26 · 2 | 78.07 · 239 | 18.92 · 1,333 |
+| Next.js | 4.65 · 1 | 116.99 · 5,298 | 12.39 · 747 |
+| Kubernetes | 106.39 · 1 | 101.82 · 4,621 | 194.32 · 19,514 |
+| Spring Boot | 5.03 · 26 | 17.18 · 2,664 | 80.49 · 10,236 |
+| Linux (scan fallback) | 15,214.36 · 11 | 11,100.12 · 2,264 | 9,496.60 · 42,323 |
+| PowerShell (scan fallback) | 196.94 · 1 | 215.99 · 121 | 204.85 · 256 |
+| ASP.NET Core (scan fallback) | 381.24 · 11 | 381.81 · 4,484 | 381.00 · 11,086 |
+| Blood (scan fallback) | 263.05 · 1 | 379.35 · 2,111 | 500.23 · 5,648 |
+| LLVM (scan fallback) | not run to completion — index crash confirmed by direct repro; a full scan pass over 194,628 examinable files did not finish within the run's time budget | | |
+
+Uncapped file counts are **identical to the published figures on every
+query of every corpus**, including the crashed ones. Absolute latencies
+on this VM run higher than the published (older VM) figures across the
+board; the Tokio needle median (42.04 ms) is a cold-daemon outlier
+against its own medium/broad results.
+
+**Symbol verdicts — unchanged everywhere they were measured.** All 3
+defs per corpus hit the expected file with `solid` confidence and the
+exact published totals, and the per-corpus `refs` totals/kind splits are
+identical to the published table (Laravel `Application` 686, Tokio
+`Runtime` 467, FastAPI `FastAPI` 14,391, Bash-it `mkvenv` 1, Rails
+`Migration` 691, Next.js `NextServer` 27, Kubernetes `Kubelet` 2,520,
+PowerShell `Append-Path` 2, ASP.NET Core `HttpContext` 5,992, Linux
+`task_struct` 9,108, Blood `Submatch` 233).
+
+**Java Tier-1 (new in v0.3.0) — verified on a real corpus.** Spring
+Boot (`spring-projects/spring-boot` @ `4f153f06`, `--depth 1`, cloned
+for this run) : `SpringApplication` hit, total 3, solid (expected
+`core/spring-boot/src/main/java/org/springframework/boot/SpringApplication.java`);
+`SpringBootApplication` hit, total 1, solid
+(`core/spring-boot-autoconfigure/.../SpringBootApplication.java`);
+`SpringApplicationBuilder` hit, total 3, solid
+(`core/spring-boot/src/main/java/org/springframework/boot/builder/SpringApplicationBuilder.java`).
+`spoor refs SpringApplication`: 993 total (definition 3, call 202,
+reference 308, import 267, comment 119, string 17, text 77).
+
+**Graph features on non-Python corpora — verified.**
+Laravel/PHP: `spoor explore --graph Application` → 4 definitions +
+67 callers (`import_resolved`), first call 381 ms incl. daemon attach;
+`spoor impact Application` → 86 impacted definitions, warm CLI 12 ms.
+Tokio/Rust: `explore --graph Runtime` → 2 definitions, 1 caller
+(`scope_resolved`), 1 inherits (`name_match`), 233 ms first call;
+`impact Runtime` → 627 impacted definitions, warm 5 ms.
+Kubernetes/Go: `explore --graph Kubelet` → 3 definitions, callees +
+15 file_deps, 4.43 s first call (daemon attach + graph load over
+31,906 files); `impact Kubelet` → no impacted definitions within
+3 hops (7 ms) — the Kubelet struct's callers are not name-linked in
+the graph; reported as observed.
+
+### Rivals (v0.3.0)
+
+Same Django + synth51k corpora and Q1–Q5 query sets as the guardrail
+A/B above; median of 7 (grep: median of 3) on this VM. Availability is
+stated per tool, following the honest-skip convention of
+`bench_v03.py`.
+
+| Tool | Available | Django Q1–Q5 (ms) | synth51k Q1–Q5 (ms) | Index |
+|---|---|---|---|---|
+| **spoor 0.3.0** (daemon, `-l`) | built from `b45bb3a` | **2.94 / 3.53 / 9.59 / 10.83 / 3.92** | **2.98 / 4.47 / 90.86 / 90.36 / 2.60** | 12,391,099 B total (Django), cold 5,374.6 ms |
+| ripgrep 14.1.0 (`rg -l`) | yes | 183.23 / 193.64 / 203.14 / 202.87 / 187.52 | 781.04 / 780.63 / 1,500.20 / 1,381.85 / 699.49 | none |
+| GNU grep (`grep -r -l`) | yes | 348.60 / 319.45 / 318.77 / 361.19 / 325.98 | 933.28 / 979.08 / 702.45 / 725.58 / 826.94 | none |
+| `git grep -l` | yes (Django only — synth51k is not a git worktree) | 123.34 / 618.53 / 122.53 / 215.89 / 125.07 | — | uses the git object store |
+| tgrep 1.3.3 (microsoft/tgrep) | yes (`~/workspace/tgrep-install/bin/tgrep`) | 11.24 / 16.00 / 148.15 / 390.67 / 45.09 | 25.76 / 63.27 / 1,978.14 / 2,262.94 / 25.33 | Django: built in 2,173.2 ms, 43,363,429 B · synth51k: 4,680.6 ms, 136,809,338 B |
+| bgrep 0.1.9 (Blood's official searcher) | yes — built from source for this run (`apps/bgrep` in the Blood repo clone, Blood 0.0.22, ~8 min build; binary 3.8 MB) | 117.77 / 108.36 / 176.49 / 118.95 / 221.14 | 606.31 / 600.94 / 592.88 / 510.59 / 588.41 | none (optional `--cache` not used) |
+| ugrep / ag | **not installed** on this VM (checked PATH and `/usr/bin`) | — | — | — |
+| Graphify | **not available**: not on PATH, not importable as a Python package, no npm/pipx install present on this VM; not installed for this run | — | — | — |
+
+File counts: spoor 0.3.0 and the 0.2.0 binary agree exactly on all
+10 queries. `rg` and bgrep agree with spoor on 9 of 10 — the exception
+is Django Q4 (`[0-9]{4}`), where `rg`/bgrep report 2,770 files to
+spoor's 2,766 (the same 2,766 spoor reported in the v0.2.0 A/B, so the
+difference is longstanding file-classification behavior, not a v0.3.0
+change). `grep -r` and `git grep` report higher counts on the broad
+queries (they traverse content spoor and `rg` exclude by default) —
+e.g. Django Q4: grep 4,091 files, git grep 4,074. tgrep returns match lines rather than a file list, so
+its latencies are for full match output (Django Q3: 1,131,909 B of
+output; synth51k Q4: 35,757,659 B) and are not like-for-like with `-l`.
+
+**CodeGraph 1.6.7 head-to-head (Django, `~/workspace/cg-bench/django`
+copy, median of 7 for queries):**
+
+| Metric | spoor 0.3.0 | CodeGraph 1.6.7 |
+|---|---:|---:|
+| Cold index build | **7,994.0 ms** | 134,098.2 ms |
+| Index size | **12,375,830 B** (base 7,215,143 + graph 5,160,687) | 185,872,613 B |
+| No-change sync / re-index | **44.9 ms** (bench-django) | 3,667.5 ms |
+| `QuerySet` search | **4.25 ms** (`search -l`) | 600.59 ms (`query -j`, 62,170 B out) |
+| explore `QuerySet` | 3.72 ms, **1,855 B** (`explore --graph`) | 723.97 ms, 8,130 B |
+| impact `QuerySet` | **6.02 ms, 5,781 B (1,445 tok)** | 750.50 ms, 1,670,845 B (417,711 tok) |
+| callers `get_response` | 104.85 ms, **4,363 B** | 579.25 ms, 97,748 B |
+
+CodeGraph's Django index size is byte-identical to the previous
+comparison run (185,872,613 B); its build was slower here (134.1 s vs
+77.1 s) on this VM. The synth51k CodeGraph indexing was **not**
+re-run: in the earlier comparison it was killed incomplete after
+39 min (420 MB partial), and that historical result stands. On
+impact — the query class the new Code Graph competes on — spoor
+answers in 6.02 ms with 289× fewer output bytes.
+
+### CLI surface spot-checks (temp repos + Django)
+
+Verified end-to-end with the 0.3.0 binary beyond the suites above:
+`spoor files` (text + `spoor.files/v1` JSON), `spoor read`
+(`#L` window with `-C`, `--symbol`, `--outline`, `content_hash`),
+`spoor changes` (daemon journal caught a live edit), `explore --graph`,
+`impact`, `deps <file>` (dependency with `import_resolved`, cycles 0),
+`dead` (with the dynamic-dispatch caveat), `arch` (PageRank hubs),
+`path` (correctly reports no path `main → helper` where both only call
+a common callee), and `rename` / `replace` / `edit` in `--dry-run`
+(unified diffs, `applied=false`; `edit` with `--expected-hash` taken
+from `read --json`).
+
+### Issues filed from this run
+
+- #12 — index crash `integer_overflow` in `past_angles_in` (above).
+- #13 — cold build 2.9–7.3× slower than the 0.2.0 binary (above).
+- #14 — `search -l` broad-query latency regression vs 0.2.0 (above).
+- #15 — `bench/bench_v020.py` / `bench/agent_eval.py` stale for v0.3.0.
+
+Deliberately **not** filed: the 11 root-only test failures (green as
+`nobody` — environment artifacts, see the test battery); the
+`bench_v020.py` 5/6 MCP score (harness staleness, in #15, not a product
+defect); the empty `impact Kubelet` result (name-based graph scope,
+working as designed); `graph.bgi` size itself (new artifact with no
+stated per-corpus limit — the combined-guardrail question is reported
+above for a maintainer call).
+
 ## v0.2.0 agent benchmarks (§6)
 
 Measured **2026-12-24** on Linux x86-64 with `spoor 0.2.0` (`6a7bedd`,

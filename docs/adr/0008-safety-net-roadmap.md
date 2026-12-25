@@ -1,0 +1,134 @@
+# 0008: The safety net: roadmap for v0.4 to v0.6
+
+- **Status:** Proposed
+- **Date:** 2026-12-25
+- **Extends:** [0006-v03-architecture-and-roadmap.md](0006-v03-architecture-and-roadmap.md), [0007-hooks-that-do-not-decide.md](0007-hooks-that-do-not-decide.md)
+
+> **Reopened / superseded prior decisions**
+>
+> - _Reopens [ADR-0007](0007-hooks-that-do-not-decide.md) §1:_ a new check at the end of a turn may send the agent back to work, once, for a reference that is certainly broken. Notes before a call still decide nothing.
+> - _Replaces [ADR-0006](0006-v03-architecture-and-roadmap.md) §9_ as the current roadmap, and drops multi-repo federation (C8), which §8 had deferred to v0.4.
+
+## Context
+
+The goal for the next six months is that people use spoor. Fast indexed search, a **Code Graph** and few tokens are also what its rivals offer, some with tens of thousands of stars, so none of them is a reason to pick spoor.
+
+The bet is one sentence: **the agent does not say "done" while the old name is still around.** A language server already reports broken imports and calls. It does not read the YAML, the CI job, the README, the dotted path in a string or the caller in another language. spoor has all of that text indexed.
+
+### What v0.3.0 does today
+
+One small Python repository, where the same function is also named in a dotted-path string, a test mock, a YAML task, a Markdown page and a TypeScript file:
+
+| Change made outside `edit_code` | `changes --mode dangling` | What it missed |
+|---|---|---|
+| Function renamed | Nothing found | The import and the call too |
+| Imported file deleted | The import | The dotted paths in a string, a mock and the YAML |
+| Script deleted | Nothing found | The CI job that runs it |
+
+- The first row contradicts the README. Both the CLI (`src/cli/changes.blood`) and MCP (`src/mcp/worker.blood`) take only deleted files from the **Journal**. `--mode symbols` does report the function as deleted, but that never reaches `dangling`. With `--removed-def charge_card` the import and the call are found.
+- Strings and comments are skipped by design, which also hides the TypeScript file. The YAML and the Markdown page are not reported even with `--removed-def`.
+- The note before an edit does better: it named 6 other files, the YAML and the page included. But it comes before the change, and `sed -i` and `git mv` get no note.
+
+### What is not known
+
+Whether agents leave leftovers often enough to matter. The published benchmarks measure the tool with no model in the loop, so they cannot tell. A search found no study that measures it for renames.
+
+## Decision
+
+### 1. A gate before the bet
+
+`bench/leftovers.py` gives Claude Code, without spoor, 30 renames, moves and removals in seven pinned open source projects, and looks for the old name afterwards.
+
+- **Under 10% of the tasks with a leftover:** the problem is too rare. Sections 2 to 4 are dropped and the bet changes.
+- **10% or more:** go on.
+
+Thirty tasks give a wide interval: 3 of 30 is compatible with anything from 3% to 26%. A result near 10% needs more tasks, not more runs of the same ones. The report prints the interval and says so.
+
+Only the v0.4 items marked "before the gate" are built until then.
+
+### 2. Two kinds of finding
+
+A **Dangling Reference** is certain or it is a mention:
+
+| Kind | What it is | At the end of the turn |
+|---|---|---|
+| **Certain** | An import, call or path that resolved to what is now gone | Sends the agent back, once |
+| **Mention** | The old name in a string, configuration, another language, a comment or documentation | Listed, never holds the agent |
+
+- Past release notes are left alone.
+- A name that is still defined somewhere else is never certain.
+- A string or configuration path becomes certain only when it resolves in full to what is gone, such as `app.pay.charge_card`. This comes after the plain version has been measured.
+
+### 3. A check at the end of the turn
+
+- It looks only at what changed since the turn began, through the **Journal**, so `sed`, `git mv` and other tools count.
+- It holds the agent **once per turn**. If the finding is still there the second time, it is reported and the turn ends.
+- With no **Index**, no daemon or an incomplete **Journal**, it says nothing and lets the turn end.
+- It never approves or denies a tool call.
+
+### 4. The same engine in all six agents
+
+Every agent gets the same note, the same findings and the same wording. How the agent is sent back depends on what each one offers. All six document a way:
+
+| Agent | Mechanism | Limits |
+|---|---|---|
+| Claude Code | `Stop`: `decision: "block"` with `reason` | 8 in a row, `stop_hook_active` |
+| Codex | `Stop`: `decision: "block"` with `reason` | `stop_hook_active`; the user must trust the hook |
+| Grok Build (TUI) | `Stop`: `decision: "block"` with `reason` | 8 per turn, `stopHookActive` |
+| Antigravity | `Stop`: `decision: "continue"` with `reason` | `continuationActive` |
+| Hermes Agent | `pre_verify`: `action: "continue"` with `message` | 3 per turn, only after the agent edited code |
+| OpenCode V2 | `experimental.idle` with `ctx.session.synthetic` | Experimental, the plugin must limit itself |
+
+This comes from documentation and sources, not from running agents. Open points: whether OpenCode V1 and the Grok desktop app have an equivalent, and whether Grok's released version does what its guide says, which one outside test could not confirm. An agent that cannot be sent back gets the list only, and the capability matrix says so.
+
+### 5. What stays, what waits
+
+- **No AST, no language server, no embeddings.** The maintainer is open to breaking these rules, but this bet does not need to. Reopen AST or a language server if wrong holds stay above the limit in v0.5 because of name matching. Reopen embeddings if a benchmark with agents shows that spoor loses tasks for lack of search by meaning.
+- **No more languages until v0.5.** The formats that matter now are YAML, TOML, JSON, Markdown and CI files.
+- Speed and the **Architecture Map** may go on, but no release waits for them.
+
+## Roadmap
+
+### v0.4: see it
+
+Before the gate, because they are worth it either way:
+
+1. Feed removed and renamed **Definitions** from the **Journal** into `dangling`, in CLI and MCP, with a test that renames without `--removed-def`.
+2. Run the gate.
+3. Windows trial: move to Blood 0.0.23, whose Windows x64 build is experimental, then build and test on a Windows CI runner. Nothing is published. It ends in a list of what fails.
+
+After the gate:
+
+4. Mentions in strings, configuration, documentation and other languages, as a separate group with its own **Budget**.
+5. A moved file is one change with an old and a new path, not a deletion.
+
+**Done when** the three rows of the table above are caught, and spoor finds at least 95% of the places that `leftovers.py` finds, on the same 30 tasks.
+
+### v0.5: hold it
+
+1. The check at the end of the turn, first where it is documented as stable, then OpenCode.
+2. Each integration tested in the running agent, not only against its documentation.
+3. A way to dismiss a finding for good, kept in the repository.
+
+**Done when** at most 2% of the turns that change code are held for something that was not broken. If that cannot be met, the check only reports.
+
+### v0.6: prove it and tell it
+
+1. `leftovers.py` with and without spoor, published with cost and time, whatever it says. The aim is half the leftovers or fewer.
+2. The comparisons still missing: Claude Code with its language server plugin, Serena, `codebase-memory-mcp` and Semble.
+3. Windows as a beta, if the trial left nothing serious open.
+4. A first page that shows one leftover being caught, and an install that ends with a finding in the user's own repository.
+
+**Done when** someone who does not know the project can see it catch something within five minutes of installing.
+
+## Consequences
+
+- The gate can cancel most of this plan. That is its purpose: a round of agent runs costs less than two releases.
+- Holding an agent for a false reason costs more trust than a missed mention. Hence one hold per turn, and only for what is certain.
+- Six agents multiply the work of every change to the hooks. Sharing the engine keeps only the last step different.
+- Others are close. A search turned up a Java tool, Lathe, with a rename that lists textual leftovers and a check at the end of the turn. What spoor adds is every language and format, and six agents.
+
+## Open questions
+
+- Which number says that people use it? Stars, downloads per release, or issues opened by others. spoor sends no telemetry, and this plan does not add any.
+- The limits of 95%, 2% and half are proposals, to be adjusted once the gate gives real numbers.

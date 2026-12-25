@@ -75,14 +75,14 @@ jobs:
             if [ $rc = 0 ]; then result=ok; else result="**failed ($rc)**"; fi
             last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 | tr '|`' '/ ' | cut -c1-200)
             echo "| $name | $result | $last |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::group::$name: $result"; tail -n 60 "$log"; echo "::endgroup::"
+            echo "::group::$name: $result"; grep "fail cases=" "$log" | cut -c1-300; tail -n 60 "$log"; echo "::endgroup::"
           }
           check "Unit tests" blood test
           check "Test project" python tests/gen_fixture.py "$repo"
-          check "Search without index" ./spoor.exe search --scan --no-daemon def "$repo"
+          check "Search without index" ./spoor.exe search --scan --no-daemon SPOOR_NEEDLE "$repo"
           check "Build the index" ./spoor.exe index "$repo"
-          check "Search with index, no daemon" ./spoor.exe search --no-daemon def "$repo"
-          check "Search through the daemon" ./spoor.exe search def "$repo"
+          check "Search with index, no daemon" ./spoor.exe search --no-daemon SPOOR_NEEDLE "$repo"
+          check "Search through the daemon" ./spoor.exe search SPOOR_NEEDLE "$repo"
           check "Daemon status" ./spoor.exe status "$repo"
           check "Workspace changes" ./spoor.exe changes "$repo"
           check "Stop the daemon" ./spoor.exe daemon stop

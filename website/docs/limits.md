@@ -16,8 +16,8 @@ README, upfront, on purpose.
   build from source.
 - **Platform and CI coverage.** Prebuilt binaries and CI cover Linux
   x86-64 / arm64 and macOS arm64. There is no Intel macOS release.
-  Windows uses portable Blood APIs but has no prebuilt binary and is
-  untested in CI.
+  Windows uses portable Blood APIs but has no prebuilt binary: a CI trial
+  builds it and most of it works, but some tests still fail.
 - **Lexical, not AST, and not a full `rg` replacement.** Definitions and
   the code graph are read from the text, without a parser or LSP, and
   every graph edge states its confidence. In searches there is no

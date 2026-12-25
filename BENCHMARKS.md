@@ -689,6 +689,44 @@ needle on synth51k, with a 14,716,151 B combined index built in
   results under the non-recursive invocation (harness usage, fixed
   by measuring with `-r`).
 
+### Addendum (2026-12-25): issue #18 fixed — the numbers in effect for the v0.3.0 release
+
+Issue **#18 is fixed** (PR #20, merged; issue closed), so the broad
+`-l` figures in the post-fix tables above — Linux **8,092.05 ms**,
+LLVM **2,512.16 ms** — are superseded by the ones below. These are
+the numbers in effect for the **v0.3.0 release**. Root cause: the
+file cap never reached the search (`max_files` existed in neither
+`spoor.search.Options` nor `SearchRequest`), so a capped plain `-l`
+read and verified every nominated file before the presentation
+layer applied the cap; the fix adds `Options.stop_after`, plumbed
+through the search workers, the daemon workers and the wire
+protocol. Measured by interleaved A/B against the pre-fix binary
+(main `c3d1a4d`), separate runtime dirs, order rotated, median of
+5, capped `-l` printing 30 paths:
+
+| Case | Before | After |
+|---|---:|---:|
+| Linux broad `-l`, `--no-daemon` | 8,399.92 ms | **76.34 ms** |
+| Linux broad `-l`, daemon | 8,347.49 ms | **17.83 ms** |
+| LLVM broad `-l`, daemon | 249.76 ms | **7.91 ms** |
+| Linux needle / medium, daemon | 8.38 / 11.23 ms | 7.70 / 5.64 ms |
+| Django broad, daemon | 20.68 ms | 9.96 ms |
+
+The `--no-daemon` row is the clean headline. On the daemon row the
+old binary read 244 MB from disk per run (pgpgin) and the new one
+reads 0 MB, so that pair mixes the eliminated reads with page-cache
+state and must not be quoted as a pure CPU gain. Uncapped counts
+are byte-identical before and after: Linux broad **42,323** files,
+LLVM broad **12,389**, Linux needle 11, Linux medium 2,264, LLVM
+needle 454; `--json` totals agree on all five queries. Index format
+is unchanged (index sizes byte-identical), cold build and no-op
+re-index on Django are flat (682 → 671 ms, 74 → 62 ms), and the
+full battery passes as an unprivileged user (`blood test` 271/271,
+CLI 213/213, `bench_v020.py` 6/6 with 10/10 parity). Plan by
+Claude Opus 5.6, implementation by DeepSeek V4.1 Flash, second
+Opus review: APPROVE (cycle 2). Raw run data:
+`website/data/benchmarks/2026-12-25-08-v0.3.0-fix18.json`.
+
 ## v0.2.0 agent benchmarks (§6)
 
 Measured **2026-12-24** on Linux x86-64 with `spoor 0.2.0` (`6a7bedd`,

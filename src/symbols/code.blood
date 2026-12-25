@@ -227,6 +227,21 @@ priv fn comment_end(d: [u8], from: u64, nested: bool) -> u64 {
 priv fn string_end(d: [u8], from: u64, lines: bool) -> u64 {
     let quote: u8 = d[from]
     let i: u64 = from + 1
+    let quotes: simd<u8, 32> = std.simd.u8x32.splat(quote)
+    let escapes: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    let line_ends: simd<u8, 32> = std.simd.u8x32.splat(if lines { quote } else { '\n' })
+    while i + 32 <= d.len {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+        let stops: u32 = (v == quotes).bitmask() | (v == escapes).bitmask() | (v == line_ends).bitmask()
+        if stops == 0 {
+            i += 32
+            continue
+        }
+        i += stops.trailing_zeros().to_u64()
+        if d[i] == quote { return i + 1 }
+        if d[i] != '\\' { return i }
+        i += 2
+    }
     while i < d.len {
         let c: u8 = d[i]
         if c == quote { return i + 1 }

@@ -5,7 +5,9 @@ namespace spoor.hook
 // `ack`, `find`, `fd`, `fdfind`, `rm`, `git rm`).
 // Conservatively returns `.None` (pass-through) / `[]` whenever a command uses
 // pipelines, redirections, command substitution, complex chains, side effects,
-// or flags/patterns that spoor does not replicate.
+// or flags/patterns that spoor does not replicate. A redirect that finds less
+// than the command it replaces is worse than no redirect (ADR-0007): in doubt,
+// let the command run.
 
 pub struct ParsedSearch {
     pub pattern: str,
@@ -18,6 +20,8 @@ pub struct ParsedSearch {
     pub files_with_matches: bool,
     pub hidden: bool,
     pub no_ignore: bool,
+    /// The command also reads files that git ignores (`grep -r`, not `rg`).
+    pub reads_ignored: bool,
     pub globs: Vec<str>,
     pub types: Vec<str>,
     pub types_not: Vec<str>,
@@ -33,6 +37,8 @@ pub struct ParsedFiles {
     pub types_not: Vec<str>,
     pub hidden: bool,
     pub no_ignore: bool,
+    /// The command also lists files that git ignores (`find`, not `fd`).
+    pub reads_ignored: bool,
 }
 
 priv fn is_space(b: u8) -> bool {
@@ -65,7 +71,10 @@ priv fn tokenize_simple(cmd: str) -> Option<Vec<str>> {
     let i: u64 = 0u64
     let n: u64 = bs.len
     while i < n {
-        while i < n && is_space(bs[i]) { i += 1u64 }
+        while i < n && is_space(bs[i]) {
+            if bs[i] == '\n' { return .None }
+            i += 1u64
+        }
         if i >= n { break }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         let in_single: bool = false
@@ -106,6 +115,8 @@ priv fn tokenize_simple(cmd: str) -> Option<Vec<str>> {
                 i += 1u64
                 continue
             }
+            // An unquoted newline starts another command: this is not one search.
+            if b == '\n' { return .None }
             if is_space(b) { break }
             if b == '\'' {
                 in_single = true
@@ -172,7 +183,7 @@ priv fn split_leading_cd(cmd: str) -> (str, str) {
             let right: str = std.text.from_utf8_slice(bs[i + 2u64..n]) ?? ""
             let ltoks: Vec<str> = tokenize_simple(left) ?? return ("", cmd.clone())
             if ltoks.len() == 2u64 && ltoks[0u64] == "cd" && ltoks[1u64].len() > 0u64 && ltoks[1u64] != "-" {
-                return (ltoks[1u64].clone(), right)
+                return (ltoks[1u64].clone(), right.trim())
             }
             return ("", cmd.clone())
         }
@@ -203,6 +214,130 @@ pub fn has_pcre_feature(pattern: str) -> bool {
         i += 1u64
     }
     false
+}
+
+/// Copy the bracket expression that opens at `from` and return where it ends.
+/// A backslash is an ordinary character inside POSIX brackets and an escape in
+/// spoor, so those (and collating forms) have no faithful equivalent.
+priv fn copy_posix_bracket(bs: [u8], from: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let i: u64 = from + 1u64
+    out.push_byte('[')
+    if i < bs.len && bs[i] == '^' {
+        out.push_byte('^')
+        i += 1u64
+    }
+    if i < bs.len && bs[i] == ']' { return .None }
+    while i < bs.len {
+        let c: u8 = bs[i]
+        if c == ']' {
+            out.push_byte(c)
+            return .Some(i + 1u64)
+        }
+        if c == '\\' { return .None }
+        if c == '[' {
+            // Only a class such as `[:alpha:]`.
+            if i + 1u64 >= bs.len || bs[i + 1u64] != ':' { return .None }
+            out.push_byte('[')
+            i += 1u64
+            while i < bs.len && bs[i] != ']' {
+                out.push_byte(bs[i])
+                i += 1u64
+            }
+            if i >= bs.len || bs[i - 1u64] != ':' { return .None }
+            out.push_byte(']')
+            i += 1u64
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_posix_operator(c: u8) -> bool {
+    c == '|' || c == '+' || c == '?' || c == '{' || c == '}' || c == '(' || c == ')'
+}
+
+/// Rewrite a pattern as `grep` reads it into spoor's syntax. In a basic
+/// pattern (`basic`, grep without `-E`) `\|` is the operator and `|` the
+/// character; spoor has it the other way around. None when some part of the
+/// pattern has no faithful equivalent.
+pub fn posix_to_spoor(pattern: str, basic: bool) -> Option<str> {
+    let bs: [u8] = std.bytes.of_str(pattern)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    // At the start of a branch, where `^` anchors and `*` is a character.
+    let at_start: bool = true
+    while i < bs.len {
+        let c: u8 = bs[i]
+        if c == '[' {
+            i = copy_posix_bracket(bs, i, mut out)?
+            at_start = false
+            continue
+        }
+        if c == '\\' {
+            if i + 1u64 >= bs.len { return .None }
+            let nx: u8 = bs[i + 1u64]
+            i += 2u64
+            if is_posix_operator(nx) {
+                if basic {
+                    if at_start && (nx == '+' || nx == '?' || nx == '{') { return .None }
+                    out.push_byte(nx)
+                    at_start = nx == '|' || nx == '('
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(nx)
+                    at_start = false
+                }
+                continue
+            }
+            let word_class: bool = nx == 'w' || nx == 'W' || nx == 's' || nx == 'S' || nx == 'b' || nx == 'B'
+            let alnum: bool = (nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') || (nx >= '0' && nx <= '9')
+            // `\d` is the letter d to grep; "\`" and `\'` are buffer anchors.
+            if (alnum && !word_class) || nx == '`' || nx == '\'' || nx >= 0x80u8 { return .None }
+            out.push_byte('\\')
+            out.push_byte(nx)
+            at_start = false
+            continue
+        }
+        if c == '*' && at_start { return .None }
+        if basic {
+            if c == '^' && !at_start { return .None }
+            if c == '$' {
+                let last: bool = i + 1u64 >= bs.len
+                let closes: bool = i + 2u64 < bs.len && bs[i + 1u64] == '\\' && (bs[i + 2u64] == ')' || bs[i + 2u64] == '|')
+                if !last && !closes { return .None }
+            }
+            if is_posix_operator(c) { out.push_byte('\\') }
+            at_start = c == '^'
+        } else {
+            at_start = c == '^' || c == '(' || c == '|'
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// True when a path or glob names a dotfile or something in a dot folder.
+pub fn names_hidden(pat: str) -> bool {
+    !pat.starts_with("!") && spoor.files.is_hidden_rel(pat)
+}
+
+/// True when a path or glob can only match files spoor leaves out as noise
+/// (lock files, minified and generated code, `node_modules`).
+pub fn names_noise(pat: str) -> bool {
+    !pat.starts_with("!") && spoor.files.is_noise_bytes(std.bytes.of_str(pat))
+}
+
+/// True when the last segment of a name glob carries an extension, so that it
+/// cannot also be the name of a folder.
+priv fn has_extension(glob: str) -> bool {
+    let bs: [u8] = std.bytes.of_str(base_name(glob))
+    match std.bytes.rfind_byte(bs, '.') {
+        .Some(pos) => pos > 0u64 && pos + 1u64 < bs.len && bs[pos + 1u64] != '*',
+        .None => false,
+    }
 }
 
 priv fn base_name(cmd: str) -> str {
@@ -246,7 +381,7 @@ priv fn is_unsupported_long(flag: str) -> bool {
 
 priv fn is_benign_long(flag: str) -> bool {
     flag == "--line-number" || flag == "--with-filename" || flag == "--no-filename" || flag == "--recursive"
-        || flag == "--extended-regexp" || flag == "--no-heading" || flag == "--no-messages"
+        || flag == "--no-heading" || flag == "--no-messages"
         || flag == "--smart-case" || flag == "--line-buffered" || flag == "--no-config"
         || flag.starts_with("--color=") || flag.starts_with("--colors=")
 }
@@ -282,6 +417,8 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
     let is_grep: bool = prog == "grep" || prog == "egrep" || prog == "fgrep"
     let is_ag_ack: bool = prog == "ag" || prog == "ack"
     let is_git_grep: bool = prog == "git" && idx + 1u64 < tokens.len() && tokens[idx + 1u64] == "grep"
+    // Reads patterns as POSIX does: basic unless `-E`.
+    let is_posix: bool = is_grep || is_git_grep
     if !is_rg && !is_grep && !is_ag_ack && !is_git_grep { return .None }
     let out: ParsedSearch = ParsedSearch {
         pattern: "",
@@ -292,20 +429,23 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
         multiline: false,
         files_only: false,
         files_with_matches: false,
-        hidden: false,
+        // `grep -r` reads dotfiles and ignored files; `git grep`, every tracked file.
+        hidden: is_posix,
         no_ignore: false,
+        reads_ignored: is_grep || prog == "ack",
         globs: [],
         types: [],
         types_not: [],
         before_ctx: 0u64,
         after_ctx: 0u64,
     }
+    let extended: bool = prog == "egrep"
     let i: u64 = if is_git_grep { idx + 2u64 } else { idx + 1u64 }
     let after_dd: bool = false
     let have_pattern: bool = false
     let have_path: bool = false
     let e_count: u64 = 0u64
-    let is_smart_case: bool = false
+    let is_smart_case: bool = prog == "ag"
     let saw_recursive: bool = false
     while i < tokens.len() {
         let a: str = tokens[i].clone()
@@ -327,6 +467,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
             else if a == "--smart-case" { is_smart_case = true }
             else if a == "--case-sensitive" { out.icase = false; is_smart_case = false }
             else if a == "--recursive" { saw_recursive = true }
+            else if a == "--extended-regexp" { extended = true }
             else if a == "--glob" || a == "--include" {
                 if i + 1u64 >= tokens.len() { return .None }
                 let gv: str = tokens[i + 1u64].clone()
@@ -418,18 +559,25 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
                 if ch == 'i' { out.icase = true }
                 else if ch == 'F' { out.fixed = true }
                 else if ch == 'w' { out.word = true }
-                else if ch == 'U' { out.multiline = true }
+                else if ch == 'U' {
+                    // `--binary` in grep and git grep.
+                    if is_posix { return .None }
+                    out.multiline = true
+                }
                 else if ch == 'l' { out.files_with_matches = true }
                 else if ch == 'c' { out.files_only = true }
                 else if ch == 'S' { is_smart_case = true }
                 else if ch == 's' {
-                    if is_rg { out.icase = false; is_smart_case = false }
+                    if !is_posix { out.icase = false; is_smart_case = false }
                 }
-                else if ch == 'r' || ch == 'R' {
-                    saw_recursive = true
+                else if ch == 'r' || ch == 'R' || ch == 'E' || ch == 'h' {
+                    // In rg: `--replace`, nothing, `--encoding`, and help.
+                    if is_rg { return .None }
+                    if ch == 'E' { extended = true }
+                    if ch == 'r' || ch == 'R' { saw_recursive = true }
                 }
-                else if ch == 'n' || ch == 'H' || ch == 'h' || ch == 'E' || ch == 'I' {
-                    // Benign display/ERE flags.
+                else if ch == 'n' || ch == 'H' || ch == 'I' {
+                    // Benign display flags.
                 }
                 else if ch == 'g' || ch == 't' || ch == 'T' || ch == 'A' || ch == 'B' || ch == 'C' {
                     let val: str = if j + 1u64 < bs.len {
@@ -439,6 +587,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
                         i += 1u64
                         tokens[i].clone()
                     }
+                    if (ch == 'g' || ch == 't' || ch == 'T') && is_posix { return .None }
                     if ch == 'g' {
                         if val.len() == 0u64 { return .None }
                         out.globs.push(val)
@@ -505,8 +654,11 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
     if is_grep && !saw_recursive {
         return .None
     }
-    if is_smart_case && !out.icase && !has_uppercase(out.pattern) {
+    if is_smart_case && !out.icase && !has_uppercase_literal(out.pattern) {
         out.icase = true
+    }
+    if is_posix && !out.fixed {
+        out.pattern = posix_to_spoor(out.pattern, !extended)?
     }
     if !out.fixed && has_pcre_feature(out.pattern) {
         return .None
@@ -578,13 +730,14 @@ priv fn parse_find_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Pars
         globs: [],
         types: [],
         types_not: [],
-        hidden: false,
+        hidden: true,
         no_ignore: false,
+        reads_ignored: true,
     }
     let i: u64 = start
     let have_path: bool = false
     let in_expr: bool = false
-    let pos_filters: u64 = 0u64
+    let files_only: bool = false
     while i < tokens.len() {
         let a: str = tokens[i].clone()
         if !in_expr && !a.starts_with("-") && a != "!" && a != "(" && a != ")" {
@@ -603,16 +756,18 @@ priv fn parse_find_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Pars
             if i + 1u64 >= tokens.len() { return .None }
             let tv: str = tokens[i + 1u64]
             if tv != "f" { return .None }
+            files_only = true
             i += 2u64
             continue
         }
-        if a == "-name" || a == "-path" {
+        // `-path` passes through: its `*` crosses folders, a spoor glob's does not.
+        if a == "-name" {
             if i + 1u64 >= tokens.len() { return .None }
             let gv: str = tokens[i + 1u64].clone()
-            if gv.len() == 0u64 || gv.starts_with("/") { return .None }
-            pos_filters += 1u64
+            // A slash never matches here, and braces are ordinary characters to find.
+            if gv.len() == 0u64 || gv.contains("/") || gv.contains("{") { return .None }
             // Multiple find primaries AND together; spoor globs OR positive patterns.
-            if pos_filters > 1u64 { return .None }
+            if out.globs.len() > 0u64 { return .None }
             out.globs.push(gv)
             i += 2u64
             continue
@@ -628,6 +783,10 @@ priv fn parse_find_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Pars
         // Reject -exec, -execdir, -ok, -delete, -maxdepth, -mtime, -o, -not, !, (, ), etc.
         return .None
     }
+    // Without `-type f`, find also names folders, which spoor does not list.
+    if !files_only && !(out.globs.len() == 1u64 && out.query.len() == 0u64 && has_extension(out.globs[0u64])) {
+        return .None
+    }
     if out.path.len() == 0u64 { out.path = "." }
     .Some(out)
 }
@@ -641,9 +800,11 @@ priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Parsed
         types_not: [],
         hidden: false,
         no_ignore: false,
+        reads_ignored: false,
     }
     let i: u64 = start
     let after_dd: bool = false
+    let files_only: bool = false
     let glob_mode: bool = false
     let fixed_mode: bool = false
     let have_pattern: bool = false
@@ -674,12 +835,14 @@ priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Parsed
                 let clean: str = if ev.starts_with(".") { slice_after(ev, 1u64)? } else { ev }
                 if clean.len() == 0u64 { return .None }
                 out.globs.push("*.$clean")
+                files_only = true
                 i += 1u64
             } else if a.starts_with("--extension=") {
                 let ev: str = slice_after(a, 12u64)?
                 let clean: str = if ev.starts_with(".") { slice_after(ev, 1u64)? } else { ev }
                 if clean.len() == 0u64 { return .None }
                 out.globs.push("*.$clean")
+                files_only = true
             } else if a == "--exclude" {
                 if i + 1u64 >= tokens.len() { return .None }
                 let xv: str = tokens[i + 1u64].clone()
@@ -694,10 +857,12 @@ priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Parsed
                 if i + 1u64 >= tokens.len() { return .None }
                 let tv: str = tokens[i + 1u64]
                 if tv != "f" && tv != "file" { return .None }
+                files_only = true
                 i += 1u64
             } else if a.starts_with("--type=") {
                 let tv: str = slice_after(a, 7u64)?
                 if tv != "f" && tv != "file" { return .None }
+                files_only = true
             } else {
                 // Reject --exec, --exec-batch, --max-depth, --size, --follow, --unrestricted, etc.
                 return .None
@@ -728,11 +893,13 @@ priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Parsed
                         let clean: str = if val.starts_with(".") { slice_after(val, 1u64)? } else { val }
                         if clean.len() == 0u64 { return .None }
                         out.globs.push("*.$clean")
+                        files_only = true
                     } else if ch == 'E' {
                         if val.len() == 0u64 { return .None }
                         out.globs.push(if val.starts_with("!") { val } else { "!$val" })
                     } else {
                         if val != "f" && val != "file" { return .None }
+                        files_only = true
                     }
                     break
                 } else {
@@ -758,6 +925,9 @@ priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Parsed
     if have_pattern && raw_pat.len() > 0u64 {
         if glob_mode {
             if raw_pat.starts_with("/") { return .None }
+            // Extensions and the glob must both match; spoor globs OR them.
+            for g in out.globs { if !g.starts_with("!") { return .None } }
+            if has_extension(raw_pat) { files_only = true }
             out.globs.push(raw_pat)
         } else if fixed_mode || is_plain_file_query(raw_pat) {
             out.query = raw_pat
@@ -766,6 +936,8 @@ priv fn parse_fd_cmd(tokens: Vec<str>, start: u64, cd_dir: str) -> Option<Parsed
             return .None
         }
     }
+    // Without a file type or an extension, fd also names folders.
+    if !files_only { return .None }
     if out.path.len() == 0u64 { out.path = "." }
     .Some(out)
 }
@@ -829,6 +1001,22 @@ pub fn parse_shell_deletes(raw_cmd: str) -> Vec<str> {
 priv fn has_uppercase(s: str) -> bool {
     for b in std.bytes.of_str(s) {
         if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+/// Whether smart case makes `pattern` case-sensitive: an uppercase letter that
+/// is not part of an escape such as `\S`.
+priv fn has_uppercase_literal(pattern: str) -> bool {
+    let bs: [u8] = std.bytes.of_str(pattern)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '\\' {
+            i += 2u64
+            continue
+        }
+        if bs[i] >= 'A' && bs[i] <= 'Z' { return true }
+        i += 1u64
     }
     false
 }

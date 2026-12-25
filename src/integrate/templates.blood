@@ -25,11 +25,11 @@ spoor finds the lines that match a pattern and shows as many as fit a token budg
   - `graph` — **Code Graph** and symbol queries with 0 LLM tokens and explicit **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). `mode`: `explore` (uses `graph.bgi` when indexed; pass `scan`/`session`/`seen` for query-time **Session** memory view), `def` (with `outline: true` for file outlines), `refs`, `callers`, `callees`, `impact` (N-hop + `changed: true`), `call_path` (`target` → `to`), `file_deps` (`deps_mode`: `importers|dependencies|cycles|all`), `dead_code` (notes dynamic-dispatch/entrypoint limits), and `arch_map` (**Architecture Map** hubs + communities).
   - `workspace_changes` — live daemon **Journal** diffs: `mode: "files"` (added/modified/deleted paths), `mode: "symbols"` (added/signature-changed/deleted **Definitions**), or `mode: "dangling"` (**Dangling References** to deleted files or removed **Definitions**).
   - `edit_code` — **Structured Edits** (`op`: `rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol`). Multi-file ops default to `dry_run: true` returning an **Edit Plan** and require `confirm: true` to apply with atomic rollback; single-file ops require `expected_hash` from `read_code`. Every applied edit refreshes the **Index**/**Code Graph** synchronously and checks for **Dangling References**.
-  - `index_manage` — `action: "status"` (inspect **Index** health, pending changes, daemon status), `action: "build"` (build/refresh **Index** in user cache `~/.cache/spoor/<repo-hash>/` by default, or `<repo>/.spoor/` with `local: true`), or `action: "drop"` (detach and delete **Index**).
+  - `index_manage` — `action: "status"` (inspect **Index** health, pending changes, daemon status), `action: "build"` (build/refresh **Index** in user cache `~/.cache/spoor/indexes/<hash>/` by default, or `<repo>/.spoor/` with `local: true`), or `action: "drop"` (detach and delete **Index**).
 - **`spoor` CLI** otherwise, or when running directly in the shell.
 - **Neither**: installing runs a script from the internet or builds from source, so ask the user first, then follow [references/setup.md](references/setup.md). Until then use your usual search tool.
 
-If a `PreToolUse` hook redirects a built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` call in an indexed or large repository (500+ searchable files), run the exact MCP call or `spoor` command suggested in the hook message. On indexed repos, `SessionStart` warms the daemon and may include a compact `hot map` (< 250 tokens) — it **never auto-indexes silently**. Editing a widely referenced Tier 1 **Definition** (15+ files), removing or renaming a referenced **Definition**, or deleting a referenced source file (`rm`/`git rm`/`apply_patch`) emits a strictly advisory (`allow`, never blocking) fan-out or **Dangling Reference** note.
+If a `PreToolUse` hook redirects a built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` call in an indexed or large repository (500+ searchable files), run the exact MCP call or `spoor` command suggested in the hook message. It only does so when spoor finds what that call would find; the message says when ignored or generated files are left out and which options add them. In Claude Code it also waits until spoor may run without asking, so a search that is not redirected is no sign that spoor is missing. On indexed repos, `SessionStart` warms the daemon and may include a compact `hot map` (< 250 tokens) — it **never auto-indexes silently**. Editing a widely referenced Tier 1 **Definition** (15+ files), removing or renaming a referenced **Definition**, or deleting a referenced source file (`rm`/`git rm`/`apply_patch`) adds a fan-out or **Dangling Reference** note. The note is advice: it neither blocks nor approves the call.
 
 To connect or verify integrations across Claude Code, Antigravity, Codex, OpenCode, Grok Build, and Hermes Agent (`spoor setup`, `spoor doctor`), or to uninstall spoor (`spoor uninstall`), follow [references/setup.md](references/setup.md).
 
@@ -58,7 +58,7 @@ spoor arch <path> --top 10                        # Architecture Map (hubs + mod
 spoor changes <path> --mode files                 # Journaled added/modified/deleted (or symbols|dangling)
 spoor rename old_fn new_fn <path>                 # Edit Plan preview (--apply to write with rollback)
 spoor replace 'old' 'new' <path> -t py            # scoped batch_replace preview (--apply to write)
-spoor edit file.py --symbol fn --expected-hash H  # single-file Surgical Read-matched edit
+spoor edit file.py fn --expected-hash H --body 'CODE'  # single-file edit; without --body it waits for stdin
 ```
 
 `-i` ignores case, `-w` matches whole words, `-U` enables multiline matching, `-g`/`--glob` filters paths (leading `!` negates), `-t`/`--type` and `-T`/`--type-not` filter by language/file type, and `-A`/`-B`/`-C` add **Budget**-bounded context lines (excluded from match counts). `--json` defaults to `spoor.search/v1` on the CLI (`--schema v2` opts into compact v2) and compact `spoor.search/v2` in MCP `search_code` (`schema: "v1"` opts into legacy v1). `<path>` is one folder or one file. `spoor def` accepts `--json` (`"schema":"spoor.symbols/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, `--cursor`, `--overview`/`--no-overview`, and the same index/filter flags; Tier 2 languages are labeled low confidence, and prose/data yield none. `spoor refs`, `spoor callers`, and `spoor callees` accept `--json` (`"schema":"spoor.refs/v1"`), `--budget`, `--max-per-file`, `--max-files`, `--max-line-chars`, and the same index/filter flags; results match by name without type resolution and always state how many definitions exist. `spoor explore --graph`, `spoor impact`, `spoor path`, `spoor deps`, `spoor dead`, and `spoor arch` query the persistent zero-token **Code Graph** (`graph.bgi` + live `graph_delta.bgi`).
@@ -130,7 +130,7 @@ These are skipped by default (in normal text output, the `scope:` line shows whi
 
 A search that finds nothing counts what it skipped for each of these reasons (`"skipped"` in JSON; a file can count for several), files of the repo outside `<path>` (`outside_path`), and files it could not read. No count for a reason means that nothing was skipped for it, so there is no need to search again with that option. The exception is `"partial":true` (in text, `time ran out`): then counts can be too low or missing.
 
-Otherwise, repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). You can also pass a hidden or noise folder directly as `path`, such as `/repo/.github` or `/repo/bin` (a folder matched by a parent `.gitignore` can still be skipped). Name the folder rather than a file in it: a single noise file is still skipped, and shows as `0 examined`.
+Otherwise, repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). Naming a hidden or noise folder as `path` is not enough in an indexed repo: a search of `/repo/.github` needs `hidden: true`, one of `/repo/bin` needs `include_noise: true`, and one of a folder that git ignores needs `no_ignore: true`. The same goes for a single file.
 
 ## Index
 
@@ -142,7 +142,7 @@ spoor status <repo>      # what it holds and what changed since
 spoor drop <repo>        # delete it
 ```
 
-- **Zero git pollution by default.** New Indexes live under `~/.cache/spoor/<repo-hash>/` (or OS user-cache equivalent), leaving repositories clean. Pass `--local` for `<repo>/.spoor/`; existing `<repo>/.spoor/` Indexes are detected automatically.
+- **Zero git pollution by default.** New Indexes live under `~/.cache/spoor/indexes/<hash>/` (or OS user-cache equivalent), leaving repositories clean. Pass `--local` for `<repo>/.spoor/`; existing `<repo>/.spoor/` Indexes are detected automatically.
 - **Index the repo root, not its subfolders.** A search of a subfolder uses the parent repo's Index, scoped to that subfolder, so one root Index serves the whole tree. Build a separate Index only for a folder you search as a standalone root.
 - **Once is enough.** In the default daemon mode, files you edit or add later are picked up at search time. With `--no-daemon`, a search reads the Index as it is on disk, so pass `--fresh` to catch files added since the Index was built. Index again when spoor says the Index cannot be used, for instance after the repo was moved or spoor was upgraded.
 - **The pattern decides whether the Index helps.** Every alternative needs at least 3 literal characters in a row: `parse_config|load_config` uses the Index, `parse_config|[0-9]+` reads every file.
@@ -178,11 +178,20 @@ spoor setup
 spoor setup                                 # auto-detect and configure installed agents (user scope)
 spoor setup --agent claude,codex --dry-run  # preview changes for specific agents
 spoor setup --scope project --dir /path/to/repo
+spoor setup --agent claude --allow-tools    # Claude Code: also allow the 5 read-only tools
 spoor doctor                                # verify binary, daemon, index, and agent configs
 spoor setup --remove                        # cleanly remove spoor-managed entries
 ```
 
-Hooks activate in any indexed repository or unindexed repository with 500+ searchable files, redirect `Grep`/`Glob` and shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` (including `-g`/`-t`/`-A/-B/-C`/`-U`/`--hidden`), emit strictly advisory (never blocking) fan-out and **Dangling Reference** warnings on edits and deletions, and never auto-index silently on `SessionStart`.
+Hooks activate in any indexed repository or unindexed repository with 500+ searchable files. They redirect `Grep`/`Glob` and shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` when spoor finds what the call would find, add fan-out and **Dangling Reference** notes on edits and deletions that neither block nor approve them, and never auto-index silently on `SessionStart`.
+
+Setup prints the steps that only the user can take. Pass them on, and do not take them yourself:
+
+- **Claude Code** asks before each spoor call until a rule allows it, and until then the hook leaves searches with `Grep`. `--allow-tools` adds that rule for `search_code`, `find_files`, `read_code`, `graph` and `workspace_changes`. Ask the user first: `Read(...)` deny rules do not apply to MCP tools, so spoor could then read a file that such a rule protects.
+- **Codex** skips new hooks until the user approves them in `/hooks`.
+- **Hermes Agent** loads plugins from a project only with `HERMES_ENABLE_PROJECT_PLUGINS=1`.
+
+If the user installed the spoor plugin in Claude Code or Codex, it brings everything already, and `spoor setup` skips that agent.
 
 For agent-delegated setup prompts, the full capability matrix, and manual step-by-step instructions for all 6 agents, see `docs/integrations/README.md`, `docs/integrations/agent-setup.md`, and `docs/integrations/manual-setup.md`.
 
@@ -227,7 +236,7 @@ Prefer `spoor` (`search_code`, `find_files`, `read_code`, `graph`, `workspace_ch
 - Use `find_files` / `spoor files` for zero-walk ranked file discovery, `read_code` / `spoor read` for **Surgical Read** with content hashes, `graph` for **Code Graph** and symbol queries (`mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map`), `workspace_changes` / `spoor changes` for live **Journal** diffs and **Dangling References** (`files`, `symbols`, `dangling`), and `edit_code` / `spoor rename|replace|edit` for safe **Structured Edits** (`dry_run=true` default on multi-file ops; `expected_hash` required on single-file edits).
 - Before claiming a symbol or string does not exist, re-run `search_code` with `hidden: true`, `no_ignore: true`, and `include_noise: true` (CLI: `--hidden --no-ignore --include-noise`).
 - Use `index_manage` (`action`: `status`, `build`, `drop`) or `spoor status` / `spoor index` / `spoor drop` to inspect, build/refresh, or delete an **Index** (`SessionStart` never auto-indexes silently).
-- If a hook redirects a grep/glob/`find`/`fd` call, follow the exact MCP call or CLI command it returns. Pre-edit fan-out and **Dangling Reference** warnings (on file deletions or removed/renamed **Definitions**) are strictly advisory and never block edits.
+- If a hook redirects a grep/glob/`find`/`fd` call, follow the exact MCP call or CLI command it returns. Fan-out and **Dangling Reference** notes (on file deletions or removed/renamed **Definitions**) are advice: they neither block nor approve the call.
 "#
 
 // source: integrations/antigravity/plugin.json
@@ -243,172 +252,123 @@ pub const AGY_PLUGIN_JSON: str = r#"{
 "#
 
 // source: integrations/opencode/package.json
-pub const OPENCODE_PKG_JSON: str = r#"{
-  "name": "opencode-spoor",
-  "version": "0.3.0",
-  "description": "Zero-dependency OpenCode plugin integrating spoor lifecycle and search redirection hooks",
-  "type": "module",
-  "main": "./index.js",
-  "exports": "./index.js",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/Zozi96/spoor"
-  }
-}
-"#
-
 // source: integrations/opencode/index.js
-pub const OPENCODE_INDEX_JS: str = r#"import { spawnSync } from "node:child_process";
+pub const OPENCODE_INDEX_JS: str = r#"// spoor for OpenCode. One module for both plugin APIs: V1 calls `server()`,
+// V2 calls `setup()`. OpenCode finds it by itself in `plugins/`, so it needs no
+// entry in opencode.json. It always fails open: without an answer from
+// `spoor hook`, the tool call goes on untouched.
+import { spawnSync } from "node:child_process";
 
 const SPOOR_BIN = process.env.SPOOR_BIN || "spoor";
 const PRE_TOOL_TIMEOUT_MS = 5000;
 const SESSION_TIMEOUT_MS = 10000;
+const MAX_PENDING_NOTES = 64;
+
+const TOOLS = new Set([
+  "grep",
+  "glob",
+  "bash",
+  "shell",
+  "edit",
+  "multiedit",
+  "write",
+  "patch",
+  "apply_patch",
+]);
 
 function runHook(event, payload, timeoutMs) {
   try {
-    const res = spawnSync(
-      SPOOR_BIN,
-      ["hook", event, "--agent", "opencode"],
-      {
-        input: JSON.stringify(payload),
-        encoding: "utf8",
-        timeout: timeoutMs,
-        windowsHide: true,
-      },
-    );
-    if (res.error || res.status !== 0) {
-      return null;
-    }
+    const res = spawnSync(SPOOR_BIN, ["hook", event, "--agent", "opencode"], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+    if (res.error || res.status !== 0) return null;
     const text = (res.stdout || "").trim();
-    if (!text) {
-      return null;
-    }
-    return JSON.parse(text);
+    return text ? JSON.parse(text) : null;
   } catch {
     return null;
   }
 }
 
-function checkPreTool(tool, args, directory) {
-  const name = String(tool || "").toLowerCase();
-  if (
-    name !== "grep" &&
-    name !== "glob" &&
-    name !== "bash" &&
-    name !== "shell" &&
-    name !== "edit" &&
-    name !== "multiedit" &&
-    name !== "write"
-  ) {
-    return null;
-  }
-  const decision = runHook(
-    "pre-tool",
-    {
-      tool: name,
-      args: args && typeof args === "object" ? args : {},
-      cwd: directory || process.cwd(),
-    },
-    PRE_TOOL_TIMEOUT_MS,
-  );
-  if (decision && decision.decision === "deny" && decision.reason) {
-    throw new Error(decision.reason);
-  }
-  return decision;
-}
-
-function notifySessionStart(directory, sessionID) {
-  const payload = { cwd: directory || process.cwd() };
-  if (sessionID) {
-    payload.sessionID = sessionID;
-  }
-  return runHook("session-start", payload, SESSION_TIMEOUT_MS);
-}
-
-// OpenCode V1 function plugin export (`plugin: [...]` / `.opencode/plugins/*.js`).
-export const SpoorPlugin = async (input) => {
-  const directory = input?.directory || process.cwd();
-  const seenSessions = new Set();
+function createSpoor(directory) {
+  const cwd = directory || process.cwd();
+  // Notes wait here from before a call until its result is ready.
+  const notes = new Map();
+  const sessions = new Map();
   return {
-    "tool.execute.before": async (toolInput, output) => {
-      const toolName = toolInput?.tool;
-      const toolArgs = output?.args ?? toolInput?.args ?? {};
-      checkPreTool(toolName, toolArgs, toolInput?.directory || directory);
+    /** Throws when spoor should take the search; OpenCode shows the reason to the model. */
+    before(tool, args, callID) {
+      const name = String(tool || "").toLowerCase();
+      if (!TOOLS.has(name)) return;
+      const answer = runHook(
+        "pre-tool",
+        { tool: name, args: args && typeof args === "object" ? args : {}, cwd },
+        PRE_TOOL_TIMEOUT_MS,
+      );
+      if (answer?.decision === "deny" && answer.reason) throw new Error(answer.reason);
+      if (!answer?.additionalContext || !callID) return;
+      if (notes.size >= MAX_PENDING_NOTES) notes.delete(notes.keys().next().value);
+      notes.set(callID, answer.additionalContext);
     },
-    event: async ({ event }) => {
-      if (event?.type === "session.created") {
-        const sid = event?.properties?.info?.id || "default";
-        if (seenSessions.has(sid)) return;
-        seenSessions.add(sid);
-        notifySessionStart(directory, event?.properties?.info?.id);
+    takeNote(callID) {
+      const note = notes.get(callID);
+      notes.delete(callID);
+      return note;
+    },
+    /** Asked once per session: the system prompt must not change between requests. */
+    sessionNote(sessionID) {
+      if (!sessionID) return "";
+      if (!sessions.has(sessionID)) {
+        const answer = runHook("session-start", { cwd, sessionID }, SESSION_TIMEOUT_MS);
+        sessions.set(sessionID, answer?.additionalContext || "");
       }
+      return sessions.get(sessionID);
     },
   };
-};
+}
 
-// OpenCode V2 descriptor shape with `id` and `setup(ctx)` alongside V1 compatibility.
-const plugin = {
-  id: "spoor",
-  async setup(ctx) {
-    const directory = ctx?.location?.directory || process.cwd();
-    const startup = notifySessionStart(directory);
-    const seenSessions = new Set();
+async function server(input) {
+  const spoor = createSpoor(input?.directory);
+  return {
+    "tool.execute.before": async (call, output) => {
+      spoor.before(call?.tool, output?.args, call?.callID);
+    },
+    "tool.execute.after": async (call, output) => {
+      const note = spoor.takeNote(call?.callID);
+      if (note && typeof output?.output === "string") output.output += `\n\n${note}`;
+    },
+    "experimental.chat.system.transform": async (request, output) => {
+      const note = spoor.sessionNote(request?.sessionID);
+      if (note && Array.isArray(output?.system)) output.system.push(note);
+    },
+  };
+}
 
-    if (typeof ctx?.hooks?.on === "function") {
-      ctx.hooks.on("tool.execute.before", async (event) => {
-        const decision = checkPreTool(
-          event?.tool,
-          event?.args,
-          event?.directory || directory,
-        );
-        if (
-          decision?.decision === "allow" &&
-          decision?.additionalContext &&
-          event?.sessionID &&
-          typeof ctx?.session?.instructions?.entry?.put === "function"
-        ) {
-          try {
-            await ctx.session.instructions.entry.put({
-              sessionID: event.sessionID,
-              key: "spoor-fanout",
-              value: decision.additionalContext,
-            });
-          } catch {
-            // Fail open if instructions API is unavailable.
-          }
-        }
-      });
-      ctx.hooks.on("session.created", async (event) => {
-        const sid = event?.sessionID || event?.properties?.info?.id || "default";
-        if (seenSessions.has(sid)) return;
-        seenSessions.add(sid);
-        const note =
-          notifySessionStart(
-            event?.directory || directory,
-            event?.sessionID || event?.properties?.info?.id,
-          ) || startup;
-        if (
-          note?.additionalContext &&
-          event?.sessionID &&
-          typeof ctx?.session?.instructions?.entry?.put === "function"
-        ) {
-          try {
-            await ctx.session.instructions.entry.put({
-              sessionID: event.sessionID,
-              key: "spoor",
-              value: note.additionalContext,
-            });
-          } catch {
-            // Fail open if instructions API is unavailable.
-          }
-        }
-      });
-    }
-  },
-};
+function withNote(result, note) {
+  const text = { type: "text", text: note };
+  if (Array.isArray(result?.content)) return { ...result, content: [...result.content, text] };
+  if (typeof result?.content === "string") return { ...result, content: `${result.content}\n\n${note}` };
+  return result;
+}
 
-export default plugin;
+async function setup(ctx) {
+  const spoor = createSpoor(ctx?.location?.directory);
+  await ctx.tool.hook("execute.before", (event) => {
+    spoor.before(event.tool, event.input, event.id);
+  });
+  await ctx.tool.hook("execute.after", (event) => {
+    const note = spoor.takeNote(event.id);
+    if (note && event.status === "completed") event.result = withNote(event.result, note);
+  });
+  await ctx.session.hook("context", (event) => {
+    const note = spoor.sessionNote(event.sessionID);
+    if (note) event.system.push({ type: "text", text: note });
+  });
+}
+
+export default { id: "spoor", server, setup };
 "#
 
 // source: integrations/hermes/plugin.yaml
@@ -417,25 +377,36 @@ version: 0.3.0
 description: Indexed code search integration for Hermes Agent (search/glob/find/fd redirection, advisory Dangling Reference checks, and non-mutating session-start daemon warm-up)
 provides_hooks:
   - pre_tool_call
+  - transform_tool_result
   - on_session_start
 "#
 
 // source: integrations/hermes/__init__.py
 pub const HERMES_INIT_PY: str = r#""""Zero-dependency Hermes Agent plugin for spoor.
 
-Delegates `pre_tool_call` (for `search_files`, `glob`, `terminal`, `bash`,
-`grep`, `patch`, `edit_file`, `edit`, `write_file`, and `write`) and
-non-mutating `on_session_start` to the native `spoor hook` subcommand.
-Always fails open if the binary is absent, times out, or returns invalid JSON.
+`pre_tool_call` asks the native `spoor hook` about searches, edits and deletes:
+it blocks a search that spoor answers better, and keeps any note about an edit
+until `transform_tool_result` can add it to that call's result, because Hermes
+has no other way to pass a note to the model. `on_session_start` warms up the
+daemon. Always fails open if the binary is absent, times out, or returns
+invalid JSON.
 """
 
 import json
 import os
 import subprocess
+from collections import OrderedDict
 
 SPOOR_BIN = os.environ.get("SPOOR_BIN", "spoor")
 _PRE_TOOL_TIMEOUT_S = 5
 _SESSION_TIMEOUT_S = 10
+_TOOLS = frozenset((
+    "search_files", "glob", "grep", "terminal", "bash",
+    "patch", "edit_file", "edit", "write_file", "write",
+))
+_MAX_PENDING_NOTES = 64
+# Tool call id -> note, from before the call until its result is ready.
+_notes = OrderedDict()
 
 
 def _run_hook(event, payload, timeout_s):
@@ -458,39 +429,52 @@ def _run_hook(event, payload, timeout_s):
         return None
 
 
-def _on_pre_tool_call(tool_name="", args=None, cwd=None, **_kwargs):
+def _session_cwd():
+    """The folder Hermes' tools run in; the hooks do not receive it."""
+    cwd = os.path.expanduser(os.environ.get("TERMINAL_CWD") or "")
+    return cwd if os.path.isdir(cwd) else os.getcwd()
+
+
+def _on_pre_tool_call(tool_name="", args=None, tool_call_id="", **_kwargs):
     name = str(tool_name or "").lower()
-    if name not in ("search_files", "glob", "terminal", "bash", "grep", "patch", "edit_file", "edit", "write_file", "write"):
+    if name not in _TOOLS:
         return None
-    tool_args = args if isinstance(args, dict) else {}
-    effective_cwd = cwd or tool_args.get("workdir") or tool_args.get("cwd") or os.getcwd()
     res = _run_hook(
         "pre-tool",
-        {"tool_name": name, "tool_input": tool_args, "cwd": effective_cwd},
+        {
+            "tool_name": name,
+            "tool_input": args if isinstance(args, dict) else {},
+            "cwd": _session_cwd(),
+        },
         _PRE_TOOL_TIMEOUT_S,
     )
-    if isinstance(res, dict):
-        if res.get("action") == "block" and res.get("reason"):
-            return {"action": "block", "reason": str(res["reason"])}
-        if res.get("action") == "allow" and res.get("additionalContext"):
-            return {"action": "allow", "additionalContext": str(res["additionalContext"])}
+    if not isinstance(res, dict):
+        return None
+    if res.get("action") == "block" and res.get("message"):
+        return {"action": "block", "message": str(res["message"])}
+    if res.get("additionalContext") and tool_call_id:
+        while len(_notes) >= _MAX_PENDING_NOTES:
+            _notes.popitem(last=False)
+        _notes[tool_call_id] = str(res["additionalContext"])
     return None
 
 
-def _on_session_start(cwd=None, session_id=None, **kwargs):
-    effective_cwd = cwd or os.getcwd()
-    payload = {"cwd": effective_cwd}
-    sid = session_id or kwargs.get("sessionID") or kwargs.get("conversation_id")
-    if sid:
-        payload["session_id"] = str(sid)
-    source = kwargs.get("source")
-    if source:
-        payload["source"] = str(source)
+def _on_transform_tool_result(result=None, tool_call_id="", **_kwargs):
+    note = _notes.pop(tool_call_id, None) if tool_call_id else None
+    if note is None or not isinstance(result, str):
+        return None
+    return f"{result}\n\n{note}"
+
+
+def _on_session_start(session_id=None, **_kwargs):
+    payload = {"cwd": _session_cwd()}
+    if session_id:
+        payload["session_id"] = str(session_id)
     _run_hook("session-start", payload, _SESSION_TIMEOUT_S)
-    return None
 
 
 def register(ctx):
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
+    ctx.register_hook("transform_tool_result", _on_transform_tool_result)
     ctx.register_hook("on_session_start", _on_session_start)
 "#

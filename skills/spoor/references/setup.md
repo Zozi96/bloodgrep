@@ -27,11 +27,20 @@ spoor setup
 spoor setup                                 # auto-detect and configure installed agents (user scope)
 spoor setup --agent claude,codex --dry-run  # preview changes for specific agents
 spoor setup --scope project --dir /path/to/repo
+spoor setup --agent claude --allow-tools    # Claude Code: also allow the 5 read-only tools
 spoor doctor                                # verify binary, daemon, index, and agent configs
 spoor setup --remove                        # cleanly remove spoor-managed entries
 ```
 
-Hooks activate in any indexed repository or unindexed repository with 500+ searchable files, redirect `Grep`/`Glob` and shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` (including `-g`/`-t`/`-A/-B/-C`/`-U`/`--hidden`), emit strictly advisory (never blocking) fan-out and **Dangling Reference** warnings on edits and deletions, and never auto-index silently on `SessionStart`.
+Hooks activate in any indexed repository or unindexed repository with 500+ searchable files. They redirect `Grep`/`Glob` and shell `rg`/`grep`/`git grep`/`find`/`fd`/`fdfind` when spoor finds what the call would find, add fan-out and **Dangling Reference** notes on edits and deletions that neither block nor approve them, and never auto-index silently on `SessionStart`.
+
+Setup prints the steps that only the user can take. Pass them on, and do not take them yourself:
+
+- **Claude Code** asks before each spoor call until a rule allows it, and until then the hook leaves searches with `Grep`. `--allow-tools` adds that rule for `search_code`, `find_files`, `read_code`, `graph` and `workspace_changes`. Ask the user first: `Read(...)` deny rules do not apply to MCP tools, so spoor could then read a file that such a rule protects.
+- **Codex** skips new hooks until the user approves them in `/hooks`.
+- **Hermes Agent** loads plugins from a project only with `HERMES_ENABLE_PROJECT_PLUGINS=1`.
+
+If the user installed the spoor plugin in Claude Code or Codex, it brings everything already, and `spoor setup` skips that agent.
 
 For agent-delegated setup prompts, the full capability matrix, and manual step-by-step instructions for all 6 agents, see `docs/integrations/README.md`, `docs/integrations/agent-setup.md`, and `docs/integrations/manual-setup.md`.
 

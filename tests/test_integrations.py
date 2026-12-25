@@ -47,11 +47,25 @@ def make_env(home, state, rt, path_override="/usr/bin:/bin", extra=None):
     env["XDG_CACHE_HOME"] = str(cache)
     env["XDG_CONFIG_HOME"] = str(home / ".config")
     env["PATH"] = path_override
-    for k in ("CODEX_HOME", "GROK_HOME", "HERMES_HOME", "GROK_HOOK_EVENT"):
+    for k in ("CODEX_HOME", "GROK_HOME", "HERMES_HOME", "GROK_HOOK_EVENT", "CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR", "TERMINAL_CWD"):
         env.pop(k, None)
     if extra:
         env.update(extra)
     return env
+
+
+def hook(bin_path, env, agent, payload, event="pre-tool"):
+    """The parsed answer of `spoor hook`, or None when it says nothing."""
+    r = run([bin_path, "hook", event, "--agent", agent], env=env, stdin_text=json.dumps(payload))
+    assert r.returncode == 0, (agent, payload, r.stderr)
+    return json.loads(r.stdout) if r.stdout.strip() else None
+
+
+def note_of(answer):
+    """The text of a note, checking that the answer decides nothing (`allow` would approve the call)."""
+    out = answer["hookSpecificOutput"]
+    assert set(out) == {"hookEventName", "additionalContext"}, answer
+    return out["additionalContext"]
 
 
 def test_manifests_and_template_sync():
@@ -64,6 +78,7 @@ def test_manifests_and_template_sync():
         "mcp.json",
         ".codex-plugin/plugin.json",
         "hooks/codex-hooks.json",
+        "hooks/cursor-hooks.json",
         ".agents/plugins/marketplace.json",
         ".cursor-plugin/plugin.json",
         ".cursor-plugin/marketplace.json",
@@ -100,7 +115,6 @@ def test_manifests_and_template_sync():
         "SETUP_MD": "skills/spoor/references/setup.md",
         "RULE_MD": "integrations/antigravity/rules/AGENTS.md",
         "AGY_PLUGIN_JSON": "integrations/antigravity/plugin.json",
-        "OPENCODE_PKG_JSON": "integrations/opencode/package.json",
         "OPENCODE_INDEX_JS": "integrations/opencode/index.js",
         "HERMES_PLUGIN_YAML": "integrations/hermes/plugin.yaml",
         "HERMES_INIT_PY": "integrations/hermes/__init__.py",
@@ -118,9 +132,25 @@ def test_manifests_and_template_sync():
             ROOT / "skills/spoor" / sub
         ).read_text(encoding="utf-8"), sub
 
-    # Hermes plugin.yaml basic validation.
+    # Codex reads the root manifest first, and paths only when they start with `./`.
+    root_manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+    codex = json.loads((ROOT / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    codex_paths = [root_manifest["extensions"]["com.openai"]["hooks"], codex["hooks"], codex["mcpServers"], codex["skills"]]
+    for rel in codex_paths:
+        assert rel.startswith("./") and (ROOT / rel).exists(), rel
+    assert "mcp" not in codex, "Codex's key is mcpServers"
+
+    # The desktop app has its own hook format: lowercase events, flat entries.
+    cursor = json.loads((ROOT / ".cursor-plugin/plugin.json").read_text(encoding="utf-8"))
+    cursor_hooks = json.loads((ROOT / cursor["hooks"]).read_text(encoding="utf-8"))
+    assert cursor_hooks["version"] == 1 and set(cursor_hooks["hooks"]) == {"preToolUse", "sessionStart"}, cursor_hooks
+    assert all("command" in h for ev in cursor_hooks["hooks"].values() for h in ev), cursor_hooks
+
+    # Hermes plugin.yaml names every hook that the plugin registers.
     hyaml = (ROOT / "integrations/hermes/plugin.yaml").read_text(encoding="utf-8")
-    assert "name: spoor" in hyaml and "pre_tool_call" in hyaml and "on_session_start" in hyaml
+    assert "name: spoor" in hyaml
+    for name in ("pre_tool_call", "transform_tool_result", "on_session_start"):
+        assert f"  - {name}\n" in hyaml, name
     print("ok   manifests valid and templates byte-for-byte in sync")
 
 
@@ -146,12 +176,24 @@ def test_setup_doctor_remove_all_agents(bin_path):
         (home / ".codex/AGENTS.md").write_text("# My Codex Rules\nKeep terse.\n")
         (home / ".config/opencode").mkdir(parents=True)
         (home / ".config/opencode/opencode.jsonc").write_text(
-            '{\n  // user jsonc comment\n  "theme": "monokai",\n  "mcp": { "servers": { "other": { "type": "local", "command": ["other"] } } },\n}\n'
+            '{\n  // user jsonc comment\n  "theme": "monokai",\n  "mcp": { "servers": { "other": { "type": "local", "command": ["other"] } } },\n  "plugins": ["mine", "/x/plugins/spoor"],\n}\n'
         )
         (home / ".grok").mkdir()
         (home / ".grok/config.toml").write_text('# grok toml\n[mcp_servers.other]\ncommand = "other"\n')
         (home / ".cursor").mkdir()
         (home / ".cursor/mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "other"}}}))
+        # What spoor 0.3.0 left behind: Claude-shaped hooks here, a plugin folder and its entry in OpenCode.
+        (home / ".cursor/hooks.json").write_text(json.dumps({"version": 1, "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "'/old/spoor' hook pre-tool --agent grok"}]}],
+            "stop": [{"command": "mine.sh"}],
+        }}))
+        old_oc = home / ".config/opencode/plugins/spoor"
+        old_oc.mkdir(parents=True)
+        (old_oc / "index.js").write_text("// old\n")
+        (state / "integrations.json").write_text(json.dumps({"version": 1, "entries": [{
+            "agent": "opencode", "scope": "user", "scope_root": str(home), "bin_path": "/old/spoor",
+            "files": [str(old_oc / "index.js")], "dirs": [str(old_oc)], "configs": [],
+        }]}))
         (home / ".hermes").mkdir()
         (home / ".hermes/config.yaml").write_text("# hermes yaml\nmcp_servers:\n  other:\n    command: \"other\"\nplugins:\n  enabled:\n    - existing\n")
 
@@ -160,7 +202,7 @@ def test_setup_doctor_remove_all_agents(bin_path):
         # Dry-run writes nothing.
         res = run([bin_path, "setup", "--dry-run"], env=env)
         assert res.returncode == 0, res.stderr + res.stdout
-        assert not (state / "integrations.json").exists()
+        assert (old_oc / "index.js").exists()
         assert "spoor" not in (home / ".claude.json").read_text()
 
         # Real setup configures all 6 agents + Grok Desktop (~/.cursor).
@@ -205,7 +247,10 @@ def test_setup_doctor_remove_all_agents(bin_path):
         assert oc["theme"] == "monokai"
         assert "other" in oc["mcp"]["servers"]
         assert oc["mcp"]["servers"]["spoor"]["codemode"] is False
-        assert any("plugins/spoor" in p for p in oc["plugins"])
+        # OpenCode loads plugins/*.js by itself: one file, no entry, and nothing left of the old folder.
+        assert oc["plugins"] == ["mine"], oc["plugins"]
+        assert bin_path in (home / ".config/opencode/plugins/spoor.js").read_text()
+        assert not old_oc.exists()
 
         # Verify Grok TUI + Desktop (~/.cursor).
         gt = (home / ".grok/config.toml").read_text()
@@ -213,7 +258,12 @@ def test_setup_doctor_remove_all_agents(bin_path):
         gh = json.loads((home / ".grok/hooks/spoor.json").read_text())
         gm = gh["hooks"]["PreToolUse"][0]["matcher"]
         assert "Glob" in gm and "glob_file_search" in gm and "Write" in gm, gm
-        assert (home / ".cursor/plugins/local/spoor/.cursor-plugin/plugin.json").exists()
+        cplugin = home / ".cursor/plugins/local/spoor"
+        assert (cplugin / "skills/spoor/SKILL.md").exists()
+        assert set(json.loads((cplugin / ".cursor-plugin/plugin.json").read_text())) == {"name", "version", "description", "skills"}
+        ch = json.loads((home / ".cursor/hooks.json").read_text())
+        assert ch["version"] == 1 and set(ch["hooks"]) == {"stop", "preToolUse", "sessionStart"}, ch
+        assert "--agent cursor" in ch["hooks"]["preToolUse"][0]["command"], ch
         assert "spoor" in json.loads((home / ".cursor/mcp.json").read_text())["mcpServers"]
 
         # Verify Hermes preserved YAML comments/keys and added plugin + MCP.
@@ -259,9 +309,76 @@ def test_setup_doctor_remove_all_agents(bin_path):
         assert "[mcp_servers.spoor]" not in (home / ".grok/config.toml").read_text()
         assert not (home / ".grok/hooks/spoor.json").exists()
         assert not (home / ".cursor/plugins/local/spoor").exists()
+        assert json.loads((home / ".cursor/hooks.json").read_text()) == {"version": 1, "hooks": {"stop": [{"command": "mine.sh"}]}}
+        assert not (home / ".config/opencode/plugins/spoor.js").exists()
         assert "spoor" not in (home / ".hermes/config.yaml").read_text()
         assert "- existing" in (home / ".hermes/config.yaml").read_text()
         print("ok   setup, dry-run, idempotency, doctor, and remove work for all 6 agents + Grok Desktop")
+
+
+def test_claude_permissions_plugin_and_config_dir(bin_path):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        home, state, rt, ccd = tmp / "home", tmp / "state", tmp / "rt", tmp / "claude-cfg"
+        for d in (home, state, rt, ccd):
+            d.mkdir()
+        orig = {"permissions": {"allow": ["Bash(ls *)"], "deny": ["Read(.env)"]}}
+        settings = ccd / "settings.json"
+        settings.write_text(json.dumps(orig))
+        env = make_env(home, state, rt, extra={"CLAUDE_CONFIG_DIR": str(ccd)})
+
+        # CLAUDE_CONFIG_DIR moves everything, and a plain setup allows nothing.
+        res = run([bin_path, "setup", "--agent", "claude"], env=env)
+        assert res.returncode == 0 and "--allow-tools" in res.stdout, res.stdout + res.stderr
+        assert "spoor" in json.loads((ccd / ".claude.json").read_text())["mcpServers"]
+        assert (ccd / "skills/spoor/SKILL.md").exists() and (ccd / "rules/spoor.md").exists()
+        assert not (home / ".claude").exists() and not (home / ".claude.json").exists()
+        assert json.loads(settings.read_text())["permissions"] == orig["permissions"]
+
+        # The hook takes a search only when spoor would run without a prompt.
+        repo = tmp / "repo"
+        repo.mkdir()
+        (repo / "a.py").write_text("NEEDLE = 1\n")
+        assert run([bin_path, "index", str(repo)], env=env).returncode == 0
+        ask = {"tool_name": "Grep", "tool_input": {"pattern": "NEEDLE"}, "cwd": str(repo), "permission_mode": "default"}
+        assert hook(bin_path, env, "claude", ask) is None
+        assert hook(bin_path, env, "claude", {**ask, "permission_mode": "bypassPermissions"}) is not None
+
+        res = run([bin_path, "setup", "--agent", "claude", "--allow-tools"], env=env)
+        assert res.returncode == 0 and "stay with Grep" not in res.stdout, res.stdout + res.stderr
+        allow = json.loads(settings.read_text())["permissions"]["allow"]
+        assert "Bash(ls *)" in allow and "mcp__spoor__search_code" in allow and len(allow) == 6, allow
+        assert not any("edit_code" in r or "index_manage" in r for r in allow), allow
+        assert hook(bin_path, env, "claude", ask)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        # A later plain setup keeps the record, so --remove still takes the rules away.
+        assert run([bin_path, "setup", "--agent", "claude"], env=env).returncode == 0
+        assert run([bin_path, "setup", "--remove"], env=env).returncode == 0
+        assert json.loads(settings.read_text()) == orig, settings.read_text()
+
+        # With the plugin enabled, setup adds nothing a second time.
+        settings.write_text(json.dumps({"enabledPlugins": {"spoor@spoor": True}}))
+        res = run([bin_path, "setup", "--agent", "claude", "--allow-tools"], env=env)
+        assert res.returncode == 0 and "plugin is enabled" in res.stdout, res.stdout + res.stderr
+        after = json.loads(settings.read_text())
+        assert "hooks" not in after and "mcp__plugin_spoor_spoor__graph" in after["permissions"]["allow"], after
+        assert not (ccd / "skills/spoor").exists()
+        assert hook(bin_path, env, "claude", ask) is not None
+        doc = run([bin_path, "doctor", "--agent", "claude"], env=env)
+        assert doc.returncode == 0 and "twice" not in doc.stdout, doc.stdout
+        assert run([bin_path, "setup", "--remove"], env=env).returncode == 0
+        assert json.loads(settings.read_text()) == {"enabledPlugins": {"spoor@spoor": True}}
+        run([bin_path, "daemon", "stop"], env=env)
+
+        # Codex: the plugin counts unless its table says otherwise.
+        codex = home / ".codex"
+        codex.mkdir()
+        (codex / "config.toml").write_text('[plugins."spoor@spoor"]\nenabled = true\n')
+        res = run([bin_path, "setup", "--agent", "codex"], env=env)
+        assert "plugin is enabled" in res.stdout and not (codex / "hooks.json").exists(), res.stdout
+        (codex / "config.toml").write_text('[plugins."spoor@spoor"]\nenabled = false\n')
+        res = run([bin_path, "setup", "--agent", "codex"], env=env)
+        assert "/hooks" in res.stdout and (codex / "hooks.json").exists(), res.stdout
+        print("ok   Claude permissions, CLAUDE_CONFIG_DIR, and an enabled plugin are respected")
 
 
 def test_opencode_v1_and_project_scope(bin_path):
@@ -388,7 +505,10 @@ def test_hooks_all_agents_and_threshold(bin_path):
                 ("antigravity", {"toolCall": {"name": "grep_search", "args": {"Query": "NEEDLE_HOOK", "SearchPath": str(small)}}, "cwd": str(small)}, '"decision":"deny"'),
                 ("antigravity", {"toolCall": {"name": "find_by_name", "args": {"SearchDirectory": str(small), "Extensions": ["txt"]}}, "cwd": str(small)}, "find_files"),
                 ("codex", {"tool_name": "Bash", "tool_input": {"command": "rg NEEDLE_HOOK"}, "cwd": str(small)}, "permissionDecision"),
-                ("grok", {"toolName": "Bash", "toolInput": {"command": "rg NEEDLE_HOOK"}, "workspaceRoot": str(small)}, '"decision":"deny"'),
+                ("grok", {"toolName": "run_terminal_command", "toolInput": {"command": "rg NEEDLE_HOOK"}, "workspaceRoot": str(small)}, '"decision":"deny"'),
+                ("grok", {"toolName": "grep", "toolInput": {"pattern": "NEEDLE_HOOK"}, "workspaceRoot": str(small)}, '"decision":"deny"'),
+                ("cursor", {"tool_name": "Shell", "tool_input": {"command": "rg NEEDLE_HOOK"}, "workspace_roots": [str(small)]}, '"permission":"deny"'),
+                ("codex", {"tool_name": "Bash", "tool_input": {"command": "grep -rn 'NEEDLE\\|HAY' ."}, "cwd": str(small)}, "NEEDLE|HAY"),
                 ("opencode", {"tool": "grep", "args": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}, '"decision":"deny"'),
                 ("opencode", {"tool": "glob", "args": {"pattern": "*.txt"}, "cwd": str(small)}, "find_files"),
                 ("hermes", {"tool_name": "search_files", "tool_input": {"pattern": "NEEDLE_HOOK"}, "cwd": str(small)}, '"action":"block"'),
@@ -401,12 +521,12 @@ def test_hooks_all_agents_and_threshold(bin_path):
             # Wave 1 supported grep flags now redirect with equivalent spoor flags!
             for cmd, expect_parts in [
                 ("rg -g '*.txt' NEEDLE_HOOK", ["-g '*.txt'", "globs"]),
-                ("rg -t py NEEDLE_HOOK", ["-t 'py'", "types"]),
+                ("rg -T py NEEDLE_HOOK", ["-T 'py'", "types_not"]),
                 ("rg -A 2 NEEDLE_HOOK", ["-A 2", "after_context"]),
                 ("rg -C 1 NEEDLE_HOOK", ["-C 1", "context"]),
                 ("rg -U --hidden NEEDLE_HOOK", ["-U", "--hidden", "multiline"]),
                 ("find . -type f -name '*.txt'", ["spoor files", "find_files"]),
-                ("fd -e txt NEEDLE", ["spoor files", "find_files"]),
+                ("fd -e txt a", ["spoor files", "find_files"]),
             ]:
                 r = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env,
                         stdin_text=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(small)}))
@@ -421,6 +541,11 @@ def test_hooks_all_agents_and_threshold(bin_path):
                 "rg -v NEEDLE_HOOK",
                 "rg '(?<=a)b'",
                 "rg NEEDLE_HOOK | head",
+                "rg -r X NEEDLE_HOOK",
+                "rg -t py NEEDLE_HOOK",
+                "find .",
+                "find . -name nothing.here",
+                "grep -rn '[\\w]' .",
                 "find . -name '*.txt' -exec rm {} +",
                 "find . -name '*.txt' -delete",
                 "find . -name '*.txt' | xargs rm",
@@ -442,27 +567,52 @@ def test_hooks_all_agents_and_threshold(bin_path):
             obj = json.loads(r.stdout)
             assert "injectSteps" in obj and "spoor index is active" in obj["injectSteps"][0]["systemMessage"]["systemMessage"], obj
 
+            noted = tmp / "noted"
+            noted.mkdir()
+            (noted / "widget_svc.py").write_text("def helper():\n    return 1\n")
+            (noted / "use.py").write_text("import widget_svc\nwidget_svc.helper()\n")
+            assert run([bin_path, "index", str(noted)], env=env).returncode == 0
+
             # Live OpenCode JS plugin test via node (if installed).
             node_bin = shutil.which("node")
             if node_bin:
                 oc_js = ROOT / "integrations/opencode/index.js"
                 script = f"""
-import {{ SpoorPlugin }} from {json.dumps(str(oc_js.resolve()))};
-const p = await SpoorPlugin({{ directory: {json.dumps(str(small))} }});
-for (const [tool, args] of [
-  ["grep", {{ pattern: "NEEDLE_HOOK" }}],
-  ["grep", {{ pattern: "NEEDLE_HOOK", glob: "*.txt" }}],
-  ["glob", {{ pattern: "*.txt" }}],
-]) {{
-  let blocked = false;
-  try {{
-    await p["tool.execute.before"]({{ tool, args }}, {{ args }});
-  }} catch (e) {{
-    blocked = String(e.message).includes("spoor");
-  }}
-  if (!blocked) {{ console.error("NOT_BLOCKED", tool, args); process.exit(2); }}
+import plugin from {json.dumps(str(oc_js.resolve()))};
+const dir = {json.dumps(str(small))};
+const noted = {json.dumps(str(noted))};
+const must = (ok, what) => {{ if (!ok) {{ console.error("FAILED", what); process.exit(2); }} }};
+const search = [["grep", {{ pattern: "NEEDLE_HOOK" }}], ["glob", {{ pattern: "*.txt" }}]];
+const blocks = async (call) => {{ try {{ await call(); return false; }} catch (e) {{ return String(e.message).includes("spoor"); }} }};
+
+// V1: an object with server(), and results that are one string.
+const v1 = await plugin.server({{ directory: dir }});
+for (const [tool, args] of search) {{
+  must(await blocks(() => v1["tool.execute.before"]({{ tool, sessionID: "s", callID: "c" }}, {{ args }})), "v1 " + tool);
 }}
-await p["tool.execute.before"]({{ tool: "bash", args: {{ command: "find . -name '*.txt' -exec rm {{}} +" }} }}, {{ args: {{ command: "find . -name '*.txt' -exec rm {{}} +" }} }});
+await v1["tool.execute.before"]({{ tool: "bash", callID: "c" }}, {{ args: {{ command: "find . -name '*.txt' -exec rm {{}} +" }} }});
+const n1 = await plugin.server({{ directory: noted }});
+await n1["tool.execute.before"]({{ tool: "bash", sessionID: "s", callID: "c1" }}, {{ args: {{ command: "rm widget_svc.py" }} }});
+const other = {{ output: "x" }}, mine = {{ output: "done" }};
+await n1["tool.execute.after"]({{ tool: "bash", callID: "c0" }}, other);
+await n1["tool.execute.after"]({{ tool: "bash", callID: "c1" }}, mine);
+must(other.output === "x" && /^done\\n\\nspoor: .*Dangling/s.test(mine.output), "v1 note");
+const sys = {{ system: ["base"] }};
+await n1["experimental.chat.system.transform"]({{ sessionID: "s" }}, sys);
+must(sys.system.length === 2 && sys.system[1].includes("index is active"), "v1 session");
+
+// V2: setup(ctx) with ctx.tool.hook and ctx.session.hook, and results made of parts.
+const hooks = {{}};
+const on = (kind) => ({{ hook: async (name, fn) => {{ hooks[kind + "." + name] = fn; }} }});
+await plugin.setup({{ location: {{ directory: noted }}, tool: on("tool"), session: on("session") }});
+must(await blocks(async () => hooks["tool.execute.before"]({{ tool: "grep", input: {{ pattern: "helper" }}, id: "g" }})), "v2 grep");
+await hooks["tool.execute.before"]({{ tool: "patch", id: "p", input: {{ patchText: "*** Begin Patch\\n*** Delete File: widget_svc.py\\n*** End Patch" }} }});
+const done = {{ id: "p", status: "completed", result: {{ content: [{{ type: "text", text: "ok" }}] }} }};
+await hooks["tool.execute.after"](done);
+must(done.result.content.length === 2 && done.result.content[1].text.includes("Dangling"), "v2 note");
+const ctx = {{ sessionID: "s", system: [] }};
+await hooks["session.context"](ctx);
+must(ctx.system[0]?.text.includes("index is active"), "v2 session");
 console.log("OPENCODE_OK");
 """
                 nenv = make_env(home, state, rt, extra={"SPOOR_BIN": bin_path})
@@ -470,7 +620,7 @@ console.log("OPENCODE_OK");
                 assert nr.returncode == 0 and "OPENCODE_OK" in nr.stdout, nr.stdout + nr.stderr
 
             # Live Hermes Python plugin test via importlib (propagate isolated env with restore).
-            saved_env = {k: os.environ.get(k) for k in ("SPOOR_BIN", "SPOOR_CACHE_DIR", "XDG_CACHE_HOME", "SPOOR_RUNTIME_DIR", "HOME", "GROK_HOOK_EVENT")}
+            saved_env = {k: os.environ.get(k) for k in ("SPOOR_BIN", "SPOOR_CACHE_DIR", "XDG_CACHE_HOME", "SPOOR_RUNTIME_DIR", "HOME", "GROK_HOOK_EVENT", "TERMINAL_CWD")}
             os.environ["SPOOR_BIN"] = bin_path
             os.environ["SPOOR_CACHE_DIR"] = env["SPOOR_CACHE_DIR"]
             os.environ["XDG_CACHE_HOME"] = env["XDG_CACHE_HOME"]
@@ -488,13 +638,19 @@ console.log("OPENCODE_OK");
                         hooks[name] = fn
 
                 mod.register(DummyCtx())
-                assert "pre_tool_call" in hooks and "on_session_start" in hooks
-                res = hooks["pre_tool_call"](tool_name="search_files", args={"pattern": "NEEDLE_HOOK"}, cwd=str(small))
-                assert isinstance(res, dict) and res.get("action") == "block", res
-                res_files = hooks["pre_tool_call"](tool_name="search_files", args={"pattern": "*.txt", "target": "files"}, cwd=str(small))
-                assert isinstance(res_files, dict) and res_files.get("action") == "block" and "find_files" in res_files.get("reason", ""), res_files
-                res_glob = hooks["pre_tool_call"](tool_name="glob", args={"pattern": "*.txt"}, cwd=str(small))
-                assert isinstance(res_glob, dict) and res_glob.get("action") == "block" and "find_files" in res_glob.get("reason", ""), res_glob
+                assert set(hooks) == {"pre_tool_call", "transform_tool_result", "on_session_start"}, hooks
+
+                def pre(tool, args, cwd, call="c1"):
+                    # As Hermes calls it: no cwd, which it keeps in TERMINAL_CWD.
+                    os.environ["TERMINAL_CWD"] = str(cwd)
+                    return hooks["pre_tool_call"](tool_name=tool, args=args, task_id="t", session_id="s", tool_call_id=call)
+
+                res = pre("search_files", {"pattern": "NEEDLE_HOOK"}, small)
+                assert isinstance(res, dict) and res.get("action") == "block" and "spoor" in res.get("message", ""), res
+                res_files = pre("search_files", {"pattern": "*.txt", "target": "files"}, small)
+                assert isinstance(res_files, dict) and res_files.get("action") == "block" and "find_files" in res_files.get("message", ""), res_files
+                res_glob = pre("glob", {"pattern": "*.txt"}, small)
+                assert isinstance(res_glob, dict) and res_glob.get("action") == "block" and "find_files" in res_glob.get("message", ""), res_glob
 
                 # C6 + Wave 2 E2E: SessionStart hot map, fan-out, and advisory Dangling Reference warnings (never blocking!).
                 c6 = tmp / "c6repo"
@@ -520,8 +676,7 @@ console.log("OPENCODE_OK");
                 }))
                 assert er_hi.returncode == 0, er_hi.stderr
                 eobj = json.loads(er_hi.stdout)
-                assert eobj["hookSpecificOutput"]["permissionDecision"] == "allow", eobj
-                assert "broadcast_event" in eobj["hookSpecificOutput"]["additionalContext"], eobj
+                assert "broadcast_event" in note_of(eobj), eobj
 
                 er_lo = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
                     "tool_name": "Edit",
@@ -530,39 +685,51 @@ console.log("OPENCODE_OK");
                 }))
                 assert er_lo.returncode == 0 and er_lo.stdout.strip() == "", er_lo.stdout
 
-                # Rename/remove referenced Definition -> advisory allow Dangling Reference warning.
+                # Rename/remove referenced Definition -> advisory Dangling Reference note.
                 er_ren = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
                     "tool_name": "Edit",
                     "tool_input": {"file_path": str(c6 / "src/core.py"), "old_string": "def rare_helper(y):", "new_string": "def renamed_helper(y):"},
                     "cwd": str(c6),
                 }))
                 robj = json.loads(er_ren.stdout)
-                assert robj["hookSpecificOutput"]["permissionDecision"] == "allow", robj
-                assert "Dangling Reference" in robj["hookSpecificOutput"]["additionalContext"] and "rare_helper" in robj["hookSpecificOutput"]["additionalContext"], robj
+                assert "Dangling Reference" in note_of(robj) and "rare_helper" in note_of(robj), robj
 
-                # Write dropping referenced Definition -> advisory allow.
+                # Write dropping referenced Definition -> a note.
                 wr_drop = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
                     "tool_name": "Write",
                     "tool_input": {"file_path": str(c6 / "src/core.py"), "content": "def broadcast_event(ev):\n    return ev\n"},
                     "cwd": str(c6),
                 }))
                 wobj = json.loads(wr_drop.stdout)
-                assert wobj["hookSpecificOutput"]["permissionDecision"] == "allow", wobj
-                assert "Dangling Reference" in wobj["hookSpecificOutput"]["additionalContext"], wobj
+                assert "Dangling Reference" in note_of(wobj), wobj
 
-                # Shell rm & git rm & Hermes terminal rm -> advisory allow (NEVER block!).
+                # Shell rm & git rm & Hermes terminal rm -> a note, never a decision.
                 rm_r = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
                     "tool_name": "Bash", "tool_input": {"command": "rm src/widget_svc.py"}, "cwd": str(c6),
                 }))
                 rmobj = json.loads(rm_r.stdout)
-                assert rmobj["hookSpecificOutput"]["permissionDecision"] == "allow", rmobj
-                assert "Dangling Reference" in rmobj["hookSpecificOutput"]["additionalContext"] and "widget_svc.py" in rmobj["hookSpecificOutput"]["additionalContext"], rmobj
+                assert "Dangling Reference" in note_of(rmobj) and "widget_svc.py" in note_of(rmobj), rmobj
 
-                h_rm = hooks["pre_tool_call"](tool_name="terminal", args={"command": "git rm src/widget_svc.py"}, cwd=str(c6))
-                assert isinstance(h_rm, dict) and h_rm.get("action") == "allow" and "Dangling Reference" in h_rm.get("additionalContext", ""), h_rm
+                # The same note in the payloads that Codex and Grok really send.
+                drop = "*** Begin Patch\n*** Delete File: src/widget_svc.py\n*** End Patch"
+                cxobj = hook(bin_path, env, "codex", {"tool_name": "apply_patch", "tool_input": {"command": drop}, "cwd": str(c6)})
+                assert "widget_svc.py" in note_of(cxobj), cxobj
+                gkobj = hook(bin_path, env, "grok", {"toolName": "search_replace", "workspaceRoot": str(c6), "toolInput": {
+                    "file_path": "src/core.py", "old_string": "def rare_helper(y):", "new_string": "def renamed(y):"}})
+                assert "rare_helper" in note_of(gkobj), gkobj
+                agobj = hook(bin_path, env, "antigravity", {"toolCall": {"name": "run_command", "args": {"CommandLine": "rm src/widget_svc.py", "Cwd": str(c6)}}})
+                assert set(agobj) == {"decision", "reason"} and agobj["decision"] == "allow" and "widget_svc.py" in agobj["reason"], agobj
 
-                h_wr = hooks["pre_tool_call"](tool_name="write_file", args={"path": str(c6 / "src/core.py"), "content": "def broadcast_event(ev):\n    return ev\n"}, cwd=str(c6))
-                assert isinstance(h_wr, dict) and h_wr.get("action") == "allow" and "Dangling Reference" in h_wr.get("additionalContext", ""), h_wr
+                # Hermes has no notes before a call: the plugin adds them to that call's result.
+                transform = hooks["transform_tool_result"]
+                assert pre("terminal", {"command": "git rm src/widget_svc.py"}, c6, "rm1") is None
+                assert transform(tool_name="terminal", args={}, result="ok", tool_call_id="other") is None
+                h_rm = transform(tool_name="terminal", args={}, result="ok", tool_call_id="rm1")
+                assert h_rm.startswith("ok\n\nspoor:") and "Dangling Reference" in h_rm, h_rm
+                assert transform(tool_name="terminal", args={}, result="ok", tool_call_id="rm1") is None
+
+                assert pre("write_file", {"path": str(c6 / "src/core.py"), "content": "def broadcast_event(ev):\n    return ev\n"}, c6, "wr1") is None
+                assert "Dangling Reference" in transform(tool_name="write_file", args={}, result="{}", tool_call_id="wr1")
 
                 # Orphan delete stays silent.
                 rm_ok = run([bin_path, "hook", "pre-tool", "--agent", "claude"], env=env, stdin_text=json.dumps({
@@ -662,6 +829,7 @@ def main():
     bin_path = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "./spoor").resolve())
     test_manifests_and_template_sync()
     test_setup_doctor_remove_all_agents(bin_path)
+    test_claude_permissions_plugin_and_config_dir(bin_path)
     test_opencode_v1_and_project_scope(bin_path)
     test_hermes_flow_style_yaml(bin_path)
     test_uninstall_integration_cleanup(bin_path)

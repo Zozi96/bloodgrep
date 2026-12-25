@@ -97,17 +97,22 @@ test "yaml rejects unsupported config forms" {
 
 test "opencode v2 and v1 roundtrip" {
     let v2_orig: str = "{\"theme\":\"dark\",\"mcp\":{\"servers\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}}}}"
-    let v2_added: str = merge_opencode_json(v2_orig, "/bin/bg", "/h/.config/opencode/plugins/spoor")?
+    let v2_added: str = merge_opencode_json(v2_orig, "/bin/bg")?
     assert v2_added.contains("\"theme\": \"dark\"")
     assert v2_added.contains("\"servers\"")
     assert v2_added.contains("\"codemode\": false")
-    assert v2_added.contains("\"plugins\"")
+    // OpenCode finds the plugin file by itself.
+    assert !v2_added.contains("\"plugins\"")
     let v2_removed: str = remove_opencode_json(v2_added)?
     assert v2_removed.contains("\"other\"")
     assert !v2_removed.contains("spoor")
 
+    // The entry of an older setup goes, the person's own stay.
+    let old: str = merge_opencode_json("{\"plugins\":[\"/h/.config/opencode/plugins/spoor\",\"mine\"]}", "/bin/bg")?
+    assert !old.contains("plugins/spoor") && old.contains("\"mine\"")
+
     let v1_orig: str = "{\"plugin\":[\"other-plugin\"],\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"x\"]}}}"
-    let v1_added: str = merge_opencode_json(v1_orig, "/bin/bg", "/h/.config/opencode/plugins/spoor")?
+    let v1_added: str = merge_opencode_json(v1_orig, "/bin/bg")?
     assert v1_added.contains("\"other-plugin\"")
     assert v1_added.contains("\"enabled\": true")
     assert !v1_added.contains("\"servers\"")
@@ -130,4 +135,29 @@ test "md managed block roundtrip" {
     assert removed.contains("# Project rules")
     assert !removed.contains(MD_START)
     assert !removed.contains("Updated rule.")
+}
+
+test "cursor hooks use its own events and replace the entries of an older setup" {
+    let old: str = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"'/b/spoor' hook pre-tool --agent grok\"}]}],\"stop\":[{\"command\":\"mine.sh\"}]}}"
+    let added: str = merge_cursor_hooks_json(old, "/b/spoor")?
+    let root: std.json.Value = parse_json_obj(added)?
+    let .Some(version) = json_get(root, "version") else { assert false }
+    assert version.as_u64() == .Some(1u64)
+    let .Some(hooks) = json_get(root, "hooks") else { assert false }
+    assert json_get(hooks, "PreToolUse") is .None
+    assert json_get(hooks, "preToolUse") is .Some(_) && json_get(hooks, "sessionStart") is .Some(_)
+    assert added.contains("--agent cursor") && !added.contains("--agent grok") && added.contains("mine.sh")
+    assert merge_cursor_hooks_json(added, "/b/spoor")? == added
+}
+
+test "claude allow rules cover the read-only tools and leave with setup" {
+    let orig: str = "{\"permissions\":{\"allow\":[\"Bash(ls *)\"],\"deny\":[\"Read(.env)\"]}}"
+    let .Some(added) = merge_claude_allow_json(orig, CLAUDE_SERVER)? else { assert false }
+    assert added.contains("mcp__spoor__search_code") && added.contains("mcp__spoor__workspace_changes")
+    assert !added.contains("edit_code") && !added.contains("index_manage")
+    assert merge_claude_allow_json(added, CLAUDE_SERVER)? is .None
+    let removed: str = remove_claude_allow_json(added)?
+    assert removed.contains("Bash(ls *)") && removed.contains("Read(.env)") && !removed.contains("spoor")
+    let .Some(alone) = merge_claude_allow_json("", CLAUDE_PLUGIN_SERVER)? else { assert false }
+    assert remove_claude_allow_json(alone)? == ""
 }

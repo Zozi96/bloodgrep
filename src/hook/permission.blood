@@ -1,0 +1,82 @@
+namespace spoor.hook
+
+// Whether Claude Code lets the agent call spoor without asking the person.
+//
+// `grep` and `find` run without a prompt there, and an MCP tool or `spoor`
+// itself does not until a rule allows it. Turning a search that runs into one
+// that waits for approval (or fails, with nobody there to answer) is a step
+// back, so the hook redirects only when the replacement can run (ADR-0007).
+// Only the settings files are visible from here: rules passed on the command
+// line are not, and then the original search just runs.
+
+priv fn rule_covers(rule: str, tool: str) -> bool {
+    for server in ["mcp__spoor", "mcp__plugin_spoor_spoor"] {
+        if rule == server || rule == "${server}__*" || rule == "${server}__$tool" { return true }
+    }
+    let sub: str = if tool == "find_files" { "files" } else { "search" }
+    rule == "Bash" || rule == "Bash(*)"
+        || rule == "Bash(spoor *)" || rule == "Bash(spoor:*)"
+        || rule == "Bash(spoor $sub *)" || rule == "Bash(spoor $sub:*)"
+}
+
+priv fn list_covers(permissions: std.json.Value, key: str, tool: str) -> bool {
+    let rules: std.json.Value = member(permissions, key)
+    if !rules.is_array() { return false }
+    for i in 0u64..rules.len() {
+        let rule: std.json.Value = try { rules.at(i)? } catch { std.NotFound { .. } => continue }
+        if rule_covers(rule.as_str() ?? "", tool) { return true }
+    }
+    false
+}
+
+priv fn claude_settings_files(cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let user: str = match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
+        .Some(d) if d.len() > 0u64 => d,
+        _ => "${std.sys.Env.var("HOME") ?? ""}/.claude",
+    }
+    let project: str = match std.sys.Env.var("CLAUDE_PROJECT_DIR") {
+        .Some(d) if d.len() > 0u64 => d,
+        _ => cwd.clone(),
+    }
+    [
+        "/etc/claude-code/managed-settings.json",
+        "/Library/Application Support/ClaudeCode/managed-settings.json",
+        "$user/settings.json",
+        "$project/.claude/settings.json",
+        "$project/.claude/settings.local.json",
+    ]
+}
+
+/// True when a call to spoor's `tool` (`search_code` or `find_files`) runs
+/// without a prompt in the session that sent `payload`. A payload that names no
+/// permission mode is not from Claude Code's own permission system.
+priv fn runs_unasked(payload: std.json.Value, tool: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    runs_unasked_by(payload, tool, claude_settings_files(cwd))
+}
+
+priv fn runs_unasked_by(payload: std.json.Value, tool: str, settings_files: Vec<str>) -> bool needs { std.sys.Fs } {
+    let mode: str = first_str(payload, ["permission_mode"])
+    if mode.len() == 0u64 || mode == "bypassPermissions" || mode == "auto" { return true }
+    rules_allow(tool, settings_files)
+}
+
+/// True when the rules in Claude Code's settings let `tool` run without a
+/// prompt in a session started at `cwd`.
+pub fn claude_rules_allow(tool: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    rules_allow(tool, claude_settings_files(cwd))
+}
+
+priv fn rules_allow(tool: str, settings_files: Vec<str>) -> bool needs { std.sys.Fs } {
+    let allowed: bool = false
+    for path in settings_files {
+        let raw: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let settings: std.json.Value = try { std.json.Value.parse(raw.trim())? } catch { std.json.Bad { .. } => continue }
+        let permissions: std.json.Value = member(settings, "permissions")
+        if list_covers(permissions, "deny", tool) || list_covers(permissions, "ask", tool) { return false }
+        if list_covers(permissions, "allow", tool) { allowed = true }
+    }
+    allowed
+}

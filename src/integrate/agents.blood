@@ -16,6 +16,8 @@ pub struct SetupOptions {
     pub dir: str,
     pub dry_run: bool,
     pub remove: bool,
+    /// Claude Code only: also allow the tools that never write.
+    pub allow_tools: bool,
 }
 
 pub struct CleanupSummary {
@@ -114,6 +116,22 @@ priv fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? ""
 }
 
+priv fn claude_config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => "${home_dir()}/.claude",
+    }
+}
+
+/// Claude Code keeps user MCP servers beside its folder, or inside it when
+/// `CLAUDE_CONFIG_DIR` moves that folder.
+priv fn claude_json_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
+        .Some(v) if v.len() > 0u64 => "$v/.claude.json",
+        _ => "${home_dir()}/.claude.json",
+    }
+}
+
 priv fn codex_home() -> str needs { std.sys.Env } {
     match std.sys.Env.var("CODEX_HOME") {
         .Some(v) if v.len() > 0u64 => v,
@@ -157,7 +175,7 @@ pub fn detect_agents() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let h: str = home_dir()
     let path_env: str = std.sys.Env.var("PATH") ?? ""
     let found: Vec<str> = []
-    if (h.len() > 0u64 && (is_dir("$h/.claude") || file_exists("$h/.claude.json"))) || bin_on_path("claude", path_env) {
+    if (h.len() > 0u64 && (is_dir(claude_config_dir()) || file_exists(claude_json_path()))) || bin_on_path("claude", path_env) {
         found.push("claude")
     }
     if (h.len() > 0u64 && (is_dir("$h/.gemini/config") || is_dir("$h/.gemini/antigravity"))) || bin_on_path("antigravity", path_env) || bin_on_path("agy", path_env) {
@@ -263,6 +281,140 @@ priv fn merge_simple_hooks_json(raw: str, bin_path: str, agent: str, matcher: st
     pretty_json(json_obj_set(root, "hooks", hooks))
 }
 
+/// `hooks.json` of the Grok Build desktop app (formerly Cursor): camelCase
+/// events and flat entries, unlike Claude Code's matcher groups. Entries that
+/// an older spoor wrote in Claude Code's shape are dropped.
+priv fn merge_cursor_hooks_json(raw: str, bin_path: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let hooks: std.json.Value = match json_get(root, "hooks") {
+        .Some(h) if h.is_object() => strip_spoor_hook_groups(h),
+        _ => std.json.object().finish(),
+    }
+    let pre: std.json.ObjectBuilder = std.json.object()
+    pre.push("command", std.json.Value.Str { value: cmd_hook(bin_path, "pre-tool", "cursor") })
+    pre.push("matcher", std.json.Value.Str { value: "Shell|Grep" })
+    pre.push("timeout", std.json.Value.from_u64(5u64))
+    let session: std.json.ObjectBuilder = std.json.object()
+    session.push("command", std.json.Value.Str { value: cmd_hook(bin_path, "session-start", "cursor") })
+    session.push("timeout", std.json.Value.from_u64(10u64))
+    hooks = merge_hook_event(hooks, "preToolUse", [pre.finish()])
+    hooks = merge_hook_event(hooks, "sessionStart", [session.finish()])
+    if json_get(root, "version") is .None {
+        root = json_obj_set(root, "version", std.json.Value.from_u64(1u64))
+    }
+    pretty_json(json_obj_set(root, "hooks", hooks))
+}
+
+/// spoor's tools that never write (`readOnlyHint` in the MCP server).
+priv fn read_only_tools() -> Vec<str> { ["search_code", "find_files", "read_code", "graph", "workspace_changes"] }
+
+/// Names Claude Code gives spoor's tools: from `spoor setup`, and from the plugin.
+priv const CLAUDE_SERVER: str = "mcp__spoor"
+priv const CLAUDE_PLUGIN_SERVER: str = "mcp__plugin_spoor_spoor"
+
+priv fn json_str_items(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_array() {
+        for i in 0u64..v.len() {
+            let it: std.json.Value = try { v.at(i)? } catch { std.NotFound { .. } => continue }
+            if it.as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+/// Allow the read-only tools of `server`. None when they all were already.
+priv fn merge_claude_allow_json(raw: str, server: str) -> Option<str> fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let permissions: std.json.Value = match json_get(root, "permissions") {
+        .Some(p) if p.is_object() => p,
+        _ => std.json.object().finish(),
+    }
+    let rules: Vec<str> = match json_get(permissions, "allow") {
+        .Some(l) => json_str_items(l),
+        .None => [],
+    }
+    let before: u64 = rules.len()
+    for tool in read_only_tools() { record_unique(mut rules, "${server}__$tool") }
+    if rules.len() == before { return .None }
+    permissions = json_obj_set(permissions, "allow", json_str_list(rules))
+    .Some(pretty_json(json_obj_set(root, "permissions", permissions)))
+}
+
+priv fn remove_claude_allow_json(raw: str) -> str fails { std.json.Bad } {
+    let root: std.json.Value = parse_json_obj(raw)?
+    let .Some(permissions) = json_get(root, "permissions") else { return raw.clone() }
+    let .Some(list) = json_get(permissions, "allow") else { return raw.clone() }
+    let ours: Vec<str> = []
+    for tool in read_only_tools() {
+        ours.push("${CLAUDE_SERVER}__$tool")
+        ours.push("${CLAUDE_PLUGIN_SERVER}__$tool")
+    }
+    let kept: Vec<str> = []
+    for rule in json_str_items(list) {
+        if !ours.contains(rule) { kept.push(rule.clone()) }
+    }
+    let next: std.json.Value = if kept.len() == 0u64 {
+        json_obj_remove(permissions, "allow")
+    } else {
+        json_obj_set(permissions, "allow", json_str_list(kept))
+    }
+    let out: std.json.Value = if json_is_empty_obj(next) {
+        json_obj_remove(root, "permissions")
+    } else {
+        json_obj_set(root, "permissions", next)
+    }
+    if json_is_empty_obj(out) { "" } else { pretty_json(out) }
+}
+
+/// Whether the agent has the spoor plugin enabled, which brings the same MCP
+/// server, hooks and skill as `spoor setup`.
+priv fn plugin_enabled(agent: str, project_dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if agent == "claude" {
+        for path in ["${claude_config_dir()}/settings.json", "$project_dir/.claude/settings.json", "$project_dir/.claude/settings.local.json"] {
+            let root: std.json.Value = try { parse_json_obj(read_text_or_empty(path))? } catch { std.json.Bad { .. } => continue }
+            if json_get(root, "enabledPlugins") is .Some(.Object { keys, values }) {
+                for i in 0u64..std.buf.len(keys) {
+                    if std.buf.get(keys, i).starts_with("spoor@") && (std.buf.get(values, i).as_bool() ?? false) { return true }
+                }
+            }
+        }
+    }
+    if agent == "codex" {
+        let inside: bool = false
+        let found: bool = false
+        for line in read_text_or_empty("${codex_home()}/config.toml").split("\n") {
+            let t: str = line.trim()
+            if t.starts_with("[") {
+                inside = t.starts_with("[plugins.\"spoor@")
+                if inside { found = true }
+            } else if inside && t.replace(" ", "").starts_with("enabled=false") {
+                found = false
+            }
+        }
+        return found
+    }
+    false
+}
+
+/// What the person still has to do before the integration works in full.
+priv fn pending_steps(agent: str, scope: str, project_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    if agent == "claude" && !spoor.hook.claude_rules_allow("search_code", project_dir) {
+        out.push("claude: searches stay with Grep until spoor may run without asking; allow its five read-only tools with `spoor setup --agent claude --allow-tools`")
+    }
+    if agent == "codex" {
+        let hooks_path: str = if scope == "project" { "$project_dir/.codex/hooks.json" } else { "${codex_home()}/hooks.json" }
+        if !plugin_enabled(agent, project_dir) && !read_text_or_empty("${codex_home()}/config.toml").contains("$hooks_path:pre_tool_use") {
+            out.push("codex: Codex skips new hooks until you approve them; open /hooks in Codex")
+        }
+    }
+    if agent == "hermes" && scope == "project" {
+        out.push("hermes: Hermes loads plugins from a project only with HERMES_ENABLE_PROJECT_PLUGINS=1 in its environment")
+    }
+    out
+}
+
 priv fn merge_mcp_servers_json(raw: str, bin_path: str) -> str fails { std.json.Bad } {
     let root: std.json.Value = parse_json_obj(raw)?
     let servers: std.json.Value = match json_get(root, "mcpServers") {
@@ -297,25 +449,7 @@ priv fn is_opencode_v1(root: std.json.Value) -> bool {
     false
 }
 
-priv fn opencode_plugin_contains(list_val: std.json.Value, target: str) -> bool {
-    match list_val {
-        .List { items } => {
-            let n: u64 = std.buf.len(items)
-            for i in 0u64..n {
-                let it: std.json.Value = std.buf.get(items, i).clone()
-                if it.as_str() is .Some(s) {
-                    if s == target || s.ends_with("/plugins/spoor") || s.contains("opencode-spoor") {
-                        return true
-                    }
-                }
-            }
-        },
-        _ => {},
-    }
-    false
-}
-
-priv fn opencode_plugin_remove(list_val: std.json.Value, target: str) -> std.json.Value {
+priv fn opencode_plugin_remove(list_val: std.json.Value) -> std.json.Value {
     let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
     match list_val {
         .List { items } => {
@@ -323,7 +457,7 @@ priv fn opencode_plugin_remove(list_val: std.json.Value, target: str) -> std.jso
             for i in 0u64..n {
                 let it: std.json.Value = std.buf.get(items, i).clone()
                 if it.as_str() is .Some(s) {
-                    if (target.len() > 0u64 && s == target) || s.ends_with("/plugins/spoor") || s == "./plugins/spoor" {
+                    if s.ends_with("/plugins/spoor") {
                         continue
                     }
                 }
@@ -335,7 +469,21 @@ priv fn opencode_plugin_remove(list_val: std.json.Value, target: str) -> std.jso
     std.json.Value.List { items: move kept }
 }
 
-pub fn merge_opencode_json(raw: str, bin_path: str, plugin_dir: str) -> str fails { std.json.Bad } {
+/// Drop the entry that spoor 0.3.0 and older added for its plugin folder.
+/// OpenCode loads whatever is in `plugins/` by itself.
+priv fn opencode_drop_plugin_entries(root: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = root.clone()
+    for pkey in ["plugins", "plugin"] {
+        if json_get(out, pkey) is .Some(l) && l.is_array() {
+            let cleaned: std.json.Value = opencode_plugin_remove(l)
+            if cleaned.len() == l.len() { continue }
+            out = if cleaned.len() == 0u64 { json_obj_remove(out, pkey) } else { json_obj_set(out, pkey, cleaned) }
+        }
+    }
+    out
+}
+
+pub fn merge_opencode_json(raw: str, bin_path: str) -> str fails { std.json.Bad } {
     let root: std.json.Value = parse_json_obj(raw)?
     let v1: bool = is_opencode_v1(root)
     let mcp_entry: std.json.ObjectBuilder = std.json.object()
@@ -361,19 +509,7 @@ pub fn merge_opencode_json(raw: str, bin_path: str, plugin_dir: str) -> str fail
         mcp_obj = json_obj_set(mcp_obj, "servers", servers)
     }
     root = json_obj_set(root, "mcp", mcp_obj)
-
-    let pkey: str = if v1 { "plugin" } else { "plugins" }
-    let plist: std.json.Value = match json_get(root, pkey) {
-        .Some(l) if l.is_array() => opencode_plugin_remove(l, plugin_dir),
-        _ => json_str_list([]),
-    }
-    let next_items: buf<std.json.Value> = match plist {
-        .List { items } => items,
-        _ => std.buf.new<std.json.Value>(),
-    }
-    std.buf.push(mut next_items, std.json.Value.Str { value: plugin_dir.clone() })
-    root = json_obj_set(root, pkey, std.json.Value.List { items: move next_items })
-    pretty_json(root)
+    pretty_json(opencode_drop_plugin_entries(root))
 }
 
 pub fn remove_opencode_json(raw: str) -> str fails { std.json.Bad } {
@@ -394,21 +530,7 @@ pub fn remove_opencode_json(raw: str) -> str fails { std.json.Bad } {
             root = json_obj_set(root, "mcp", next_mcp)
         }
     }
-    for pkey in ["plugins", "plugin"] {
-        if json_get(root, pkey) is .Some(l) && l.is_array() {
-            let cleaned: std.json.Value = opencode_plugin_remove(l, "")
-            match cleaned {
-                .List { items } => {
-                    if std.buf.len(items) == 0u64 {
-                        root = json_obj_remove(root, pkey)
-                    } else {
-                        root = json_obj_set(root, pkey, std.json.Value.List { items: move items })
-                    }
-                },
-                _ => {},
-            }
-        }
-    }
+    root = opencode_drop_plugin_entries(root)
     if json_is_empty_obj(root) { return "" }
     pretty_json(root)
 }
@@ -475,10 +597,11 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
     let actions: Vec<str> = []
 
     if agent == "claude" {
-        let mcp_path: str = if scope == "project" { "$project_dir/.mcp.json" } else { "$h/.claude.json" }
-        let settings_path: str = if scope == "project" { "$project_dir/.claude/settings.json" } else { "$h/.claude/settings.json" }
-        let skills_dir: str = if scope == "project" { "$project_dir/.claude/skills" } else { "$h/.claude/skills" }
-        let rule_path: str = if scope == "project" { "$project_dir/.claude/rules/spoor.md" } else { "$h/.claude/rules/spoor.md" }
+        let mcp_path: str = if scope == "project" { "$project_dir/.mcp.json" } else { claude_json_path() }
+        let ch: str = if scope == "project" { "$project_dir/.claude" } else { claude_config_dir() }
+        let settings_path: str = "$ch/settings.json"
+        let skills_dir: str = "$ch/skills"
+        let rule_path: str = "$ch/rules/spoor.md"
 
         let next_mcp: str = merge_mcp_servers_json(read_text_strict(mcp_path)?, bin_path)?
         write_file(mcp_path, next_mcp, dry_run)?
@@ -539,19 +662,14 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
     } else if agent == "opencode" {
         let cfg_dir: str = if scope == "project" { "$project_dir/.opencode" } else { opencode_config_dir() }
         let cfg_path: str = if scope == "project" { "$project_dir/opencode.json" } else { opencode_config_path(cfg_dir) }
-        let plugin_dir: str = "$cfg_dir/plugins/spoor"
-        let pkg_file: str = "$plugin_dir/package.json"
-        let js_file: str = "$plugin_dir/index.js"
+        let js_file: str = "$cfg_dir/plugins/spoor.js"
         let skills_dir: str = "$cfg_dir/skills"
 
-        write_file(pkg_file, OPENCODE_PKG_JSON, dry_run)?
         write_file(js_file, opencode_js_with_bin(bin_path), dry_run)?
-        record_unique(mut entry.files, pkg_file)
-        record_unique(mut entry.files, js_file)
-        record_unique(mut entry.dirs, plugin_dir.clone())
-        actions.push("opencode: plugin -> $plugin_dir")
+        record_unique(mut entry.files, js_file.clone())
+        actions.push("opencode: plugin -> $js_file")
 
-        let next_cfg: str = merge_opencode_json(read_text_strict(cfg_path)?, bin_path, plugin_dir)?
+        let next_cfg: str = merge_opencode_json(read_text_strict(cfg_path)?, bin_path)?
         write_file(cfg_path, next_cfg, dry_run)?
         record_cfg(mut entry.configs, cfg_path.clone(), "opencode_json")
         actions.push("opencode: config -> $cfg_path")
@@ -587,20 +705,15 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             let cplugin: str = "$h/.cursor/plugins/local/spoor"
             write_file(cmcp, merge_mcp_servers_json(read_text_strict(cmcp)?, bin_path)?, dry_run)?
             record_cfg(mut entry.configs, cmcp.clone(), "mcp_servers")
-            write_file(chooks, merge_simple_hooks_json(read_text_strict(chooks)?, bin_path, "grok", "Bash|Grep|Glob|glob_file_search|Edit|edit_file|Write")?, dry_run)?
+            write_file(chooks, merge_cursor_hooks_json(read_text_strict(chooks)?, bin_path)?, dry_run)?
             record_cfg(mut entry.configs, chooks.clone(), "cursor_hooks")
+            // The local plugin only brings the skill: the server and the hooks
+            // are in the user files above, and twice would run them twice.
             let cmanifest: str = "$cplugin/.cursor-plugin/plugin.json"
-            let cmcp_p: str = "$cplugin/.mcp.json"
-            let chook_p: str = "$cplugin/hooks/hooks.json"
-            let cplugin_json: str = "{\n  \"name\": \"spoor\",\n  \"version\": \"0.3.0\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\",\n  \"mcpServers\": \".mcp.json\",\n  \"hooks\": \"hooks/hooks.json\"\n}\n"
+            let cplugin_json: str = "{\n  \"name\": \"spoor\",\n  \"version\": \"0.3.0\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\"\n}\n"
             write_file(cmanifest, cplugin_json, dry_run)?
-            write_file(cmcp_p, merge_mcp_servers_json("", bin_path)?, dry_run)?
-            write_file(chook_p, merge_simple_hooks_json("", bin_path, "grok", "Bash|Grep|Glob|glob_file_search|Edit|edit_file|Write")?, dry_run)?
             record_unique(mut entry.files, cmanifest)
-            record_unique(mut entry.files, cmcp_p)
-            record_unique(mut entry.files, chook_p)
             record_unique(mut entry.dirs, "$cplugin/.cursor-plugin")
-            record_unique(mut entry.dirs, "$cplugin/hooks")
             write_skill("$cplugin/skills", mut entry, dry_run)?
             record_unique(mut entry.dirs, "$cplugin/skills")
             record_unique(mut entry.dirs, cplugin.clone())
@@ -682,9 +795,17 @@ priv fn revert_config(cfg: ModifiedConfig, dry_run: bool) -> Option<str> needs {
                         } else {
                             json_obj_set(root, "hooks", nh)
                         }
-                        .Some(if json_is_empty_obj(nr) { "" } else { pretty_json(nr) })
+                        // A Cursor-format file always has a `version`; alone it says nothing.
+                        let bare: std.json.Value = if cfg.kind == "cursor_hooks" { json_obj_remove(nr, "version") } else { nr.clone() }
+                        .Some(if json_is_empty_obj(bare) { "" } else { pretty_json(nr) })
                     } else { .None }
                 },
+                .Err(_) => .None,
+            }
+        },
+        "claude_allow" => {
+            match (try remove_claude_allow_json(raw)) {
+                .Ok(s) => .Some(s),
                 .Err(_) => .None,
             }
         },
@@ -776,6 +897,7 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
         dir: ".",
         dry_run: false,
         remove: false,
+        allow_tools: false,
     }
     let i: u64 = 0u64
     while i < args.len() {
@@ -784,6 +906,8 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
             opts.dry_run = true
         } else if allow_remove && a == "--remove" {
             opts.remove = true
+        } else if allow_remove && a == "--allow-tools" {
+            opts.allow_tools = true
         } else if a == "--agent" && i + 1u64 < args.len() {
             let spec: str = args[i + 1u64]
             for part in spec.split(",") {
@@ -812,7 +936,7 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
             opts.dir = args[i + 1u64].clone()
             i += 1u64
         } else if a == "--help" || a == "-h" {
-            std.sys.Stdio.eprintln("usage: spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--dry-run] [--remove]")
+            std.sys.Stdio.eprintln("usage: spoor setup [--agent LIST|all] [--scope user|project] [--dir PATH] [--allow-tools] [--dry-run] [--remove]")
             return .None
         } else {
             std.sys.Stdio.eprintln("spoor: unknown option '$a'")
@@ -826,6 +950,48 @@ priv fn parse_setup_args(args: Vec<str>, allow_remove: bool) -> Option<SetupOpti
 priv fn println(s: str) needs { std.sys.Stdio } {
     let clean: str = spoor.budget.one_line(s)
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$clean\n"))? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn find_entry(st: State, agent: str, scope: str, scope_root: str) -> Option<StateEntry> {
+    for e in st.entries {
+        if e.agent == agent && e.scope == scope && e.scope_root == scope_root { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Remove files that an older setup wrote and this one no longer does, and
+/// keep the record of the allow rules it added.
+priv fn drop_superseded(old: StateEntry, mut entry: StateEntry, dry_run: bool) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for f in old.files { if !entry.files.contains(f) { files.push(f.clone()) } }
+    let dirs: Vec<str> = []
+    for d in old.dirs { if !entry.dirs.contains(d) { dirs.push(d.clone()) } }
+    for c in old.configs {
+        if c.kind == "claude_allow" { record_cfg(mut entry.configs, c.path, c.kind) }
+    }
+    let gone: StateEntry = StateEntry {
+        agent: old.agent.clone(), scope: old.scope.clone(), scope_root: old.scope_root.clone(), bin_path: old.bin_path.clone(),
+        files: files, dirs: dirs, configs: [],
+    }
+    revert_entry(gone, dry_run).lines
+}
+
+priv fn allow_claude_tools(mut st: State, scope: str, project_dir: str, bin_path: str, server: str, dry_run: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let dir: str = if scope == "project" { "$project_dir/.claude" } else { claude_config_dir() }
+    let path: str = "$dir/settings.json"
+    let .Some(next) = merge_claude_allow_json(read_text_strict(path)?, server)? else {
+        return "claude: read-only tools already allowed in $path"
+    }
+    write_file(path, next, dry_run)?
+    if !dry_run {
+        let entry: StateEntry = find_entry(st, "claude", scope, project_dir) ?? StateEntry {
+            agent: "claude", scope: scope.clone(), scope_root: project_dir.clone(), bin_path: bin_path.clone(),
+            files: [], dirs: [], configs: [],
+        }
+        record_cfg(mut entry.configs, path.clone(), "claude_allow")
+        upsert_entry(mut st, entry)
+    }
+    "claude: read-only tools allowed -> $path"
 }
 
 /// CLI entrypoint: `spoor setup ...`
@@ -895,17 +1061,43 @@ pub fn run_setup(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host } {
     }
 
     let failed: bool = false
+    let prefix: str = if opts.dry_run { "would configure " } else { "configured " }
     for agent in targets {
-        match (try install_agent_safe(agent.clone(), opts.scope.clone(), project_dir.clone(), self_bin.clone(), opts.dry_run)) {
-            .Ok((entry, actions)) => {
-                if !opts.dry_run { upsert_entry(mut st, entry) }
-                let prefix: str = if opts.dry_run { "would configure " } else { "configured " }
-                for a in actions { println("$prefix$a") }
-            },
-            .Err(SetupError { why }) => {
-                std.sys.Stdio.eprintln("spoor setup: failed configuring $agent ($why)")
+        let before: Option<StateEntry> = find_entry(st, agent, opts.scope, project_dir)
+        let from_plugin: bool = plugin_enabled(agent, project_dir)
+        if from_plugin {
+            println("$agent: the spoor plugin is enabled and brings the MCP server, hooks and skill; nothing to install")
+            if before is .Some(old) && old.files.len() > 0u64 {
+                println("$agent: an earlier `spoor setup` is still active, so everything is there twice; run `spoor setup --remove --agent $agent`")
+            }
+        } else {
+            match (try install_agent_safe(agent.clone(), opts.scope.clone(), project_dir.clone(), self_bin.clone(), opts.dry_run)) {
+                .Ok((entry, actions)) => {
+                    if before is .Some(old) {
+                        for l in drop_superseded(old, mut entry, opts.dry_run) { println(l) }
+                    }
+                    if !opts.dry_run { upsert_entry(mut st, entry) }
+                    for a in actions { println("$prefix$a") }
+                },
+                .Err(SetupError { why }) => {
+                    std.sys.Stdio.eprintln("spoor setup: failed configuring $agent ($why)")
+                    failed = true
+                    continue
+                },
+            }
+        }
+        if agent == "claude" && opts.allow_tools {
+            let server: str = if from_plugin { CLAUDE_PLUGIN_SERVER } else { CLAUDE_SERVER }
+            let done: Option<str> = try allow_claude_tools(mut st, opts.scope, project_dir, self_bin, server, opts.dry_run)
+            if done is .Some(line) {
+                println("$prefix$line")
+            } else {
+                std.sys.Stdio.eprintln("spoor setup: could not allow the tools in Claude Code (check existing config syntax and permissions)")
                 failed = true
-            },
+            }
+        }
+        if !opts.dry_run {
+            for step in pending_steps(agent, opts.scope, project_dir) { println(step) }
         }
     }
     if !opts.dry_run {
@@ -952,7 +1144,13 @@ pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std
         }
         match rec {
             .None => {
-                let status: str = if is_det { "detected, not configured" } else { "not installed" }
+                let status: str = if plugin_enabled(agent, resolved_dir) {
+                    "ok (spoor plugin)"
+                } else if is_det {
+                    "detected, not configured"
+                } else {
+                    "not installed"
+                }
                 println("$agent: $status")
             },
             .Some(entry) => {
@@ -985,6 +1183,10 @@ pub fn run_doctor(args: Vec<str>, _version: str) -> u8 needs { std.sys.Host, std
                 } else {
                     println("$agent: ok (${entry.files.len()} files, ${entry.configs.len()} configs)")
                 }
+                if entry.files.len() > 0u64 && plugin_enabled(agent, resolved_dir) {
+                    println("$agent: the spoor plugin is enabled too, so everything is there twice; run `spoor setup --remove --agent $agent`")
+                }
+                for step in pending_steps(agent, opts.scope, resolved_dir) { println(step) }
             },
         }
     }

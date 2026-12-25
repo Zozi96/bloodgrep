@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "spoor hook pre-tool --agent cursor",
+        "matcher": "Shell|Grep",
+        "timeout": 5
+      }
+    ],
+    "sessionStart": [
+      {
+        "command": "spoor hook session-start --agent cursor",
+        "timeout": 10
+      }
+    ]
+  }
+}

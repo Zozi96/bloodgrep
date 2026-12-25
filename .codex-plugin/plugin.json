@@ -10,7 +10,7 @@
   "repository": "https://github.com/Zozi96/spoor",
   "license": "MIT",
   "keywords": ["spoor", "code-search", "grep", "mcp", "hooks", "trigram-index"],
-  "skills": "skills",
-  "mcp": ".mcp.json",
-  "hooks": "hooks/codex-hooks.json"
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/codex-hooks.json"
 }

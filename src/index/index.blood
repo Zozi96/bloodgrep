@@ -376,6 +376,55 @@ pub fn all_live_mmap_filters(
     Nomination { read: move read, ruled_out: 0u64, binary: binary }
 }
 
+priv fn is_wanted_path(rel: str, rel_prefix: str, filters: spoor.files.Filters, needle: str) -> bool {
+    if rel_prefix.len() > 0u64 && !matches_rel_prefix(std.bytes.of_str(rel), std.bytes.of_str(rel_prefix)) { return false }
+    let under: str = strip_rel_prefix(rel, rel_prefix)
+    if needle.len() > 0u64 && !std.text.ascii_lower_str(under).contains(needle) { return false }
+    !filters.has_path_filters() || filters.matches_rel(under)
+}
+
+/// Whether the index holds at least one live file under `rel_prefix` that
+/// `filters` let through and whose path contains `needle` (ASCII case is
+/// ignored, `""` = any). Binary files count when `binary` is set. Stops at the
+/// first one, reads no file and never walks.
+pub fn any_live_mmap(
+    repo_root: str,
+    rel_prefix: str,
+    filters: spoor.files.Filters,
+    needle: str,
+    binary: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    let idx_dir: str = dir_of(repo_root)
+    let (base_map, base_hdr) = try { open_base_map_in(repo_root, idx_dir)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+    defer { let _ = try std.ReadMap.close(move base_map) }
+    if filters.hidden && !base_hdr.has_hidden() {
+        fail Unusable { why: "index does not cover hidden files; rebuild with `spoor index`" }
+    }
+    let base_bytes: [u8] = base_map.view_of()
+    let low: str = std.text.ascii_lower_str(needle)
+    let maybe_delta: Option<(std.ReadMap, DeltaHeader)> = open_delta_map_in(idx_dir, base_hdr.header_hash)
+    let tomb_set: Set<u32> = Set.new()
+    if move maybe_delta is .Some((dm, dh)) {
+        defer { let _ = try std.ReadMap.close(move dm) }
+        let db: [u8] = dm.view_of()
+        for tid in delta_tombstones(db, dh) { let _ = tomb_set.insert(tid) }
+        for i in 0u32..dh.file_count {
+            let fe: FileEntry = try { delta_file_at(db, dh, i)? } catch { f => fail Unusable { why: advice(f, repo_root) } }
+            if tomb_set.contains(fe.id) || (fe.hidden && !filters.hidden) || (fe.binary && !binary) { continue }
+            if is_wanted_path(fe.path, rel_prefix, filters, low) { return true }
+        }
+    }
+    for i in 0u32..base_hdr.file_count {
+        if tomb_set.contains(i) { continue }
+        let flags: u16 = base_file_flags(base_bytes, base_hdr, i)
+        if !filters.hidden && (flags & FILE_FLAG_HIDDEN) != 0u16 { continue }
+        if !binary && (flags & FILE_FLAG_BINARY) != 0u16 { continue }
+        let rel: str = std.text.from_utf8_slice(base_file_path_bytes(base_bytes, base_hdr, i)) ?? continue
+        if is_wanted_path(rel, rel_prefix, filters, low) { return true }
+    }
+    false
+}
+
 priv fn make_row(repo_root: str, rel_prefix: str, display_root: str, rel: str, mtime_ns: i64, size: i64) -> spoor.files.WalkRow {
     let abspath: str = if repo_root == "/" { "/$rel" } else { "$repo_root/$rel" }
     let display: str = format_display(rel_prefix, display_root, rel)

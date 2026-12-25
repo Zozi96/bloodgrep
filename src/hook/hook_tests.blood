@@ -1,5 +1,10 @@
 namespace spoor.hook
 
+/// A note must not decide: in Claude Code `allow` would approve the call.
+priv fn is_plain_note(out: str) -> bool {
+    out.contains("\"additionalContext\":\"spoor: ") && !out.contains("permissionDecision")
+}
+
 test "shell_parse handles basic rg and flags" {
     let .Some(s) = parse_shell_search("rg -i -w -l 'fn main' src") else { assert false }
     assert s.pattern == "fn main"
@@ -63,7 +68,7 @@ test "parse_shell_files handles find, fd, fdfind and skips side effects" {
     let .Some(f1) = parse_shell_files("find src -type f -name '*.ts'") else { assert false }
     assert f1.path == "src" && f1.globs.len() == 1u64 && f1.globs[0u64] == "*.ts"
 
-    let .Some(f2) = parse_shell_files("find . -iname '*handler*'") else { assert false }
+    let .Some(f2) = parse_shell_files("find . -type f -iname '*handler*'") else { assert false }
     assert f2.path == "." && f2.query == "handler"
 
     let .Some(f3) = parse_shell_files("fd -H -I -e rs -E target foo src") else { assert false }
@@ -84,6 +89,52 @@ test "parse_shell_files handles find, fd, fdfind and skips side effects" {
     assert parse_shell_files("fd -x rm") is .None
     assert parse_shell_files("fd -t d src") is .None
     assert parse_shell_files("fd '^test_.*\\.py$'") is .None
+    // They also name folders, which spoor does not list.
+    assert parse_shell_files("find src") is .None
+    assert parse_shell_files("find . -name node_modules") is .None
+    assert parse_shell_files("find . -iname '*handler*'") is .None
+    assert parse_shell_files("fd handler") is .None
+    // `*` crosses folders in -path and braces are characters in -name.
+    assert parse_shell_files("find . -type f -path '*/src/*'") is .None
+    assert parse_shell_files("find . -type f -name '*.{py,ts}'") is .None
+    let .Some(f5) = parse_shell_files("find . -name '*.yml'") else { assert false }
+    assert f5.hidden && f5.reads_ignored
+}
+
+test "posix_to_spoor swaps the operators of a basic pattern and refuses what has no equivalent" {
+    assert posix_to_spoor("alpha\\|beta", true) == .Some("alpha|beta")
+    assert posix_to_spoor("def \\w\\+", true) == .Some("def \\w+")
+    assert posix_to_spoor("a+b", true) == .Some("a\\+b")
+    assert posix_to_spoor("f(x) {", true) == .Some("f\\(x\\) \\{")
+    assert posix_to_spoor("\\(a\\|b\\)[0-9]\\{3\\}", true) == .Some("(a|b)[0-9]{3}")
+    assert posix_to_spoor("^def.*:$", true) == .Some("^def.*:$")
+    assert posix_to_spoor("[[:space:]]x", true) == .Some("[[:space:]]x")
+    assert posix_to_spoor("a+b|c", false) == .Some("a+b|c")
+    assert posix_to_spoor("a\\|b", false) == .Some("a\\|b")
+    // `\d` is the letter d; a backslash in brackets is a backslash.
+    assert posix_to_spoor("\\d", true) is .None
+    assert posix_to_spoor("[\\w]", false) is .None
+    assert posix_to_spoor("\\(a\\)\\1", true) is .None
+    assert posix_to_spoor("*x", true) is .None
+    assert posix_to_spoor("a^b", true) is .None
+    assert posix_to_spoor("$$HOME", true) is .None
+}
+
+test "shell_parse reads each program's own flags and scope" {
+    let .Some(g) = parse_shell_search("grep -rn 'a\\|b' src") else { assert false }
+    assert g.pattern == "a|b" && g.hidden && g.reads_ignored
+    let .Some(e) = parse_shell_search("grep -rnE 'a+' src") else { assert false }
+    assert e.pattern == "a+"
+    let .Some(r) = parse_shell_search("rg 'a+' src") else { assert false }
+    assert r.pattern == "a+" && !r.hidden && !r.reads_ignored
+    let .Some(a) = parse_shell_search("ag needle src") else { assert false }
+    assert a.icase
+    // `--replace` and `--encoding` in rg, and two commands in one.
+    assert parse_shell_search("rg -r X needle src") is .None
+    assert parse_shell_search("rg -E utf-8 needle src") is .None
+    assert parse_shell_search("grep -rU needle src") is .None
+    assert parse_shell_search("rg needle src\nrm -rf src") is .None
+    assert parse_shell_files("find . -name '*.py'\nrm x") is .None
 }
 
 test "parse_shell_deletes extracts rm and git rm paths safely" {
@@ -98,7 +149,7 @@ test "parse_shell_deletes extracts rm and git rm paths safely" {
 test "hook allows malformed json" {
     provide { std.sys.Host } {
         assert eval_pre_tool(.Claude, "{bad json") == ""
-        assert eval_pre_tool(.Antigravity, "{bad json") == "{}"
+        assert eval_pre_tool(.Antigravity, "{bad json") == "{\"decision\":\"allow\"}"
         assert eval_pre_tool(.Hermes, "{bad json") == "{}"
     }
 }
@@ -110,6 +161,7 @@ test "hook redirects indexed repo Grep/Glob/find/fd and grep flags per agent sch
             defer std.r#test.TempDir.close_quiet(move tmp)
             let root: str = tmp.path()
             std.sys.write_text("$root/a.txt", "SPOOR_TEST_NEEDLE\n")?
+            std.sys.write_text("$root/b.py", "SPOOR_TEST_NEEDLE = 1\n")?
             let files: Vec<spoor.files.WalkRow> = spoor.files.walked(root, spoor.files.Filters {})
             let _ = spoor.index.refresh(root, files, true)?
 
@@ -126,13 +178,20 @@ test "hook redirects indexed repo Grep/Glob/find/fd and grep flags per agent sch
             let codex_out: str = eval_pre_tool(.Codex, codex_in)
             assert codex_out.contains("\"permissionDecision\":\"deny\"")
 
-            let grok_in: str = "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"rg SPOOR_TEST_NEEDLE\"},\"workspaceRoot\":\"$root\"}"
+            let grok_in: str = "{\"toolName\":\"run_terminal_command\",\"toolInput\":{\"command\":\"rg SPOOR_TEST_NEEDLE\"},\"workspaceRoot\":\"$root\"}"
             let grok_out: str = eval_pre_tool(.Grok, grok_in)
             assert grok_out.contains("\"decision\":\"deny\"")
 
             let hermes_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\"},\"cwd\":\"$root\"}"
             let hermes_out: str = eval_pre_tool(.Hermes, hermes_in)
-            assert hermes_out.contains("\"action\":\"block\"")
+            assert hermes_out.contains("\"action\":\"block\"") && hermes_out.contains("\"message\":")
+
+            // Cursor-format hooks: the Grok desktop app, also through a setup that says `grok`.
+            let cursor_in: str = "{\"cursor_version\":\"1\",\"tool_name\":\"Shell\",\"tool_input\":{\"command\":\"rg SPOOR_TEST_NEEDLE\"},\"workspace_roots\":[\"$root\"]}"
+            for who in [Agent.Cursor, Agent.Grok, Agent.Auto] {
+                let cursor_out: str = eval_pre_tool(who, cursor_in)
+                assert cursor_out.contains("\"permission\":\"deny\"") && cursor_out.contains("\"agent_message\":")
+            }
 
             // Hermes target="files" now redirects to find_files / spoor files!
             let hermes_files_in: str = "{\"tool_name\":\"search_files\",\"tool_input\":{\"pattern\":\"*.txt\",\"target\":\"files\"},\"cwd\":\"$root\"}"
@@ -144,10 +203,10 @@ test "hook redirects indexed repo Grep/Glob/find/fd and grep flags per agent sch
             assert oc_out.contains("\"decision\":\"deny\"")
 
             // Built-in Grep with glob/type/-C/multiline now redirects with exact flags!
-            let flags_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\",\"glob\":\"*.txt\",\"type\":\"py\",\"-C\":2,\"multiline\":true,\"hidden\":true},\"cwd\":\"$root\"}"
+            let flags_in: str = "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"SPOOR_TEST_NEEDLE\",\"glob\":\"*.py\",\"type\":\"py\",\"-C\":2,\"multiline\":true,\"hidden\":true},\"cwd\":\"$root\"}"
             let flags_out: str = eval_pre_tool(.Claude, flags_in)
             assert flags_out.contains("\"permissionDecision\":\"deny\"")
-            assert flags_out.contains("-U") && flags_out.contains("-g '*.txt'") && flags_out.contains("-t 'py'") && flags_out.contains("-C 2") && flags_out.contains("--hidden")
+            assert flags_out.contains("-U") && flags_out.contains("-g '*.py'") && flags_out.contains("-t 'py'") && flags_out.contains("-C 2") && flags_out.contains("--hidden")
             assert flags_out.contains("multiline") && flags_out.contains("globs") && flags_out.contains("types")
 
             // Built-in Glob and find_by_name and shell find/fd redirect to find_files!
@@ -163,7 +222,7 @@ test "hook redirects indexed repo Grep/Glob/find/fd and grep flags per agent sch
             let find_out: str = eval_pre_tool(.Claude, find_in)
             assert find_out.contains("\"permissionDecision\":\"deny\"") && find_out.contains("find_files")
 
-            let fd_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"fd -e txt needle\"},\"cwd\":\"$root\"}"
+            let fd_in: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"fd -e txt a\"},\"cwd\":\"$root\"}"
             let fd_out: str = eval_pre_tool(.Claude, fd_in)
             assert fd_out.contains("\"permissionDecision\":\"deny\"") && fd_out.contains("find_files")
 
@@ -272,35 +331,35 @@ test "C6 pre-edit fan-out guardrail warns without blocking and respects strict g
             // Removing/renaming a referenced Definition (<15 files): advisory Dangling Reference warning (NEVER blocks!).
             let rename_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def rare_helper(y):\",\"new_string\":\"def renamed_helper(y):\"},\"cwd\":\"$root\"}"
             let rn_out: str = eval_pre_tool(.Claude, rename_edit)
-            assert rn_out.contains("\"permissionDecision\":\"allow\"") && !rn_out.contains("deny")
+            assert is_plain_note(rn_out)
             assert rn_out.contains("Dangling Reference") && rn_out.contains("rare_helper") && rn_out.contains("3 other file(s)")
 
             let rm_def_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def rare_helper(y):\",\"new_string\":\"\"},\"cwd\":\"$root\"}"
             let rd_out: str = eval_pre_tool(.Claude, rm_def_edit)
-            assert rd_out.contains("\"permissionDecision\":\"allow\"") && rd_out.contains("Dangling Reference") && rd_out.contains("rare_helper")
+            assert is_plain_note(rd_out) && rd_out.contains("Dangling Reference") && rd_out.contains("rare_helper")
 
             // Removing an unreferenced Definition: silent.
             let solo_rm: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def solo_fn(z):\",\"new_string\":\"\"},\"cwd\":\"$root\"}"
             assert eval_pre_tool(.Claude, solo_rm) == ""
 
-            // Write tool dropping a referenced Definition: advisory allow.
+            // Write tool dropping a referenced Definition: advisory note.
             let write_drop: str = "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$root/src/core.py\",\"content\":\"def render_widget(x):\\n    return x\\n\"},\"cwd\":\"$root\"}"
             let wd_out: str = eval_pre_tool(.Claude, write_drop)
-            assert wd_out.contains("\"permissionDecision\":\"allow\"") && wd_out.contains("Dangling Reference") && wd_out.contains("rare_helper")
+            assert is_plain_note(wd_out) && wd_out.contains("Dangling Reference") && wd_out.contains("rare_helper")
 
-            // Shell rm & git rm & apply_patch delete on referenced source file: advisory allow (NEVER blocks!).
+            // Shell rm & git rm & apply_patch delete on referenced source file: advisory note (never blocks, never approves).
             let rm_cmd: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm src/widget_svc.py\"},\"cwd\":\"$root\"}"
             let rm_out: str = eval_pre_tool(.Claude, rm_cmd)
-            assert rm_out.contains("\"permissionDecision\":\"allow\"") && !rm_out.contains("deny")
+            assert is_plain_note(rm_out)
             assert rm_out.contains("Dangling Reference") && rm_out.contains("src/widget_svc.py") && rm_out.contains("src/u0.py")
 
             let grm_cmd: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git rm --cached src/widget_svc.py\"},\"cwd\":\"$root\"}"
             let grm_out: str = eval_pre_tool(.Claude, grm_cmd)
-            assert grm_out.contains("\"permissionDecision\":\"allow\"") && grm_out.contains("Dangling Reference")
+            assert is_plain_note(grm_out) && grm_out.contains("Dangling Reference")
 
-            let patch_del: str = "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":\"*** Begin Patch\\n*** Delete File: src/widget_svc.py\\n*** End Patch\"},\"cwd\":\"$root\"}"
+            let patch_del: str = "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"command\":\"*** Begin Patch\\n*** Delete File: src/widget_svc.py\\n*** End Patch\"},\"cwd\":\"$root\"}"
             let pd_out: str = eval_pre_tool(.Codex, patch_del)
-            assert pd_out.contains("\"permissionDecision\":\"allow\"") && pd_out.contains("Dangling Reference") && pd_out.contains("src/widget_svc.py")
+            assert is_plain_note(pd_out) && pd_out.contains("Dangling Reference") && pd_out.contains("src/widget_svc.py")
 
             // Deleting an unreferenced source file or non-code file: silent.
             let rm_orphan: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm src/orphan.py\"},\"cwd\":\"$root\"}"
@@ -314,22 +373,22 @@ test "C6 pre-edit fan-out guardrail warns without blocking and respects strict g
             let md_edit: str = "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$root/src/notes.md\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, y):\"},\"cwd\":\"$root\"}"
             assert eval_pre_tool(.Claude, md_edit) == ""
 
-            // High fan-out modified definition: ADVISORY ALLOW (never deny/block) across all 6 agents.
+            // High fan-out modified definition: a note, never a decision, in every agent.
             let c_out: str = eval_pre_tool(.Claude, claude_edit)
-            assert c_out.contains("\"permissionDecision\":\"allow\"") && !c_out.contains("deny")
+            assert is_plain_note(c_out)
             assert c_out.contains("render_widget") && c_out.contains("17 other files") && c_out.contains("explore")
 
             let agy_edit: str = "{\"toolCall\":{\"name\":\"replace_file_content\",\"args\":{\"TargetFile\":\"$root/src/core.py\",\"TargetContent\":\"def render_widget(x):\",\"ReplacementContent\":\"def render_widget(x, opts=None):\"}},\"cwd\":\"$root\"}"
             let a_out: str = eval_pre_tool(.Antigravity, agy_edit)
-            assert a_out.contains("\"decision\":\"allow\"") && a_out.contains("injectSteps") && !a_out.contains("deny")
+            assert a_out.contains("\"decision\":\"allow\"") && a_out.contains("\"reason\":\"spoor: editing") && !a_out.contains("deny")
 
-            let codex_edit: str = "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"patch\":\"*** Begin Patch\\n*** Update File: src/core.py\\n@@\\n-def render_widget(x):\\n+def render_widget(x, opts=None):\\n*** End Patch\"},\"cwd\":\"$root\"}"
+            let codex_edit: str = "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"command\":\"*** Begin Patch\\n*** Update File: src/core.py\\n@@\\n-def render_widget(x):\\n+def render_widget(x, opts=None):\\n*** End Patch\"},\"cwd\":\"$root\"}"
             let cx_out: str = eval_pre_tool(.Codex, codex_edit)
-            assert cx_out.contains("\"permissionDecision\":\"allow\"") && cx_out.contains("render_widget")
+            assert is_plain_note(cx_out) && cx_out.contains("render_widget")
 
-            let grok_edit: str = "{\"toolName\":\"edit_file\",\"toolInput\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, opts=None):\"},\"workspaceRoot\":\"$root\"}"
+            let grok_edit: str = "{\"toolName\":\"search_replace\",\"toolInput\":{\"file_path\":\"$root/src/core.py\",\"old_string\":\"def render_widget(x):\",\"new_string\":\"def render_widget(x, opts=None):\"},\"workspaceRoot\":\"$root\"}"
             let g_out: str = eval_pre_tool(.Grok, grok_edit)
-            assert g_out.contains("\"decision\":\"allow\"") && g_out.contains("additionalContext")
+            assert is_plain_note(g_out) && !g_out.contains("\"decision\"")
 
             let oc_edit: str = "{\"tool\":\"edit\",\"args\":{\"filePath\":\"$root/src/core.py\",\"oldString\":\"def render_widget(x):\",\"newString\":\"def render_widget(x, opts=None):\"},\"cwd\":\"$root\"}"
             let o_out: str = eval_pre_tool(.OpenCode, oc_edit)
@@ -342,3 +401,65 @@ test "C6 pre-edit fan-out guardrail warns without blocking and respects strict g
     }
 }
 
+test "a search is left alone when spoor would read none of its files" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-scope")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            for d in [".git", ".github", "build", "node_modules/x", "src"] { std.sys.Fs.make_dir_all("$root/$d")? }
+            std.sys.write_text("$root/.gitignore", "build/\n")?
+            std.sys.write_text("$root/.env", "NEEDLE=1\n")?
+            std.sys.write_text("$root/.github/ci.yml", "NEEDLE: 1\n")?
+            std.sys.write_text("$root/build/out.py", "NEEDLE = 1\n")?
+            std.sys.write_text("$root/node_modules/x/i.js", "NEEDLE\n")?
+            std.sys.write_text("$root/src/a.py", "NEEDLE = 1\n")?
+            let _ = spoor.index.refresh(root, spoor.files.walked(root, spoor.files.Filters { hidden: true }), true)?
+
+            for cmd in [
+                "grep -rn NEEDLE build", "grep -rn NEEDLE node_modules", "grep -rn --include='*.lock' NEEDLE .",
+                "rg NEEDLE .github", "rg -g '.env' NEEDLE", "find build -type f", "find . -name package-lock.json",
+            ] {
+                let quiet: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$cmd\"},\"cwd\":\"$root\"}"
+                assert eval_pre_tool(.Claude, quiet) == ""
+            }
+            for cmd in ["grep -rn NEEDLE .", "grep -rn NEEDLE .github", "find . -type f -name .env"] {
+                let sent: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$cmd\"},\"cwd\":\"$root\"}"
+                let out: str = eval_pre_tool(.Claude, sent)
+                assert out.contains("\"permissionDecision\":\"deny\"") && out.contains("--hidden") && out.contains("git ignores")
+            }
+            // The folder the shell tool runs in wins over the session's.
+            let elsewhere: str = "{\"tool_name\":\"Shell\",\"tool_input\":{\"command\":\"rg NEEDLE\",\"workdir\":\"$root/build\"},\"cwd\":\"$root\"}"
+            assert eval_pre_tool(.Codex, elsewhere) == ""
+        }
+    }
+}
+
+test "Claude Code is redirected only when a rule lets spoor run" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bg-hook-perm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let user: str = "${tmp.path()}/user.json"
+        let local: str = "${tmp.path()}/local.json"
+        let files: Vec<str> = [user.clone(), "${tmp.path()}/absent.json", local.clone()]
+        let ask: std.json.Value = std.json.Value.parse("{\"permission_mode\":\"default\"}")?
+
+        for open_mode in ["{\"permission_mode\":\"bypassPermissions\"}", "{\"permission_mode\":\"auto\"}", "{}"] {
+            assert runs_unasked_by(std.json.Value.parse(open_mode)?, "search_code", files)
+        }
+        assert !runs_unasked_by(ask, "search_code", files)
+        for rule in ["mcp__spoor__graph", "Bash(git *)", "Bash(spoor files *)", "mcp__spoor__find_files"] {
+            std.sys.write_text(local, "{\"permissions\":{\"allow\":[\"$rule\"]}}")?
+            assert !runs_unasked_by(ask, "search_code", files)
+        }
+        for rule in ["mcp__spoor", "mcp__spoor__*", "mcp__spoor__search_code", "mcp__plugin_spoor_spoor__*", "Bash(spoor:*)", "Bash(spoor search *)"] {
+            std.sys.write_text(local, "{\"permissions\":{\"allow\":[\"$rule\"]}}")?
+            assert runs_unasked_by(ask, "search_code", files)
+        }
+        // A deny or ask rule in any of the files wins.
+        for key in ["deny", "ask"] {
+            std.sys.write_text(user, "{\"permissions\":{\"$key\":[\"mcp__spoor__search_code\"]}}")?
+            assert !runs_unasked_by(ask, "search_code", files)
+        }
+    }
+}

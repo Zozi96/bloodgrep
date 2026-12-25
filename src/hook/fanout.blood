@@ -30,6 +30,7 @@ pub fn is_edit_tool(lower_tool: str) -> bool {
         || lower_tool == "multi_replace_file_content"
         || lower_tool == "edit_file"
         || lower_tool == "str_replace_editor"
+        || lower_tool == "search_replace"
         || lower_tool == "patch"
         || lower_tool == "apply_patch"
         || lower_tool == "write"
@@ -133,7 +134,8 @@ priv fn extract_patch_or_chunks(lower_tool: str, tool_input: std.json.Value, cwd
         return ParsedPatch { chunks: out, deleted: [] }
     }
     if lower_tool == "apply_patch" {
-        let p: str = first_str(tool_input, ["patch", "input"])
+        // Codex sends the patch as `command`, OpenCode as `patchText`.
+        let p: str = first_str(tool_input, ["command", "patchText", "patch", "input"])
         if p.len() > 0u64 { return parse_apply_patch(p, cwd) }
         return ParsedPatch { chunks: out, deleted: [] }
     }
@@ -188,7 +190,7 @@ priv fn extract_patch_or_chunks(lower_tool: str, tool_input: std.json.Value, cwd
             out.push(EditChunk { path: join_if_relative(cwd, path), old_text: old_s, new_text: new_s })
             return ParsedPatch { chunks: out, deleted: [] }
         }
-        let patch_txt: str = first_str(tool_input, ["patch", "input"])
+        let patch_txt: str = first_str(tool_input, ["patchText", "patch", "input"])
         if patch_txt.len() > 0u64 { return parse_apply_patch(patch_txt, cwd) }
         return ParsedPatch { chunks: out, deleted: [] }
     }
@@ -456,9 +458,9 @@ priv fn check_pre_delete_within(paths: Vec<str>, cwd: str, deadline_ms: u64) -> 
             let crel: str = spoor.budget.one_line(rel)
             let plus: str = if hit_limit { "+" } else { "" }
             let refs_str: str = format_ref_list(ref_files, ref_count)
-            let msg: str = "spoor: advisory Dangling Reference — deleting '$crel' may affect $ref_count$plus file(s): $refs_str. Check references before removing."
+            let msg: str = "spoor: advisory Dangling Reference — deleting '$crel' may affect $ref_count$plus file(s): $refs_str. Check that they still work without it."
             if msg.len() > MAX_ADVISORY_BYTES {
-                return .Some("spoor: advisory Dangling Reference — deleting '$crel' may affect $ref_count$plus file(s). Check references before removing.")
+                return .Some("spoor: advisory Dangling Reference — deleting '$crel' may affect $ref_count$plus file(s). Check that they still work without it.")
             }
             return .Some(msg)
         }
@@ -539,18 +541,18 @@ pub fn check_pre_edit(lower_tool: str, tool_input: std.json.Value, cwd: str) -> 
                 let cname: str = spoor.budget.one_line(name)
                 let plus: str = if hit_limit { "+" } else { "" }
                 let refs_str: str = format_ref_list(ref_files, other_files)
-                let msg: str = "spoor: advisory Dangling Reference — removing/renaming definition '$cname' may affect $other_files$plus other file(s): $refs_str. Run explore(\"$cname\") first."
+                let msg: str = "spoor: advisory Dangling Reference — removing/renaming definition '$cname' may affect $other_files$plus other file(s): $refs_str. See them with the graph tool (mode explore, target $cname)."
                 if msg.len() > MAX_ADVISORY_BYTES {
-                    return .Some("spoor: advisory Dangling Reference — removing/renaming '$cname' ($other_files$plus other file(s)). Run explore(\"$cname\") first.")
+                    return .Some("spoor: advisory Dangling Reference — removing/renaming '$cname' ($other_files$plus other file(s)). See them with the graph tool (mode explore, target $cname).")
                 }
                 return .Some(msg)
             }
             if other_files >= FANOUT_MIN_FILES {
                 let cname: str = spoor.budget.one_line(name)
                 let plus: str = if hit_limit { "+" } else { "" }
-                let msg: str = "spoor: editing definition '$cname' (referenced in $other_files$plus other files: $code_files code, $other_class test/other). Run explore(\"$cname\") before changing its signature."
+                let msg: str = "spoor: editing definition '$cname' (referenced in $other_files$plus other files: $code_files code, $other_class test/other). If its signature changes, update its callers: graph tool, mode explore, target $cname."
                 if msg.len() > MAX_ADVISORY_BYTES {
-                    return .Some("spoor: editing definition '$cname' ($other_files$plus other files). Run explore(\"$cname\") first.")
+                    return .Some("spoor: editing definition '$cname' ($other_files$plus other files). See them with the graph tool (mode explore, target $cname).")
                 }
                 return .Some(msg)
             }

@@ -28,7 +28,7 @@ TARGETS = {
     "package.blood": [r'version: "{v}"'],
     "src/main.blood": [r'const VERSION: str = "{v}"'],
     "src/integrate/agents.blood": [r'\\"version\\": \\"{v}\\"'],
-    "src/integrate/templates.blood": [JSON, r"(?m:^version: {v}$)"],
+    "src/integrate/templates.blood": [r"(?m:^version: {v}$)"],
     # Plugin manifests
     "plugin.json": [JSON],
     ".agents/plugins/marketplace.json": [JSON],

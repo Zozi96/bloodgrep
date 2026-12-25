@@ -3,4 +3,5 @@ version: 0.3.0
 description: Indexed code search integration for Hermes Agent (search/glob/find/fd redirection, advisory Dangling Reference checks, and non-mutating session-start daemon warm-up)
 provides_hooks:
   - pre_tool_call
+  - transform_tool_result
   - on_session_start

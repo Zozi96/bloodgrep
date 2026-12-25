@@ -12,5 +12,5 @@
   "keywords": ["spoor", "code-search", "grep", "mcp", "hooks", "trigram-index"],
   "skills": "skills",
   "mcpServers": ".mcp.json",
-  "hooks": "hooks/hooks.json"
+  "hooks": "hooks/cursor-hooks.json"
 }

@@ -200,8 +200,11 @@ def main():
         # Shell find & fd redirect
         out_find = hook_call({"tool_name": "Bash", "tool_input": {"command": f"find {repo} -name '*.py'"}, "cwd": repo}, env)
         assert out_find and out_find["hookSpecificOutput"]["permissionDecision"] == "deny", out_find
-        out_fd = hook_call({"tool_name": "Bash", "tool_input": {"command": "fd keep", "cwd": repo}, "cwd": repo}, env)
+        out_fd = hook_call({"tool_name": "Bash", "tool_input": {"command": "fd -t f keep", "cwd": repo}, "cwd": repo}, env)
         assert out_fd and out_fd["hookSpecificOutput"]["permissionDecision"] == "deny", out_fd
+        # Without -t f, fd also lists folders, which spoor does not: it runs as it is
+        out_dirs = hook_call({"tool_name": "Bash", "tool_input": {"command": "fd keep", "cwd": repo}, "cwd": repo}, env)
+        assert out_dirs is None, out_dirs
         # Side-effectful find -delete passes through
         out_del = hook_call({"tool_name": "Bash", "tool_input": {"command": f"find {repo} -name '*.tmp' -delete"}, "cwd": repo}, env)
         assert out_del is None or out_del.get("hookSpecificOutput", {}).get("permissionDecision") != "deny", out_del
@@ -214,7 +217,7 @@ def main():
             og = hook_call({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": repo}, env)
             assert og and og["hookSpecificOutput"]["permissionDecision"] == "deny", (cmd, og)
 
-        # Advisory non-blocking Dangling Reference warning on rm and removed definition
+        # Dangling Reference note on rm and removed definition: advice, never a decision (ADR-0007)
         target_del = os.path.join(repo, "src", "mod_ref.py")
         consumer = os.path.join(repo, "src", "consumer.py")
         with open(target_del, "w") as f:
@@ -223,14 +226,14 @@ def main():
             f.write("from src.mod_ref import drop_me\nres = drop_me()\n")
         assert run(["index", repo], env=env).returncode == 0
         warn_rm = hook_call({"tool_name": "Bash", "tool_input": {"command": "rm src/mod_ref.py"}, "cwd": repo}, env)
-        assert warn_rm and warn_rm["hookSpecificOutput"]["permissionDecision"] == "allow", warn_rm
+        assert warn_rm and "permissionDecision" not in warn_rm["hookSpecificOutput"], warn_rm
         assert "consumer.py" in warn_rm["hookSpecificOutput"].get("additionalContext", ""), warn_rm
         warn_edit = hook_call({
             "tool_name": "Edit",
             "tool_input": {"file_path": target_del, "old_string": "def drop_me():\n    return 9\n", "new_string": "def renamed_fn():\n    return 9\n"},
             "cwd": repo,
         }, env)
-        assert warn_edit and warn_edit["hookSpecificOutput"]["permissionDecision"] == "allow", warn_edit
+        assert warn_edit and "permissionDecision" not in warn_edit["hookSpecificOutput"], warn_edit
         assert "drop_me" in warn_edit["hookSpecificOutput"].get("additionalContext", ""), warn_edit
 
         # SessionStart NEVER silently auto-indexes small499
@@ -240,7 +243,7 @@ def main():
         # Ensure small499 is still unindexed
         st_small = run(["status", small499], env=env)
         assert st_small.returncode != 0, st_small.stdout
-        print("ok   hooks v0.3 (499/500 threshold, Glob/find/fd, grep flags, advisory dangling, non-mutating SessionStart)")
+        print("ok   hooks v0.3 (499/500 threshold, Glob/find/fd, grep flags, dangling notes without a decision, non-mutating SessionStart)")
 
         print("ALL WAVE 2 E2E CHECKS PASSED")
     finally:

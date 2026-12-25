@@ -1,150 +1,116 @@
+// spoor for OpenCode. One module for both plugin APIs: V1 calls `server()`,
+// V2 calls `setup()`. OpenCode finds it by itself in `plugins/`, so it needs no
+// entry in opencode.json. It always fails open: without an answer from
+// `spoor hook`, the tool call goes on untouched.
 import { spawnSync } from "node:child_process";
 
 const SPOOR_BIN = process.env.SPOOR_BIN || "spoor";
 const PRE_TOOL_TIMEOUT_MS = 5000;
 const SESSION_TIMEOUT_MS = 10000;
+const MAX_PENDING_NOTES = 64;
+
+const TOOLS = new Set([
+  "grep",
+  "glob",
+  "bash",
+  "shell",
+  "edit",
+  "multiedit",
+  "write",
+  "patch",
+  "apply_patch",
+]);
 
 function runHook(event, payload, timeoutMs) {
   try {
-    const res = spawnSync(
-      SPOOR_BIN,
-      ["hook", event, "--agent", "opencode"],
-      {
-        input: JSON.stringify(payload),
-        encoding: "utf8",
-        timeout: timeoutMs,
-        windowsHide: true,
-      },
-    );
-    if (res.error || res.status !== 0) {
-      return null;
-    }
+    const res = spawnSync(SPOOR_BIN, ["hook", event, "--agent", "opencode"], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+    if (res.error || res.status !== 0) return null;
     const text = (res.stdout || "").trim();
-    if (!text) {
-      return null;
-    }
-    return JSON.parse(text);
+    return text ? JSON.parse(text) : null;
   } catch {
     return null;
   }
 }
 
-function checkPreTool(tool, args, directory) {
-  const name = String(tool || "").toLowerCase();
-  if (
-    name !== "grep" &&
-    name !== "glob" &&
-    name !== "bash" &&
-    name !== "shell" &&
-    name !== "edit" &&
-    name !== "multiedit" &&
-    name !== "write"
-  ) {
-    return null;
-  }
-  const decision = runHook(
-    "pre-tool",
-    {
-      tool: name,
-      args: args && typeof args === "object" ? args : {},
-      cwd: directory || process.cwd(),
-    },
-    PRE_TOOL_TIMEOUT_MS,
-  );
-  if (decision && decision.decision === "deny" && decision.reason) {
-    throw new Error(decision.reason);
-  }
-  return decision;
-}
-
-function notifySessionStart(directory, sessionID) {
-  const payload = { cwd: directory || process.cwd() };
-  if (sessionID) {
-    payload.sessionID = sessionID;
-  }
-  return runHook("session-start", payload, SESSION_TIMEOUT_MS);
-}
-
-// OpenCode V1 function plugin export (`plugin: [...]` / `.opencode/plugins/*.js`).
-export const SpoorPlugin = async (input) => {
-  const directory = input?.directory || process.cwd();
-  const seenSessions = new Set();
+function createSpoor(directory) {
+  const cwd = directory || process.cwd();
+  // Notes wait here from before a call until its result is ready.
+  const notes = new Map();
+  const sessions = new Map();
   return {
-    "tool.execute.before": async (toolInput, output) => {
-      const toolName = toolInput?.tool;
-      const toolArgs = output?.args ?? toolInput?.args ?? {};
-      checkPreTool(toolName, toolArgs, toolInput?.directory || directory);
+    /** Throws when spoor should take the search; OpenCode shows the reason to the model. */
+    before(tool, args, callID) {
+      const name = String(tool || "").toLowerCase();
+      if (!TOOLS.has(name)) return;
+      const answer = runHook(
+        "pre-tool",
+        { tool: name, args: args && typeof args === "object" ? args : {}, cwd },
+        PRE_TOOL_TIMEOUT_MS,
+      );
+      if (answer?.decision === "deny" && answer.reason) throw new Error(answer.reason);
+      if (!answer?.additionalContext || !callID) return;
+      if (notes.size >= MAX_PENDING_NOTES) notes.delete(notes.keys().next().value);
+      notes.set(callID, answer.additionalContext);
     },
-    event: async ({ event }) => {
-      if (event?.type === "session.created") {
-        const sid = event?.properties?.info?.id || "default";
-        if (seenSessions.has(sid)) return;
-        seenSessions.add(sid);
-        notifySessionStart(directory, event?.properties?.info?.id);
+    takeNote(callID) {
+      const note = notes.get(callID);
+      notes.delete(callID);
+      return note;
+    },
+    /** Asked once per session: the system prompt must not change between requests. */
+    sessionNote(sessionID) {
+      if (!sessionID) return "";
+      if (!sessions.has(sessionID)) {
+        const answer = runHook("session-start", { cwd, sessionID }, SESSION_TIMEOUT_MS);
+        sessions.set(sessionID, answer?.additionalContext || "");
       }
+      return sessions.get(sessionID);
     },
   };
-};
+}
 
-// OpenCode V2 descriptor shape with `id` and `setup(ctx)` alongside V1 compatibility.
-const plugin = {
-  id: "spoor",
-  async setup(ctx) {
-    const directory = ctx?.location?.directory || process.cwd();
-    const startup = notifySessionStart(directory);
-    const seenSessions = new Set();
+async function server(input) {
+  const spoor = createSpoor(input?.directory);
+  return {
+    "tool.execute.before": async (call, output) => {
+      spoor.before(call?.tool, output?.args, call?.callID);
+    },
+    "tool.execute.after": async (call, output) => {
+      const note = spoor.takeNote(call?.callID);
+      if (note && typeof output?.output === "string") output.output += `\n\n${note}`;
+    },
+    "experimental.chat.system.transform": async (request, output) => {
+      const note = spoor.sessionNote(request?.sessionID);
+      if (note && Array.isArray(output?.system)) output.system.push(note);
+    },
+  };
+}
 
-    if (typeof ctx?.hooks?.on === "function") {
-      ctx.hooks.on("tool.execute.before", async (event) => {
-        const decision = checkPreTool(
-          event?.tool,
-          event?.args,
-          event?.directory || directory,
-        );
-        if (
-          decision?.decision === "allow" &&
-          decision?.additionalContext &&
-          event?.sessionID &&
-          typeof ctx?.session?.instructions?.entry?.put === "function"
-        ) {
-          try {
-            await ctx.session.instructions.entry.put({
-              sessionID: event.sessionID,
-              key: "spoor-fanout",
-              value: decision.additionalContext,
-            });
-          } catch {
-            // Fail open if instructions API is unavailable.
-          }
-        }
-      });
-      ctx.hooks.on("session.created", async (event) => {
-        const sid = event?.sessionID || event?.properties?.info?.id || "default";
-        if (seenSessions.has(sid)) return;
-        seenSessions.add(sid);
-        const note =
-          notifySessionStart(
-            event?.directory || directory,
-            event?.sessionID || event?.properties?.info?.id,
-          ) || startup;
-        if (
-          note?.additionalContext &&
-          event?.sessionID &&
-          typeof ctx?.session?.instructions?.entry?.put === "function"
-        ) {
-          try {
-            await ctx.session.instructions.entry.put({
-              sessionID: event.sessionID,
-              key: "spoor",
-              value: note.additionalContext,
-            });
-          } catch {
-            // Fail open if instructions API is unavailable.
-          }
-        }
-      });
-    }
-  },
-};
+function withNote(result, note) {
+  const text = { type: "text", text: note };
+  if (Array.isArray(result?.content)) return { ...result, content: [...result.content, text] };
+  if (typeof result?.content === "string") return { ...result, content: `${result.content}\n\n${note}` };
+  return result;
+}
 
-export default plugin;
+async function setup(ctx) {
+  const spoor = createSpoor(ctx?.location?.directory);
+  await ctx.tool.hook("execute.before", (event) => {
+    spoor.before(event.tool, event.input, event.id);
+  });
+  await ctx.tool.hook("execute.after", (event) => {
+    const note = spoor.takeNote(event.id);
+    if (note && event.status === "completed") event.result = withNote(event.result, note);
+  });
+  await ctx.session.hook("context", (event) => {
+    const note = spoor.sessionNote(event.sessionID);
+    if (note) event.system.push({ type: "text", text: note });
+  });
+}
+
+export default { id: "spoor", server, setup };

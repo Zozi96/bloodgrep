@@ -663,13 +663,20 @@ answers from RAM. Graphify's graph is also a different product
 (docs/PDFs/images, LLM-labelled communities); this comparison
 covers only the code-graph axes CodeGraph is compared on above.
 
-### CodeGraph on synth51k (optional, hard-capped)
+### CodeGraph on synth51k (optional, hard-capped) — it finished this time
 
 Attempted once in this run on a clean copy of the corpus (rival
-residue excluded), `codegraph init -y` under a 45-minute cap —
-result recorded at the end of this section's PR: see the run log
-summary in the PR description. (The v0.1-era attempt was killed
-incomplete at 39 min 26 s with a 420 MB partial index.)
+residue excluded), `codegraph init -y` under a 45-minute cap:
+**it completed — rc 0 in 2,390 s (39 min 50 s)**, just inside the
+cap, leaving a **278,434,021 B** `.codegraph/` index. (The v0.1-era
+attempt on this corpus was killed incomplete at 39 min 26 s with a
+420 MB partial index; this run crossed the same region and
+finished.) Warm queries on the finished index (median of 7):
+`codegraph query compute_total -j` **455.02 ms / 58,603 B**;
+`codegraph explore compute_total` **4,015.81 ms / 8,140 B** —
+against spoor post-fix's 79.20 ms daemon median for the same
+needle on synth51k, with a 14,716,151 B combined index built in
+~1.4–1.7 s.
 
 ### Issues from this run
 

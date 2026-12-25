@@ -829,6 +829,55 @@
      }
     }
    ]
+  },
+  {
+   "id": "codegraph-synthetic",
+   "topic": "graph",
+   "title": "CodeGraph 1.6.7 on Synthetic 51k \u2014 finished this time",
+   "scale": "column",
+   "note": "codegraph init -y completed in 2,390 s (39 min 50 s), inside the 45-minute cap; the v0.1-era attempt was killed incomplete at 39 min 26 s. Queries are medians of 7 on the finished index.",
+   "columns": [
+    {
+     "id": "build",
+     "label": "Build",
+     "unit": "ms"
+    },
+    {
+     "id": "size",
+     "label": "Index on disk",
+     "unit": "bytes"
+    },
+    {
+     "id": "query",
+     "label": "query compute_total",
+     "unit": "ms"
+    },
+    {
+     "id": "explore",
+     "label": "explore compute_total",
+     "unit": "ms"
+    }
+   ],
+   "rows": [
+    {
+     "label": "CodeGraph 1.6.7",
+     "values": {
+      "build": 2390000,
+      "size": 278434021,
+      "query": 455.02,
+      "explore": 4015.81
+     }
+    },
+    {
+     "label": "spoor 0.3.0 post-fix",
+     "values": {
+      "build": 1496.5,
+      "size": 14716151,
+      "query": 79.2,
+      "explore": null
+     }
+    }
+   ]
   }
  ]
 }

@@ -224,6 +224,7 @@ pub fn try_search(
         must: options.must.clone(),
         must_not: options.must_not.clone(),
         near_lines: options.near_lines,
+        stop_after: options.stop_after,
     }
     let resp: Vec<u8> = send_with_autostart(version, req, options, CLIENT_SEARCH_TIMEOUT_MS)?
     let cur: Cursor = check_status(move resp)?

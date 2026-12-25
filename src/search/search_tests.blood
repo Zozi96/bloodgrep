@@ -255,3 +255,85 @@ test "scan_pipelined agrees with sorted walk and apply_mtime skips stat when kno
 }
 
 
+test "a capped list stops reading once it is full" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-cap")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.write_text("$root/hit.txt", "CAP_NEEDLE\n")?
+            std.sys.write_text("$root/miss.txt", "nothing here\n")?
+            let q: spoor.query.Query = spoor.query.compile("CAP_NEEDLE", spoor.query.Rules {})?
+            let width: u64 = std.tasks.Tasks.width()
+            let limit: u64 = 30u64
+            let n: u64 = limit + width * 32u64 + 1000u64
+
+            // All targets hit: the search stops well before the end.
+            let targets: Vec<(str, str)> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                targets.push(("$root/hit.txt", "hit${i}.txt"))
+                i += 1u64
+            }
+            let plan: Plan = plan_from_targets(root.clone(), targets, 0u64, 0u64, .Scan, .Disk, Options { use_index: .Never, files_with_matches: true, stop_after: limit })
+            let found: Found = carry_out(move plan, q.clone())
+            assert found.files.len() == limit
+            for k in 0u64..limit { assert found.files[k].path == "hit${k}.txt" }
+            assert found.total == limit
+            assert found.examined < limit + width * 32u64
+
+            // stop_after == 0 reads every target.
+            let all: Vec<(str, str)> = Vec.with_capacity(n)
+            let j: u64 = 0u64
+            while j < n {
+                all.push(("$root/hit.txt", "hit${j}.txt"))
+                j += 1u64
+            }
+            let all_plan: Plan = plan_from_targets(root.clone(), all, 0u64, 0u64, .Scan, .Disk, Options { use_index: .Never, files_with_matches: true })
+            let every: Found = carry_out(move all_plan, q.clone())
+            assert every.examined == n
+            assert every.files.len() == n
+
+            // Sparse hits keep the true first 30 in target order, whatever the scheduling.
+            let sparse_all: Vec<(str, str)> = Vec.with_capacity(n)
+            let s0: u64 = 0u64
+            while s0 < n {
+                if (s0 + 1u64) % 10u64 == 0u64 {
+                    sparse_all.push(("$root/hit.txt", "hit${s0}.txt"))
+                } else {
+                    sparse_all.push(("$root/miss.txt", "miss${s0}.txt"))
+                }
+                s0 += 1u64
+            }
+            let full_plan: Plan = plan_from_targets(root.clone(), sparse_all, 0u64, 0u64, .Scan, .Disk, Options { use_index: .Never, files_with_matches: true })
+            let full: Found = carry_out(move full_plan, q.clone())
+            let expected: Vec<str> = []
+            for k in 0u64..limit { expected.push(full.files[k].path.clone()) }
+            for _round in 0..20 {
+                let sparse: Vec<(str, str)> = Vec.with_capacity(n)
+                let r: u64 = 0u64
+                while r < n {
+                    if (r + 1u64) % 10u64 == 0u64 {
+                        sparse.push(("$root/hit.txt", "hit${r}.txt"))
+                    } else {
+                        sparse.push(("$root/miss.txt", "miss${r}.txt"))
+                    }
+                    r += 1u64
+                }
+                let capped_plan: Plan = plan_from_targets(root.clone(), sparse, 0u64, 0u64, .Scan, .Disk, Options { use_index: .Never, files_with_matches: true, stop_after: limit })
+                let capped: Found = carry_out(move capped_plan, q.clone())
+                assert capped.files.len() == limit
+                for k in 0u64..limit { assert capped.files[k].path == expected[k] }
+            }
+
+            // A 5-target plan takes the sequential branch and stops at the cap.
+            let few_targets: Vec<(str, str)> = []
+            for k in 0u64..5u64 { few_targets.push(("$root/hit.txt", "seq${k}.txt")) }
+            let few_plan: Plan = plan_from_targets(root.clone(), few_targets, 0u64, 0u64, .Scan, .Disk, Options { use_index: .Never, files_with_matches: true, stop_after: 2u64 })
+            let few: Found = carry_out(move few_plan, q)
+            assert few.files.len() == 2u64
+            assert few.files[0u64].path == "seq0.txt" && few.files[1u64].path == "seq1.txt"
+            assert few.examined == 2u64 && few.total == 2u64
+        }
+    }
+}

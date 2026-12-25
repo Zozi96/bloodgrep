@@ -25,6 +25,10 @@ pub struct Options {
     pub window: Window = Window {},
     /// Stop reading files at this time of `spoor.index.now_ms` (0 = never).
     pub deadline_ms: u64 = 0,
+    /// Stop reading once this many files matched (0 = read all). The files
+    /// found are the first ones in target order; `total` and `examined`
+    /// then cover only what was read.
+    pub stop_after: u64 = 0,
     /// Only lines that define this name; every definition if it is empty.
     /// The query then only picks the files to read (ADR-0005 §12).
     pub definitions: Option<str> = .None,
@@ -41,6 +45,8 @@ pub struct Options {
     /// Maximum line distance for `--and` terms (`--near N`).
     pub near_lines: u64 = 0,
 }
+
+pub fn Options.enough(o: Options, matched: u64) -> bool { o.stop_after > 0 && matched >= o.stop_after }
 
 @derive(Copy)
 pub enum UseIndex {
@@ -362,6 +368,7 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
         let sc: regex.Scratch = regex.Scratch.new()
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for f in p.files.read {
+            if options.enough(found.len()) { break }
             if out_of_time(options) {
                 tally.cut_short = true
                 break
@@ -382,10 +389,11 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
     let shared_files: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(move p.files.read)
     let shared_q: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)> = std.sync.Shared.new((q.clone(), move maybe_expr))
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let hits: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
     let results: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>> = std.sync.Shared.new_mutex((Tally {}, 0u64, []))
     let chunk: u64 = 16u64
     scope {
-        spawn_search_workers(width, shared_files, shared_q, cursor, results, n, chunk, options)
+        spawn_search_workers(width, shared_files, shared_q, cursor, hits, results, n, chunk, options)
     }
     let total: u64 = 0u64
     let items: Vec<(u64, FileRec)> = []
@@ -396,16 +404,23 @@ pub fn carry_out(move p: Plan, q: spoor.query.Query) -> Found needs { std.sys.Fs
     })
     std.sync.Shared.release_mutex(move results)
     std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release_atomic(move hits)
     std.sync.Shared.release(move shared_q)
     std.sync.Shared.release(move shared_files)
     items.sort_by_key({ (it: (u64, FileRec)) -> u64 => std.u64.MAX - it.0 })
     let found: Vec<FileRec> = Vec.with_capacity(items.len())
+    let kept_total: u64 = 0u64
     while items.len() > 0u64 {
+        if options.enough(found.len()) { break }
         match (try items.pop()) {
-            .Ok((_, rec)) => found.push(move rec),
+            .Ok((_, rec)) => {
+                kept_total += rec.total
+                found.push(move rec)
+            },
             .Err(_) => break,
         }
     }
+    if options.stop_after > 0u64 { total = kept_total }
     Found {
         root: root, filters: options.filters, files: move found, total: total,
         examined: tally.text, binary: tally.binary, unreadable: tally.unreadable, route: move route, listing: listing,
@@ -608,6 +623,7 @@ priv fn spawn_search_workers(
     sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
     sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    hits: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
     chunk: u64,
@@ -616,9 +632,9 @@ priv fn spawn_search_workers(
     if rem == 0u64 { return }
     scope {
         let h: std.tasks.Task<(), std.tasks.NoError> = fork {
-            search_worker(sf.share(), sq.share(), cur.share(), res.share(), n, chunk, options)
+            search_worker(sf.share(), sq.share(), cur.share(), hits.share(), res.share(), n, chunk, options)
         }
-        spawn_search_workers(rem - 1u64, sf, sq, cur, res, n, chunk, options)
+        spawn_search_workers(rem - 1u64, sf, sq, cur, hits, res, n, chunk, options)
         std.tasks.Task.join_ok(move h)
     }
 }
@@ -627,6 +643,7 @@ priv fn search_worker(
     move sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
     move sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move hits: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<(Tally, u64, Vec<(u64, FileRec)>)>>,
     n: u64,
     chunk: u64,
@@ -638,6 +655,7 @@ priv fn search_worker(
     let local_tot: u64 = 0u64
     let local_recs: Vec<(u64, FileRec)> = []
     loop {
+        if options.enough(hits.with({ (h: std.sync.Atomic<u64>) -> u64 => h.load(.Acquire) })) { break }
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
         if start >= n { break }
         if out_of_time(options) {
@@ -645,6 +663,7 @@ priv fn search_worker(
             break
         }
         let end: u64 = std.num.min(start + chunk, n)
+        let recs_before: u64 = local_recs.len()
         let batch: Vec<(u64, str, str, i64)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, str, str, i64)> =>
             let b: Vec<(u64, str, str, i64)> = Vec.with_capacity(end - start)
             for idx in start..end {
@@ -663,6 +682,10 @@ priv fn search_worker(
                 }
             }
         })
+        let got: u64 = local_recs.len() - recs_before
+        if got > 0u64 {
+            hits.with({ h: std.sync.Atomic<u64> => let _ = h.fetch_add(got, .AcqRel) })
+        }
     }
     res.with_mutex({ mut acc: (Tally, u64, Vec<(u64, FileRec)>) =>
         acc.0.join(local_tally)
@@ -677,6 +700,7 @@ priv fn search_worker(
     std.sync.Shared.release(move sf)
     std.sync.Shared.release(move sq)
     std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_atomic(move hits)
     std.sync.Shared.release_mutex(move res)
 }
 

@@ -931,6 +931,45 @@ EOF
 check "C# and C++ index exit 0" 0 "$RC"
 contains "C# base type reaches the graph" "$("$TRI" def CimAsyncOperation "$WORK/cfam" 2>/dev/null)" "op.cs"
 
+# capped -l stops reading once its page is full (issue 18)
+python3 - "$TRI" "$WORK/capped" <<'PYEOF' && say "ok   capped -l stops reading once its page is full (issue 18)" || { say "FAIL capped -l stops reading once its page is full (issue 18)"; FAIL=1; }
+import os,re,subprocess,sys
+tri,repo=sys.argv[1],sys.argv[2]
+subprocess.run([tri,"daemon","stop"],capture_output=True,text=True)
+os.makedirs(repo,exist_ok=True)
+content=b"CAP_TOK\n"+b"x"*(32*1024-8)
+for i in range(1200):
+    with open(os.path.join(repo,f"f{i:04d}.txt"),"wb") as f: f.write(content)
+p=subprocess.run([tri,"index",repo],capture_output=True,text=True)
+assert p.returncode==0,(p.stdout,p.stderr)
+p=subprocess.run([tri,"daemon","start"],capture_output=True,text=True)
+assert p.returncode==0,(p.stdout,p.stderr)
+def run(*args):
+    p=subprocess.run([tri,"search","CAP_TOK",repo,*args],capture_output=True,text=True)
+    assert p.returncode==0,(args,p.returncode,p.stderr)
+    return p
+def cache_mb():
+    st=subprocess.run([tri,"daemon","status"],capture_output=True,text=True)
+    assert st.returncode==0,st.stdout+st.stderr
+    m=re.search(r"cache (\d+)/(\d+) MiB",st.stdout)
+    assert m,st.stdout
+    return int(m.group(1))
+capped=run("-l").stdout.splitlines()
+assert len(capped)==30,capped
+used=cache_mb()
+assert used<25,used
+uncapped=run("-l","--max-files","0","--budget","0").stdout.splitlines()
+assert len(uncapped)==1200,len(uncapped)
+used_all=cache_mb()
+assert used_all>=37,used_all
+assert capped==uncapped[:30],(capped[:3],uncapped[:3])
+nd_capped=run("-l","--no-daemon").stdout.splitlines()
+assert nd_capped==uncapped[:30],(nd_capped[:3],uncapped[:3])
+nd_uncapped=run("-l","--max-files","0","--budget","0","--no-daemon").stdout.splitlines()
+assert len(nd_uncapped)==1200,len(nd_uncapped)
+assert nd_capped==nd_uncapped[:30]
+assert run("-l","--stats").stdout.splitlines()==capped
+PYEOF
 "$TRI" daemon stop >/dev/null 2>&1 || true
 
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

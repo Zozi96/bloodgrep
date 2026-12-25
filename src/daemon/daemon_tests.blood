@@ -23,8 +23,9 @@ test "protocol codecs round trip and token compare" {
         nominate_only: true,
         mtime: true,
         limit_ms: 1500,
+        stop_after: 30u64,
     }
-    let raw: Vec<u8> = encode_search_req(tok, req)
+    let raw: Vec<u8> = encode_search_req(tok.clone(), req.clone())
     assert raw[32u64] == OP_SEARCH
     let cur: Cursor = Cursor.new(move raw, 33u64)
     let dec: SearchRequest = decode_search_req(mut cur)?
@@ -33,6 +34,12 @@ test "protocol codecs round trip and token compare" {
     assert dec.rules.icase && dec.rules.word && !dec.rules.fixed
     assert dec.files_with_matches && !dec.fresh && dec.nominate_only
     assert dec.mtime && dec.limit_ms == 1500 && !dec.for_ranking
+    assert dec.stop_after == 30u64
+
+    // A request without the trailing stop_after u64 still decodes, as 0.
+    let old_raw: Vec<u8> = encode_search_req(tok, req)
+    let old: SearchRequest = decode_search_req(mut Cursor.new(old_raw.slice(0, old_raw.len() - 8u64), 33u64))?
+    assert old.stop_after == 0u64
 
     let nom: NominateResponse = NominateResponse {
         targets: [("/tmp/repo/src/a.rs", "a.rs")],
@@ -772,4 +779,101 @@ priv fn run_wave2_client(rt: str, repo: str) needs { std.sys.Fs, std.sys.Clock, 
     let _ = send_rpc(info, encode_shutdown_req(info.token))
 }
 
+priv fn daemon_cap_request(root: str, stop_after: u64) -> SearchRequest {
+    SearchRequest {
+        repo_root: root.clone(),
+        rel_prefix: "",
+        display_root: root.clone(),
+        pattern: "CAP_NEEDLE",
+        rules: spoor.query.Rules {},
+        files_with_matches: true,
+        fresh: false,
+        max_per_file: 5u64,
+        max_line_chars: 180u64,
+        nominate_only: false,
+        stop_after: stop_after,
+    }
+}
 
+priv fn daemon_cap_plan(root: str, first_id: u32, count: u64, hit_every: u64) -> PlanResult {
+    let targets: Vec<TargetFile> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let is_hit: bool = (i + 1u64) % hit_every == 0u64
+        let abspath: str = if is_hit { "$root/hit.txt" } else { "$root/miss.txt" }
+        let display: str = if is_hit { "hit${i}.txt" } else { "miss${i}.txt" }
+        let id: u64 = first_id.to_u64() + i
+        targets.push(TargetFile {
+            file_id: id.to_u32(),
+            abspath: abspath,
+            display: display,
+        })
+        i += 1u64
+    }
+    PlanResult {
+        repo_id: 1u64,
+        targets: move targets,
+        ruled_out: 0u64,
+        route: .Index,
+    }
+}
+
+test "a capped daemon plan stops reading soon after it is full" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-daemon-cap")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.write_text("$root/hit.txt", "CAP_NEEDLE\n")?
+            std.sys.write_text("$root/miss.txt", "nothing here\n")?
+            let q: spoor.query.Query = spoor.query.compile("CAP_NEEDLE", spoor.query.Rules {})?
+            let width: u64 = std.tasks.Tasks.width()
+            let limit: u64 = 30u64
+            let n: u64 = limit + width * 32u64 + 1000u64
+            let cache: GlobalCache = GlobalCache.new_bytes(16u64 * 1024u64)
+            defer GlobalCache.release(move cache)
+            let next_id: u32 = 1u32
+
+            // All targets match: the cap stops the workers well before the end.
+            let capped_plan: PlanResult = daemon_cap_plan(root, next_id, n, 1u64)
+            let capped_req: SearchRequest = daemon_cap_request(root, limit)
+            let capped: spoor.search.Found = execute_plan(move capped_plan, capped_req, q.clone(), cache)
+            next_id = (next_id.to_u64() + n).to_u32()
+            assert capped.files.len() == limit
+            for k in 0u64..limit { assert capped.files[k].path == "hit${k}.txt" }
+            assert capped.total == limit
+            assert capped.examined < limit + width * 32u64
+
+            // stop_after == 0 reads every target.
+            let every_plan: PlanResult = daemon_cap_plan(root, next_id, n, 1u64)
+            let every_req: SearchRequest = daemon_cap_request(root, 0u64)
+            let every: spoor.search.Found = execute_plan(move every_plan, every_req, q.clone(), cache)
+            next_id = (next_id.to_u64() + n).to_u32()
+            assert every.examined == n
+
+            // A match at every 10th target: capped rounds match the uncapped first 30 in order.
+            let full_plan: PlanResult = daemon_cap_plan(root, next_id, n, 10u64)
+            let full_req: SearchRequest = daemon_cap_request(root, 0u64)
+            let full: spoor.search.Found = execute_plan(move full_plan, full_req, q.clone(), cache)
+            next_id = (next_id.to_u64() + n).to_u32()
+            let expected: Vec<str> = []
+            for k in 0u64..limit { expected.push(full.files[k].path.clone()) }
+            for _round in 0..20 {
+                let sparse_plan: PlanResult = daemon_cap_plan(root, next_id, n, 10u64)
+                let sparse_req: SearchRequest = daemon_cap_request(root, limit)
+                let sparse: spoor.search.Found = execute_plan(move sparse_plan, sparse_req, q.clone(), cache)
+                next_id = (next_id.to_u64() + n).to_u32()
+                assert sparse.files.len() == limit
+                for k in 0u64..limit { assert sparse.files[k].path == expected[k] }
+            }
+
+            // A 5-target plan takes the sequential branch and stops at the cap.
+            let few_plan: PlanResult = daemon_cap_plan(root, next_id, 5u64, 1u64)
+            let few_req: SearchRequest = daemon_cap_request(root, 2u64)
+            let few: spoor.search.Found = execute_plan(move few_plan, few_req, q, cache)
+            assert few.files.len() == 2u64
+            assert few.files[0u64].path == "hit0.txt" && few.files[1u64].path == "hit1.txt"
+            assert few.examined == 2u64 && few.total == 2u64
+        }
+    }
+}

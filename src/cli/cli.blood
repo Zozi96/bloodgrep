@@ -345,6 +345,10 @@ pub fn search(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.L
         return 2
     } }
     if paged { options = spoor.budget.collecting(options) }
+    // Plain `-l` says nothing about files past the cap, so they need no reading.
+    if !paged && shape.files_with_matches && !want_stats && !options.window.active() {
+        options.stop_after = shape.max_files
+    }
     let asked: spoor.explain.Asked = spoor.explain.Asked { version: version.clone(), pattern: qpat.clone(), rules: rules, root: root.clone(), options: options.clone(), took_ms: 0 }
     let started_ms: u64 = now_ms()
     if root_is_dir && !force_scan && !no_daemon && !options.filters.no_ignore && !options.filters.include_noise {

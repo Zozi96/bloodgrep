@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Capped indexed `search -l` stops reading soon after its page is full (#18):** plain `-l` with a file cap stops reading soon after its page is full, making broad queries much faster and keeping the daemon cache small.
 - **Redirected searches find what the original would:** `grep 'a\|b'` and other basic patterns are translated, dotfiles are included when the original reads them, and the message says when ignored or generated files are left out. Searches without an equivalent run as they are: ignored or generated folders, `find` and `fd` calls that also list folders, `find -path`, `rg --replace`, and several commands on separate lines.
 - **Claude Code:** a search is redirected only once spoor may run without asking. Before, `grep`, which needs no approval, became a call that did. Setup and doctor follow `CLAUDE_CONFIG_DIR`.
 - **Codex:** the plugin's hooks and MCP server load, and `apply_patch` edits are read from the key Codex sends.

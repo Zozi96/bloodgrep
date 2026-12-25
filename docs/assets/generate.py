@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the README artwork: hero, benchmarks and architecture, light and dark.
+"""Generate the README artwork: hero, benchmark charts and architecture, light and dark.
 
 GitHub strips web fonts from SVG images, so all text is converted to outlines.
 
@@ -7,9 +7,11 @@ GitHub strips web fonts from SVG images, so all text is converted to outlines.
     pip install fonttools
     python3 docs/assets/generate.py /tmp/fonts/node_modules/@fontsource
 
-Benchmark numbers come from BENCHMARKS.md (synthetic 51k corpus, -l mode).
+Benchmark numbers are read from website/data/benchmarks, the data behind the docs
+site. The few that are only in BENCHMARKS.md are named constants below.
 """
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -19,6 +21,7 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 
 OUT = Path(__file__).resolve().parent
+RUNS = OUT.parents[1] / "website/data/benchmarks"
 
 FONT_FILES = {
     "display": "anton/files/anton-latin-400-normal.woff",
@@ -30,11 +33,11 @@ FONT_FILES = {
 THEMES = {
     "dark": dict(
         ground="#0a0a0a", surface="#161414", ink="#f4f2ee", soft="#a8a29a", line="#3a3433",
-        grass="#5d5551", red="#dc1f3a", stamp="#e82843", on_stamp="#0a0a0a", wait="#4b4341",
+        grass="#5d5551", red="#dc1f3a", stamp="#e82843", on_stamp="#0a0a0a", mark="#8c847d",
     ),
     "light": dict(
         ground="#f5f2ec", surface="#e9e4da", ink="#111010", soft="#59534c", line="#bcb4a7",
-        grass="#a89e90", red="#c81832", stamp="#c41630", on_stamp="#fcfaf6", wait="#b3aa9c",
+        grass="#a89e90", red="#c81832", stamp="#c41630", on_stamp="#fcfaf6", mark="#857c70",
     ),
 }
 
@@ -206,69 +209,246 @@ def hero(t, c):
     return svg(W, H, "spoor: code search your agent can afford", style, body, c["ground"])
 
 
-QUERIES = [
-    ("Needle", "ZQX_NEEDLE_SYMBOL", 4.6, 6.8, 313.9),
-    ("Regex", "fn [a-z_]+_handler", 6.3, 39.7, 272.7),
-    ("Ubiquitous", "compute_total", 118.1, 1752.4, 809.8),
-    ("No literal", "[0-9]{4}", 115.0, 1755.7, 760.7),
-    ("Fixed string", "// def fake(", 3.9, 12.0, 324.1),
-]
+def table(run, table_id):
+    """Rows of one published table, as {row label: values}."""
+    path = next(RUNS.glob(f"*-{run}.json"))
+    tables = {x["id"]: x for x in json.loads(path.read_text())["tables"]}
+    return {r["label"]: r["values"] for r in tables[table_id]["rows"]}
 
 
-def ms(v):
-    return f"{v:,.1f} ms"
+# Measured, but stated only in BENCHMARKS.md ("Rivals post-fix" and "Graphify").
+GRAPHIFY_IMPACT_BYTES = 66583
+
+TOOLS = [("spoor", "spoor"), ("tgrep", "tgrep"), ("bgrep", "bgrep"), ("git-grep", "git grep"),
+         ("ugrep", "ugrep"), ("rg", "ripgrep"), ("grep", "grep -r"), ("ag", "ag")]
+
+CHART_STYLE = (
+    ".r{transform-box:fill-box;transform-origin:0 50%;animation:r .8s cubic-bezier(.2,.8,.3,1) backwards}"
+    "@keyframes r{from{transform:scaleX(0)}}"
+    ".p{transform-box:fill-box;transform-origin:center;animation:p .3s cubic-bezier(.2,1.4,.4,1) backwards}"
+    "@keyframes p{from{opacity:0;transform:scale(2)}}"
+)
+
+
+def duration(ms, unit=True):
+    """1.234 -> 1.2 ms, 1234 -> 1.23 s."""
+    if ms >= 1000:
+        return f"{ms / 1000:,.2f} s" if ms < 10000 else f"{ms / 1000:,.1f} s"
+    return (f"{ms:.1f}" if ms < 100 else f"{ms:.0f}") + (" ms" if unit else "")
+
+
+def log_axis(t, c, x, w, top, bottom, lo, hi):
+    """Recessive decade lines and their labels. Returns (marks, ms -> x)."""
+    def at(v):
+        return x + w * (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+    marks = []
+    for e in range(math.ceil(math.log10(lo)), math.floor(math.log10(hi)) + 1):
+        v = 10 ** e
+        marks.append(f'<path stroke="{c["line"]}" d="M{at(v):.1f} {top}V{bottom}"/>')
+        marks.append(t(f"{v // 1000} s" if v >= 1000 else f"{v} ms", at(v), bottom + 26, 19, c["soft"], "sans", "middle"))
+    return marks, at
+
+
+def paw(c, x, y, scale, turn=0):
+    return f'<g fill="{c["red"]}" transform="translate({x:.1f} {y:.1f}) rotate({turn}) scale({scale}) translate(-50 -52)">{PAW}</g>'
 
 
 def bench(t, c):
-    W, H = 1200, 736
-    race = 2.2
+    """Every search tool on two corpora. One dot per query."""
+    released = {"django": table("v0.3.0", "search-django"), "synthetic": table("v0.3.0", "search-synthetic")}
+    latest = {k: table("v0.3.0-postfix", f"search-{k}") for k in released}
+    times = {
+        corpus: {tool: [row[tool] for row in (released if tool == "bgrep" else latest)[corpus].values() if tool in row]
+                 for tool, _ in TOOLS}
+        for corpus in latest
+    }
+    worst = min(rg / own for runs in times.values() for own, rg in zip(runs["spoor"], runs["rg"]))
+    best = max(rg / own for runs in times.values() for own, rg in zip(runs["spoor"], runs["rg"]))
+    size = table("v0.3.0", "index-synthetic")["Index size"]
+    build = table("v0.3.0-postfix", "guardrails")["Cold build \u2014 Django"]["b"]
+    rival_build = table("v0.3.0", "codegraph")["Cold index build"]["codegraph"]
+    figures = [
+        (f"{worst:.1f}\u00d7", "faster than ripgrep, at worst", f"and {best:.0f}\u00d7 at best, once indexed", 56),
+        (f"{size['tgrep'] / size['spoor']:.1f}\u00d7", "smaller index than tgrep", f"{size['spoor'] / 1e6:.1f} vs {size['tgrep'] / 1e6:.1f} MB, graph included", 446),
+        (f"{rival_build / float(build.split()[0]):.0f}\u00d7", "faster to build than CodeGraph", f"{build} vs {rival_build / 1000:.0f} s on Django", 820),
+    ]
     body = []
-    figures = [("15.3×", "faster than tgrep-serve", "best case, 115.0 vs 1,755.7 ms", 56),
-               ("22.0×", "smaller index than tgrep", "6.1 MB vs 133.9 MB", 446),
-               ("6.4×", "faster cold build than tgrep", "935 ms vs 5,964 ms", 820)]
     for i, (big, label, note, x) in enumerate(figures):
-        body.append(t(big, x, 142, 108, c["red"] if i == 0 else c["ink"], "display"))
-        body.append(t(label, x, 184, 24, c["ink"], "bold"))
-        body.append(t(note, x, 214, 20, c["soft"]))
+        body.append(t(big, x, 136, 104, c["red"] if i == 0 else c["ink"], "display"))
+        body.append(t(label, x, 178, 23, c["ink"], "bold"))
+        body.append(t(note, x, 208, 20, c["soft"]))
 
-    body.append(
-        f'<pattern id="wait" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
-        f'<rect width="3" height="9" fill="{c["wait"]}"/></pattern>'
-    )
-    x, w, y = 292, 580, 262
-    for name, query, spoor, tgrep, _ in QUERIES:
-        share = spoor / tgrep
-        body.append(t(name, 56, y + 18, 23, c["ink"], "bold"))
-        body.append(t(query, 56, y + 43, 18, c["soft"], "mono"))
-        body.append(f'<rect x="{x}" y="{y}" width="{w}" height="38" rx="3" fill="{c["surface"]}"/>')
-        body.append(
-            f'<rect class="r" style="animation-duration:{race}s" x="{x}" y="{y}" width="{w}" height="38" rx="3" fill="url(#wait)"/>'
-        )
-        body.append(
-            f'<rect class="r" style="animation-duration:{race * share:.2f}s" x="{x}" y="{y}" '
-            f'width="{w * share:.1f}" height="38" rx="3" fill="{c["red"]}"/>'
-        )
-        body.append(
-            f'<g transform="translate({x + w * share:.1f} {y + 19})"><g class="p" style="animation-delay:{race * share - 0.08:.2f}s">'
-            f'<circle r="21" fill="{c["ground"]}"/><g fill="{c["red"]}" transform="rotate(90) scale(.31) translate(-50 -52)">{PAW}</g></g></g>'
-        )
-        body.append(t(f"{tgrep / spoor:.1f}×", 976, y + 33, 36, c["ink"], "display", "end"))
-        body.append(t(ms(spoor), 1000, y + 16, 20, c["ink"], "bold"))
-        body.append(t("vs " + ms(tgrep), 1000, y + 41, 20, c["soft"]))
-        y += 78
+    x, w, y, step = 212, 700, 284, 40
+    for corpus, title in (("django", "Django: 7,109 files, 110 MB"), ("synthetic", "Synthetic 51k: 51,008 files, 168 MB")):
+        rows = [(tool, name, times[corpus][tool]) for tool, name in TOOLS if times[corpus][tool]]
+        body.append(t(title, 56, y, 25, c["ink"], "bold"))
+        top = y + 22
+        bottom = top + step * len(rows)
+        marks, at = log_axis(t, c, x, w, top, bottom, 1, 10000)
+        body += marks
+        for n, (tool, name, values) in enumerate(rows):
+            cy, own = top + step * n + step / 2, tool == "spoor"
+            color, delay = c["red"] if own else c["mark"], n * 0.07
+            lo, hi = min(values), max(values)
+            if own:
+                body.append(f'<rect x="40" y="{cy - step / 2}" width="1120" height="{step}" rx="4" fill="{c["surface"]}"/>')
+                body.append(paw(c, 68, cy, 0.26, 90))
+            body.append(t(name, 90 if own else 56, cy + 7, 21, c["ink"], "bold" if own else "sans"))
+            body.append(f'<rect class="r" style="animation-delay:{delay:.2f}s" x="{at(lo):.1f}" y="{cy - 2}" '
+                        f'width="{at(hi) - at(lo):.1f}" height="4" rx="2" fill="{color}" opacity=".45"/>')
+            for q, v in enumerate(values):
+                body.append(f'<circle class="p" style="animation-delay:{delay + 0.25 + q * 0.07:.2f}s" cx="{at(v):.1f}" cy="{cy}" r="7.5" '
+                            f'fill="{color}" stroke="{c["surface"] if own else c["ground"]}" stroke-width="2"/>')
+            low = duration(lo, unit=hi >= 1000)
+            body.append(t(f"{low} \u2013 {duration(hi)}", 1144, cy + 7, 20, c["ink"] if own else c["soft"], "bold" if own else "sans", "end"))
+        y = bottom + 84
+    y -= 14
+    body.append(t("One dot per query, five queries, from a rare name to a pattern in every file. Log scale: each line is 10\u00d7 slower.", 56, y, 19, c["soft"]))
+    body.append(t("spoor 0.3.0, warm daemon, file names only. tgrep prints whole lines. bgrep is from the previous build's run.", 56, y + 28, 19, c["soft"]))
+    label = (f"Search times of eight tools on two repositories. spoor answers in 3 to 10 ms on Django and 2 to 79 ms on "
+             f"51,008 files, {worst:.1f} to {best:.0f} times faster than ripgrep")
+    return svg(1200, round(y + 60), label, CHART_STYLE, body, c["ground"])
 
-    y += 12
-    body.append(f'<rect x="56" y="{y - 14}" width="34" height="16" rx="2" fill="{c["red"]}"/>')
-    body.append(t("spoor, done", 100, y, 20, c["soft"]))
-    body.append(f'<rect x="244" y="{y - 14}" width="34" height="16" rx="2" fill="{c["surface"]}"/><rect x="244" y="{y - 14}" width="34" height="16" rx="2" fill="url(#wait)"/>')
-    body.append(t("tgrep-serve, still searching", 288, y, 20, c["soft"]))
-    body.append(t("51,008 files, 168 MB. Median of 7 runs, warm cache, -l mode, spoor 0.1.2 on Linux x86-64.", 56, y + 40, 18, c["soft"]))
-    style = (
-        ".r{transform-box:fill-box;transform-origin:0 50%;animation:r linear backwards}@keyframes r{from{transform:scaleX(0)}}"
-        ".p{transform-box:fill-box;transform-origin:center;animation:p .3s cubic-bezier(.2,1.4,.4,1) backwards}"
-        "@keyframes p{from{opacity:0;transform:scale(2)}}"
-    )
-    return svg(W, H, "spoor is 1.5 to 15.3 times faster than tgrep-serve, with a 22 times smaller index", style, body, c["ground"])
+
+def projects(t, c):
+    """Real repositories by size: search stays put while the build grows."""
+    search, index = table("v0.3.0-postfix", "languages-search"), table("v0.3.0-postfix", "languages-index")
+    rows = [(name, index[name]["files"], search[name]["n"], index[name]["noop"], index[name]["build"]) for name in index]
+    limits = table("v0.3.0-postfix", "guardrails")
+    rows.append(("Django (Python)", 7109, table("v0.3.0-postfix", "search-django")["Q1 needle"]["spoor"],
+                 *(float(limits[f"{k} \u2014 Django"]["b"].split()[0]) for k in ("No-op re-index", "Cold build"))))
+    rows.sort(key=lambda r: r[1])
+    x, w, top, step = 452, 480, 196, 42
+    bottom = top + step * len(rows)
+    body = [t(f"{len(rows)} open-source projects, smallest to largest", 56, 66, 30, c["ink"], "bold")]
+    # Legend.
+    body.append(f'<circle cx="64" cy="105" r="8" fill="{c["red"]}"/>' + t("search for a rare name", 82, 112, 20, c["soft"]))
+    body.append(f'<circle cx="326" cy="105" r="6.5" fill="none" stroke="{c["mark"]}" stroke-width="3"/>' + t("re-index, nothing changed", 344, 112, 20, c["soft"]))
+    body.append(f'<rect x="606" y="98" width="14" height="14" rx="2" fill="{c["ink"]}"/>' + t("first index, code graph included", 630, 112, 20, c["soft"]))
+    body.append(t("files", 420, 178, 19, c["soft"], "sans", "end"))
+    body.append(t("search", 1040, 178, 19, c["soft"], "sans", "end"))
+    body.append(t("first index", 1144, 178, 19, c["soft"], "sans", "end"))
+    marks, at = log_axis(t, c, x, w, top, bottom, 1, 60000)
+    body += marks
+    for n, (name, files, needle, noop, build) in enumerate(rows):
+        cy, delay = top + step * n + step / 2, n * 0.05
+        project, _, language = name.partition(" (")
+        body.append(t(project, 56, cy + 7, 21, c["ink"], "bold"))
+        if language:
+            body.append(t(language.rstrip(")"), 56 + t.width(project, 21, "bold") + 10, cy + 7, 19, c["soft"]))
+        body.append(t(f"{files:,}", 420, cy + 7, 20, c["ink"], "sans", "end"))
+        body.append(f'<rect class="r" style="animation-delay:{delay:.2f}s" x="{at(needle):.1f}" y="{cy - 1.5}" '
+                    f'width="{at(build) - at(needle):.1f}" height="3" fill="{c["line"]}"/>')
+        body.append(f'<circle class="p" style="animation-delay:{delay + 0.4:.2f}s" cx="{at(noop):.1f}" cy="{cy}" r="6.5" fill="{c["ground"]}" stroke="{c["mark"]}" stroke-width="3"/>')
+        body.append(f'<rect class="p" style="animation-delay:{delay + 0.6:.2f}s" x="{at(build) - 8:.1f}" y="{cy - 8}" width="16" height="16" rx="3" fill="{c["ink"]}" stroke="{c["ground"]}" stroke-width="2"/>')
+        body.append(f'<circle class="p" style="animation-delay:{delay + 0.2:.2f}s" cx="{at(needle):.1f}" cy="{cy}" r="9" fill="{c["red"]}" stroke="{c["ground"]}" stroke-width="2"/>')
+        body.append(t(duration(needle), 1040, cy + 7, 20, c["ink"], "bold", "end"))
+        body.append(t(duration(build), 1144, cy + 7, 20, c["soft"], "sans", "end"))
+    y = bottom + 66
+    body.append(t("Log scale: each line is 10\u00d7 slower. spoor 0.3.0, warm daemon, on 4 shared vCPUs.", 56, y, 19, c["soft"]))
+    slow, big = max(r[2] for r in rows), rows[-1]
+    label = (f"spoor on {len(rows)} open-source projects, from {rows[0][1]} to {big[1]:,} files. A search for a rare name takes "
+             f"{min(r[2] for r in rows):.0f} to {slow:.0f} ms at every size; the first index takes {duration(rows[0][4])} to {duration(big[4])}")
+    return svg(1200, y + 34, label, CHART_STYLE, body, c["ground"])
+
+
+def graph(t, c):
+    """Three code graphs on Django: six measures, each with its own scale."""
+    rival, other = table("v0.3.0", "codegraph"), table("v0.3.0-postfix", "graphify")
+    gy, own = other["Graphify 0.9.133"], other["spoor 0.3.0 post-fix"]
+
+    def size(b):
+        return f"{b / 1e6:,.1f} MB"
+
+    def tokens(b):
+        return f"{b // 4:,} tokens"
+
+    def pair(row):
+        return rival[row]["spoor"], rival[row]["codegraph"]
+
+    panels = [
+        ("Build the graph", "from nothing", (own["build"], rival["Cold index build"]["codegraph"], gy["build"]), duration),
+        ("Size on disk", "index and graph", (own["size"], rival["Index size"]["codegraph"], gy["size"]), size),
+        ("Read the answer", "impact of QuerySet", (*pair("impact QuerySet, output"), GRAPHIFY_IMPACT_BYTES), tokens),
+        ("What would break?", "impact of QuerySet", (*pair("impact QuerySet"), gy["impact"]), duration),
+        ("Explain a symbol", "explore QuerySet", (*pair("explore QuerySet"), gy["explore"]), duration),
+        ("Who calls this?", "callers of get_response", (*pair("callers get_response"), gy["callers"]), duration),
+    ]
+    body = []
+    for i, (title, sub, values, fmt) in enumerate(panels):
+        x, y, w = 56 + (i % 3) * 384, 62 + (i // 3) * 300, 320
+        body.append(t(title, x, y, 27, c["ink"], "bold"))
+        body.append(t(sub, x, y + 29, 20, c["soft"]))
+        for n, (name, v) in enumerate(zip(("spoor", "CodeGraph", "Graphify"), values)):
+            ry, mine = y + 72 + n * 56, n == 0
+            width = max(4, w * v / max(values))
+            body.append(t(name, x, ry, 20, c["ink"], "bold" if mine else "sans"))
+            body.append(t(fmt(v), x + w, ry, 20, c["ink"] if mine else c["soft"], "bold" if mine else "sans", "end"))
+            body.append(f'<rect x="{x}" y="{ry + 10}" width="{w}" height="12" rx="3" fill="{c["surface"]}"/>')
+            body.append(f'<rect class="r" style="animation-delay:{i * 0.08 + n * 0.1:.2f}s" x="{x}" y="{ry + 10}" width="{width:.1f}" height="12" rx="3" fill="{c["red"] if mine else c["mark"]}"/>')
+    y = 658
+    body.append(t("Django, 7,109 files. Shorter is better; each panel has its own linear scale. Tokens are bytes divided by 4.", 56, y, 19, c["soft"]))
+    body.append(t("spoor 0.3.0, CodeGraph 1.6.7, Graphify 0.9.133 without its LLM step.", 56, y + 28, 19, c["soft"]))
+    label = (f"Code graphs on Django. spoor builds in {duration(own['build'])}, CodeGraph in {duration(rival['Cold index build']['codegraph'])} "
+             f"and Graphify in {duration(gy['build'])}; spoor also has the smallest index and the fastest answers")
+    return svg(1200, y + 62, label, CHART_STYLE, body, c["ground"])
+
+
+def tokens(t, c):
+    """What a model has to read, spoor next to rg -n, and whether the answer is there."""
+    django, sizes = table("v0.2.0-agents", "tokens"), table("v0.3.0", "json-size")
+    batch = next(v for k, v in django.items() if k.startswith("Django 3-query batch"))
+    # spoor's Django figures were taken again on 0.3.0 (BENCHMARKS.md, "Guardrails post-fix").
+    rows = [
+        ("Find a definition", "spoor def QuerySet", django["Django `def QuerySet`"]["rg"], 74),
+        ("Explain a symbol", "spoor explore QuerySet", django["Django `explore QuerySet`"]["rg"], 533),
+        ("Three searches at once", "spoor search --also", batch["rg"], 1928),
+        ("Find the callers", "spoor callers get_response", django["Django `callers get_response`"]["rg"], 1078),
+        ("A name used everywhere", "spoor search, Polyglot 7k", sizes["broad_helper_10"]["rg"], sizes["broad_helper_10"]["v2"]),
+        ("A regular expression", "spoor search, Polyglot 7k", sizes["regex_handler"]["rg"], sizes["regex_handler"]["v2"]),
+        ("A rare name", "spoor search, Polyglot 7k", sizes["needle_ZQX"]["rg"], sizes["needle_ZQX"]["v2"]),
+    ]
+    body = [t("Tokens your agent reads per question", 56, 66, 30, c["ink"], "bold")]
+    body.append(f'<rect x="56" y="96" width="26" height="14" rx="3" fill="{c["red"]}"/>' + t("spoor", 92, 110, 20, c["soft"]))
+    body.append(f'<rect x="170" y="96" width="26" height="14" rx="3" fill="{c["mark"]}"/>' + t("rg -n", 206, 110, 20, c["soft"], "mono"))
+    x, w, y, top = 392, 600, 146, max(r[2] for r in rows)
+    for n, (title, query, rg, own) in enumerate(rows):
+        body.append(t(title, 56, y + 18, 22, c["ink"], "bold"))
+        body.append(t(query, 56, y + 43, 17, c["soft"], "mono"))
+        for k, (v, color) in enumerate(((own, c["red"]), (rg, c["mark"]))):
+            width, by = max(4, w * v / top), y + 1 + k * 26
+            body.append(f'<rect class="r" style="animation-delay:{n * 0.08 + k * 0.12:.2f}s" x="{x}" y="{by}" width="{width:.1f}" height="20" rx="3" fill="{color}"/>')
+            body.append(t(f"{v:,}", x + width + 12, by + 17, 20, c["soft"] if k else c["ink"], "sans" if k else "bold"))
+        y += 72
+    y += 24
+    body.append(f'<path stroke="{c["line"]}" d="M56 {y}H1144"/>')
+    y += 52
+    body.append(t("Is the definition in the first page?", 56, y, 30, c["ink"], "bold"))
+    body.append(t("Share of 60 Django names found within a token budget, three samples.", 56, y + 32, 20, c["soft"]))
+    recall = table("v0.2.0-agents", "recall")
+    top = y + 62
+    bottom = top + 3 * 44
+    for v in (0, 25, 50, 75, 100):
+        gx = x + w * v / 100
+        body.append(f'<path stroke="{c["line"]}" d="M{gx:.0f} {top}V{bottom}"/>')
+        body.append(t(f"{v}%", gx, bottom + 26, 19, c["soft"], "sans", "middle"))
+    for n, budget in enumerate(("500", "1,000", "2,000")):
+        cy = top + 44 * n + 22
+        found = [recall[f"Django, seed {s}, {budget} tokens"] for s in (1, 2, 3)]
+        body.append(t(f"{budget} tokens", 56, cy + 7, 21, c["ink"], "bold"))
+        for key, color in (("walk", c["mark"]), ("ranked", c["red"])):
+            for s, v in enumerate(f[key] for f in found):
+                body.append(f'<circle class="p" style="animation-delay:{0.6 + n * 0.08 + s * 0.08:.2f}s" cx="{x + w * v / 100:.1f}" cy="{cy}" r="8" fill="{color}" stroke="{c["ground"]}" stroke-width="2"/>')
+        if n == 0:
+            note = "files in plain order"
+            body.append(f'<rect x="{x + w * 0.30 + 16:.0f}" y="{cy - 14}" width="{t.width(note, 20) + 8:.0f}" height="28" fill="{c["ground"]}"/>')
+            body.append(t(note, x + w * 0.30 + 20, cy + 7, 20, c["soft"]))
+            body.append(t("spoor, ranked", x + w * 0.98 - 20, cy + 7, 20, c["ink"], "bold", "end"))
+    y = bottom + 74
+    body.append(t("Linear scale. Tokens are bytes divided by 4. For a rare name rg -n is the shorter answer. First-page test: spoor 0.2.0.", 56, y, 19, c["soft"]))
+    label = ("Tokens an agent reads per question: 74 with spoor against 67,748 with rg -n to find a definition, 533 against 67,748 to "
+             "explain a symbol. spoor puts 98 to 100% of definitions in the first page, against 21 to 60% in plain file order")
+    return svg(1200, y + 34, label, CHART_STYLE, body, c["ground"])
 
 
 def architecture(t, c):
@@ -324,7 +504,10 @@ def main():
         raise SystemExit(__doc__)
     t = Type(Path(sys.argv[1]))
     for theme, c in THEMES.items():
-        for name, draw in (("hero", hero), ("benchmarks", bench), ("architecture", architecture)):
+        for name, draw in (
+            ("hero", hero), ("benchmarks", bench), ("bench-projects", projects),
+            ("bench-graph", graph), ("bench-tokens", tokens), ("architecture", architecture),
+        ):
             path = OUT / f"{name}-{theme}.svg"
             art = draw(t, c)
             head, rest = art.split("\n", 1)

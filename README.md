@@ -144,53 +144,142 @@ Guides: [capability matrix](docs/integrations/README.md) · [let your agent do t
 
 ## Benchmarks
 
+spoor 0.3.0 against seven search tools and two code graphs, on **14 open-source projects in 13 languages**, from 503 files to 196,154, and on generated repositories of up to 51,008. All 0.3.0 figures come from one Linux x86-64 machine with 4 shared vCPUs; the few from 0.2.0 say so. Explore the numbers on the [benchmarks page](https://zozi96.github.io/spoor/docs/benchmarks/), or read the method and raw results in [BENCHMARKS.md](BENCHMARKS.md).
+
+### Search
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
-  <img src="docs/assets/benchmarks-light.svg" alt="spoor against tgrep-serve on 51,008 files: 1.5 to 15.3 times faster per query, a 22 times smaller index and a 6.4 times faster cold build." width="100%">
+  <img src="docs/assets/benchmarks-light.svg" alt="Search times of eight tools on Django and on 51,008 generated files, one dot per query. spoor answers in 3 to 10 ms on Django and 2 to 79 ms on 51,008 files, 17.7 to 252 times faster than ripgrep. Its index is 9.3 times smaller than that of tgrep." width="100%">
 </picture>
 
-The red bar stops when spoor has its answer; the hatching is how long you would still be waiting. For the agent side: `spoor explore QuerySet` answers in **503 tokens**, where `rg` needs 67,748.
+Against [ripgrep](https://github.com/BurntSushi/ripgrep), GNU `grep`, `git grep`, [ag](https://github.com/ggreer/the_silver_searcher), [ugrep](https://github.com/Genivia/ugrep), [tgrep](https://github.com/microsoft/tgrep), which also keeps an index, and bgrep, Blood's own searcher. spoor needs an index first; its cost is below, and in the next chart for real projects.
 
 <details>
-<summary><strong>Every benchmark suite, summarised</strong></summary>
+<summary><strong>Every timing, per query and tool</strong></summary>
 
 <br>
 
-- **v0.3.0 4-axis suite (`bench/bench_v03.py`, 0 LLM tokens):** measures Axis 1 (search, parallel `--scan`, `find_files`, JSON `v2` vs `v1` vs `rg -n` on 500- and 7,000-file polyglot corpora), Axis 2 (**Code Graph** single-pass cold build, disk footprint, user-cache isolation, warm persistent MCP latencies, and **7/7** PipesHub-style incremental consistency), Axis 3 (**Structured Edits** & **Dangling Reference** deletion safety), and Axis 4 (15-task MCP eval including full `tools/list` schema overhead). See [BENCHMARKS.md](BENCHMARKS.md#spoor-v030-4-axis-benchmark-results).
-- **v0.2.0 agent benchmarks (§6, Blood 0.0.22):** definition recall in the first page is **98–100%** (ranked) vs **21–60%** (walk) on Django Python (500–2,000 tok) and **100% vs 0%** on the `synth51k` Rust overlay; `spoor explore QuerySet` runs in **503 tokens** (2,269 B MCP) vs `rg`'s 67,748 tokens; MCP 6-task eval passes **6/6** in 11,619 B (vs CodeGraph 1.6.7's 5/6 in 30,305 B).
-- **Raw search speed (historical `bloodgrep` 0.1.2 / Blood 0.0.21, median of 7, `-l` mode):** `spoor-daemon` beats `tgrep-serve` across every query on both corpora (**1.5×–15.3× faster**), and `spoor-disk` (`--no-daemon`) beats `tgrep-disk` across every query (**2.3×–15.0× faster**).
-- Cold **Index** build is **935 ms** vs tgrep's **5,964 ms** on 51k files (**6.1 MB** vs **133.9 MB**, **22.0× smaller**) and **401 ms** vs **2,131 ms** on Django (**7.2 MB** vs **43.0 MB**, **6.0× smaller**).
+**Django: 7,109 files, 110 MB (ms)**
+
+| Query | Files | spoor | tgrep¹ | bgrep² | git grep | ugrep | ripgrep | grep -r | ag |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `class QuerySet` | 4 | **3.2** | 11.1 | 117.8 | 111.2 | 272.7 | 198.3 | 336.0 | 376.5 |
+| `def [a-z_]+_handler` | 37 | **3.7** | 16.3 | 108.4 | 518.1 | 198.0 | 195.4 | 331.8 | 478.4 |
+| `from django` | 2,300 | **7.4** | 137.3 | 176.5 | 118.8 | 197.0 | 206.5 | 301.9 | 380.2 |
+| `[0-9]{4}` | 2,766 | **10.0** | 383.2 | 119.0 | 267.2 | 192.2 | 214.9 | 355.7 | 523.4 |
+| `def get` | 468 | **3.9** | 43.4 | 221.1 | 168.6 | 195.1 | 188.2 | 337.4 | 369.5 |
+
+**Synthetic 51k: 51,008 generated files, 168 MB (ms)**
+
+| Query | Files | spoor | tgrep¹ | bgrep² | ugrep | ripgrep | grep -r | ag |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ZQX_NEEDLE_SYMBOL` | 6 | **2.8** | 24.9 | 606.3 | 1,610.9 | 625.3 | 1,213.4 | 1,601.0 |
+| `fn [a-z_]+_handler` | 1,021 | **4.1** | 62.7 | 600.9 | 878.1 | 627.7 | 1,317.0 | 3,116.7 |
+| `compute_total` | 51,006 | **79.2** | 1,876.6 | 592.9 | 862.6 | 1,415.4 | 945.4 | 1,715.8 |
+| `[0-9]{4}` | 51,006 | **79.0** | 2,247.4 | 510.6 | 873.8 | 1,394.9 | 1,106.0 | 3,329.4 |
+| `// def fake(` | 0 | **2.5** | 23.0 | 588.4 | 1,285.5 | 621.6 | 1,093.8 | 12.2 |
+
+Median of 7 runs with a warm cache (`grep -r`: 3), file names only (`-l`), spoor through its daemon. The synthetic repository is not a git one, so `git grep` does not apply.
+
+1. tgrep prints every matching line instead of file names, so its times are not like for like.
+2. bgrep was measured on the same machine in the run before this one.
+
+**What the index costs**
+
+| | spoor, code graph included | tgrep | CodeGraph |
+|---|---:|---:|---:|
+| Django, first index | **621.6 ms** | 1.96 s | 134.1 s |
+| Django, size on disk | **12.4 MB** | 43.4 MB | 185.9 MB |
+| Synthetic 51k, first index | **1.50 s** | 4.50 s | 2,390 s |
+| Synthetic 51k, size on disk | **14.7 MB** | 136.8 MB | 278.4 MB |
 
 </details>
 
+### Real projects, from Bash-it to LLVM
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-projects-dark.svg">
+  <img src="docs/assets/bench-projects-light.svg" alt="spoor on 14 open-source projects, from Bash-it with 503 files to LLVM with 196,154. A search for a rare name takes 3 to 47 ms at every size. The first index takes 109 ms for Bash-it, 26.4 s for the Linux kernel and 33.1 s for LLVM." width="100%">
+</picture>
+
+A repository 390 times larger does not make you wait 390 times longer: a rare name takes 3 to 47 ms in all of them. You pay for the first index once, and re-indexing an unchanged Linux kernel takes 0.7 s.
+
 <details>
-<summary><strong>Raw timings: synthetic 51k corpus and a real Django clone</strong></summary>
+<summary><strong>Index and search times for the 14 projects</strong></summary>
 
 <br>
 
-**Generated corpus — 51,006 searchable files (ms):**
+Times come with the number of files that match. The patterns are in [BENCHMARKS.md](BENCHMARKS.md#index-and-search-per-corpus).
 
-| Query | bg-daemon | bg-disk | bg-scan | rg | grep -r | tgrep-disk | tgrep-serve |
-|---|---|---|---|---|---|---|---|
-| `ZQX_NEEDLE_SYMBOL` (6 files) | 4.6 | **4.1** | 436.3 | 313.9 | 1,473.6 | 43.6 | 6.8 |
-| `fn [a-z_]+_handler` (1,021 files) | **6.3** | 12.9 | 390.3 | 272.7 | 1,546.4 | 80.4 | 39.7 |
-| `compute_total` (51,006 files) | **118.1** | 322.8 | 418.0 | 809.8 | 1,324.8 | 1,900.9 | 1,752.4 |
-| `[0-9]{4}` (51,006 files) | **115.0** | 316.7 | 441.6 | 760.7 | 1,389.9 | 2,117.3 | 1,755.7 |
-| `// def fake(` fixed (0 files) | 3.9 | **3.0** | 400.1 | 324.1 | 1,477.6 | 44.9 | 12.0 |
+| Project | Files | First index | Re-index | Index size | Rare name | Regex | Common text |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Bash-it (Bash) | 503 | 108.7 ms | 6.8 ms | 0.9 MB | **3.4 ms** (2) | 5.7 ms (176) | 5.1 ms (154) |
+| Tokio (Rust) | 903 | 226.9 ms | 7.9 ms | 2.9 MB | **5.0 ms** (2) | 5.1 ms (83) | 8.3 ms (503) |
+| FastAPI (Python) | 3,309 | 649.5 ms | 17.7 ms | 6.9 MB | **7.2 ms** (2) | 9.2 ms (537) | 12.3 ms (1,009) |
+| Laravel (PHP) | 3,559 | 579.9 ms | 18.4 ms | 8.3 MB | **5.1 ms** (6) | 23.0 ms (963) | 24.1 ms (2,934) |
+| PowerShell | 4,581 | 1.40 s | 32.7 ms | 9.1 MB | **3.0 ms** (1) | 4.8 ms (121) | 3.5 ms (256) |
+| Rails (Ruby) | 5,086 | 820.2 ms | 30.5 ms | 11.1 MB | **3.6 ms** (2) | 27.6 ms (239) | 14.2 ms (1,333) |
+| Django (Python) | 7,109 | 621.6 ms | 70.2 ms | 12.4 MB | **3.2 ms** (4) | 3.7 ms (37) | 7.4 ms (2,300) |
+| Spring Boot (Java) | 12,013 | 1.39 s | 190.0 ms | 21.3 MB | **7.5 ms** (26) | 87.3 ms (2,664) | 120.6 ms (10,236) |
+| Blood | 13,603 | 3.77 s | 32.3 ms | 31.4 MB | **3.0 ms** (1) | 9.2 ms (2,111) | 14.9 ms (5,648) |
+| ASP.NET Core (C#) | 17,845 | 2.39 s | 143.4 ms | 28.4 MB | **3.4 ms** (11) | 18.7 ms (4,484) | 21.4 ms (11,086) |
+| Kubernetes (Go) | 32,126 | 5.07 s | 254.8 ms | 63.3 MB | **28.6 ms** (1) | 138.1 ms (4,621) | 286.4 ms (19,514) |
+| Next.js (TypeScript) | 37,797 | 2.83 s | 497.6 ms | 29.9 MB | **8.1 ms** (1) | 309.1 ms (5,298) | 13.6 ms (747) |
+| Linux kernel (C) | 98,359 | 26.4 s | 702.4 ms | 228.7 MB | **7.9 ms** (11) | 10.6 ms (2,264) | 17.8 ms¹ (42,323) |
+| LLVM (C++) | 196,154 | 33.1 s | 1.40 s | 259.5 MB | **46.5 ms** (454) | 28.6 s (4,906) | 7.9 ms¹ (12,389) |
 
-**Real Django clone — 7,109 files / 5,670 examinable (ms):**
-
-| Query | bg-daemon | bg-disk | bg-scan | rg | grep -r | git grep | tgrep-disk | tgrep-serve |
-|---|---|---|---|---|---|---|---|---|
-| `class QuerySet` (4 files) | **4.6** | 7.0 | 194.8 | 94.4 | 393.8 | 70.4 | 16.2 | 7.7 |
-| `def [a-z_]+_handler` (37 files) | **5.9** | 8.6 | 188.8 | 87.1 | 424.0 | 299.7 | 23.1 | 10.0 |
-| `from django` (2,300 files) | **10.7** | 27.5 | 206.3 | 117.3 | 391.0 | 80.3 | 177.4 | 72.5 |
-| `[0-9]{4}` (2,766 files) | **14.3** | 48.5 | 199.6 | 124.9 | 389.5 | 205.4 | 646.9 | 98.1 |
-| `def get` fixed (468 files) | **6.1** | 11.9 | 198.0 | 124.2 | 436.5 | 71.5 | 61.9 | 21.1 |
+1. Measured on its own after [#18](https://github.com/Zozi96/spoor/issues/18) was fixed, printing the first 30 files. The other times are from just before that fix.
 
 </details>
 
-Methodology, agent evals and reproduction scripts are in **[BENCHMARKS.md](BENCHMARKS.md)**.
+### Code graph
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-graph-dark.svg">
+  <img src="docs/assets/bench-graph-light.svg" alt="Code graphs of Django. spoor builds in 622 ms, CodeGraph in 134 s and Graphify in 174 s. On disk they take 12.4, 185.9 and 176.5 MB. The impact of QuerySet costs 1,445 tokens to read with spoor, 417,711 with CodeGraph and 16,645 with Graphify. spoor is also the fastest on impact, explore and callers." width="100%">
+</picture>
+
+[CodeGraph](https://www.npmjs.com/package/@colbymchenry/codegraph) and [Graphify](https://github.com/Graphify-Labs/graphify) answer the same questions about callers and impact. Graphify can also read documents and images, which spoor does not. On six agent tasks over MCP, spoor 0.2.0 solved 6 of 6 and CodeGraph 5 of 6.
+
+### Tokens
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-tokens-dark.svg">
+  <img src="docs/assets/bench-tokens-light.svg" alt="Tokens an agent reads per question, spoor against rg -n. Find a definition: 74 against 67,748. Explain a symbol: 533 against 67,748. Three searches at once: 1,928 against 68,910. Find the callers: 1,078 against 8,944. A rare name: 202 against 110. spoor puts 98 to 100% of definitions in the first page, against 21 to 60% in plain file order." width="100%">
+</picture>
+
+spoor answers with the definition, `rg` with every line that has the word. In a suite of 15 tasks over MCP (search, read, graph, changes and edits), spoor passes **15 of 15** with 1,938 tokens of answers, plus 2,605 for the tool list.
+
+### When another tool is the better choice
+
+- **One search in a repository you will not visit again.** Without an index spoor reads every file, and then it is about as fast as ripgrep: 89 to 132 ms against 86 to 198 ms on 7,000 files.
+- **A rare name, when all you want is the line.** `rg -n` spends 110 tokens where spoor spends 202.
+- **Listing files by name.** `find` takes 10.2 ms on 7,000 files and `spoor files` 13.4 ms, though spoor ranks them.
+- **A regex without three fixed characters in a row.** The index cannot help, so spoor reads everything: 28.6 s on LLVM for `^[A-Za-z_]+::[A-Za-z_]+\(`.
+
+<details>
+<summary><strong>Every suite, and how to run it yourself</strong></summary>
+
+<br>
+
+| Suite | What it measures |
+|---|---|
+| [0.3.0, all rivals and projects](BENCHMARKS.md#v030-post-fix-completion-2026-12-24) | The figures above: search, index and code graph |
+| [0.3.0, four axes](BENCHMARKS.md#spoor-v030-4-axis-benchmark-results) | Search, code graph, edits and deletion safety, and the 15 tasks over MCP |
+| [0.2.0, agents](BENCHMARKS.md#v020-agent-benchmarks-6) | Definitions in the first page, tokens per task and limits between versions |
+| [Languages](BENCHMARKS.md#language-compatibility-tier-1-expansion-2026-12-24) | Projects, patterns and definitions checked against `grep` |
+| [Result parity](BENCHMARKS.md#result-parity) | The index finds what a full scan finds |
+| [0.1](BENCHMARKS.md#results--synthetic-51k-corpus-ms-median-of-7--l-mode) | The first comparison, kept as history |
+
+```sh
+python3 bench/gen_corpus.py /tmp/corpus                                      # the 51,008 generated files
+git clone --depth 1 https://github.com/django/django /tmp/django
+SPOOR_BIN=./spoor python3 bench/bench_popular.py results.json --synth /tmp/corpus --django /tmp/django
+python3 bench/bench_v03.py ./spoor --post-consolidate --markdown results.md  # the four axes, no model involved
+```
+
+</details>
 
 ## Architecture
 
@@ -219,8 +308,8 @@ Methodology, agent evals and reproduction scripts are in **[BENCHMARKS.md](BENCH
 **Index and lifecycle**
 
 ```sh
-spoor index <repo> [--rebuild] [--no-daemon] [--local]  # build/update BGIDX002 + BGGPH001
-spoor status <repo>                                     # parallel status + daemon state
+spoor index <repo> [--rebuild] [--no-daemon] [--local]  # build or update the index and code graph
+spoor status <repo>                                     # index health, pending changes, daemon state
 spoor drop <repo>                                       # detach from daemon and delete index
 ```
 
@@ -233,7 +322,8 @@ spoor search -U 'SPAN_START\nSPAN_END' <repo>           # multiline search
 spoor search --expr 'ALPHA AND BETA NOT SKIP' <repo>    # boolean/proximity (--and/--not/--near)
 spoor search <pattern> <repo> --json [--schema v1|v2]   # v1 default on the CLI, compact v2 in MCP
 spoor search <pattern> <repo> -l | --scan | --no-daemon | --fresh
-spoor files [query] [repo] [-g GLOB] [-t TYPE] [--json] # zero-walk daemon RAM file finder
+spoor search <pattern> <repo> --also <pattern>          # several searches in one call and budget
+spoor files [query] [repo] [-g GLOB] [-t TYPE] [--json] # find files by name, from daemon memory
 spoor read <file[#Lline|:start-end]> [--symbol NAME | --enclosing | --outline] [-C N] [--json]
 ```
 
@@ -243,7 +333,7 @@ spoor read <file[#Lline|:start-end]> [--symbol NAME | --enclosing | --outline] [
 <br>
 
 ```sh
-spoor changes [--mode files|symbols|dangling] [repo] [--removed-def NAME] [--json]
+spoor changes [--mode files|symbols|dangling] [repo] [--since MS] [--deleted FILE] [--removed-def NAME] [--json]
 spoor def <name> [path] | --outline <file>              # definitions (15 Tier-1 + Tier 2)
 spoor refs|callers|callees <name> [path]                # classified refs & approx callers/callees
 spoor explore <name> [path] [--graph] [--budget 1000]   # defs + callers + callees + refs
@@ -262,10 +352,12 @@ spoor arch [path] [--top N]                             # Architecture Map (Page
 <br>
 
 ```sh
-spoor rename <old> <new> [path] [--apply] [--dry-run] [--json]  # multi-file rename (dry-run default)
-spoor replace <find> <repl> [path] [-F] [-g GLOB] [--apply]     # scoped multi-file replace (dry-run default)
-spoor edit <file> <symbol> --expected-hash H --body CODE [--insert-after] [--dry-run]  # single-file edit
+spoor rename <old> <new> [path] [-g GLOB] [-t TYPE] [--include-strings] [--include-comments] [--apply]
+spoor replace <pattern> <replacement> [path] [-F] [-g GLOB] [-t TYPE] [--apply]
+spoor edit <file> <symbol> --expected-hash H --body CODE | --body-file FILE [--insert-after] [--dry-run]
 ```
+
+`rename` and `replace` only show a diff until you pass `--apply`. `edit` writes at once, but only if the hash from `spoor read` still matches; without `--body` it reads the code from standard input.
 
 </details>
 
@@ -315,7 +407,7 @@ Point any MCP host at the binary:
 | **`read_code`** | `read-only` | **Surgical Read** over daemon `GlobalCache` RAM: fetches a **Definition** body (`symbol`), a ±N line window around `<path>#L<line>`, an `enclosing` **Definition**, or a file `outline` within a **Budget**, returning FNV-1a `content_hash` and participating in **Session** memory. Emits `spoor.read/v1`. |
 | **`graph`** | `read-only` | Polymorphic zero-token **Code Graph** + symbol surface (`mode`): `explore`, `def` (incl. `outline`), `refs`, `callers`, `callees`, `impact` (N-hop + `changed`), `call_path`, `file_deps` (`importers`, `dependencies`, `cycles`, `all`), `dead_code`, and `arch_map` (**Architecture Map** hubs + communities). Emits `spoor.graph/v1` (and `v1` symbol/ref schemas for compat) with explicit **Edge Confidence**. |
 | **`workspace_changes`** | `read-only` | Live workspace awareness (`mode`): `files` (added, modified, deleted from daemon **Journal**), `symbols` (added, signature-changed, deleted **Definitions**), and `dangling` (**Dangling References** to deleted files or removed/renamed **Definitions**, skipping comments/strings). Emits `spoor.changes/v1`. |
-| **`edit_code`** | `destructive` | **Structured Edits** (`mode`): `rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol`. Multi-file ops default to `dry_run=true` (**Edit Plan** unified diff) and require confirmation + optimistic `Ident` + atomic rollback to apply; single-file ops accept `dry_run=false` when `expected_hash` is supplied. Synchronously refreshes `delta.bgi`, `graph_delta.bgi`, `GlobalCache`, and `Memory`, and reports post-edit **Dangling References**. |
+| **`edit_code`** | `destructive` | **Structured Edits** (`op`): `rename_symbol`, `batch_replace`, `edit_symbol`, `insert_after_symbol`. Multi-file ops default to `dry_run=true` (**Edit Plan** unified diff) and require `confirm: true` + optimistic `Ident` + atomic rollback to apply; single-file ops accept `dry_run=false` when `expected_hash` is supplied. Synchronously refreshes `delta.bgi`, `graph_delta.bgi`, `GlobalCache`, and `Memory`, and reports post-edit **Dangling References**. |
 | **`index_manage`** | `idempotent` / `destructive` | Unified index lifecycle (`action`: `"status"`, `"build"` with optional `rebuild`/`no_daemon`/`local`, or `"drop"`). |
 
 </details>
@@ -358,7 +450,7 @@ A search that takes longer than **10 seconds** is stopped and returned as a tool
 - `--files-only` — print only paths and match counts of matching files.
 - `-l`, `--files-with-matches` — print plain matching file paths only (early exit on first match; no counts, `scope:`, or omitted notice).
 - `--scan` — never use the **Index**; read every file in parallel.
-- `--index` — use the **Index** even when unindexed threshold rules differ.
+- `--index` — expect an **Index**: without one, the notice asks for `spoor index` even in a repo of under 2,000 files, where a scan is normally enough.
 - `--no-daemon` — bypass the global daemon and read `base.bgi` + `delta.bgi` (and `graph.bgi` + `graph_delta.bgi`) directly via `mmap`.
 - `--fresh` — force a parallel walk+stat freshness check against disk.
 
@@ -435,7 +527,10 @@ Text output that leaves something out says how much in its last line (also with 
 
 <br>
 
-- `search`, `def`, `refs`, `callers`, `callees`, `explore`, `files`, `changes`: `0` when matched/found, `1` when nothing matched, `2` on usage errors or refused patterns. A missing search path prints `no folder at …` on `stderr` and exits `2` — with `--json` too (no JSON emitted).
+- `search`, `def`, `refs`, `callers`, `callees`, `explore`, `files`, `read`, `changes --mode dangling`: `0` when matched/found, `1` when nothing matched, `2` on usage errors or refused patterns. A missing search path prints `no folder at …` on `stderr` and exits `2` — with `--json` too (no JSON emitted).
+- `impact`, `path`, `deps`, `dead`, `arch`, `changes --mode symbols`: `0` with an answer, also an empty one; `1` when the **Code Graph** could not be queried.
+- `changes --mode files`: `1` only when nothing changed and the **Journal** is incomplete.
+- `rename`, `replace`, `edit`: `1` when the edit was refused or failed. A failed edit of several files is rolled back.
 - `status`: `1` when no usable **Index** exists.
 - `daemon status`: `1` when the daemon is not running.
 - `index` / `drop`: `1` on failure. `drop` is idempotent: dropping a repo without an **Index** prints `no index present for …` and exits `0`.
@@ -444,7 +539,7 @@ Text output that leaves something out says how much in its last line (also with 
 </details>
 
 <details>
-<summary><strong>Storage &amp; daemon environment variables</strong></summary>
+<summary><strong>Environment variables</strong></summary>
 
 <br>
 
@@ -453,6 +548,9 @@ Text output that leaves something out says how much in its last line (also with 
 - `SPOOR_CACHE_MB` (default `256`) — shared LRU RAM cache cap (files > `4 MiB` are not cached).
 - `SPOOR_REPO_IDLE_S` (default `1800`) — idle repo detach timeout.
 - `SPOOR_DAEMON_IDLE_S` (default `900`) — idle daemon self-exit timeout with zero attached repos.
+- `SPOOR_SESSION`, `SPOOR_SEEN` — name and default mode of the [session memory](#session-memory).
+- `SPOOR_STATE_DIR` — where `spoor setup` records what it installed (default `~/.local/state/spoor`, or under `$XDG_STATE_HOME`).
+- `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `HERMES_HOME`, `XDG_CONFIG_HOME` — setup follows them to each agent's configuration.
 
 </details>
 
@@ -469,15 +567,15 @@ Text output that leaves something out says how much in its last line (also with 
 
 ## Status and current limits
 
-- **Blood `0.0.22` is pre-alpha:** `spoor` is written 100% in [Blood](https://github.com/anomalyco/blood), a young pre-alpha language whose compiler and standard library evolve rapidly. `spoor` pins Blood **0.0.22** strictly; newer Blood releases may break source builds until updated. Use the prebuilt binary installer below if you do not plan to build from source.
-- **Platform & CI coverage:** Prebuilt binaries and CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.22` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
-- **Pure-Blood lexical engine (no AST or LSP dependency):** Definitions, the **Code Graph** (`BGGPH001`), and **Structured Edits** run deterministically in pure Blood with **0 LLM tokens** and no external `tree-sitter`/LSP processes. **15 Tier-1 languages** (Python, Go, Rust, Ruby, PHP, JS/TS, Kotlin, Swift, Blood, PowerShell, Shell, C#, Java, C, C++) plus Tier 2 generic coverage. Every **Code Graph** edge declares its **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). No PCRE lookaround/backreferences or `-z` compressed-archive search (regex cap `4,096 B`, `-F` literal cap `1 MiB`).
+- **Blood is pre-alpha:** its compiler and standard library change fast, so spoor pins Blood **0.0.22** and a newer one may not build it. This only matters if you build from source; the [installer](#install) brings a ready binary.
+- **Platform & CI coverage:** Prebuilt binaries and the release CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.22` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
+- **Pure-Blood lexical engine (no AST or LSP dependency):** Definitions, the **Code Graph** (`BGGPH001`), and **Structured Edits** run deterministically in pure Blood with **0 LLM tokens** and no external `tree-sitter`/LSP processes. **15 Tier-1 languages** (Python, Go, Rust, Ruby, PHP, JS/TS, Kotlin, Swift, Blood, PowerShell, Shell, C#, Java, C, C++) plus Tier 2 generic coverage. Every **Code Graph** edge declares its **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). No PCRE lookaround/backreferences or `-z` compressed-archive search, inverted matches (`-v`) or replacement output (regex cap `4,096 B`, `-F` literal cap `1 MiB`).
 - **Index, freshness & cache boundaries:** **Index** and **Code Graph** segments live in the platform user cache by default (`~/.cache/spoor/indexes/<hash>/` on Linux, opt-in `--local` for `<repo>/.spoor/`, auto-detecting any existing `<repo>/.spoor/`). Unindexed repos below **500 examinable files** keep hooks inactive (indexed repos stay active at any size). Freshness relies on `mtime + size` — an edit that preserves both needs `spoor index --rebuild`. Broadened filters (`--no-ignore`, `--include-noise`) and queries without **Required Text** degrade explicitly on `stderr`; `--hidden` is covered directly in `BGIDX002`. The daemon's LRU RAM cache skips individual files larger than **4 MiB**.
 - **Fast-moving agent schemas:** External coding-agent hook and plugin formats change quickly; run `spoor doctor` anytime to verify installed integrations.
 
 ## Built with Blood
 
-spoor is a personal project by [Zozi](https://github.com/Zozi96), designed and written by one person, and it is implemented **100% in [Blood](https://github.com/anomalyco/blood)**, the pre-alpha systems language from Anomaly ([blood-lang.org](https://blood-lang.org)): the index, the **Code Graph**, the daemon, the MCP server, and all six agent integrations are Blood code, with no custom C or Rust. Blood is **pre-alpha** and changes fast, so spoor pins Blood **0.0.22** strictly; if you build from source, expect the pin to matter. The full documentation site lives at **[zozi96.github.io/spoor](https://zozi96.github.io/spoor/)**.
+spoor is a personal project by [Zozi](https://github.com/Zozi96), designed and written by one person in [Blood](https://github.com/anomalyco/blood), the pre-alpha systems language from Anomaly ([blood-lang.org](https://blood-lang.org)). The index, the **Code Graph**, the daemon, the MCP server and the native installer for all six agents are Blood code, with no custom C or Rust.
 
 **Contributions and feedback are welcome.** Try it with your agent, open an [issue](https://github.com/Zozi96/spoor/issues) when something confuses it (or you), or send a PR: [CONTRIBUTING.md](CONTRIBUTING.md) covers building with the pinned Blood and running the test harnesses.
 
@@ -486,12 +584,15 @@ spoor is a personal project by [Zozi](https://github.com/Zozi96), designed and w
 | Document | Purpose |
 |---|---|
 | **[Documentation site](https://zozi96.github.io/spoor/)** | Install, commands, architecture, MCP, integrations, benchmarks, and FAQ |
-| **[BENCHMARKS.md](BENCHMARKS.md)** | 4-axis v0.3.0 suite, v0.2.0 agent evals, parity checks, historical SQLite comparison, and reproduction scripts |
+| **[BENCHMARKS.md](BENCHMARKS.md)** | Every benchmark with its method, raw results, regressions found, and the scripts to repeat it |
+| **[CHANGELOG.md](CHANGELOG.md)** | What changed in each version |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Building with the pinned Blood and running the tests |
 | **[GLOSSARY.md](GLOSSARY.md)** | Domain vocabulary (**Query**, **Required Text**, **Index**, **Nomination**, **Scan**, **Budget**, **Code Graph**, **Edge Confidence**, **Journal**, **Dangling Reference**, **Surgical Read**, **Structured Edit**, **Edit Plan**, **Architecture Map**) |
 | **[docs/integrations/README.md](docs/integrations/README.md)** | Capability matrix, hook policy, agent-delegated & manual setup guides |
 | **[ADR-0001](docs/adr/0001-modular-layout.md)** | Modular layout and acyclic package boundaries |
 | **[ADR-0002](docs/adr/0002-binary-index-and-global-daemon.md)** | Binary `mmap` index (`base.bgi` + `delta.bgi`) and global per-user daemon |
 | **[ADR-0003](docs/adr/0003-agent-integrations.md)** | Multi-agent integration architecture, offline templates, and reversible state |
+| **[ADR-0004](docs/adr/0004-rename-to-spoor.md)** | Why bloodgrep became spoor |
 | **[ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md)** | Agent output contract, ranking, **Session** memory, and query-time symbols |
 | **[ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md)** | v0.3 architecture: `BGIDX002`, **Code Graph** (`BGGPH001`), **Surgical Read**, **Structured Edits**, and 7-tool MCP consolidation |
 | **[ADR-0007](docs/adr/0007-hooks-that-do-not-decide.md)** | Hooks redirect only to an equivalent search the agent may run, and notes never decide |

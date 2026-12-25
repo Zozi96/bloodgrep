@@ -14,6 +14,7 @@ Methodology: median of 7 runs, 1 warmup run first, warm cache,
 + number of matching lines per tool; extra run with full output
 (spoor JSON vs rg text) on needle and mid-selectivity regex.
 Results measured with this methodology are in ../BENCHMARKS.md.
+publish.py turns the raw JSON into a run on the docs site.
 """
 import argparse, json, os, shutil, statistics, subprocess, sys, tempfile, time
 
@@ -115,7 +116,7 @@ def bg_index_size(root):
             total += os.path.getsize(p)
     return total if total > 0 else None
 
-results = {"corpora": {}, "tools_versions": {}}
+results = {"runs": N, "corpora": {}, "tools_versions": {}}
 for tool, cmd in [("spoor", [BG, "--version"]),
                   ("rg", ["rg", "--version"]), ("grep", ["grep", "--version"]),
                   ("git", ["git", "--version"]), ("ag", ["ag", "--version"]),

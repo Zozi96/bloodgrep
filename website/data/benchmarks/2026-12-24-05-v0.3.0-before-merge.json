@@ -1,0 +1,179 @@
+{
+  "schema": "spoor.bench/v1",
+  "title": "spoor 0.3.0 before the merge",
+  "date": "2026-12-24",
+  "release": "0.3.0",
+  "build": "spoor 0.3.0, branch build, Blood 0.0.22",
+  "machine": "Intel Xeon 2.30 GHz, 4 vCPUs, 15.6 GiB RAM, Linux x86-64",
+  "method": "Median of 7 runs after 1 warmup, warm cache, file names only (-l). ripgrep 14.1.0, GNU findutils 4.9.0. No model involved.",
+  "source": "spoor-v030-4-axis-benchmark-results",
+  "corpora": {
+    "small500": {"label": "Polyglot 500", "detail": "500 generated files in 5 languages"},
+    "large7k": {"label": "Polyglot 7k", "detail": "7,000 generated files in 5 languages"}
+  },
+  "tables": [
+    {
+      "id": "search-large7k",
+      "topic": "search",
+      "title": "Polyglot 7k, five queries",
+      "corpus": "large7k",
+      "unit": "ms",
+      "scale": "row",
+      "columns": [
+        {"id": "daemon", "label": "spoor", "tool": "spoor"},
+        {"id": "disk", "label": "spoor, no daemon", "tool": "spoor"},
+        {"id": "scan", "label": "spoor, no index", "tool": "spoor"},
+        {"id": "rg", "label": "ripgrep", "tool": "ripgrep"}
+      ],
+      "rows": [
+        {"label": "Q1 needle", "query": "ZQX_NEEDLE_SYMBOL", "files": 5, "values": {"daemon": 7.3, "disk": 5.61, "scan": 61.88, "rg": 57.89}},
+        {"label": "Q2 regex", "query": "(def|fn|function|func) [a-z_]+_handler", "files": 140, "values": {"daemon": 5.12, "disk": 5.34, "scan": 39.53, "rg": 40.07}},
+        {"label": "Q3 broad", "query": "compute_total", "files": 7000, "values": {"daemon": 19.36, "disk": 38.97, "scan": 45.02, "rg": 105.89}},
+        {"label": "Q4 no literal", "query": "[0-9]{4}", "files": 7000, "values": {"daemon": 18.98, "disk": 39.68, "scan": 45.47, "rg": 120.01}},
+        {"label": "Q5 no match", "query": "// def fake(", "files": 0, "values": {"daemon": 4.4, "disk": 3.81, "scan": 35.81, "rg": 35.91}}
+      ]
+    },
+    {
+      "id": "search-small500",
+      "topic": "search",
+      "title": "Polyglot 500, five queries",
+      "corpus": "small500",
+      "unit": "ms",
+      "scale": "row",
+      "columns": [
+        {"id": "daemon", "label": "spoor", "tool": "spoor"},
+        {"id": "disk", "label": "spoor, no daemon", "tool": "spoor"},
+        {"id": "scan", "label": "spoor, no index", "tool": "spoor"},
+        {"id": "rg", "label": "ripgrep", "tool": "ripgrep"}
+      ],
+      "rows": [
+        {"label": "Q1 needle", "query": "ZQX_NEEDLE_SYMBOL", "files": 5, "values": {"daemon": 4.25, "disk": 3.57, "scan": 7.73, "rg": 11.64}},
+        {"label": "Q2 regex", "query": "(def|fn|function|func) [a-z_]+_handler", "files": 10, "values": {"daemon": 4.37, "disk": 4.56, "scan": 8.16, "rg": 20.36}},
+        {"label": "Q3 broad", "query": "compute_total", "files": 500, "values": {"daemon": 8.43, "disk": 13.01, "scan": 14.75, "rg": 27.02}},
+        {"label": "Q4 no literal", "query": "[0-9]{4}", "files": 500, "values": {"daemon": 9.64, "disk": 12.96, "scan": 15.93, "rg": 31.68}},
+        {"label": "Q5 no match", "query": "// def fake(", "files": 0, "values": {"daemon": 7.16, "disk": 9.04, "scan": 23.06, "rg": 23.44}}
+      ]
+    },
+    {
+      "id": "find-files",
+      "topic": "search",
+      "title": "Listing files by name",
+      "unit": "ms",
+      "scale": "row",
+      "columns": [
+        {"id": "spoor", "label": "spoor files", "tool": "spoor"},
+        {"id": "find", "label": "find", "tool": "find"}
+      ],
+      "rows": [
+        {"label": "Polyglot 500", "values": {"spoor": 7.24, "find": 7.47}},
+        {"label": "Polyglot 7k", "values": {"spoor": 13.61, "find": 10.12}}
+      ]
+    },
+    {
+      "id": "graph-build",
+      "topic": "graph",
+      "title": "Building the graph, Polyglot 7k",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"}
+      ],
+      "rows": [
+        {"label": "Cold build, graph included", "unit": "ms", "values": {"spoor": 217.1}},
+        {"label": "Search index", "unit": "bytes", "values": {"spoor": 769040}},
+        {"label": "Graph", "unit": "bytes", "values": {"spoor": 1207637}},
+        {"label": "Both", "unit": "bytes", "values": {"spoor": 1976677}},
+        {"label": "`spoor status`", "unit": "ms", "values": {"spoor": 35.24}},
+        {"label": "Daemon memory (VmRSS)", "unit": "kB", "values": {"spoor": 16436}},
+        {"label": "Daemon memory (RssAnon)", "unit": "kB", "values": {"spoor": 10120}},
+        {"label": "Live graph equals a full rebuild after 7 kinds of edit", "values": {"spoor": "7 of 7"}}
+      ]
+    },
+    {
+      "id": "graph-queries",
+      "topic": "graph",
+      "title": "Graph queries over MCP, Polyglot 7k",
+      "scale": "column",
+      "note": "The first `arch_map` call ranks every file; the daemon then keeps the result until a file changes.",
+      "columns": [
+        {"id": "first", "label": "First call", "unit": "ms"},
+        {"id": "ms", "label": "Median", "unit": "ms"},
+        {"id": "range", "label": "Min–max (ms)"},
+        {"id": "bytes", "label": "Output", "unit": "bytes"},
+        {"id": "tok", "label": "Tokens", "unit": "tokens"}
+      ],
+      "rows": [
+        {"label": "explore", "values": {"first": 5.93, "ms": 1.66, "range": "1.54–2.33", "bytes": 833, "tok": 209}},
+        {"label": "impact", "values": {"first": 3.03, "ms": 2.28, "range": "2.00–2.63", "bytes": 11393, "tok": 2849}},
+        {"label": "call_path", "values": {"first": 2.31, "ms": 1.7, "range": "1.59–1.92", "bytes": 683, "tok": 171}},
+        {"label": "file_deps_cycles", "values": {"first": 2.86, "ms": 2.53, "range": "2.42–2.65", "bytes": 125, "tok": 32}},
+        {"label": "dead_code", "values": {"first": 4.9, "ms": 4.66, "range": "4.34–5.28", "bytes": 9141, "tok": 2286}},
+        {"label": "arch_map", "values": {"first": 9.31, "ms": 1.7, "range": "1.47–1.89", "bytes": 6753, "tok": 1689}}
+      ]
+    },
+    {
+      "id": "json-size",
+      "topic": "agents",
+      "title": "Tokens returned per search",
+      "note": "spoor keeps to its default 2,000-token budget; `rg -n` prints everything.",
+      "columns": [
+        {"id": "v2", "label": "spoor JSON v2", "tool": "spoor", "unit": "tokens"},
+        {"id": "v1", "label": "spoor JSON v1", "tool": "spoor", "unit": "tokens"},
+        {"id": "rg", "label": "`rg -n`", "tool": "ripgrep", "unit": "tokens"},
+        {"id": "v2b", "label": "v2 size", "tool": "spoor", "unit": "bytes"},
+        {"id": "v1b", "label": "v1 size", "tool": "spoor", "unit": "bytes"},
+        {"id": "rgb", "label": "`rg -n` size", "tool": "ripgrep", "unit": "bytes"}
+      ],
+      "rows": [
+        {"label": "needle_ZQX", "values": {"v2": 202, "v1": 383, "rg": 110, "v2b": 806, "v1b": 1530, "rgb": 440}},
+        {"label": "regex_handler", "values": {"v2": 1706, "v1": 1961, "rg": 2975, "v2b": 6821, "v1b": 7844, "rgb": 11900}},
+        {"label": "broad_helper_10", "values": {"v2": 1943, "v1": 1981, "rg": 9550, "v2b": 7769, "v1b": 7922, "rgb": 38198}}
+      ]
+    },
+    {
+      "id": "tasks",
+      "topic": "agents",
+      "title": "Fifteen tasks over MCP",
+      "scale": "column",
+      "note": "15 of 15 passed: 1,942 output tokens plus 2,605 for the tool list, 199.54 ms in all. The tool list shrank by 51.3% when 11 tools became 7.",
+      "columns": [
+        {"id": "ok", "label": "Result"},
+        {"id": "tok", "label": "Tokens", "unit": "tokens"},
+        {"id": "ms", "label": "Time", "unit": "ms"}
+      ],
+      "rows": [
+        {"label": "search needle (v2)", "values": {"ok": "PASS", "tok": 211, "ms": 6.16}},
+        {"label": "search regex + glob", "values": {"ok": "PASS", "tok": 180, "ms": 3.77}},
+        {"label": "search context (-C 1)", "values": {"ok": "PASS", "tok": 96, "ms": 8.35}},
+        {"label": "search multiline (-U)", "values": {"ok": "PASS", "tok": 103, "ms": 2.42}},
+        {"label": "search boolean expr", "values": {"ok": "PASS", "tok": 80, "ms": 2.72}},
+        {"label": "search near-miss", "values": {"ok": "PASS", "tok": 89, "ms": 6.01}},
+        {"label": "find_files (daemon RAM)", "values": {"ok": "PASS", "tok": 48, "ms": 1.83}},
+        {"label": "read_code (symbol + hash)", "values": {"ok": "PASS", "tok": 77, "ms": 2.38}},
+        {"label": "graph explore", "values": {"ok": "PASS", "tok": 165, "ms": 1.9}},
+        {"label": "graph impact (N-hop)", "values": {"ok": "PASS", "tok": 230, "ms": 1.33}},
+        {"label": "graph call_path", "values": {"ok": "PASS", "tok": 238, "ms": 1.49}},
+        {"label": "graph file_deps (cycles)", "values": {"ok": "PASS", "tok": 52, "ms": 1.16}},
+        {"label": "workspace_changes (dangling)", "values": {"ok": "PASS", "tok": 158, "ms": 138.58}},
+        {"label": "edit_code (rename dry-run)", "values": {"ok": "PASS", "tok": 148, "ms": 2.96}},
+        {"label": "edit_code (edit_symbol)", "values": {"ok": "PASS", "tok": 67, "ms": 18.48}}
+      ]
+    },
+    {
+      "id": "edits",
+      "topic": "versions",
+      "title": "Structured edits and deletions",
+      "columns": [
+        {"id": "ok", "label": "Result"},
+        {"id": "ms", "label": "Time", "unit": "ms"},
+        {"id": "tok", "label": "Tokens", "unit": "tokens"},
+        {"id": "note", "label": "What was checked"}
+      ],
+      "rows": [
+        {"label": "rename_dry_run", "values": {"ok": "PASS", "ms": 6.36, "tok": 148, "note": "`unchanged=True` (zero disk writes)"}},
+        {"label": "rename_apply", "values": {"ok": "PASS", "ms": 17.34, "tok": 148, "note": "atomic apply + sync `OP_APPLY_REFRESH` (tiny 2-file fixture = 41 t raw)"}},
+        {"label": "edit_symbol", "values": {"ok": "PASS", "ms": 8.12, "tok": 75, "note": "`expected_hash` verified (tiny single-fn fixture = 22 t raw)"}},
+        {"label": "atomic_rollback", "values": {"ok": "PASS", "ms": 0.5, "tok": null, "note": "`refused=True`, `preserved=True` on stale `expected_hash`"}},
+        {"label": "deletion_dangling_detection", "values": {"ok": "PASS", "ms": 11.56, "tok": 158, "note": "`workspace_changes(mode=\"dangling\")` post-delete"}}
+      ]
+    }
+  ]
+}

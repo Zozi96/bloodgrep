@@ -954,12 +954,18 @@ python3 bench/gen_corpus.py /tmp/bloodgrep-corpus
 git clone --depth 1 https://github.com/django/django /tmp/django
 
 # 3. run the benchmark (median of 7, warm cache, -l mode)
-BLOODGREP_BIN=./bloodgrep TGREP_BIN=tgrep \
+SPOOR_BIN=./spoor TGREP_BIN=tgrep \
   python3 bench/bench_popular.py raw_results.json \
     --synth /tmp/bloodgrep-corpus --django /tmp/django
+
+# 4. put the run on the docs site
+python3 bench/publish.py raw_results.json --title "spoor X.Y.Z on <machine>"
 ```
 
-Configuration is by flag or environment variable (`BLOODGREP_BIN`,
+The docs site draws every file in `website/data/benchmarks/`; the format is
+described in the README of that folder.
+
+Configuration is by flag or environment variable (`SPOOR_BIN`,
 `TGREP_BIN`, `BENCH_SYNTH_DIR`, `BENCH_DJANGO_DIR`). `bench/parity.py`
 compares `bloodgrep` indexed mode against `--scan` over
 `bench/queries-*.tsv`.

@@ -1,0 +1,58 @@
+{
+  "schema": "spoor.bench/v1",
+  "title": "spoor against CodeGraph",
+  "date": "2026-12-24",
+  "release": "0.1.0",
+  "build": "spoor 0.1.0, Blood 0.0.22",
+  "machine": "Linux x86-64 VM",
+  "method": "Median of 7, warm cache, against CodeGraph 1.6.7.",
+  "source": "vs-codegraph-semantic-code-graph-for-agents",
+  "corpora": {},
+  "tables": [
+    {
+      "id": "codegraph",
+      "topic": "graph",
+      "title": "Index and search",
+      "scale": "row",
+      "note": "The tools answer different questions. spoor returned the 4 files that define `class QuerySet`; CodeGraph returned 139 files that hold a `QuerySet` node. At this version spoor had no callers, callees or impact analysis.",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"},
+        {"id": "codegraph", "label": "CodeGraph", "tool": "CodeGraph"}
+      ],
+      "rows": [
+        {"label": "Cold index, Synthetic 51k", "unit": "ms", "values": {"spoor": 4778, "codegraph": "did not finish in 39 min (stopped; partial index 420 MB)"}},
+        {"label": "Cold index, Django", "unit": "ms", "values": {"spoor": 2240, "codegraph": 77081}},
+        {"label": "Cold index, Synthetic 10k", "unit": "ms", "values": {"spoor": 396, "codegraph": 101791}},
+        {"label": "No-change re-index / sync, Django", "unit": "ms", "values": {"spoor": 200, "codegraph": 2485}},
+        {"label": "Index size, Synthetic 51k", "unit": "bytes", "values": {"spoor": 6100000, "codegraph": "≥420 MB (partial)"}},
+        {"label": "Index size, Django", "unit": "bytes", "values": {"spoor": 7200000, "codegraph": 185900000}},
+        {"label": "Index size, Synthetic 10k", "unit": "bytes", "values": {"spoor": 1200000, "codegraph": 56400000}},
+        {"label": "Search, Django `class QuerySet` / `QuerySet`", "unit": "ms", "note": "per CLI call; Node startup floor", "values": {"spoor": 2.5, "codegraph": 370}},
+        {"label": "Search, Synthetic 10k `compute_total`", "unit": "ms", "note": "per CLI call", "values": {"spoor": 17.5, "codegraph": 356}},
+        {"label": "Full output, pattern in all 51k files", "unit": "bytes", "note": "token-budgeted", "values": {"spoor": 6141, "codegraph": "no text-search equivalent"}},
+        {"label": "Full output, Django QuerySet query", "unit": "bytes", "values": {"spoor": 791, "codegraph": "query (limit 10) 911 B; explore 8,130 B"}}
+      ]
+    },
+    {
+      "id": "agent-tasks",
+      "topic": "agents",
+      "title": "Six agent tasks, MCP against MCP",
+      "note": "No model in the loop: a task passes when the text each tool returned contains the facts that answer it.",
+      "columns": [
+        {"id": "spoor", "label": "spoor MCP", "tool": "spoor"},
+        {"id": "cg-mcp", "label": "CodeGraph MCP", "tool": "CodeGraph"},
+        {"id": "cg-cli", "label": "CodeGraph CLI", "tool": "CodeGraph"},
+        {"id": "both", "label": "Both together"}
+      ],
+      "rows": [
+        {"label": "def-class (QuerySet)", "values": {"spoor": "PASS 1 call, 837 B", "cg-mcp": "PASS 1 call, 8,129 B", "cg-cli": "fail, 911 B", "both": "PASS"}},
+        {"label": "def-function (get_wsgi_application)", "values": {"spoor": "PASS 1 call, 330 B", "cg-mcp": "PASS 1 call, 1,256 B", "cg-cli": "PASS, 625 B", "both": "PASS"}},
+        {"label": "callers (get_response)", "values": {"spoor": "PASS 1 call, 7,794 B", "cg-mcp": "PASS 1 call, 4,149 B", "cg-cli": "PASS, 10,644 B", "both": "PASS"}},
+        {"label": "explore (understand QuerySet)", "values": {"spoor": "fail, 2 calls, 8,729 B", "cg-mcp": "PASS 1 call, 8,129 B", "cg-cli": "PASS, 8,130 B", "both": "PASS"}},
+        {"label": "text-setting (SILENCED_SYSTEM_CHECKS)", "values": {"spoor": "PASS 1 call, 1,719 B", "cg-mcp": "PASS 1 call, 513 B", "cg-cli": "PASS, 127 B", "both": "PASS"}},
+        {"label": "refs-recall (every QuerySet file)", "values": {"spoor": "PASS, recall 1.0, 8,005 B", "cg-mcp": "fail, recall 0.318", "cg-cli": "fail, recall 0.045", "both": "PASS"}},
+        {"label": "Total", "values": {"spoor": "5/6, 27,414 B, 7 calls", "cg-mcp": "5/6, 30,305 B, 6 calls", "cg-cli": "4/6", "both": "6/6, 35,543 B"}}
+      ]
+    }
+  ]
+}

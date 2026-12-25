@@ -1,265 +1,302 @@
-import {useId, useRef, useState, type CSSProperties} from 'react';
+import {
+  useId,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {useSeen} from '@site/src/lib/motion';
+import {
+  OURS,
+  decimals,
+  formatNumber,
+  formatRatio,
+  formatWithUnit,
+  median,
+  type Column,
+  type LoadedRun,
+  type Table,
+} from '@site/src/lib/benchmarks';
 import {OutArrow, SpoorPaw} from './BloodPrimitives';
 import {InkTabs} from './InkTabs';
 import styles from './BenchmarkChart.module.css';
 
-type CorpusKey = 'synthetic' | 'django';
-type RivalKey = 'tgrep' | 'rg';
-
-type BenchRow = {
-  id: string;
+type Lap = {
   label: string;
-  query: string;
-  spoorMs: number;
-  tgrepMs: number;
-  rgMs: number;
+  query?: string;
+  ours: number;
+  theirs: number;
 };
 
-/** A spoor-vs-tgrep measurement with the published ratio. */
-type Versus = {ratio: string; spoor: string; tgrep: string};
-
-type CorpusData = {
-  id: CorpusKey;
-  label: string;
-  meta: string;
-  rows: readonly BenchRow[];
-  index: Versus;
-  build: Versus;
-};
-
-// Exact measured numbers from website/docs/benchmarks.md (Linux x86-64, median of 7, warm cache, -l).
-const CORPORA: readonly CorpusData[] = [
-  {
-    id: 'synthetic',
-    label: 'Synthetic 51k',
-    meta: '51,008 files, 168 MB',
-    index: {ratio: '22.0×', spoor: '6.1 MB', tgrep: '133.9 MB'},
-    build: {ratio: '6.4×', spoor: '935 ms', tgrep: '5,964 ms'},
-    rows: [
-      {
-        id: 'q1',
-        label: 'Q1 needle',
-        query: 'ZQX_NEEDLE_SYMBOL',
-        spoorMs: 4.6,
-        tgrepMs: 6.8,
-        rgMs: 313.9,
-      },
-      {
-        id: 'q2',
-        label: 'Q2 regex',
-        query: 'fn [a-z_]+_handler',
-        spoorMs: 6.3,
-        tgrepMs: 39.7,
-        rgMs: 272.7,
-      },
-      {
-        id: 'q3',
-        label: 'Q3 ubiquitous',
-        query: 'compute_total',
-        spoorMs: 118.1,
-        tgrepMs: 1752.4,
-        rgMs: 809.8,
-      },
-      {
-        id: 'q4',
-        label: 'Q4 no literal',
-        query: '[0-9]{4}',
-        spoorMs: 115.0,
-        tgrepMs: 1755.7,
-        rgMs: 760.7,
-      },
-      {
-        id: 'q5',
-        label: 'Q5 fixed',
-        query: '// def fake(',
-        spoorMs: 3.9,
-        tgrepMs: 12.0,
-        rgMs: 324.1,
-      },
-    ],
-  },
-  {
-    id: 'django',
-    label: 'Django',
-    meta: '7,109 files, 110 MB',
-    index: {ratio: '6.0×', spoor: '7.2 MB', tgrep: '43.0 MB'},
-    build: {ratio: '5.3×', spoor: '401 ms', tgrep: '2,131 ms'},
-    rows: [
-      {
-        id: 'q1',
-        label: 'Q1 needle',
-        query: 'class QuerySet',
-        spoorMs: 4.6,
-        tgrepMs: 7.7,
-        rgMs: 94.4,
-      },
-      {
-        id: 'q2',
-        label: 'Q2 regex',
-        query: 'def [a-z_]+_handler',
-        spoorMs: 5.9,
-        tgrepMs: 10.0,
-        rgMs: 87.1,
-      },
-      {
-        id: 'q3',
-        label: 'Q3 broad',
-        query: 'from django',
-        spoorMs: 10.7,
-        tgrepMs: 72.5,
-        rgMs: 117.3,
-      },
-      {
-        id: 'q4',
-        label: 'Q4 no literal',
-        query: '[0-9]{4}',
-        spoorMs: 14.3,
-        tgrepMs: 98.1,
-        rgMs: 124.9,
-      },
-      {
-        id: 'q5',
-        label: 'Q5 fixed',
-        query: 'def get',
-        spoorMs: 6.1,
-        tgrepMs: 21.1,
-        rgMs: 124.2,
-      },
-    ],
-  },
-];
-
-const RIVALS: readonly {id: RivalKey; label: string; col: string}[] = [
-  {id: 'tgrep', label: 'vs tgrep-serve', col: 'tgrep-serve'},
-  {id: 'rg', label: 'vs ripgrep', col: 'rg 14.1.0'},
-];
-
-function formatMs(ms: number): string {
-  return ms >= 1000
-    ? `${ms.toLocaleString('en-US', {minimumFractionDigits: 1, maximumFractionDigits: 1})} ms`
-    : `${ms.toFixed(1)} ms`;
+/** Rows that both sides finished with a time. */
+function lapsOf(table: Table, ours: Column, rival: Column): Lap[] {
+  return table.rows.flatMap((row) => {
+    const a = row.values[ours.id];
+    const b = row.values[rival.id];
+    return typeof a === 'number' && typeof b === 'number'
+      ? [{label: row.label, query: row.query, ours: a, theirs: b}]
+      : [];
+  });
 }
 
-function formatSpeedup(rivalMs: number, spoorMs: number): string {
-  return `${(rivalMs / spoorMs).toFixed(1)}×`;
+const digitsOf = (laps: Lap[]): number =>
+  decimals(laps.flatMap((lap) => [lap.ours, lap.theirs]));
+
+const rivalsOf = (table: Table, ours: Column): Column[] =>
+  table.columns.filter(
+    (column) =>
+      column.tool && column.tool !== OURS && lapsOf(table, ours, column).length > 0,
+  );
+
+const oursOf = (table: Table): Column =>
+  table.columns.find((column) => column.tool === OURS)!;
+
+/** The rival that is hardest to beat, so the default view flatters nobody. */
+function fastestRival(table: Table): Column {
+  const ours = oursOf(table);
+  const typical = (rival: Column) =>
+    median(lapsOf(table, ours, rival).map((lap) => lap.theirs));
+  return rivalsOf(table, ours).reduce((a, b) => (typical(b) < typical(a) ? b : a));
 }
 
-const rivalTime = (row: BenchRow, rival: RivalKey): number =>
-  rival === 'tgrep' ? row.tgrepMs : row.rgMs;
+function indexCost(run: LoadedRun, corpus: string | undefined, id: string, tool?: string) {
+  const table = run.tables.find((t) => t.topic === 'index' && t.corpus === corpus);
+  const column = table?.columns.find((c) => c.tool === tool);
+  const value = column && table?.rows.find((row) => row.id === id)?.values[column.id];
+  return typeof value === 'number' ? value : undefined;
+}
+
+function Figure({big, label, note}: {big: string; label: string; note: ReactNode}) {
+  // "12.4 MB": the unit goes small, so the figure stays on one line.
+  const [value, unit] = big.split(' ');
+  return (
+    <div className={styles.figure}>
+      <span className={styles.big}>
+        {value}
+        {unit && <small> {unit}</small>}
+      </span>
+      <span className={styles.bigLabel}>{label}</span>
+      <span className={styles.bigNote}>{note}</span>
+    </div>
+  );
+}
+
+/** How two costs compare, whoever wins. */
+function versus(ours: number, theirs: number, better: string, worse: string) {
+  return ours <= theirs
+    ? {big: formatRatio(theirs / ours), word: better}
+    : {big: formatRatio(ours / theirs), word: worse};
+}
+
+function Figures({
+  run,
+  table,
+  rival,
+  laps,
+}: {
+  run: LoadedRun;
+  table: Table;
+  rival: Column;
+  laps: Lap[];
+}): ReactNode {
+  const gain = (lap: Lap) => lap.theirs / lap.ours;
+  const digits = digitsOf(laps);
+  const best = laps.reduce((a, b) => (gain(b) > gain(a) ? b : a));
+  const worst = laps.reduce((a, b) => (gain(b) < gain(a) ? b : a));
+  const lapNote = (lead: string, lap: Lap) => (
+    <>
+      {lead}, {lap.query ?? lap.label}: {formatNumber(lap.ours, 'ms', digits)} ms vs{' '}
+      {formatNumber(lap.theirs, 'ms', digits)} ms
+    </>
+  );
+  const top = versus(best.ours, best.theirs, 'faster', 'slower');
+  const low = versus(worst.ours, worst.theirs, 'faster', 'slower');
+
+  const size = indexCost(run, table.corpus, 'index_size', OURS);
+  const rivalSize = indexCost(run, table.corpus, 'index_size', rival.tool);
+  const build = indexCost(run, table.corpus, 'cold_build', OURS);
+  const rivalBuild = indexCost(run, table.corpus, 'cold_build', rival.tool);
+
+  const cost = [];
+  if (size && rivalSize) {
+    const {big, word} = versus(size, rivalSize, 'smaller', 'larger');
+    cost.push(
+      <Figure
+        key="size"
+        big={big}
+        label={`${word} index than ${rival.tool}`}
+        note={`${formatNumber(size, 'bytes')} vs ${formatNumber(rivalSize, 'bytes')}`}
+      />,
+    );
+  }
+  if (build && rivalBuild) {
+    const {big, word} = versus(build, rivalBuild, 'faster', 'slower');
+    cost.push(
+      <Figure
+        key="build"
+        big={big}
+        label={`${word} cold build than ${rival.tool}`}
+        note={`${formatNumber(build)} ms vs ${formatNumber(rivalBuild)} ms`}
+      />,
+    );
+  }
+
+  return (
+    <div className={styles.figures}>
+      <Figure
+        big={top.big}
+        label={`${top.word} than ${rival.label}`}
+        note={lapNote('best case', best)}
+      />
+      {cost.length > 0 ? (
+        cost
+      ) : (
+        <>
+          <Figure
+            big={low.big}
+            label={`${low.word} at the closest`}
+            note={lapNote('tightest race', worst)}
+          />
+          {size && (
+            <Figure
+              big={formatNumber(size, 'bytes')}
+              label="of index to keep"
+              note={
+                build
+                  ? `built in ${formatNumber(build)} ms; ${rival.label} keeps none`
+                  : `${rival.label} keeps none`
+              }
+            />
+          )}
+        </>
+      )}
+    </div>
+  );
+}
 
 export function BenchmarkChart({
+  runs,
   showDetailsLink = false,
   className,
 }: {
+  /** Runs with race tables, the one to lead with first. */
+  runs: readonly LoadedRun[];
   showDetailsLink?: boolean;
   className?: string;
-}) {
+}): ReactNode {
   const baseId = useId();
-  const [corpusId, setCorpusId] = useState<CorpusKey>('synthetic');
-  const [rivalId, setRivalId] = useState<RivalKey>('tgrep');
+  const [runId, setRunId] = useState(runs[0]?.id);
+  const [corpusId, setCorpusId] = useState<string>();
+  const [rivalId, setRivalId] = useState<string>();
   const [lap, setLap] = useState(0);
   const cardRef = useRef<HTMLElement>(null);
-  const seen = useSeen(cardRef);
+  const seen = useSeen(cardRef, 0.15);
 
-  const corpus = CORPORA.find((c) => c.id === corpusId) ?? CORPORA[0]!;
-  const rival = RIVALS.find((r) => r.id === rivalId) ?? RIVALS[0]!;
-  const best = corpus.rows.reduce((a, b) =>
-    rivalTime(b, rivalId) / b.spoorMs > rivalTime(a, rivalId) / a.spoorMs ? b : a,
-  );
+  const run = runs.find((r) => r.id === runId) ?? runs[0];
+  if (!run) return null;
+  const tables = run.tables.filter((t) => t.race);
+  const table = tables.find((t) => t.corpus === corpusId) ?? tables[0]!;
+  const corpus = run.corpora[table.corpus!]!;
+  const ours = oursOf(table);
+  const rivals = rivalsOf(table, ours);
+  const rival = rivals.find((r) => r.id === rivalId) ?? fastestRival(table);
+  const laps = lapsOf(table, ours, rival);
+  const digits = digitsOf(laps);
+  const scene = `${run.id}/${table.id}/${rival.id}`;
 
   return (
     <figure
       ref={cardRef}
       className={clsx(styles.card, className)}
       data-seen={seen ? '' : undefined}
-      aria-label={`Search latency benchmark on ${corpus.label}, spoor daemon versus ${rival.col}`}>
-      <div key={`${corpusId}-${rivalId}`} className={styles.figures}>
-        <div className={styles.figure}>
-          <span className={styles.big}>
-            {formatSpeedup(rivalTime(best, rivalId), best.spoorMs)}
-          </span>
-          <span className={styles.bigLabel}>faster than {rival.col}</span>
-          <span className={styles.bigNote}>
-            best case, {best.query}: {formatMs(best.spoorMs)} vs{' '}
-            {formatMs(rivalTime(best, rivalId))}
-          </span>
+      aria-label={`Search latency on ${corpus.label}, spoor versus ${rival.label}`}>
+      {runs.length > 1 && (
+        <div className={styles.runs} role="group" aria-label="Benchmark run">
+          {runs.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              aria-pressed={r.id === run.id}
+              className={styles.runBtn}
+              onClick={() => setRunId(r.id)}>
+              <span>{r.title}</span>
+              {r.upcoming && <span className={styles.next}>next release</span>}
+            </button>
+          ))}
         </div>
-        <div className={styles.figure}>
-          <span className={styles.big}>{corpus.index.ratio}</span>
-          <span className={styles.bigLabel}>smaller index than tgrep</span>
-          <span className={styles.bigNote}>
-            {corpus.index.spoor} vs {corpus.index.tgrep}
-          </span>
-        </div>
-        <div className={styles.figure}>
-          <span className={styles.big}>{corpus.build.ratio}</span>
-          <span className={styles.bigLabel}>faster cold build than tgrep</span>
-          <span className={styles.bigNote}>
-            {corpus.build.spoor} vs {corpus.build.tgrep}
-          </span>
-        </div>
-      </div>
+      )}
+
+      <Figures key={scene} run={run} table={table} rival={rival} laps={laps} />
 
       <div className={styles.head}>
         <InkTabs
-          tabs={CORPORA}
-          active={corpusId}
+          tabs={tables.map((t) => ({
+            id: t.corpus!,
+            label: run.corpora[t.corpus!]!.label,
+          }))}
+          active={table.corpus!}
           onChange={setCorpusId}
           label="Benchmark corpus"
           idBase={baseId}
         />
-        <div className={styles.controls}>
-          <div className={styles.rivalToggle} role="group" aria-label="Comparison baseline">
-            {RIVALS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                aria-pressed={item.id === rivalId}
-                className={styles.rivalBtn}
-                onClick={() => setRivalId(item.id)}>
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className={styles.again}
-            onClick={() => setLap((n) => n + 1)}>
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M13.2 8.2a5.2 5.2 0 1 1-1.6-3.9M11.9 1.6v3h-3" />
-            </svg>
-            Race again
-          </button>
-        </div>
+        <button
+          type="button"
+          className={styles.again}
+          onClick={() => setLap((n) => n + 1)}>
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13.2 8.2a5.2 5.2 0 1 1-1.6-3.9M11.9 1.6v3h-3" />
+          </svg>
+          Race again
+        </button>
       </div>
 
       <div
         role="tabpanel"
-        id={`${baseId}-panel-${corpus.id}`}
-        aria-labelledby={`${baseId}-tab-${corpus.id}`}
+        id={`${baseId}-panel-${table.corpus}`}
+        aria-labelledby={`${baseId}-tab-${table.corpus}`}
         className={styles.stage}>
+        <div className={styles.rivals} role="group" aria-label="Race against">
+          <span className={styles.rivalsLabel} aria-hidden="true">
+            Against
+          </span>
+          {rivals.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              aria-pressed={r.id === rival.id}
+              className={styles.rivalBtn}
+              onClick={() => setRivalId(r.id)}>
+              {r.label}
+            </button>
+          ))}
+        </div>
+
         {/* Remounting restarts the race for a new corpus, rival or lap. */}
-        <ul key={`${corpusId}-${rivalId}-${lap}`} className={styles.rows}>
-          {corpus.rows.map((row) => {
-            const rivalMs = rivalTime(row, rivalId);
-            const share = Math.max(0.02, Math.min(1, row.spoorMs / rivalMs));
-            const speedup = formatSpeedup(rivalMs, row.spoorMs);
+        <ul key={`${scene}/${lap}`} className={styles.rows}>
+          {laps.map((row) => {
+            const longest = Math.max(row.ours, row.theirs);
+            const share = Math.max(0.004, row.ours / longest);
+            const {big, word} = versus(row.ours, row.theirs, 'faster', 'slower');
             return (
               <li
-                key={row.id}
+                key={row.label}
                 className={styles.row}
-                style={{'--share': share.toFixed(4)} as CSSProperties}>
+                style={
+                  {
+                    '--share': share.toFixed(4),
+                    '--rival': (row.theirs / longest).toFixed(4),
+                  } as CSSProperties
+                }>
                 <span className={styles.label}>
                   <span className={styles.labelName}>{row.label}</span>
-                  <code className={styles.query}>{row.query}</code>
+                  {row.query && <code className={styles.query}>{row.query}</code>}
                 </span>
                 <span
                   className={styles.lane}
                   role="img"
-                  aria-label={`spoor takes ${formatMs(row.spoorMs)} versus ${formatMs(rivalMs)} for ${rival.col}, ${speedup} faster`}>
+                  aria-label={`spoor takes ${formatWithUnit(row.ours, 'ms')}, ${rival.label} ${formatWithUnit(row.theirs, 'ms')}: ${big} ${word}`}>
                   <span className={styles.track}>
                     <span className={styles.wait} />
                     <span className={styles.fill} />
@@ -268,9 +305,13 @@ export function BenchmarkChart({
                     <SpoorPaw />
                   </span>
                 </span>
-                <span className={styles.gain}>{speedup}</span>
+                <span className={styles.gain}>
+                  {big}
+                  {word === 'slower' && <small>slower</small>}
+                </span>
                 <span className={styles.times}>
-                  <b>{formatMs(row.spoorMs)}</b> vs {formatMs(rivalMs)}
+                  <b>{formatWithUnit(row.ours, 'ms', digits)}</b> vs{' '}
+                  {formatWithUnit(row.theirs, 'ms', digits)}
                 </span>
               </li>
             );
@@ -278,33 +319,35 @@ export function BenchmarkChart({
         </ul>
         <p className={styles.key}>
           <span className={styles.keyFill} aria-hidden="true" /> spoor, done
-          <span className={styles.keyWait} aria-hidden="true" /> {rival.col},
+          <span className={styles.keyWait} aria-hidden="true" /> {rival.label},
           still searching
         </p>
+        {rival.note && (
+          <p className={styles.caveat}>
+            {rival.label}: {rival.note}
+          </p>
+        )}
       </div>
 
       <figcaption className={styles.foot}>
         <span>
-          {corpus.meta}. Median of 7 runs, warm cache, <code>-l</code> mode.
-          Daemon, disk
-          and scan modes return identical matches.
+          {corpus.label}: {corpus.detail}. {run.build}. {run.method}
         </span>
-        {showDetailsLink ? (
+        {showDetailsLink && (
           <Link className={styles.detailLink} to="/docs/benchmarks">
-            Full results
+            Every result
           </Link>
-        ) : (
+        )}
+        {!showDetailsLink && run.source && (
           <a
             className={styles.detailLink}
-            href="https://github.com/Zozi96/spoor/blob/main/BENCHMARKS.md"
+            href={`https://github.com/Zozi96/spoor/blob/main/BENCHMARKS.md#${run.source}`}
             target="_blank"
             rel="noopener noreferrer">
-            BENCHMARKS.md <OutArrow />
+            Method <OutArrow />
           </a>
         )}
       </figcaption>
     </figure>
   );
 }
-
-export default BenchmarkChart;

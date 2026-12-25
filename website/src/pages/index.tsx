@@ -11,6 +11,7 @@ import {
 import {HeroScene} from '@site/src/components/HeroScene';
 import {InkLink} from '@site/src/components/InkLink';
 import {InstallStrip} from '@site/src/components/InstallStrip';
+import headline from '@generated/benchmarks/default/headline.json';
 import {BenchmarkChart} from '@site/src/components/BenchmarkChart';
 import {BloodAnatomy} from '@site/src/components/BloodAnatomy';
 import {Mechanisms} from '@site/src/components/Mechanisms';
@@ -101,7 +102,7 @@ export default function Home(): ReactNode {
               its answer; the hatching is how long you would still be waiting.
             </p>
           </BandHead>
-          <BenchmarkChart showDetailsLink />
+          <BenchmarkChart runs={headline} showDetailsLink />
         </section>
 
         <TrackLine />

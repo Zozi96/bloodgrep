@@ -1,0 +1,171 @@
+{
+  "schema": "spoor.bench/v1",
+  "title": "Twelve languages on their biggest projects",
+  "date": "2026-12-24",
+  "release": "0.3.0",
+  "build": "spoor built after 0.2.0, Blood 0.0.22",
+  "machine": "Linux x86-64 VM",
+  "method": "Shallow clones. Searches are the median of 7 runs (5 on repositories with 16,000 files or more) through the daemon.",
+  "source": "language-compatibility-tier-1-expansion-2026-12-24",
+  "corpora": {},
+  "tables": [
+    {
+      "id": "search",
+      "topic": "languages",
+      "title": "Search per project",
+      "scale": "column",
+      "note": "The LLVM regex has no literal text to look up, so it reads all 194,628 files. It is published as measured. The Django row comes from earlier runs.",
+      "columns": [
+        {"id": "n", "label": "Needle", "unit": "ms"},
+        {"id": "nf", "label": "Files", "unit": "files"},
+        {"id": "m", "label": "Medium regex", "unit": "ms"},
+        {"id": "mf", "label": "Files", "unit": "files"},
+        {"id": "b", "label": "Broad", "unit": "ms"},
+        {"id": "bf", "label": "Files", "unit": "files"}
+      ],
+      "rows": [
+        {"label": "Laravel", "values": {"n": 3.18, "nf": 6, "m": 7.49, "mf": 963, "b": 8.89, "bf": 2934}},
+        {"label": "ASP.NET Core", "values": {"n": 2.73, "nf": 11, "m": 20.51, "mf": 4484, "b": 22.68, "bf": 11086}},
+        {"label": "Next.js", "values": {"n": 3.21, "nf": 1, "m": 37.17, "mf": 5298, "b": 5.27, "bf": 747}},
+        {"label": "Kubernetes", "values": {"n": 24.25, "nf": 1, "m": 27.99, "mf": 4621, "b": 44.78, "bf": 19514}},
+        {"label": "Tokio", "values": {"n": 2.97, "nf": 2, "m": 2.74, "mf": 83, "b": 3.36, "bf": 503}},
+        {"label": "FastAPI", "values": {"n": 4.6, "nf": 2, "m": 4.34, "mf": 537, "b": 5.21, "bf": 1009}},
+        {"label": "Linux kernel", "values": {"n": 7.83, "nf": 11, "m": 11.56, "mf": 2264, "b": 705.25, "bf": 42323}},
+        {"label": "LLVM", "values": {"n": 18.95, "nf": 454, "m": 12504.73, "mf": 4906, "b": 197.07, "bf": 12389}},
+        {"label": "Bash-it", "values": {"n": 2.74, "nf": 2, "m": 3.34, "mf": 176, "b": 2.95, "bf": 154}},
+        {"label": "PowerShell", "values": {"n": 2.73, "nf": 1, "m": 5.91, "mf": 121, "b": 4.06, "bf": 256}},
+        {"label": "Rails", "values": {"n": 2.62, "nf": 2, "m": 6.59, "mf": 239, "b": 4.97, "bf": 1333}},
+        {"label": "Blood", "values": {"n": 2.81, "nf": 1, "m": 11.41, "mf": 2111, "b": 11.79, "bf": 5648}},
+        {"label": "Django", "values": {"n": 4.6, "nf": 4, "m": 5.9, "mf": 37, "b": 10.7, "bf": 2300}}
+      ]
+    },
+    {
+      "id": "index",
+      "topic": "languages",
+      "title": "Index per project",
+      "scale": "column",
+      "note": "The Django row comes from earlier runs.",
+      "columns": [
+        {"id": "build", "label": "Cold build", "unit": "ms"},
+        {"id": "noop", "label": "Re-index, no changes", "unit": "ms"},
+        {"id": "size", "label": "Index size", "unit": "bytes"},
+        {"id": "share", "label": "Share of the repo", "unit": "percent"}
+      ],
+      "rows": [
+        {"label": "Laravel", "values": {"build": 486.1, "noop": 53.1, "size": 2771403, "share": 10.0}},
+        {"label": "ASP.NET Core", "values": {"build": 2478.5, "noop": 270.5, "size": 12596227, "share": 5.9}},
+        {"label": "Next.js", "values": {"build": 3546.3, "noop": 1205.2, "size": 18051497, "share": 10.8}},
+        {"label": "Kubernetes", "values": {"build": 6164.5, "noop": 620.9, "size": 26740693, "share": 9.2}},
+        {"label": "Tokio", "values": {"build": 298.4, "noop": 9.4, "size": 1136590, "share": 16.9}},
+        {"label": "FastAPI", "values": {"build": 825.4, "noop": 46.1, "size": 6047917, "share": 16.8}},
+        {"label": "Linux kernel", "values": {"build": 30894.4, "noop": 994.8, "size": 117800780, "share": 6.9}},
+        {"label": "LLVM", "values": {"build": 37895.6, "noop": 2890.8, "size": 148725444, "share": 5.9}},
+        {"label": "Bash-it", "values": {"build": 97.8, "noop": 20.7, "size": 840774, "share": 37.1}},
+        {"label": "PowerShell", "values": {"build": 1620.1, "noop": 58.1, "size": 6024646, "share": 8.7}},
+        {"label": "Rails", "values": {"build": 939.9, "noop": 91.6, "size": 5925456, "share": 13.8}},
+        {"label": "Blood", "values": {"build": 3387.1, "noop": 83.3, "size": 15510125, "share": 6.8}},
+        {"label": "Django", "values": {"build": 368.1, "noop": 91.3, "size": 7184930, "share": null}}
+      ]
+    },
+    {
+      "id": "patterns",
+      "topic": "languages",
+      "title": "Patterns searched",
+      "columns": [
+        {"id": "n", "label": "Needle"},
+        {"id": "m", "label": "Medium regex"},
+        {"id": "b", "label": "Broad"}
+      ],
+      "rows": [
+        {"label": "Laravel", "values": {"n": "`InteractsWithConsole`", "m": "`function (get|set)[A-Z][a-zA-Z]*\\(`", "b": "`namespace Illuminate`"}},
+        {"label": "ASP.NET Core", "values": {"n": "`class WebApplication`", "m": "`public (async )?(Task|void) [A-Z]`", "b": "`Microsoft.AspNetCore`"}},
+        {"label": "Next.js", "values": {"n": "`class NextServer`", "m": "`export (async )?function [a-zA-Z]+`", "b": "`next/dist`"}},
+        {"label": "Kubernetes", "values": {"n": "`type Kubelet struct`", "m": "`func \\([a-z]+ \\*?[A-Z][a-zA-Z]+\\) [A-Z]`", "b": "`k8s.io/`"}},
+        {"label": "Tokio", "values": {"n": "`pub struct Runtime`", "m": "`pub async fn [a-z_]+`", "b": "`tokio::`"}},
+        {"label": "FastAPI", "values": {"n": "`class FastAPI`", "m": "`async def [a-z_]+\\(`", "b": "`from fastapi`"}},
+        {"label": "Linux kernel", "values": {"n": "`struct task_struct {`", "m": "`EXPORT_SYMBOL\\([a-z_]+\\)`", "b": "`#include <linux/`"}},
+        {"label": "LLVM", "values": {"n": "`class Module`", "m": "`^[A-Za-z_]+::[A-Za-z_]+\\(`", "b": "`llvm::`"}},
+        {"label": "Bash-it", "values": {"n": "`set_xterm_title`", "m": "`^function [a-z_]+`", "b": "`bash-it`"}},
+        {"label": "PowerShell", "values": {"n": "`function Get-ChildMergeCommit`", "m": "`function [A-Z][a-z]+-[A-Z]`", "b": "`param(`"}},
+        {"label": "Rails", "values": {"n": "`class Application < Engine`", "m": "`def (create|build)_[a-z_]+`", "b": "`ActiveRecord`"}},
+        {"label": "Blood", "values": {"n": "`pub struct Submatch`", "m": "`pub fn [a-z_]+\\(`", "b": "`std.`"}},
+        {"label": "Django", "values": {"n": "`class QuerySet`", "m": "`def [a-z_]+_handler`", "b": "`from django`"}}
+      ]
+    },
+    {
+      "id": "symbols",
+      "topic": "languages",
+      "title": "Definitions found, checked against grep",
+      "columns": [
+        {"id": "before", "label": "Before"},
+        {"id": "after", "label": "After"},
+        {"id": "ev", "label": "Evidence"}
+      ],
+      "rows": [
+        {"label": "Python", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `FastAPI` 1, `APIRouter` 1, `Depends` 2"}},
+        {"label": "Go", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `Kubelet` 3, `Scheduler` 3, `DeploymentController` 2"}},
+        {"label": "Rust", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `Runtime` 2, `TcpListener` 1, `Semaphore` 5"}},
+        {"label": "Ruby", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `Application` 14, `Migration` 36, `Engine` 12"}},
+        {"label": "PHP", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `Application` 4, `Container` 2, `Request` 3"}},
+        {"label": "JavaScript / TypeScript (Next.js)", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `NextServer` 2, `NextRequest` 1, `NextResponse` 2"}},
+        {"label": "Blood", "values": {"before": "Tier 1 since v0.2.0", "after": "Unchanged", "ev": "3/3 solid before and after, same totals: `Submatch` 1, `LineMatch` 1, `FileSpan` 1"}},
+        {"label": "C#", "values": {"before": "Tier 2 generic (low)", "after": "Tier 1 (added in this pass)", "ev": "3/3 low → 3/3 solid; totals `WebApplication` 1 → 2, `HttpContext` 1 → 1, `KestrelServer` 1 → 2 (methods and constructors now count)"}},
+        {"label": "C", "values": {"before": "Tier 2 generic (low)", "after": "Tier 1 (added in this pass)", "ev": "3/3 low → 3/3 solid; totals unchanged: `task_struct` 9, `inode` 2, `file_operations` 2"}},
+        {"label": "C++", "values": {"before": "Tier 2 generic (low)", "after": "Tier 1 (added in this pass)", "ev": "Expected file found for 0/3 → 3/3, now solid; totals `Module` 14 → 25, `Function` 27 → 67, `Pass` 6 → 16"}},
+        {"label": "Bash", "values": {"before": "Tier 2 generic (low), next-line-brace functions missed", "after": "Tier 1 (added in this pass)", "ev": "2/3 low → 3/3 solid; totals `set_xterm_title` 1 → 1, `mkvenv` 1 → 1, `cite` 0 → 1 (`cite` was missed)"}},
+        {"label": "PowerShell", "values": {"before": "Not mapped at all; hyphenated names rejected with a usage error", "after": "Tier 1 (added in this pass)", "ev": "0/3 (usage error) → 3/3 solid; totals now `Append-Path` 1, `Install-Wix` 1, `Get-ChildMergeCommit` 1"}}
+      ]
+    },
+    {
+      "id": "refs",
+      "topic": "languages",
+      "title": "References by kind",
+      "columns": [
+        {"id": "sym", "label": "Symbol"},
+        {"id": "total", "label": "References", "unit": "count"},
+        {"id": "kind", "label": "By kind"}
+      ],
+      "rows": [
+        {"label": "PHP", "values": {"sym": "`Application`", "total": 686, "kind": "definition 4, call 217, reference 180, import 136, comment 125, string 23, text 1"}},
+        {"label": "C#", "values": {"sym": "`HttpContext`", "total": 5992, "kind": "definition 1, call 1, reference 4,609, import 13, comment 492, string 256, text 620"}},
+        {"label": "TypeScript", "values": {"sym": "`NextServer`", "total": 27, "kind": "definition 2, call 2, reference 4, import 3, comment 7, string 6, text 3"}},
+        {"label": "Go", "values": {"sym": "`Kubelet`", "total": 2520, "kind": "definition 3, reference 278, comment 750, string 503, text 986"}},
+        {"label": "Rust", "values": {"sym": "`Runtime`", "total": 467, "kind": "definition 2, call 1, reference 151, import 42, comment 242, string 2, text 27"}},
+        {"label": "Python", "values": {"sym": "`FastAPI`", "total": 14391, "kind": "definition 1, call 1,205, reference 55, import 657, comment 11, string 1,046, text 11,416"}},
+        {"label": "C", "values": {"sym": "`task_struct`", "total": 9108, "kind": "definition 9, reference 8,589, import 1, comment 268, string 31, text 210"}},
+        {"label": "C++", "values": {"sym": "`Module`", "total": 13833, "kind": "definition 25, call 110, reference 9,189, import 43, comment 1,213, string 1,529, text 1,724"}},
+        {"label": "Bash", "values": {"sym": "`mkvenv`", "total": 1, "kind": "definition 1"}},
+        {"label": "PowerShell", "values": {"sym": "`Append-Path`", "total": 2, "kind": "definition 1, reference 1"}},
+        {"label": "Ruby", "values": {"sym": "`Migration`", "total": 691, "kind": "definition 36, reference 382, import 8, comment 46, string 90, text 129"}},
+        {"label": "Blood", "values": {"sym": "`Submatch`", "total": 233, "kind": "definition 1, reference 231, comment 1"}}
+      ]
+    },
+    {
+      "id": "projects",
+      "topic": "languages",
+      "title": "Projects measured",
+      "columns": [
+        {"id": "lang", "label": "Language"},
+        {"id": "repo", "label": "Repository"},
+        {"id": "total", "label": "Files", "unit": "files"},
+        {"id": "exam", "label": "Searchable files", "unit": "files"},
+        {"id": "size", "label": "Size", "unit": "bytes"}
+      ],
+      "rows": [
+        {"label": "Laravel", "values": {"lang": "PHP", "repo": "laravel/framework", "total": 3556, "exam": 3441, "size": 27800000}},
+        {"label": "ASP.NET Core", "values": {"lang": "C#", "repo": "dotnet/aspnetcore", "total": 17844, "exam": 16266, "size": 212400000}},
+        {"label": "Next.js", "values": {"lang": "TypeScript", "repo": "vercel/next.js", "total": 37794, "exam": 34710, "size": 166400000}},
+        {"label": "Kubernetes", "values": {"lang": "Go", "repo": "kubernetes/kubernetes", "total": 32123, "exam": 31604, "size": 290200000}},
+        {"label": "Tokio", "values": {"lang": "Rust", "repo": "tokio-rs/tokio", "total": 900, "exam": 881, "size": 6700000}},
+        {"label": "FastAPI", "values": {"lang": "Python", "repo": "fastapi/fastapi", "total": 3306, "exam": 3264, "size": 36000000}},
+        {"label": "Linux kernel", "values": {"lang": "C", "repo": "torvalds/linux", "total": 98358, "exam": 98096, "size": 1704100000}},
+        {"label": "LLVM", "values": {"lang": "C++", "repo": "llvm/llvm-project", "total": 196153, "exam": 194628, "size": 2521100000}},
+        {"label": "Bash-it", "values": {"lang": "Bash", "repo": "Bash-it/bash-it", "total": 500, "exam": 473, "size": 2300000}},
+        {"label": "PowerShell", "values": {"lang": "PowerShell", "repo": "PowerShell/PowerShell", "total": 4579, "exam": 4322, "size": 69300000}},
+        {"label": "Rails", "values": {"lang": "Ruby", "repo": "rails/rails", "total": 5083, "exam": 4973, "size": 43000000}},
+        {"label": "Blood (language repo)", "values": {"lang": "Blood", "repo": "anomalyco/blood", "total": 7441, "exam": 7378, "size": 226900000}},
+        {"label": "Django", "values": {"lang": "Python", "repo": "django/django", "total": 7109, "exam": 5670, "size": 110000000}}
+      ]
+    }
+  ]
+}

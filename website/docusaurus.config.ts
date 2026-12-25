@@ -1,3 +1,4 @@
+import defaultTemplate from '@docusaurus/core/lib/ssg/ssgTemplate.html.js';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 import {
@@ -20,10 +21,17 @@ const config: Config = {
   organizationName: 'Zozi96',
   projectName: 'spoor',
 
+  // The stock page without its "generator" tag.
+  ssrTemplate: defaultTemplate.replace(/^.*name="generator".*\n/m, ''),
+
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',
 
   headTags: [
+    {
+      tagName: 'meta',
+      attributes: {name: 'author', content: 'Zozimo Fernández (Zozi96)'},
+    },
     {
       tagName: 'meta',
       attributes: {
@@ -73,13 +81,15 @@ const config: Config = {
     locales: ['en'],
   },
 
+  plugins: ['./plugins/benchmarks.ts'],
+
   presets: [
     [
       'classic',
       {
         docs: {
           sidebarPath: './sidebars.ts',
-          editUrl: 'https://github.com/Zozi96/spoor/tree/main/website/',
+          breadcrumbs: false,
         },
         blog: false,
         theme: {
@@ -146,7 +156,7 @@ const config: Config = {
           ],
         },
       ],
-      copyright: `spoor is MIT licensed. Built with Blood, a pre-alpha language by Anomaly.`,
+      copyright: `spoor is MIT licensed. Built with Blood, a pre-alpha language by Anomaly. Made by <a href="https://github.com/Zozi96" target="_blank" rel="noopener noreferrer author">Zozimo Fernández (Zozi96)</a>.`,
     },
     prism: {
       theme: bloodSheetPrismLightTheme,

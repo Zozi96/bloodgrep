@@ -936,6 +936,14 @@ a.sp-stamp:active::before {
   text-align: center;
 }
 
+.footer .sp-colophon-copy a {
+  color: inherit;
+}
+
+.footer .sp-colophon-copy a:hover {
+  color: var(--sp-ink-1);
+}
+
 /* ==========================================================================
    Navbar & Mobile Sidebar Drawer
    IMPORTANT: Never set backdrop-filter, filter, or transform on .navbar itself,
@@ -1236,12 +1244,6 @@ a.sp-stamp:active::before {
   text-decoration-color: var(--sp-red);
 }
 
-.breadcrumbs__link {
-  --ifm-breadcrumb-item-background-active: transparent;
-  font-size: 0.875rem;
-  border-radius: 4px;
-}
-
 .theme-doc-markdown {
   --ifm-h1-font-size: clamp(2.75rem, 2rem + 3.2vw, 4.5rem);
   --ifm-h2-font-size: 1.75rem;
@@ -1401,6 +1403,11 @@ a.sp-stamp:active::before {
   font-size: 1.25rem;
   font-weight: 700;
   color: var(--sp-ink-1);
+}
+
+.pagination-nav__link .pagination-nav__label::before,
+.pagination-nav__link .pagination-nav__label::after {
+  content: none;
 }
 
 .pagination-nav__link:is(:hover, :focus-visible) :is(.pagination-nav__sublabel, .pagination-nav__label) {

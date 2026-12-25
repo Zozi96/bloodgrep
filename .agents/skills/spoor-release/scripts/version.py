@@ -70,7 +70,7 @@ TARGETS = {
 }
 # Files where older versions are history, not drift.
 HISTORY = ("CHANGELOG.md", "BENCHMARKS.md", "REPORT.md", "bench/", "docs/adr/",
-           "evals/", "website/package-lock.json")
+           "evals/", "website/data/benchmarks/", "website/package-lock.json")
 
 
 def die(message):

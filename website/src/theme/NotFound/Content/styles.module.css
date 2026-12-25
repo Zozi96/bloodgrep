@@ -1,0 +1,27 @@
+.page {
+  width: 100%;
+  max-width: 76rem;
+  margin: 0 auto;
+  padding: clamp(3rem, 10vw, 7rem) 1.25rem 4rem;
+  font-size: 1.125rem;
+}
+
+.page h1 {
+  font-family: var(--sp-font-display);
+  font-size: clamp(3rem, 11vw, 7.5rem);
+  font-weight: 400;
+  line-height: 1.08;
+  text-transform: uppercase;
+  text-wrap: balance;
+}
+
+.page p {
+  margin-bottom: 0.4rem;
+  color: var(--sp-ink-2);
+}
+
+.page a {
+  color: var(--sp-red-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

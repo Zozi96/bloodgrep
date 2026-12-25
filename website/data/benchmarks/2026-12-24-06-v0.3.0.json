@@ -1,0 +1,399 @@
+{
+  "schema": "spoor.bench/v1",
+  "title": "spoor 0.3.0 against more tools",
+  "date": "2026-12-24",
+  "release": "0.3.0",
+  "build": "spoor 0.3.0 (b45bb3a), Blood 0.0.22",
+  "machine": "AMD EPYC, 4 vCPUs (shared), 7.8 GiB RAM, Linux x86-64",
+  "method": "Median of 7 runs after 1 warmup, warm cache, file names only (-l). GNU grep is the median of 3. ripgrep 14.1.0, bgrep 0.1.9, tgrep 1.3.3, CodeGraph 1.6.7.",
+  "source": "v030-benchmarks-post-merge-verification-2026-12-24",
+  "corpora": {
+    "django": {"label": "Django", "detail": "7,109 files, 110 MB"},
+    "synthetic": {"label": "Synthetic 51k", "detail": "51,008 files, 168 MB"},
+    "large7k": {"label": "Polyglot 7k", "detail": "7,000 generated files in 5 languages"},
+    "small500": {"label": "Polyglot 500", "detail": "500 generated files in 5 languages"}
+  },
+  "tables": [
+    {
+      "id": "search-django",
+      "topic": "search",
+      "title": "Django, five queries",
+      "corpus": "django",
+      "unit": "ms",
+      "scale": "row",
+      "race": true,
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"},
+        {"id": "rg", "label": "ripgrep", "tool": "ripgrep"},
+        {"id": "bgrep", "label": "bgrep", "tool": "bgrep"},
+        {"id": "grep", "label": "grep -r", "tool": "grep"},
+        {"id": "git-grep", "label": "git grep", "tool": "git grep"},
+        {"id": "tgrep", "label": "tgrep", "tool": "tgrep", "note": "Prints every matching line instead of file names, so its times are not like for like."}
+      ],
+      "rows": [
+        {"label": "Q1 needle", "query": "class QuerySet", "files": 4, "values": {"spoor": 2.94, "rg": 183.23, "bgrep": 117.77, "grep": 348.6, "git-grep": 123.34, "tgrep": 11.24}},
+        {"label": "Q2 regex", "query": "def [a-z_]+_handler", "files": 37, "values": {"spoor": 3.53, "rg": 193.64, "bgrep": 108.36, "grep": 319.45, "git-grep": 618.53, "tgrep": 16.0}},
+        {"label": "Q3 broad", "query": "from django", "files": 2300, "values": {"spoor": 9.59, "rg": 203.14, "bgrep": 176.49, "grep": 318.77, "git-grep": 122.53, "tgrep": 148.15}},
+        {"label": "Q4 no literal", "query": "[0-9]{4}", "files": 2766, "values": {"spoor": 10.83, "rg": 202.87, "bgrep": 118.95, "grep": 361.19, "git-grep": 215.89, "tgrep": 390.67}},
+        {"label": "Q5 fixed", "query": "def get", "files": 468, "values": {"spoor": 3.92, "rg": 187.52, "bgrep": 221.14, "grep": 325.98, "git-grep": 125.07, "tgrep": 45.09}}
+      ]
+    },
+    {
+      "id": "search-synthetic",
+      "topic": "search",
+      "title": "Synthetic 51k, five queries",
+      "corpus": "synthetic",
+      "unit": "ms",
+      "scale": "row",
+      "race": true,
+      "note": "The corpus is not a git repository, so `git grep` does not apply.",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"},
+        {"id": "rg", "label": "ripgrep", "tool": "ripgrep"},
+        {"id": "bgrep", "label": "bgrep", "tool": "bgrep"},
+        {"id": "grep", "label": "grep -r", "tool": "grep"},
+        {"id": "tgrep", "label": "tgrep", "tool": "tgrep", "note": "Prints every matching line instead of file names, so its times are not like for like."}
+      ],
+      "rows": [
+        {"label": "Q1 needle", "query": "ZQX_NEEDLE_SYMBOL", "files": 6, "values": {"spoor": 2.98, "rg": 781.04, "bgrep": 606.31, "grep": 933.28, "tgrep": 25.76}},
+        {"label": "Q2 regex", "query": "fn [a-z_]+_handler", "files": 1021, "values": {"spoor": 4.47, "rg": 780.63, "bgrep": 600.94, "grep": 979.08, "tgrep": 63.27}},
+        {"label": "Q3 ubiquitous", "query": "compute_total", "files": 51006, "values": {"spoor": 90.86, "rg": 1500.2, "bgrep": 592.88, "grep": 702.45, "tgrep": 1978.14}},
+        {"label": "Q4 no literal", "query": "[0-9]{4}", "files": 51006, "values": {"spoor": 90.36, "rg": 1381.85, "bgrep": 510.59, "grep": 725.58, "tgrep": 2262.94}},
+        {"label": "Q5 fixed", "query": "// def fake(", "files": 0, "values": {"spoor": 2.6, "rg": 699.49, "bgrep": 588.41, "grep": 826.94, "tgrep": 25.33}}
+      ]
+    },
+    {
+      "id": "search-large7k",
+      "topic": "search",
+      "title": "Polyglot 7k, five queries",
+      "corpus": "large7k",
+      "unit": "ms",
+      "scale": "row",
+      "race": true,
+      "columns": [
+        {"id": "daemon", "label": "spoor", "tool": "spoor"},
+        {"id": "disk", "label": "spoor, no daemon", "tool": "spoor"},
+        {"id": "scan", "label": "spoor, no index", "tool": "spoor"},
+        {"id": "rg", "label": "ripgrep", "tool": "ripgrep"}
+      ],
+      "rows": [
+        {"label": "Q1 needle", "query": "ZQX_NEEDLE_SYMBOL", "files": 5, "values": {"daemon": 4.13, "disk": 3.13, "scan": 132.25, "rg": 85.51}},
+        {"label": "Q2 regex", "query": "(def|fn|function|func) [a-z_]+_handler", "files": 140, "values": {"daemon": 3.25, "disk": 4.17, "scan": 94.6, "rg": 95.15}},
+        {"label": "Q3 broad", "query": "compute_total", "files": 7000, "values": {"daemon": 14.1, "disk": 93.54, "scan": 89.41, "rg": 111.44}},
+        {"label": "Q4 no literal", "query": "[0-9]{4}", "files": 7000, "values": {"daemon": 11.65, "disk": 79.97, "scan": 88.77, "rg": 198.02}},
+        {"label": "Q5 no match", "query": "// def fake(", "files": 0, "values": {"daemon": 6.03, "disk": 3.13, "scan": 92.51, "rg": 118.69}}
+      ]
+    },
+    {
+      "id": "search-small500",
+      "topic": "search",
+      "title": "Polyglot 500, five queries",
+      "corpus": "small500",
+      "unit": "ms",
+      "scale": "row",
+      "race": true,
+      "columns": [
+        {"id": "daemon", "label": "spoor", "tool": "spoor"},
+        {"id": "disk", "label": "spoor, no daemon", "tool": "spoor"},
+        {"id": "scan", "label": "spoor, no index", "tool": "spoor"},
+        {"id": "rg", "label": "ripgrep", "tool": "ripgrep"}
+      ],
+      "rows": [
+        {"label": "Q1 needle", "query": "ZQX_NEEDLE_SYMBOL", "files": 5, "values": {"daemon": 2.99, "disk": 3.63, "scan": 11.44, "rg": 13.07}},
+        {"label": "Q2 regex", "query": "(def|fn|function|func) [a-z_]+_handler", "files": 10, "values": {"daemon": 3.73, "disk": 3.54, "scan": 10.21, "rg": 11.09}},
+        {"label": "Q3 broad", "query": "compute_total", "files": 500, "values": {"daemon": 3.88, "disk": 7.42, "scan": 8.29, "rg": 10.98}},
+        {"label": "Q4 no literal", "query": "[0-9]{4}", "files": 500, "values": {"daemon": 3.22, "disk": 6.3, "scan": 6.82, "rg": 10.88}},
+        {"label": "Q5 no match", "query": "// def fake(", "files": 0, "values": {"daemon": 2.59, "disk": 2.38, "scan": 6.28, "rg": 9.91}}
+      ]
+    },
+    {
+      "id": "find-files",
+      "topic": "search",
+      "title": "Listing files by name",
+      "unit": "ms",
+      "scale": "row",
+      "columns": [
+        {"id": "spoor", "label": "spoor files", "tool": "spoor"},
+        {"id": "find", "label": "find", "tool": "find"}
+      ],
+      "rows": [
+        {"label": "Polyglot 500", "values": {"spoor": 3.47, "find": 3.25}},
+        {"label": "Polyglot 7k", "values": {"spoor": 13.42, "find": 10.16}}
+      ]
+    },
+    {
+      "id": "index-django",
+      "topic": "index",
+      "title": "Django",
+      "corpus": "django",
+      "scale": "row",
+      "note": "spoor now builds its code graph in the same pass, which makes the cold build slower ([issue #13](https://github.com/Zozi96/spoor/issues/13)). The size includes the graph.",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"},
+        {"id": "tgrep", "label": "tgrep", "tool": "tgrep"}
+      ],
+      "rows": [
+        {"label": "Cold build", "id": "cold_build", "unit": "ms", "values": {"spoor": 5374.6, "tgrep": 2173.2}},
+        {"label": "Index size", "id": "index_size", "unit": "bytes", "values": {"spoor": 12391099, "tgrep": 43363429}}
+      ]
+    },
+    {
+      "id": "index-synthetic",
+      "topic": "index",
+      "title": "Synthetic 51k",
+      "corpus": "synthetic",
+      "scale": "row",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"},
+        {"id": "tgrep", "label": "tgrep", "tool": "tgrep"}
+      ],
+      "rows": [
+        {"label": "Cold build", "id": "cold_build", "unit": "ms", "values": {"spoor": 6026.0, "tgrep": 4680.6}},
+        {"label": "Index size", "id": "index_size", "unit": "bytes", "values": {"spoor": 14716151, "tgrep": 136809338}}
+      ]
+    },
+    {
+      "id": "codegraph",
+      "topic": "graph",
+      "title": "Against CodeGraph, Django",
+      "scale": "row",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"},
+        {"id": "codegraph", "label": "CodeGraph", "tool": "CodeGraph"}
+      ],
+      "rows": [
+        {"label": "Cold index build", "unit": "ms", "values": {"spoor": 7994.0, "codegraph": 134098.2}},
+        {"label": "Index size", "unit": "bytes", "values": {"spoor": 12375830, "codegraph": 185872613}},
+        {"label": "No-change sync / re-index", "unit": "ms", "values": {"spoor": 44.9, "codegraph": 3667.5}},
+        {"label": "QuerySet search", "unit": "ms", "values": {"spoor": 4.25, "codegraph": 600.59}},
+        {"label": "explore QuerySet", "unit": "ms", "values": {"spoor": 3.72, "codegraph": 723.97}},
+        {"label": "explore QuerySet, output", "unit": "bytes", "values": {"spoor": 1855, "codegraph": 8130}},
+        {"label": "impact QuerySet", "unit": "ms", "values": {"spoor": 6.02, "codegraph": 750.5}},
+        {"label": "impact QuerySet, output", "unit": "bytes", "values": {"spoor": 5781, "codegraph": 1670845}},
+        {"label": "callers get_response", "unit": "ms", "values": {"spoor": 104.85, "codegraph": 579.25}},
+        {"label": "callers get_response, output", "unit": "bytes", "values": {"spoor": 4363, "codegraph": 97748}}
+      ]
+    },
+    {
+      "id": "graph-build",
+      "topic": "graph",
+      "title": "Building the graph, Polyglot 7k",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"}
+      ],
+      "rows": [
+        {"label": "Cold build, graph included", "unit": "ms", "values": {"spoor": 308.2}},
+        {"label": "Search index", "unit": "bytes", "values": {"spoor": 769040}},
+        {"label": "Graph", "unit": "bytes", "values": {"spoor": 1207637}},
+        {"label": "Both", "unit": "bytes", "values": {"spoor": 1976677}},
+        {"label": "`spoor status`", "unit": "ms", "values": {"spoor": 23.51}},
+        {"label": "Daemon memory (VmRSS)", "unit": "kB", "values": {"spoor": 17720}},
+        {"label": "Daemon memory (RssAnon)", "unit": "kB", "values": {"spoor": 10692}},
+        {"label": "Live graph equals a full rebuild after 7 kinds of edit", "values": {"spoor": "7 of 7"}}
+      ]
+    },
+    {
+      "id": "graph-queries",
+      "topic": "graph",
+      "title": "Graph queries over MCP, Polyglot 7k",
+      "scale": "column",
+      "columns": [
+        {"id": "ms", "label": "Median", "unit": "ms"},
+        {"id": "range", "label": "Min–max (ms)"},
+        {"id": "bytes", "label": "Output", "unit": "bytes"},
+        {"id": "tok", "label": "Tokens", "unit": "tokens"}
+      ],
+      "rows": [
+        {"label": "explore", "values": {"ms": 0.64, "range": "0.55–1.05", "bytes": 833, "tok": 209}},
+        {"label": "impact", "values": {"ms": 0.98, "range": "0.90–1.04", "bytes": 11393, "tok": 2849}},
+        {"label": "call_path", "values": {"ms": 0.7, "range": "0.61–0.84", "bytes": 683, "tok": 171}},
+        {"label": "file_deps_cycles", "values": {"ms": 1.58, "range": "1.44–1.69", "bytes": 125, "tok": 32}},
+        {"label": "dead_code", "values": {"ms": 3.18, "range": "3.08–3.30", "bytes": 9141, "tok": 2286}},
+        {"label": "arch_map", "values": {"ms": 0.7, "range": "0.53–0.74", "bytes": 6753, "tok": 1689}}
+      ]
+    },
+    {
+      "id": "json-size",
+      "topic": "agents",
+      "title": "Tokens returned per search",
+      "note": "spoor keeps to its default 2,000-token budget; `rg -n` prints everything.",
+      "columns": [
+        {"id": "v2", "label": "spoor JSON v2", "tool": "spoor", "unit": "tokens"},
+        {"id": "v1", "label": "spoor JSON v1", "tool": "spoor", "unit": "tokens"},
+        {"id": "rg", "label": "`rg -n`", "tool": "ripgrep", "unit": "tokens"},
+        {"id": "v2b", "label": "v2 size", "tool": "spoor", "unit": "bytes"},
+        {"id": "v1b", "label": "v1 size", "tool": "spoor", "unit": "bytes"},
+        {"id": "rgb", "label": "`rg -n` size", "tool": "ripgrep", "unit": "bytes"}
+      ],
+      "rows": [
+        {"label": "needle_ZQX", "values": {"v2": 202, "v1": 383, "rg": 110, "v2b": 806, "v1b": 1531, "rgb": 440}},
+        {"label": "regex_handler", "values": {"v2": 1706, "v1": 1962, "rg": 2975, "v2b": 6821, "v1b": 7845, "rgb": 11900}},
+        {"label": "broad_helper_10", "values": {"v2": 1943, "v1": 1981, "rg": 9550, "v2b": 7769, "v1b": 7923, "rgb": 38198}}
+      ]
+    },
+    {
+      "id": "tasks",
+      "topic": "agents",
+      "title": "Fifteen tasks over MCP",
+      "columns": [
+        {"id": "spoor", "label": "spoor", "tool": "spoor"}
+      ],
+      "rows": [
+        {"label": "Tasks passed", "values": {"spoor": "15 of 15"}},
+        {"label": "Output", "unit": "tokens", "values": {"spoor": 1938}},
+        {"label": "Tool list", "unit": "tokens", "values": {"spoor": 2605}},
+        {"label": "Output and tool list", "unit": "tokens", "values": {"spoor": 4543}},
+        {"label": "Time", "unit": "ms", "values": {"spoor": 61.9}}
+      ]
+    },
+    {
+      "id": "languages-search",
+      "topic": "languages",
+      "title": "Search per project",
+      "scale": "column",
+      "note": "Indexing crashed on five projects ([issue #12](https://github.com/Zozi96/spoor/issues/12)). Searches there read every file: the results are correct but slow.",
+      "columns": [
+        {"id": "n", "label": "Needle", "unit": "ms"},
+        {"id": "nf", "label": "Files", "unit": "files"},
+        {"id": "m", "label": "Medium regex", "unit": "ms"},
+        {"id": "mf", "label": "Files", "unit": "files"},
+        {"id": "b", "label": "Broad", "unit": "ms"},
+        {"id": "bf", "label": "Files", "unit": "files"}
+      ],
+      "rows": [
+        {"label": "Laravel", "values": {"n": 7.88, "nf": 6, "m": 20.86, "mf": 963, "b": 19.39, "bf": 2934}},
+        {"label": "Tokio", "values": {"n": 42.04, "nf": 2, "m": 13.7, "mf": 83, "b": 10.41, "bf": 503}},
+        {"label": "FastAPI", "values": {"n": 4.77, "nf": 2, "m": 5.86, "mf": 537, "b": 8.13, "bf": 1009}},
+        {"label": "Bash-it", "values": {"n": 3.41, "nf": 2, "m": 9.64, "mf": 176, "b": 11.05, "bf": 154}},
+        {"label": "Rails", "values": {"n": 11.26, "nf": 2, "m": 78.07, "mf": 239, "b": 18.92, "bf": 1333}},
+        {"label": "Next.js", "values": {"n": 4.65, "nf": 1, "m": 116.99, "mf": 5298, "b": 12.39, "bf": 747}},
+        {"label": "Kubernetes", "values": {"n": 106.39, "nf": 1, "m": 101.82, "mf": 4621, "b": 194.32, "bf": 19514}},
+        {"label": "Spring Boot", "values": {"n": 5.03, "nf": 26, "m": 17.18, "mf": 2664, "b": 80.49, "bf": 10236}},
+        {"label": "Linux, no index", "values": {"n": 15214.36, "nf": 11, "m": 11100.12, "mf": 2264, "b": 9496.6, "bf": 42323}},
+        {"label": "PowerShell, no index", "values": {"n": 196.94, "nf": 1, "m": 215.99, "mf": 121, "b": 204.85, "bf": 256}},
+        {"label": "ASP.NET Core, no index", "values": {"n": 381.24, "nf": 11, "m": 381.81, "mf": 4484, "b": 381.0, "bf": 11086}},
+        {"label": "Blood, no index", "values": {"n": 263.05, "nf": 1, "m": 379.35, "mf": 2111, "b": 500.23, "bf": 5648}},
+        {"label": "LLVM, no index", "values": {"n": "did not finish", "nf": null, "m": null, "mf": null, "b": null, "bf": null}}
+      ]
+    },
+    {
+      "id": "languages-index",
+      "topic": "languages",
+      "title": "Index per project",
+      "scale": "column",
+      "note": "Indexing crashed on five projects ([issue #12](https://github.com/Zozi96/spoor/issues/12)).",
+      "columns": [
+        {"id": "files", "label": "Files", "unit": "files"},
+        {"id": "build", "label": "Cold build", "unit": "ms"},
+        {"id": "noop", "label": "Re-index, no changes", "unit": "ms"},
+        {"id": "base", "label": "Search index", "unit": "bytes"},
+        {"id": "graph", "label": "Graph", "unit": "bytes"},
+        {"id": "both", "label": "Both", "unit": "bytes"}
+      ],
+      "rows": [
+        {"label": "Laravel (PHP)", "values": {"files": 3559, "build": 10991.0, "noop": 100.1, "base": 2840331, "graph": 5472653, "both": 8312984}},
+        {"label": "Tokio (Rust)", "values": {"files": 903, "build": 1785.7, "noop": 62.5, "base": 1163618, "graph": 1696451, "both": 2860069}},
+        {"label": "FastAPI (Python)", "values": {"files": 3309, "build": 3481.9, "noop": 94.1, "base": 6087589, "graph": 847369, "both": 6934958}},
+        {"label": "Bash-it (Bash)", "values": {"files": 503, "build": 486.4, "noop": 17.2, "base": 860577, "graph": 66781, "both": 927358}},
+        {"label": "Rails (Ruby)", "values": {"files": 5086, "build": 8086.3, "noop": 187.9, "base": 5958288, "graph": 5177589, "both": 11135877}},
+        {"label": "Next.js (TS)", "values": {"files": 37797, "build": 21192.2, "noop": 1788.6, "base": 18488160, "graph": 11380999, "both": 29869159}},
+        {"label": "Kubernetes (Go)", "values": {"files": 32126, "build": 50187.0, "noop": 1061.2, "base": 26875784, "graph": 36418697, "both": 63294481}},
+        {"label": "Spring Boot (Java)", "values": {"files": 12013, "build": 12267.8, "noop": 428.5, "base": 8486417, "graph": 12862114, "both": 21348531}},
+        {"label": "PowerShell (C#)", "values": {"files": 4581, "build": "crash", "noop": null, "base": null, "graph": null, "both": null}},
+        {"label": "ASP.NET Core (C#)", "values": {"files": 17846, "build": "crash", "noop": null, "base": null, "graph": null, "both": null}},
+        {"label": "Linux (C)", "values": {"files": 98360, "build": "crash", "noop": null, "base": null, "graph": null, "both": null}},
+        {"label": "LLVM (C++)", "values": {"files": 196153, "build": "crash", "noop": null, "base": null, "graph": null, "both": null}},
+        {"label": "Blood", "values": {"files": 7443, "build": "crash", "noop": null, "base": null, "graph": null, "both": null}}
+      ]
+    },
+    {
+      "id": "latency",
+      "topic": "versions",
+      "title": "Search latency, 0.2.0 against 0.3.0",
+      "unit": "ms",
+      "scale": "row",
+      "note": "Same machine, runs interleaved. Broad queries got slower ([issue #14](https://github.com/Zozi96/spoor/issues/14)).",
+      "columns": [
+        {"id": "old", "label": "spoor 0.2.0", "tool": "spoor"},
+        {"id": "new", "label": "spoor 0.3.0", "tool": "spoor"}
+      ],
+      "rows": [
+        {"label": "Django Q1", "query": "class QuerySet", "files": 4, "values": {"old": 3.35, "new": 2.94}},
+        {"label": "Django Q2", "query": "def [a-z_]+_handler", "files": 37, "values": {"old": 3.65, "new": 3.53}},
+        {"label": "Django Q3", "query": "from django", "files": 2300, "values": {"old": 7.73, "new": 9.59}},
+        {"label": "Django Q4", "query": "[0-9]{4}", "files": 2766, "values": {"old": 13.61, "new": 10.83}},
+        {"label": "Django Q5", "query": "def get", "files": 468, "values": {"old": 4.17, "new": 3.92}},
+        {"label": "Synthetic 51k Q1", "query": "ZQX_NEEDLE_SYMBOL", "files": 6, "values": {"old": 2.83, "new": 2.98}},
+        {"label": "Synthetic 51k Q2", "query": "fn [a-z_]+_handler", "files": 1021, "values": {"old": 4.17, "new": 4.47}},
+        {"label": "Synthetic 51k Q3", "query": "compute_total", "files": 51006, "values": {"old": 78.58, "new": 90.86}},
+        {"label": "Synthetic 51k Q4", "query": "[0-9]{4}", "files": 51006, "values": {"old": 84.55, "new": 90.36}},
+        {"label": "Synthetic 51k Q5", "query": "// def fake(", "files": 0, "values": {"old": 2.51, "new": 2.6}}
+      ]
+    },
+    {
+      "id": "guardrails",
+      "topic": "versions",
+      "title": "Limits checked for 0.3.0",
+      "columns": [
+        {"id": "a", "label": "0.2.0, as published", "tool": "spoor"},
+        {"id": "b", "label": "0.3.0, next to a 0.2.0 binary", "tool": "spoor"},
+        {"id": "limit", "label": "Limit"},
+        {"id": "status", "label": "Status"}
+      ],
+      "rows": [
+        {"label": "Index size, base only — Django", "values": {"a": "7,184,930 B", "b": "7,230,412 B vs 0.2.0 binary's 7,184,939 B (+0.6%)", "limit": "≤ +20%", "status": "PASS"}},
+        {"label": "Index size, base only — Synthetic 51k", "values": {"a": "6,081,959 B", "b": "6,085,318 B vs 6,081,970 B (+0.1%)", "limit": "≤ +20%", "status": "PASS"}},
+        {"label": "Index size, with `graph.bgi` — Django", "values": {"a": "7,184,930 B", "b": "12,391,099 B (+72.5%) (graph = 5,160,687 B)", "limit": "≤ +20%", "status": "FAIL — new artifact, see note"}},
+        {"label": "Index size, with `graph.bgi` — Synthetic 51k", "values": {"a": "6,081,959 B", "b": "14,716,151 B (+142.0%) (graph = 8,630,833 B)", "limit": "≤ +20%", "status": "FAIL — new artifact, see note"}},
+        {"label": "Cold build — Django", "values": {"a": "368.1 ms", "b": "5,374.6 ms vs 731.1 ms for the 0.2.0 binary on this VM", "limit": "≤ +15%", "status": "FAIL (issue #13)"}},
+        {"label": "Cold build — Synthetic 51k", "values": {"a": "943.4 ms", "b": "6,026.0 ms vs 2,088.1 ms for the 0.2.0 binary on this VM", "limit": "≤ +15%", "status": "FAIL (issue #13)"}},
+        {"label": "No-change re-index — Django", "values": {"a": "91.3 ms", "b": "44.9 ms", "limit": "≤ 250 ms", "status": "PASS"}},
+        {"label": "No-change re-index — Synthetic 51k", "values": {"a": "208.7 ms", "b": "243.0 ms", "limit": "≤ 250 ms", "status": "PASS (close to limit)"}},
+        {"label": "Daemon idle RSS", "values": {"a": "`VmRSS` 5,088 kB (`RssAnon` 1,284 kB)", "b": "`VmRSS` 7,328 kB (`RssAnon` 1,656 kB) per `bench_v020.py`; 17,720 kB `VmRSS` on the 7k corpus per `bench_v03.py`", "limit": "≤ +1 MB vs v0.1.0", "status": "see note"}}
+      ]
+    },
+    {
+      "id": "edits",
+      "topic": "versions",
+      "title": "Structured edits and deletions",
+      "columns": [
+        {"id": "ok", "label": "Result"},
+        {"id": "ms", "label": "Time", "unit": "ms"},
+        {"id": "tok", "label": "Tokens", "unit": "tokens"},
+        {"id": "note", "label": "What was checked"}
+      ],
+      "rows": [
+        {"label": "rename_dry_run", "values": {"ok": "PASS", "ms": 3.95, "tok": null, "note": "nothing written to disk"}},
+        {"label": "rename_apply", "values": {"ok": "PASS", "ms": 3.58, "tok": null, "note": ""}},
+        {"label": "edit_symbol", "values": {"ok": "PASS", "ms": 1.23, "tok": null, "note": ""}},
+        {"label": "atomic_rollback", "values": {"ok": "PASS", "ms": 0.28, "tok": null, "note": "refused a stale hash and kept the file"}},
+        {"label": "deletion_dangling_detection", "values": {"ok": "PASS", "ms": 4.19, "tok": null, "note": ""}}
+      ]
+    },
+    {
+      "id": "tests",
+      "topic": "versions",
+      "title": "Test suites",
+      "note": "The failures as root are tests that need permission errors, which root never gets.",
+      "columns": [
+        {"id": "root", "label": "As root"},
+        {"id": "user", "label": "As a normal user"}
+      ],
+      "rows": [
+        {"label": "`blood test`", "values": {"root": "246/247 passed — 1 failure (see root artifacts)", "user": "single failing case not re-run standalone (see note)"}},
+        {"label": "`tests/test_cli.sh ./spoor`", "values": {"root": "200 ok, 10 FAIL (see root artifacts)", "user": "210 ok, 0 FAIL — ALL CLI TESTS PASSED (user `nobody`)"}},
+        {"label": "`tests/test_wave1_v030.py`", "values": {"root": "ALL WAVE 1C E2E CHECKS PASSED", "user": null}},
+        {"label": "`tests/test_wave2_v030.py`", "values": {"root": "ALL WAVE 2 E2E CHECKS PASSED", "user": null}},
+        {"label": "`tests/test_wave3_v030.py`", "values": {"root": "ALL WAVE 3 E2E CHECKS PASSED (incl. 7-mutation consistency, 7k guardrails)", "user": null}},
+        {"label": "`tests/test_wave4_v030.py`", "values": {"root": "ALL WAVE 4 E2E CHECKS PASSED", "user": null}},
+        {"label": "`tests/test_symbols.py`", "values": {"root": "ALL SYMBOL TESTS PASSED", "user": null}},
+        {"label": "`tests/test_refs.py`", "values": {"root": "ALL REF TESTS PASSED", "user": null}},
+        {"label": "`tests/test_session.py`", "values": {"root": "ALL SESSION TESTS PASSED (1,242 references in 630 searches, none wrong)", "user": null}},
+        {"label": "`tests/test_explore.py`", "values": {"root": "ALL EXPLORE TESTS PASSED", "user": null}},
+        {"label": "`tests/test_integrations.py`", "values": {"root": "ALL INTEGRATION TESTS PASSED", "user": null}},
+        {"label": "`tests/test_e2e_v020.sh`", "values": {"root": "PASS=28 FAIL_FLAG=0 — ALL E2E V020 PASSED", "user": null}},
+        {"label": "`tests/test_install.sh`", "values": {"root": "ALL INSTALL TESTS PASSED (isolated temp HOME/prefix; no real state touched)", "user": null}}
+      ]
+    }
+  ]
+}

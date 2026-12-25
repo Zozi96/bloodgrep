@@ -40,7 +40,7 @@ test "confidence names, ranks, and pack_line_conf roundtrip" {
 }
 
 test "build_graph_in roundtrip resolves imports, inherits, calls, and all confidences" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-graph")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let idx_dir: str = "${tmp.path()}/idx"
@@ -228,7 +228,7 @@ test "multi-language import resolver handles JS/TS, Rust, Go, Java, C/C++, and B
 }
 
 test "corrupt, truncated, and mismatched base_tag graph files are rejected" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-graph-bad")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let idx_dir: str = "${tmp.path()}/idx"
@@ -288,7 +288,7 @@ test "corrupt, truncated, and mismatched base_tag graph files are rejected" {
 }
 
 test "GraphOverlay add, replace, tombstone, and persist_in merge deterministically" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-graph-ov")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let idx_dir: str = "${tmp.path()}/idx"
@@ -467,10 +467,27 @@ test "graph.bgi encoding is deterministic and compact" {
     let (bytes_b, _stats_b) = encode_graph(55u64, 2000u64, files_b)
     assert bytes_a.len() == bytes_b.len()
     assert std.bytes.eq(bytes_a.view_of(), bytes_b.view_of())
+    provide { std.tasks.PoolTasks } {
+        let (bytes_c, _stats_c) = encode_graph_parallel(55u64, 2000u64, files_b)
+        assert std.bytes.eq(bytes_a.view_of(), bytes_c.view_of())
+    }
     assert stats_a.files == 200u64
     assert stats_a.defs == 1000u64
     assert stats_a.file_deps == 200u64
     assert stats_a.calls == 800u64
     // Compactness check: 200 files + 1000 defs + 1000 edges + interned strings << 100 KB.
     assert stats_a.bytes < 100000u64
+}
+
+test "norm_rel_path and tail_segments" {
+    let cases: [(str, str); 12] = [
+        ("a/b.c", "a/b.c"), ("a", "a"), ("", ""), (".", ""), ("./a", "a"), ("a/./b", "a/b"),
+        ("a/../b", "b"), ("../a", ""), ("/a//b/", "a/b"), ("a\\b", "a/b"), (".hidden/..x", ".hidden/..x"), ("a/..", ""),
+    ]
+    for (raw, want) in cases { assert norm_rel_path(raw) == want }
+    assert tail_segments("a/b/c/d", 2u64) == "c/d"
+    assert tail_segments("a/b/c", 3u64) == "a/b/c"
+    assert tail_segments("a/b", 3u64) == ""
+    assert tail_segments("a", 1u64) == "a"
+    assert tail_segments("", 1u64) == ""
 }

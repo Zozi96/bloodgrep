@@ -566,6 +566,6 @@ priv fn in_value(d: [u8], from: u64) -> bool {
 }
 
 priv fn one_of(word: [u8], words: [str]) -> bool {
-    for w in words { if std.bytes.eq(word, w) { return true } }
+    for w in words { if w.len() == word.len && std.bytes.eq(word, w) { return true } }
     false
 }

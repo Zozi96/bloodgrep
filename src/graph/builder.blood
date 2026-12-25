@@ -65,8 +65,22 @@ pub struct GraphBuilt {
 
 // ---------------- path normalization & slicing ----------------
 
+/// Is there nothing to do for `norm_rel_path`?
+priv fn is_normal_path(b: [u8]) -> bool {
+    let start: u64 = 0u64
+    for i in 0u64..b.len + 1u64 {
+        if i < b.len && b[i] == '\\' { return false }
+        if i < b.len && b[i] != '/' { continue }
+        let len: u64 = i - start
+        if len == 0u64 || b[start] == '.' && (len == 1u64 || len == 2u64 && b[start + 1u64] == '.') { return false }
+        start = i + 1u64
+    }
+    true
+}
+
 priv fn norm_rel_path(raw: str) -> str {
     if raw.len() == 0u64 { return "" }
+    if is_normal_path(std.bytes.of_str(raw)) { return raw.clone() }
     let b: [u8] = std.bytes.of_str(raw)
     let parts: Vec<str> = []
     let i: u64 = 0u64
@@ -148,13 +162,19 @@ priv fn strip_ext(path: str) -> str {
     }
 }
 
+/// The last `n` segments of a normalized path; empty if it has fewer.
 priv fn tail_segments(path_no_ext: str, n: u64) -> str {
-    let segs: Vec<str> = split_segments(path_no_ext)
-    if segs.len() < n { return "" }
-    let start: u64 = segs.len() - n
-    let slice: Vec<str> = []
-    for i in start..segs.len() { slice.push(segs[i].clone()) }
-    join_parts(slice, "/")
+    let b: [u8] = std.bytes.of_str(path_no_ext)
+    let left: u64 = n
+    let i: u64 = b.len
+    while i > 0u64 {
+        if b[i - 1u64] == '/' {
+            left -= 1u64
+            if left == 0u64 { return std.text.from_utf8_slice(b[i..b.len]) ?? "" }
+        }
+        i -= 1u64
+    }
+    if left == 1u64 && b.len > 0u64 { path_no_ext.clone() } else { "" }
 }
 
 priv fn is_barrel_stem(stem: str) -> bool {
@@ -185,30 +205,24 @@ priv fn record_unique(mut m: Map<str, u32>, key: str, fid: u32) {
     }
 }
 
-priv fn push_capped_def(
-    mut table: Map<str, Vec<u32>>,
-    mut overflow: Set<str>,
-    key: str,
-    def_id: u32,
-) {
-    if key.len() == 0u64 || overflow.contains(key) { return }
-    match table.lookup(key) {
-        .None => table.insert(key.clone(), [def_id]),
-        .Some(existing) => {
-            if existing.len() >= NAME_MATCH_FANOUT_CAP {
-                let _ = overflow.insert(key.clone())
-                let _ = table.remove(key)
-            } else {
-                let next: Vec<u32> = existing.clone()
-                next.push(def_id)
-                table.insert(key.clone(), move next)
-            }
-        },
-    }
-}
-
 // ---------------- resolver indices ----------------
 
+/// What resolving asks about a definition, with its names as numbers.
+@derive(Copy)
+priv struct DefKey {
+    file: u32,
+    name: u32,
+    enclosing: u32,
+    line: u32,
+    end_line: u32,
+    is_type: bool,
+}
+
+/// The number of a name that no definition has.
+priv const NO_NAME: u32 = 0xFFFF_FFFFu32
+
+/// Files by path, and definitions by name. Add all files and definitions,
+/// then `seal` it, and then ask.
 priv struct ResolverIndex {
     path_to_fid: Map<str, u32>,
     stem_to_fid: Map<str, u32>,
@@ -218,14 +232,24 @@ priv struct ResolverIndex {
     base_name_to_fid: Map<str, u32>,
     dir_index_to_fid: Map<str, u32>,
     dir_files: Map<str, Vec<u32>>,
-    fid_to_defs: Map<u32, Vec<u32>>,
-    name_to_defs: Map<str, Vec<u32>>,
-    name_overflow: Set<str>,
-    qual_to_defs: Map<str, Vec<u32>>,
-    qual_overflow: Set<str>,
+    /// Names and enclosing names of definitions; the empty one is 0.
+    names: Map<str, u32>,
+    /// By `def_id`.
+    keys: Vec<DefKey>,
+    /// `by_file[name_off[n]..name_off[n + 1]]` are the definitions named `n`
+    /// in the order of `(file, def_id)`, and the same range of
+    /// `by_enclosing` has them in the order of `(enclosing, def_id)`.
+    name_off: Vec<u32>,
+    by_file: Vec<u32>,
+    by_enclosing: Vec<u32>,
+    /// The definitions of file `f` are `file_defs[lo..hi]`.
+    file_span: Map<u32, (u32, u32)>,
+    file_defs: Vec<u32>,
 }
 
 priv fn ResolverIndex.new() -> ResolverIndex {
+    let names: Map<str, u32> = Map.new()
+    names.insert("", 0u32)
     ResolverIndex {
         path_to_fid: Map.new(),
         stem_to_fid: Map.new(),
@@ -235,18 +259,19 @@ priv fn ResolverIndex.new() -> ResolverIndex {
         base_name_to_fid: Map.new(),
         dir_index_to_fid: Map.new(),
         dir_files: Map.new(),
-        fid_to_defs: Map.new(),
-        name_to_defs: Map.new(),
-        name_overflow: Set.new(),
-        qual_to_defs: Map.new(),
-        qual_overflow: Set.new(),
+        names: move names,
+        keys: [],
+        name_off: [],
+        by_file: [],
+        by_enclosing: [],
+        file_span: Map.new(),
+        file_defs: [],
     }
 }
 
 priv fn ResolverIndex.add_file(mut idx: ResolverIndex, fid: u32, raw_rel: str) {
     let rel: str = norm_rel_path(raw_rel)
     if rel.len() == 0u64 { return }
-    idx.path_to_fid.insert(rel.clone(), fid)
     let stem: str = strip_ext(rel)
     record_unique(mut idx.stem_to_fid, stem, fid)
     let t3: str = tail_segments(stem, 3u64)
@@ -256,65 +281,121 @@ priv fn ResolverIndex.add_file(mut idx: ResolverIndex, fid: u32, raw_rel: str) {
     let bname: str = base_of_rel(rel)
     let bstem: str = strip_ext(bname)
     record_unique(mut idx.base_name_to_fid, bname, fid)
-    if !is_barrel_stem(bstem) {
-        record_unique(mut idx.base_stem_to_fid, bstem, fid)
-    }
+    let barrel: bool = is_barrel_stem(bstem)
+    if !barrel { record_unique(mut idx.base_stem_to_fid, bstem, fid) }
     let dir: str = dir_of_rel(rel)
-    if is_barrel_stem(bstem) && dir.len() > 0u64 {
-        record_unique(mut idx.dir_index_to_fid, dir, fid)
-    }
+    if barrel && dir.len() > 0u64 { record_unique(mut idx.dir_index_to_fid, dir, fid) }
     if dir.len() > 0u64 {
-        match idx.dir_files.lookup(dir) {
-            .None => idx.dir_files.insert(dir, [fid]),
-            .Some(existing) => {
-                if existing.len() < DIR_FILES_CAP {
-                    let next: Vec<u32> = existing.clone()
-                    next.push(fid)
-                    idx.dir_files.insert(dir, move next)
-                }
-            },
-        }
+        let fids: Vec<u32> = idx.dir_files.remove(dir) ?? []
+        if fids.len() < DIR_FILES_CAP { fids.push(fid) }
+        idx.dir_files.insert(dir, move fids)
     }
+    idx.path_to_fid.insert(rel, fid)
 }
 
-priv fn ResolverIndex.add_def(mut idx: ResolverIndex, d: DefRec) {
-    push_capped_def(mut idx.name_to_defs, mut idx.name_overflow, d.name, d.def_id)
-    if d.enclosing.len() > 0u64 {
-        let qk: str = "${d.enclosing}.${d.name}"
-        push_capped_def(mut idx.qual_to_defs, mut idx.qual_overflow, qk, d.def_id)
-    }
+priv fn ResolverIndex.number(mut idx: ResolverIndex, name: str) -> u32 {
+    if name.len() == 0u64 { return 0u32 }
+    if idx.names.lookup(name) is .Some(n) { return n }
+    let n: u32 = idx.names.len().to_u32()
+    idx.names.insert(name.clone(), n)
+    n
 }
 
-priv fn ResolverIndex.index_file_defs(mut idx: ResolverIndex, defs: Vec<DefRec>) {
-    let slot_of: Map<u32, u64> = Map.new()
-    let order: Vec<u32> = []
-    let buckets: Vec<Vec<u32>> = []
-    for di in 0u64..defs.len() {
-        let fid: u32 = defs[di].file_id
-        let did: u32 = defs[di].def_id
-        match slot_of.lookup(fid) {
-            .Some(slot) => buckets[slot].push(did),
-            .None => {
-                let slot: u64 = buckets.len()
-                slot_of.insert(fid, slot)
-                order.push(fid)
-                buckets.push([did])
-            },
-        }
+/// Definitions come in the order of their `def_id`, without gaps.
+priv fn ResolverIndex.add_def(mut idx: ResolverIndex, file: u32, name: str, enclosing: str, kind: str, line: u32, end_line: u32) {
+    let n: u32 = idx.number(name)
+    let e: u32 = idx.number(enclosing)
+    idx.keys.push(DefKey { file: file, name: n, enclosing: e, line: line, end_line: end_line, is_type: is_type_kind(kind) })
+}
+
+/// `order` sorted by `key_of`, which gives numbers below `count`; equal ones
+/// keep their order. Also gives where each number begins.
+priv fn counting_sort(order: [u32], count: u64, key_of: |u32| -> u32) -> (Vec<u32>, Vec<u32>) {
+    let off: Vec<u32> = Vec.filled(count + 1u64, 0u32)
+    for did in order { off[key_of(did).to_u64() + 1u64] += 1u32 }
+    for k in 0u64..count { off[k + 1u64] += off[k] }
+    let next: Vec<u32> = off.clone()
+    let out: Vec<u32> = Vec.filled(order.len, 0u32)
+    for did in order {
+        let k: u64 = key_of(did).to_u64()
+        out[next[k].to_u64()] = did
+        next[k] += 1u32
     }
-    for bi in 0u64..order.len() {
-        let ids: Vec<u32> = std.mem.take(mut buckets[bi])
-        idx.fid_to_defs.insert(order[bi], move ids)
+    (move off, move out)
+}
+
+priv fn ResolverIndex.seal(mut idx: ResolverIndex) {
+    let n: u64 = idx.keys.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let sorted: bool = true
+    for i in 0u64..n {
+        order.push(i.to_u32())
+        if i > 0u64 && idx.keys[i].file < idx.keys[i - 1u64].file { sorted = false }
     }
+    let names: u64 = idx.names.len()
+    let (_e_off, by_e) = counting_sort(order.view_of(), names, { (did: u32) -> u32 => idx.keys[did.to_u64()].enclosing })
+    let (_n_off, by_enclosing) = counting_sort(by_e.view_of(), names, { (did: u32) -> u32 => idx.keys[did.to_u64()].name })
+    if !sorted { order.sort_by_key({ (did: u32) -> (u32, u32) => (idx.keys[did.to_u64()].file, did) }) }
+    let (name_off, by_file) = counting_sort(order.view_of(), names, { (did: u32) -> u32 => idx.keys[did.to_u64()].name })
+    let lo: u64 = 0u64
+    while lo < n {
+        let fid: u32 = idx.keys[order[lo].to_u64()].file
+        let hi: u64 = lo + 1u64
+        while hi < n && idx.keys[order[hi].to_u64()].file == fid { hi += 1u64 }
+        idx.file_span.insert(fid, (lo.to_u32(), hi.to_u32()))
+        lo = hi
+    }
+    idx.name_off = move name_off
+    idx.by_file = move by_file
+    idx.by_enclosing = move by_enclosing
+    idx.file_defs = move order
+}
+
+/// The number of `name`, or `NO_NAME` if no definition is called or
+/// enclosed by it.
+priv fn ResolverIndex.number_of(idx: ResolverIndex, name: str) -> u32 {
+    if name.len() == 0u64 { return 0u32 }
+    idx.names.lookup(name) ?? NO_NAME
+}
+
+/// Where the definitions called `name` are in `by_file` and `by_enclosing`.
+priv fn ResolverIndex.named(idx: ResolverIndex, name: u32) -> (u64, u64) {
+    if name == 0u32 || name == NO_NAME { return (0u64, 0u64) }
+    (idx.name_off[name.to_u64()].to_u64(), idx.name_off[name.to_u64() + 1u64].to_u64())
+}
+
+/// The part of `by_file` with the definitions in `file` called `name`.
+priv fn ResolverIndex.named_in_file(idx: ResolverIndex, name: u32, file: u32) -> (u64, u64) {
+    let (lo, hi) = idx.named(name)
+    let end: u64 = hi
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.keys[idx.by_file[mid].to_u64()].file < file { lo = mid + 1u64 } else { hi = mid }
+    }
+    let to: u64 = lo
+    while to < end && idx.keys[idx.by_file[to].to_u64()].file == file { to += 1u64 }
+    (lo, to)
+}
+
+/// The part of `by_enclosing` with the definitions of `enclosing.name`.
+/// Empty if there are more than `NAME_MATCH_FANOUT_CAP`.
+priv fn ResolverIndex.qualified(idx: ResolverIndex, enclosing: u32, name: u32) -> (u64, u64) {
+    if enclosing == 0u32 || enclosing == NO_NAME { return (0u64, 0u64) }
+    let (lo, hi) = idx.named(name)
+    let end: u64 = hi
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.keys[idx.by_enclosing[mid].to_u64()].enclosing < enclosing { lo = mid + 1u64 } else { hi = mid }
+    }
+    let to: u64 = lo
+    while to < end && idx.keys[idx.by_enclosing[to].to_u64()].enclosing == enclosing {
+        to += 1u64
+        if to - lo > NAME_MATCH_FANOUT_CAP { return (0u64, 0u64) }
+    }
+    (lo, to)
 }
 
 // ---------------- deterministic import resolution ----------------
-
-priv const PROBE_EXTS: [str; 22] = [
-    ".py", ".pyi", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
-    ".rs", ".go", ".java", ".cs", ".c", ".h", ".cpp", ".hpp", ".cc", ".hh",
-    ".rb", ".blood",
-]
 
 priv const BARREL_FILES: [str; 6] = [
     "__init__.py", "mod.rs", "index.ts", "index.tsx", "index.js", "index.jsx",
@@ -328,10 +409,8 @@ priv fn probe_exact_path(idx: ResolverIndex, candidate: str) -> Option<u32> {
         if fid != AMBIGUOUS_ID { return .Some(fid) }
         return .None
     }
-    for ext in PROBE_EXTS {
-        let with_ext: str = "$norm$ext"
-        if idx.path_to_fid.lookup(with_ext) is .Some(fid) { return .Some(fid) }
-    }
+    // No file is `norm` with an extension: `stem_to_fid` would have it.
+    if !idx.dir_index_to_fid.contains(norm) { return .None }
     for bf in BARREL_FILES {
         let bpath: str = "$norm/$bf"
         if idx.path_to_fid.lookup(bpath) is .Some(fid) { return .Some(fid) }
@@ -435,28 +514,20 @@ priv fn ascend_dir(dir: str, levels: u64) -> Option<str> {
     .Some(cur)
 }
 
-priv fn resolve_dir_with_symbol(
-    idx: ResolverIndex,
-    defs: Vec<DefRec>,
-    dir: str,
-    symbol: str,
-) -> Option<u32> {
-    let .Some(fids) = idx.dir_files.lookup(dir) else { return .None }
+priv fn resolve_dir_with_symbol(idx: ResolverIndex, dir: str, symbol: str) -> Option<u32> {
+    let .Some(fids) = idx.dir_files.get_view(dir) else { return .None }
     if fids.len() == 1u64 { return .Some(fids[0]) }
-    if symbol.len() == 0u64 { return .None }
+    let name: u32 = idx.number_of(symbol)
+    if name == 0u32 || name == NO_NAME { return .None }
     let matched: u32 = AMBIGUOUS_ID
-    for fid in fids {
-        if idx.fid_to_defs.lookup(fid) is .Some(fdefs) {
-            for did in fdefs {
-                if did.to_u64() < defs.len() && defs[did.to_u64()].name == symbol {
-                    if matched == AMBIGUOUS_ID {
-                        matched = fid
-                    } else if matched != fid {
-                        return .None
-                    }
-                    break
-                }
-            }
+    for i in 0u64..fids.len() {
+        let fid: u32 = fids[i]
+        let (lo, hi) = idx.named_in_file(name, fid)
+        if lo == hi { continue }
+        if matched == AMBIGUOUS_ID {
+            matched = fid
+        } else if matched != fid {
+            return .None
         }
     }
     if matched != AMBIGUOUS_ID { .Some(matched) } else { .None }
@@ -464,7 +535,6 @@ priv fn resolve_dir_with_symbol(
 
 priv fn resolve_import_target(
     idx: ResolverIndex,
-    defs: Vec<DefRec>,
     from_rel: str,
     lang: str,
     imp: RawImport,
@@ -560,13 +630,13 @@ priv fn resolve_import_target(
             if probe_unique_suffix(idx, "$slash/${imp.symbol}") is .Some(fid) { return .Some(fid) }
         }
         // Try directory-level package resolution (Go/Blood/Java package with unique symbol def).
-        if resolve_dir_with_symbol(idx, defs, slash, imp.symbol) is .Some(fid) { return .Some(fid) }
+        if resolve_dir_with_symbol(idx, slash, imp.symbol) is .Some(fid) { return .Some(fid) }
         if lang == "blood" {
-            if resolve_dir_with_symbol(idx, defs, "src/$slash", imp.symbol) is .Some(fid) {
+            if resolve_dir_with_symbol(idx, "src/$slash", imp.symbol) is .Some(fid) {
                 return .Some(fid)
             }
             let last: str = base_of_rel(slash)
-            if resolve_dir_with_symbol(idx, defs, "src/$last", imp.symbol) is .Some(fid) {
+            if resolve_dir_with_symbol(idx, "src/$last", imp.symbol) is .Some(fid) {
                 return .Some(fid)
             }
         }
@@ -588,14 +658,14 @@ priv fn resolve_import_target(
     let segs: Vec<str> = split_segments(norm)
     if segs.len() >= 1u64 {
         let dir_try: str = norm
-        if resolve_dir_with_symbol(idx, defs, dir_try, imp.symbol) is .Some(fid) { return .Some(fid) }
+        if resolve_dir_with_symbol(idx, dir_try, imp.symbol) is .Some(fid) { return .Some(fid) }
         if segs.len() >= 2u64 {
             let t2: str = tail_segments(norm, 2u64)
-            if resolve_dir_with_symbol(idx, defs, t2, imp.symbol) is .Some(fid) { return .Some(fid) }
+            if resolve_dir_with_symbol(idx, t2, imp.symbol) is .Some(fid) { return .Some(fid) }
         }
         if segs.len() >= 3u64 {
             let t3: str = tail_segments(norm, 3u64)
-            if resolve_dir_with_symbol(idx, defs, t3, imp.symbol) is .Some(fid) { return .Some(fid) }
+            if resolve_dir_with_symbol(idx, t3, imp.symbol) is .Some(fid) { return .Some(fid) }
         }
     }
     .None
@@ -603,420 +673,401 @@ priv fn resolve_import_target(
 
 // ---------------- call & inherit edge resolution ----------------
 
-priv fn record_call_edge(
-    mut call_map: Map<u64, (u32, u8)>,
-    from_def: u32,
-    to_def: u32,
-    line: u32,
-    conf: u8,
-) {
-    let k: u64 = edge_key(from_def, to_def)
-    match call_map.lookup(k) {
-        .None => call_map.insert(k, (line, conf)),
-        .Some((old_line, old_conf)) => {
-            if conf_stronger(conf, old_conf) || (conf == old_conf && line < old_line) {
-                call_map.insert(k, (line, conf))
-            }
-        },
-    }
+/// Edges as `(from, to)` in one number, and what to keep of equal ones in
+/// another: the strongest Edge Confidence, and then the first line.
+priv struct EdgeList { items: Vec<(u64, u64)> = [] }
+
+priv fn EdgeList.record(mut l: EdgeList, from: u32, to: u32, line: u32, conf: u8) {
+    l.items.push((edge_key(from, to), (confidence_rank(conf).to_u64() << 40) | (line.to_u64() << 8) | conf.to_u64()))
 }
 
-priv fn record_inherit_edge(
-    mut inh_map: Map<u64, (u32, u8)>,
-    child_def: u32,
-    parent_def: u32,
-    line: u32,
-    conf: u8,
-) {
-    if child_def == parent_def { return }
-    let k: u64 = edge_key(child_def, parent_def)
-    match inh_map.lookup(k) {
-        .None => inh_map.insert(k, (line, conf)),
-        .Some((old_line, old_conf)) => {
-            if conf_stronger(conf, old_conf) || (conf == old_conf && line < old_line) {
-                inh_map.insert(k, (line, conf))
-            }
-        },
-    }
-}
-
-priv fn record_dep_edge(mut dep_map: Map<u64, u8>, from_file: u32, to_file: u32, conf: u8) {
-    let k: u64 = edge_key(from_file, to_file)
-    match dep_map.lookup(k) {
-        .None => dep_map.insert(k, conf),
-        .Some(old_conf) => {
-            if conf_stronger(conf, old_conf) { dep_map.insert(k, conf) }
-        },
-    }
-}
-
-priv fn find_caller_def(
-    defs: Vec<DefRec>,
-    local_defs: Vec<u32>,
-    caller: str,
-    line: u32,
-) -> Option<u32> {
-    if caller.len() > 0u64 {
-        // Exact qualified match (`Type.method` or top-level `fn`).
-        for did in local_defs {
-            let d: DefRec = defs[did.to_u64()].clone()
-            let qual: str = if d.enclosing.len() > 0u64 { "${d.enclosing}.${d.name}" } else { d.name }
-            if qual == caller { return .Some(did) }
-        }
-        // Fallback match by bare name.
-        for did in local_defs {
-            if defs[did.to_u64()].name == caller { return .Some(did) }
+/// Sort the edges and keep the best of those between the same two.
+priv fn EdgeList.settle(mut l: EdgeList) {
+    let n: u64 = l.items.len()
+    if n < 2u64 { return }
+    let clean: bool = true
+    for i in 1u64..n {
+        if l.items[i].0 <= l.items[i - 1u64].0 {
+            clean = false
+            break
         }
     }
-    // Narrowest enclosing definition span containing `line`.
+    if clean { return }
+    l.items.sort()
+    let w: u64 = 1u64
+    for i in 1u64..n {
+        let e: (u64, u64) = l.items[i]
+        if e.0 != l.items[w - 1u64].0 {
+            l.items[w] = e
+            w += 1u64
+        }
+    }
+    l.items.truncate(w)
+}
+
+/// `(from, to, line, confidence)`
+priv fn edge_of(e: (u64, u64)) -> (u32, u32, u32, u8) {
+    ((e.0 >> 32).to_u32(), (e.0 & 0xFFFF_FFFFu64).to_u32(), ((e.1 >> 8) & 0xFFFF_FFFFu64).to_u32(), (e.1 & 0xFFu64).to_u8())
+}
+
+priv struct Edges {
+    calls: EdgeList = EdgeList {},
+    deps: EdgeList = EdgeList {},
+    inherits: EdgeList = EdgeList {},
+}
+
+priv fn Edges.settle(mut e: Edges) {
+    e.calls.settle()
+    e.deps.settle()
+    e.inherits.settle()
+}
+
+/// The definition in `file` that `caller` names: `Type.method`, or a name.
+priv fn named_caller(idx: ResolverIndex, file: u32, caller: str) -> u32 {
+    let b: [u8] = std.bytes.of_str(caller)
+    let best: u32 = AMBIGUOUS_ID
+    // Names can have dots too, so any of them may be the one between.
+    for dot in 0u64..b.len + 1u64 {
+        let whole: bool = dot == b.len
+        if !whole && b[dot] != '.' { continue }
+        let name: u32 = idx.number_of(if whole { caller } else { std.text.from_utf8_slice(b[dot + 1u64..b.len]) ?? "" })
+        let (lo, hi) = idx.named_in_file(name, file)
+        if lo == hi { continue }
+        let enclosing: u32 = if whole { 0u32 } else { idx.number_of(std.text.from_utf8_slice(b[0u64..dot]) ?? "") }
+        if !whole && enclosing == 0u32 { continue }
+        for k in lo..hi {
+            let did: u32 = idx.by_file[k]
+            if idx.keys[did.to_u64()].enclosing == enclosing {
+                if did < best { best = did }
+                break
+            }
+        }
+    }
+    if best != AMBIGUOUS_ID { return best }
+    let (lo, hi) = idx.named_in_file(idx.number_of(caller), file)
+    if lo < hi { idx.by_file[lo] } else { AMBIGUOUS_ID }
+}
+
+/// The narrowest definition in `file` around `line`.
+priv fn caller_around(idx: ResolverIndex, file: u32, line: u32) -> u32 {
+    let (lo, hi) = idx.file_span.lookup(file) ?? (0u32, 0u32)
     let best: u32 = AMBIGUOUS_ID
     let best_span: u32 = std.u32.MAX
-    for did in local_defs {
-        let d: DefRec = defs[did.to_u64()].clone()
-        if line >= d.line && line <= d.end_line {
-            let span: u32 = d.end_line - d.line
-            if span <= best_span {
-                best = did
-                best_span = span
-            }
+    for k in lo.to_u64()..hi.to_u64() {
+        let did: u32 = idx.file_defs[k]
+        let d: DefKey = idx.keys[did.to_u64()]
+        if line >= d.line && line <= d.end_line && d.end_line - d.line <= best_span {
+            best = did
+            best_span = d.end_line - d.line
         }
     }
-    if best != AMBIGUOUS_ID { .Some(best) } else { .None }
+    best
 }
 
-priv fn find_type_def_in_file(defs: Vec<DefRec>, local_defs: Vec<u32>, name: str) -> Option<u32> {
-    let fallback: u32 = AMBIGUOUS_ID
-    for did in local_defs {
-        let d: DefRec = defs[did.to_u64()].clone()
-        if d.name == name {
-            if is_type_kind(d.kind) { return .Some(did) }
-            if fallback == AMBIGUOUS_ID { fallback = did }
-        }
-    }
-    if fallback != AMBIGUOUS_ID { .Some(fallback) } else { .None }
+/// The type called `name` in `file`, or else anything called so.
+priv fn type_in_file(idx: ResolverIndex, file: u32, name: u32) -> u32 {
+    let (lo, hi) = idx.named_in_file(name, file)
+    for k in lo..hi { if idx.keys[idx.by_file[k].to_u64()].is_type { return idx.by_file[k] } }
+    if lo < hi { idx.by_file[lo] } else { AMBIGUOUS_ID }
 }
 
-priv fn resolve_file_facts(
-    idx: ResolverIndex,
-    defs: Vec<DefRec>,
-    f: RawFileGraph,
-    mut call_map: Map<u64, (u32, u8)>,
-    mut dep_map: Map<u64, u8>,
-    mut inh_map: Map<u64, (u32, u8)>,
-) {
+/// Resolve the imports, bases and calls of one file. All edges are from this
+/// file or from its definitions.
+priv fn resolve_file_facts(idx: ResolverIndex, f: RawFileGraph, mut out: Edges) {
     let fid: u32 = f.file_id
-    let local_defs: Vec<u32> = idx.fid_to_defs.lookup(fid) ?? []
 
     // 1. Resolve file imports and record symbol->imported_files bindings.
     let imported_files: Vec<u32> = []
     let imported_set: Set<u32> = Set.new()
-    let sym_to_imp_files: Map<str, Vec<u32>> = Map.new()
+    let sym_slot: Map<str, u64> = Map.new()
+    let sym_files: Vec<Vec<u32>> = []
     for imp in f.imports {
-        if resolve_import_target(idx, defs, f.rel, f.lang, imp) is .Some(target_fid) {
-            record_dep_edge(mut dep_map, fid, target_fid, CONF_IMPORT_RESOLVED)
-            if imported_set.insert(target_fid) {
-                imported_files.push(target_fid)
-            }
-            if imp.symbol.len() > 0u64 {
-                match sym_to_imp_files.lookup(imp.symbol) {
-                    .None => sym_to_imp_files.insert(imp.symbol.clone(), [target_fid]),
-                    .Some(existing) => {
-                        if existing.len() < IMPORT_CALL_CAP {
-                            let next: Vec<u32> = existing.clone()
-                            next.push(target_fid)
-                            sym_to_imp_files.insert(imp.symbol.clone(), move next)
-                        }
-                    },
-                }
-            }
+        let .Some(target_fid) = resolve_import_target(idx, f.rel, f.lang, imp) else { continue }
+        if imported_set.insert(target_fid) {
+            imported_files.push(target_fid)
+            out.deps.record(fid, target_fid, 0u32, CONF_IMPORT_RESOLVED)
+        }
+        if imp.symbol.len() == 0u64 { continue }
+        if sym_slot.lookup(imp.symbol) is .Some(slot) {
+            if sym_files[slot].len() < IMPORT_CALL_CAP { sym_files[slot].push(target_fid) }
+        } else {
+            sym_slot.insert(imp.symbol.clone(), sym_files.len())
+            sym_files.push([target_fid])
         }
     }
 
     // 2. Resolve inheritance / implementation edges.
     for inh in f.inherits {
-        let .Some(child_did) = find_type_def_in_file(defs, local_defs, inh.child) else { continue }
+        let child: u32 = type_in_file(idx, fid, idx.number_of(inh.child))
+        if child == AMBIGUOUS_ID { continue }
+        let parent_name: u32 = idx.number_of(inh.parent)
         // Step 1: same-file scope -> CONF_SCOPE_RESOLVED.
-        if find_type_def_in_file(defs, local_defs, inh.parent) is .Some(parent_did) {
-            record_inherit_edge(mut inh_map, child_did, parent_did, inh.line, CONF_SCOPE_RESOLVED)
+        let parent: u32 = type_in_file(idx, fid, parent_name)
+        if parent != AMBIGUOUS_ID {
+            if parent != child { out.inherits.record(child, parent, inh.line, CONF_SCOPE_RESOLVED) }
             continue
         }
         // Step 2: imported files -> CONF_IMPORT_RESOLVED.
         let found_imp: bool = false
         for tfid in imported_files {
-            if idx.fid_to_defs.lookup(tfid) is .Some(tdefs) {
-                if find_type_def_in_file(defs, tdefs, inh.parent) is .Some(parent_did) {
-                    record_inherit_edge(mut inh_map, child_did, parent_did, inh.line, CONF_IMPORT_RESOLVED)
-                    found_imp = true
-                }
-            }
+            parent = type_in_file(idx, tfid, parent_name)
+            if parent == AMBIGUOUS_ID { continue }
+            if parent != child { out.inherits.record(child, parent, inh.line, CONF_IMPORT_RESOLVED) }
+            found_imp = true
         }
         if found_imp { continue }
         // Step 3: bounded repo-wide name match -> CONF_NAME_MATCH.
-        if !idx.name_overflow.contains(inh.parent) {
-            if idx.name_to_defs.lookup(inh.parent) is .Some(cands) {
-                if cands.len() > 0u64 && cands.len() <= NAME_MATCH_FANOUT_CAP {
-                    for pdid in cands {
-                        record_inherit_edge(mut inh_map, child_did, pdid, inh.line, CONF_NAME_MATCH)
-                    }
-                }
-            }
+        let (lo, hi) = idx.named(parent_name)
+        if hi - lo > NAME_MATCH_FANOUT_CAP { continue }
+        for k in lo..hi {
+            if idx.by_file[k] != child { out.inherits.record(child, idx.by_file[k], inh.line, CONF_NAME_MATCH) }
         }
     }
 
     // 3. Resolve call edges: scope_resolved -> import_resolved -> bounded name_match.
-    for cl in f.calls {
-        if cl.callee.len() == 0u64 { continue }
-        let .Some(from_did) = find_caller_def(defs, local_defs, cl.caller, cl.line) else { continue }
-        let caller_enc: str = defs[from_did.to_u64()].enclosing
+    // Calls come in the order of the file, so the caller is often the one before.
+    let caller_of: u64 = std.u64.MAX
+    let named: u32 = AMBIGUOUS_ID
+    let hits: Vec<u32> = []
+    for ci in 0u64..f.calls.len() {
+        let name: u32 = idx.number_of(f.calls[ci].callee)
+        // Most calls go to what is not in the repository.
+        let (all_lo, all_hi) = idx.named(name)
+        if all_lo == all_hi { continue }
+        let line: u32 = f.calls[ci].line
+        if caller_of == std.u64.MAX || f.calls[ci].caller != f.calls[caller_of].caller {
+            named = if f.calls[ci].caller.len() > 0u64 { named_caller(idx, fid, f.calls[ci].caller) } else { AMBIGUOUS_ID }
+            caller_of = ci
+        }
+        let from: u32 = if named != AMBIGUOUS_ID { named } else { caller_around(idx, fid, line) }
+        if from == AMBIGUOUS_ID { continue }
+        let caller_enc: u32 = idx.keys[from.to_u64()].enclosing
+        let qualified: bool = f.calls[ci].qualifier.len() > 0u64
+        let qualifier: u32 = if qualified { idx.number_of(f.calls[ci].qualifier) } else { 0u32 }
 
         // Step 1: same-file scope -> CONF_SCOPE_RESOLVED.
-        let scoped: Vec<u32> = []
-        if cl.qualifier.len() > 0u64 {
-            for did in local_defs {
-                let d: DefRec = defs[did.to_u64()].clone()
-                if d.enclosing == cl.qualifier && d.name == cl.callee {
-                    scoped.push(did)
-                }
-            }
-        } else {
-            // Prefer sibling method in same enclosing type, then top-level, then any local def.
-            if caller_enc.len() > 0u64 {
-                for did in local_defs {
-                    let d: DefRec = defs[did.to_u64()].clone()
-                    if d.enclosing == caller_enc && d.name == cl.callee {
-                        scoped.push(did)
-                    }
-                }
-            }
-            if scoped.len() == 0u64 {
-                for did in local_defs {
-                    let d: DefRec = defs[did.to_u64()].clone()
-                    if d.enclosing.len() == 0u64 && d.name == cl.callee {
-                        scoped.push(did)
-                    }
-                }
-            }
-            if scoped.len() == 0u64 {
-                for did in local_defs {
-                    if defs[did.to_u64()].name == cl.callee {
-                        scoped.push(did)
-                    }
-                }
+        hits.clear()
+        let (lo, hi) = idx.named_in_file(name, fid)
+        if lo < hi {
+            // Without a qualifier, prefer a sibling method in the same
+            // enclosing type, then top-level, then any local definition.
+            let wanted: u32 = if qualified { qualifier } else { caller_enc }
+            idx.enclosed_in(lo, hi, wanted, mut hits)
+            if hits.len() == 0u64 && !qualified {
+                if caller_enc != 0u32 { idx.enclosed_in(lo, hi, 0u32, mut hits) }
+                if hits.len() == 0u64 { for k in lo..hi { hits.push(idx.by_file[k]) } }
             }
         }
-        if scoped.len() > 0u64 {
-            for tdid in scoped {
-                record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_SCOPE_RESOLVED)
-            }
+        if hits.len() > 0u64 {
+            for to in hits { out.calls.record(from, to, line, CONF_SCOPE_RESOLVED) }
             continue
         }
 
         // Step 2: imported target file's matching def -> CONF_IMPORT_RESOLVED.
-        let imp_hits: Vec<u32> = []
-        let exact_sym_files: Vec<u32> = if cl.qualifier.len() > 0u64 {
-            sym_to_imp_files.lookup(cl.qualifier) ?? []
-        } else {
-            sym_to_imp_files.lookup(cl.callee) ?? []
-        }
-        for tfid in exact_sym_files {
-            if idx.fid_to_defs.lookup(tfid) is .Some(tdefs) {
-                for did in tdefs {
-                    if imp_hits.len() >= IMPORT_CALL_CAP { break }
-                    let d: DefRec = defs[did.to_u64()].clone()
-                    if cl.qualifier.len() > 0u64 {
-                        if d.name == cl.callee && (d.enclosing == cl.qualifier || d.enclosing.len() == 0u64) {
-                            imp_hits.push(did)
-                        }
-                    } else if d.name == cl.callee {
-                        imp_hits.push(did)
+        if imported_files.len() > 0u64 {
+            let slot: Option<u64> = if sym_files.len() == 0u64 {
+                .None
+            } else if qualified {
+                sym_slot.lookup(f.calls[ci].qualifier)
+            } else {
+                sym_slot.lookup(f.calls[ci].callee)
+            }
+            if slot is .Some(sl) {
+                for tfid in sym_files[sl] {
+                    let (a, b) = idx.named_in_file(name, tfid)
+                    for k in a..b {
+                        if hits.len() >= IMPORT_CALL_CAP { break }
+                        let enc: u32 = idx.keys[idx.by_file[k].to_u64()].enclosing
+                        if !qualified || enc == qualifier || enc == 0u32 { hits.push(idx.by_file[k]) }
                     }
                 }
             }
-        }
-        if imp_hits.len() == 0u64 {
-            for tfid in imported_files {
-                if idx.fid_to_defs.lookup(tfid) is .Some(tdefs) {
-                    for did in tdefs {
-                        if imp_hits.len() >= IMPORT_CALL_CAP { break }
-                        let d: DefRec = defs[did.to_u64()].clone()
-                        if cl.qualifier.len() > 0u64 {
-                            if d.enclosing == cl.qualifier && d.name == cl.callee {
-                                imp_hits.push(did)
-                            }
-                        } else if d.name == cl.callee {
-                            imp_hits.push(did)
-                        }
+            if hits.len() == 0u64 && (!qualified || qualifier != NO_NAME) {
+                for tfid in imported_files {
+                    let (a, b) = idx.named_in_file(name, tfid)
+                    for k in a..b {
+                        if hits.len() >= IMPORT_CALL_CAP { break }
+                        if !qualified || idx.keys[idx.by_file[k].to_u64()].enclosing == qualifier { hits.push(idx.by_file[k]) }
                     }
                 }
             }
-        }
-        if imp_hits.len() > 0u64 {
-            for tdid in imp_hits {
-                record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_IMPORT_RESOLVED)
+            if hits.len() > 0u64 {
+                for to in hits { out.calls.record(from, to, line, CONF_IMPORT_RESOLVED) }
+                continue
             }
-            continue
         }
 
         // Step 3: unique/bounded repo-wide name match -> CONF_NAME_MATCH (cap <= 16).
-        if cl.qualifier.len() > 0u64 {
-            let qk: str = "${cl.qualifier}.${cl.callee}"
-            if !idx.qual_overflow.contains(qk) {
-                if idx.qual_to_defs.lookup(qk) is .Some(cands) {
-                    if cands.len() > 0u64 && cands.len() <= NAME_MATCH_FANOUT_CAP {
-                        for tdid in cands {
-                            record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_NAME_MATCH)
-                        }
-                        continue
-                    }
-                }
+        if qualified {
+            let (a, b) = idx.qualified(qualifier, name)
+            if a < b {
+                for k in a..b { out.calls.record(from, idx.by_enclosing[k], line, CONF_NAME_MATCH) }
+                continue
             }
         }
-        if !idx.name_overflow.contains(cl.callee) {
-            if idx.name_to_defs.lookup(cl.callee) is .Some(cands) {
-                if cands.len() > 0u64 && cands.len() <= NAME_MATCH_FANOUT_CAP {
-                    for tdid in cands {
-                        record_call_edge(mut call_map, from_did, tdid, cl.line, CONF_NAME_MATCH)
-                    }
-                }
-            }
+        if all_hi - all_lo <= NAME_MATCH_FANOUT_CAP {
+            for k in all_lo..all_hi { out.calls.record(from, idx.by_file[k], line, CONF_NAME_MATCH) }
         }
     }
 }
 
-priv fn materialize_calls(call_map: Map<u64, (u32, u8)>) -> Vec<CallEdge> {
-    let keys: Vec<u64> = call_map.keys()
-    keys.sort()
-    let out: Vec<CallEdge> = Vec.with_capacity(keys.len())
-    for k in keys {
-        if call_map.lookup(k) is .Some((line, conf)) {
-            let from_def: u32 = (k >> 32).to_u32()
-            let to_def: u32 = (k & 0xFFFF_FFFFu64).to_u32()
-            out.push(CallEdge { from_def: from_def, to_def: to_def, line: line, confidence: conf })
-        }
+/// Add those of `by_file[lo..hi]` to `hits` that are in `enclosing`.
+priv fn ResolverIndex.enclosed_in(idx: ResolverIndex, lo: u64, hi: u64, enclosing: u32, mut hits: Vec<u32>) {
+    for k in lo..hi { if idx.keys[idx.by_file[k].to_u64()].enclosing == enclosing { hits.push(idx.by_file[k]) } }
+}
+
+priv fn materialize_calls(l: EdgeList) -> Vec<CallEdge> {
+    let out: Vec<CallEdge> = Vec.with_capacity(l.items.len())
+    for e in l.items {
+        let (from, to, line, conf) = edge_of(e)
+        out.push(CallEdge { from_def: from, to_def: to, line: line, confidence: conf })
     }
     out
 }
 
-priv fn materialize_inherits(inh_map: Map<u64, (u32, u8)>) -> Vec<InheritEdge> {
-    let keys: Vec<u64> = inh_map.keys()
-    keys.sort()
-    let out: Vec<InheritEdge> = Vec.with_capacity(keys.len())
-    for k in keys {
-        if inh_map.lookup(k) is .Some((line, conf)) {
-            let child_def: u32 = (k >> 32).to_u32()
-            let parent_def: u32 = (k & 0xFFFF_FFFFu64).to_u32()
-            out.push(InheritEdge { child_def: child_def, parent_def: parent_def, line: line, confidence: conf })
-        }
+priv fn materialize_inherits(l: EdgeList) -> Vec<InheritEdge> {
+    let out: Vec<InheritEdge> = Vec.with_capacity(l.items.len())
+    for e in l.items {
+        let (from, to, line, conf) = edge_of(e)
+        out.push(InheritEdge { child_def: from, parent_def: to, line: line, confidence: conf })
     }
     out
 }
 
-priv fn materialize_deps(dep_map: Map<u64, u8>) -> Vec<FileDepEdge> {
-    let keys: Vec<u64> = dep_map.keys()
-    keys.sort()
-    let out: Vec<FileDepEdge> = Vec.with_capacity(keys.len())
-    for k in keys {
-        if dep_map.lookup(k) is .Some(conf) {
-            let from_file: u32 = (k >> 32).to_u32()
-            let to_file: u32 = (k & 0xFFFF_FFFFu64).to_u32()
-            out.push(FileDepEdge { from_file: from_file, to_file: to_file, confidence: conf })
-        }
+priv fn materialize_deps(l: EdgeList) -> Vec<FileDepEdge> {
+    let out: Vec<FileDepEdge> = Vec.with_capacity(l.items.len())
+    for e in l.items {
+        let (from, to, _line, conf) = edge_of(e)
+        out.push(FileDepEdge { from_file: from, to_file: to, confidence: conf })
     }
     out
 }
 
 // ---------------- cold graph.bgi builder ----------------
 
-/// Deterministically resolve and encode `files` into canonical `graph.bgi` bytes.
-pub fn encode_graph(base_tag: u64, created_ms: u64, files_in: Vec<RawFileGraph>) -> (Vec<u8>, GraphBuilt) {
-    let files: Vec<RawFileGraph> = files_in.clone()
-    files.sort_by_key({ (f: RawFileGraph) -> u32 => f.file_id })
+/// The files of a graph in the order of their ids, ready to resolve.
+priv struct Prepared {
+    /// Positions in the files given.
+    order: Vec<u64>,
+    idx: ResolverIndex,
+}
+
+priv fn prepare(files: Vec<RawFileGraph>) -> Prepared {
+    let order: Vec<u64> = Vec.with_capacity(files.len())
+    for i in 0u64..files.len() { order.push(i) }
+    order.sort_by_key({ (i: u64) -> (u32, u64) => (files[i].file_id, i) })
     let idx: ResolverIndex = ResolverIndex.new()
-    let defs: Vec<DefRec> = []
-    for i in 0u64..files.len() {
-        let f: RawFileGraph = files[i].clone()
-        idx.add_file(f.file_id, f.rel)
-        for df in f.defs {
-            let def_id: u32 = defs.len().to_u32()
-            let end_line: u32 = if df.end_line >= df.line { df.end_line } else { df.line }
-            let rec: DefRec = DefRec {
-                def_id: def_id,
-                file_id: f.file_id,
-                name: df.name.clone(),
-                kind: df.kind.clone(),
-                enclosing: df.enclosing.clone(),
-                line: df.line,
-                end_line: end_line,
-                sig_hash: df.sig_hash,
-                exported: df.exported,
-            }
-            idx.add_def(rec.clone())
-            defs.push(rec)
+    for i in order {
+        idx.add_file(files[i].file_id, files[i].rel)
+        for df in files[i].defs {
+            idx.add_def(files[i].file_id, df.name, df.enclosing, df.kind, df.line, std.num.max(df.line, df.end_line))
         }
     }
+    idx.seal()
+    Prepared { order: move order, idx: move idx }
+}
 
-    idx.index_file_defs(defs)
-    let call_map: Map<u64, (u32, u8)> = Map.new()
-    let dep_map: Map<u64, u8> = Map.new()
-    let inh_map: Map<u64, (u32, u8)> = Map.new()
-    for i in 0u64..files.len() {
-        resolve_file_facts(idx, defs, files[i].clone(), mut call_map, mut dep_map, mut inh_map)
+/// Deterministically resolve and encode `files` into canonical `graph.bgi` bytes.
+pub fn encode_graph(base_tag: u64, created_ms: u64, files: Vec<RawFileGraph>) -> (Vec<u8>, GraphBuilt) {
+    let p: Prepared = prepare(files)
+    let edges: Edges = Edges {}
+    for i in p.order { resolve_file_facts(p.idx, files[i], mut edges) }
+    edges.settle()
+    encode_resolved(base_tag, created_ms, files, p, edges)
+}
+
+/// How many files one task resolves at a time.
+priv const RESOLVE_CHUNK: u64 = 32u64
+
+/// Like `encode_graph`, with the same result, on all cores.
+pub fn encode_graph_parallel(base_tag: u64, created_ms: u64, files: Vec<RawFileGraph>) -> (Vec<u8>, GraphBuilt) needs { std.tasks.Tasks } {
+    let p: Prepared = prepare(files)
+    let starts: Vec<u64> = []
+    let at: u64 = 0u64
+    while at < p.order.len() {
+        starts.push(at)
+        at += RESOLVE_CHUNK
     }
+    let parts: Vec<Edges> = std.tasks.par_map_dynamic(starts.view_of(), 1u64, { (from: u64) -> Edges =>
+        let part: Edges = Edges {}
+        for k in from..std.num.min(from + RESOLVE_CHUNK, p.order.len()) { resolve_file_facts(p.idx, files[p.order[k]], mut part) }
+        part.settle()
+        part
+    })
+    let edges: Edges = Edges {}
+    for part in parts {
+        for e in part.calls.items { edges.calls.items.push(e) }
+        for e in part.deps.items { edges.deps.items.push(e) }
+        for e in part.inherits.items { edges.inherits.items.push(e) }
+    }
+    edges.settle()
+    encode_resolved(base_tag, created_ms, files, p, edges)
+}
 
-    let calls: Vec<CallEdge> = materialize_calls(call_map)
-    let file_deps: Vec<FileDepEdge> = materialize_deps(dep_map)
-    let inherits: Vec<InheritEdge> = materialize_inherits(inh_map)
+priv fn encode_resolved(base_tag: u64, created_ms: u64, files: Vec<RawFileGraph>, p: Prepared, edges: Edges) -> (Vec<u8>, GraphBuilt) {
+    let call_count: u64 = edges.calls.items.len()
+    let dep_count: u64 = edges.deps.items.len()
+    let inherit_count: u64 = edges.inherits.items.len()
+    let def_count: u64 = p.idx.keys.len()
 
     let intern: Interner = Interner.new()
     let files_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(files.len() * FILE_NODE_LEN)
-    for i in 0u64..files.len() {
-        let f: RawFileGraph = files[i].clone()
-        let path_off: u32 = intern.intern(norm_rel_path(f.rel))
-        files_buf.push_u32_le(f.file_id)
+    for i in p.order {
+        let path_off: u32 = intern.intern(norm_rel_path(files[i].rel))
+        files_buf.push_u32_le(files[i].file_id)
         files_buf.push_u32_le(path_off)
-        files_buf.push_byte(lang_to_id(f.lang))
+        files_buf.push_byte(lang_to_id(files[i].lang))
         files_buf.push_byte(0u8)
         files_buf.push_u16_le(0u16)
     }
 
-    let defs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(defs.len() * DEF_REC_LEN)
-    for i in 0u64..defs.len() {
-        let d: DefRec = defs[i].clone()
-        let name_off: u32 = intern.intern(d.name)
-        let enc_off: u32 = intern.intern(d.enclosing)
-        let flags: u8 = if d.exported { DEF_FLAG_EXPORTED } else { 0u8 }
-        defs_buf.push_u64_le(d.sig_hash)
-        defs_buf.push_u32_le(d.file_id)
-        defs_buf.push_u32_le(name_off)
-        defs_buf.push_u32_le(enc_off)
-        defs_buf.push_u32_le(d.line)
-        defs_buf.push_u32_le(d.end_line)
-        defs_buf.push_byte(kind_to_id(d.kind))
-        defs_buf.push_byte(flags)
-        defs_buf.push_u16_le(0u16)
+    // Where each name is in the string table, once it is there.
+    let name_at: Vec<u32> = Vec.filled(p.idx.names.len(), NO_NAME)
+    let defs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(def_count * DEF_REC_LEN)
+    let di: u64 = 0u64
+    for i in p.order {
+        for d in files[i].defs {
+            let key: DefKey = p.idx.keys[di]
+            di += 1u64
+            if name_at[key.name.to_u64()] == NO_NAME { name_at[key.name.to_u64()] = intern.intern(d.name) }
+            if name_at[key.enclosing.to_u64()] == NO_NAME { name_at[key.enclosing.to_u64()] = intern.intern(d.enclosing) }
+            let flags: u8 = if d.exported { DEF_FLAG_EXPORTED } else { 0u8 }
+            defs_buf.push_u64_le(d.sig_hash)
+            defs_buf.push_u32_le(key.file)
+            defs_buf.push_u32_le(name_at[key.name.to_u64()])
+            defs_buf.push_u32_le(name_at[key.enclosing.to_u64()])
+            defs_buf.push_u32_le(key.line)
+            defs_buf.push_u32_le(key.end_line)
+            defs_buf.push_byte(kind_to_id(d.kind))
+            defs_buf.push_byte(flags)
+            defs_buf.push_u16_le(0u16)
+        }
     }
 
-    let calls_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(calls.len() * CALL_EDGE_LEN)
-    for e in calls {
-        calls_buf.push_u32_le(e.from_def)
-        calls_buf.push_u32_le(e.to_def)
-        calls_buf.push_u32_le(pack_line_conf(e.line, e.confidence))
+    let calls_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(call_count * CALL_EDGE_LEN)
+    for e in edges.calls.items {
+        let (from, to, line, conf) = edge_of(e)
+        calls_buf.push_u32_le(from)
+        calls_buf.push_u32_le(to)
+        calls_buf.push_u32_le(pack_line_conf(line, conf))
     }
 
-    let deps_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_deps.len() * FILE_DEP_LEN)
-    for e in file_deps {
-        deps_buf.push_u32_le(e.from_file)
-        deps_buf.push_u32_le(e.to_file)
-        deps_buf.push_byte(e.confidence)
+    let deps_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dep_count * FILE_DEP_LEN)
+    for e in edges.deps.items {
+        let (from, to, _line, conf) = edge_of(e)
+        deps_buf.push_u32_le(from)
+        deps_buf.push_u32_le(to)
+        deps_buf.push_byte(conf)
         deps_buf.push_byte(0u8)
         deps_buf.push_u16_le(0u16)
     }
 
-    let inh_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inherits.len() * INHERIT_EDGE_LEN)
-    for e in inherits {
-        inh_buf.push_u32_le(e.child_def)
-        inh_buf.push_u32_le(e.parent_def)
-        inh_buf.push_u32_le(pack_line_conf(e.line, e.confidence))
+    let inh_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inherit_count * INHERIT_EDGE_LEN)
+    for e in edges.inherits.items {
+        let (from, to, line, conf) = edge_of(e)
+        inh_buf.push_u32_le(from)
+        inh_buf.push_u32_le(to)
+        inh_buf.push_u32_le(pack_line_conf(line, conf))
     }
 
     let files_off: u64 = GRAPH_HDR_LEN
@@ -1035,10 +1086,10 @@ pub fn encode_graph(base_tag: u64, created_ms: u64, files_in: Vec<RawFileGraph>)
     out.push_u64_le(base_tag)
     out.push_u64_le(created_ms)
     out.push_u32_le(files.len().to_u32())
-    out.push_u32_le(defs.len().to_u32())
-    out.push_u32_le(calls.len().to_u32())
-    out.push_u32_le(file_deps.len().to_u32())
-    out.push_u32_le(inherits.len().to_u32())
+    out.push_u32_le(def_count.to_u32())
+    out.push_u32_le(call_count.to_u32())
+    out.push_u32_le(dep_count.to_u32())
+    out.push_u32_le(inherit_count.to_u32())
     out.push_u32_le(0u32)
     out.push_u64_le(files_off)
     out.push_u64_le(defs_off)
@@ -1060,14 +1111,29 @@ pub fn encode_graph(base_tag: u64, created_ms: u64, files_in: Vec<RawFileGraph>)
 
     let stats: GraphBuilt = GraphBuilt {
         files: files.len(),
-        defs: defs.len(),
-        calls: calls.len(),
-        file_deps: file_deps.len(),
-        inherits: inherits.len(),
+        defs: def_count,
+        calls: call_count,
+        file_deps: dep_count,
+        inherits: inherit_count,
         bytes: total_len,
         build_ms: 0u64,
     }
     (std.bytes.Bytes.into_vec(move out), stats)
+}
+
+/// Bind encoded `graph.bgi` bytes to the base index `base_tag`, and write them
+/// atomically (temp + fsync + rename) inside `idx_dir`.
+pub fn write_graph_in(
+    idx_dir: str,
+    base_tag: u64,
+    mut bytes: Vec<u8>,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for i in 0u64..8u64 { bytes[16u64 + i] = ((base_tag >> (i * 8u64)) & 0xFFu64).to_u8() }
+    let hash: u64 = graph_header_hash(bytes.view_of()[0u64..120u64], bytes.len())
+    for i in 0u64..8u64 { bytes[120u64 + i] = ((hash >> (i * 8u64)) & 0xFFu64).to_u8() }
+    let dest: str = graph_path_in(idx_dir)
+    let tmp: str = "$dest.tmp.${std.sys.Process.pid()}"
+    spoor.index.write_synced_atomic(tmp, dest, bytes.view_of())?
 }
 
 /// Build `graph.bgi` atomically (temp + fsync + rename) inside `idx_dir`.
@@ -1075,13 +1141,11 @@ pub fn build_graph_in(
     idx_dir: str,
     base_tag: u64,
     files: Vec<RawFileGraph>,
-) -> GraphBuilt needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> GraphBuilt needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0: u64 = spoor.index.now_ms()
     std.sys.Fs.make_dir_all(idx_dir)?
-    let (bytes, stats0) = encode_graph(base_tag, spoor.index.wall_ms(), files)
-    let dest: str = graph_path_in(idx_dir)
-    let tmp: str = "$dest.tmp.${std.sys.Process.pid()}"
-    spoor.index.write_synced_atomic(tmp, dest, bytes.view_of())?
+    let (bytes, stats0) = encode_graph_parallel(base_tag, spoor.index.wall_ms(), files)
+    write_graph_in(idx_dir, base_tag, mut bytes)?
     GraphBuilt { files: stats0.files, defs: stats0.defs, calls: stats0.calls, file_deps: stats0.file_deps, inherits: stats0.inherits, bytes: stats0.bytes, build_ms: spoor.index.now_ms() - t0 }
 }
 
@@ -1187,7 +1251,7 @@ pub fn snapshot_from_bytes(
             sig_hash: d.sig_hash,
             exported: d.exported,
         }
-        idx.add_def(nd.clone())
+        idx.add_def(nd.file_id, nd.name, nd.enclosing, nd.kind, nd.line, nd.end_line)
         defs.push(nd)
     }
 
@@ -1217,16 +1281,14 @@ pub fn snapshot_from_bytes(
             }
             new_exact.insert("${f.file_id}\0${df.enclosing}\0${df.name}\0${df.kind}", new_id)
             new_named.insert("${f.file_id}\0${df.enclosing}\0${df.name}", new_id)
-            idx.add_def(nd.clone())
+            idx.add_def(nd.file_id, nd.name, nd.enclosing, nd.kind, nd.line, nd.end_line)
             defs.push(nd)
         }
     }
 
     // Retain surviving base edges (remapping incoming edges to replaced paths when the def survives).
-    idx.index_file_defs(defs)
-    let call_map: Map<u64, (u32, u8)> = Map.new()
-    let dep_map: Map<u64, u8> = Map.new()
-    let inh_map: Map<u64, (u32, u8)> = Map.new()
+    idx.seal()
+    let edges: Edges = Edges {}
 
     for e in base.file_deps {
         if dead_base_fids.contains(e.from_file) { continue }
@@ -1236,7 +1298,7 @@ pub fn snapshot_from_bytes(
         } else {
             e.to_file
         }
-        record_dep_edge(mut dep_map, e.from_file, target, e.confidence)
+        edges.deps.record(e.from_file, target, 0u32, e.confidence)
     }
 
     for e in base.calls {
@@ -1249,7 +1311,7 @@ pub fn snapshot_from_bytes(
             let .Some(mapped) = find_replacement_def(old_t, rf, new_exact, new_named) else { continue }
             t_new = mapped
         }
-        record_call_edge(mut call_map, f_new, t_new, e.line, e.confidence)
+        edges.calls.record(f_new, t_new, e.line, e.confidence)
     }
 
     for e in base.inherits {
@@ -1262,13 +1324,14 @@ pub fn snapshot_from_bytes(
             let .Some(mapped) = find_replacement_def(old_p, rf, new_exact, new_named) else { continue }
             p_new = mapped
         }
-        record_inherit_edge(mut inh_map, c_new, p_new, e.line, e.confidence)
+        if c_new != p_new { edges.inherits.record(c_new, p_new, e.line, e.confidence) }
     }
 
     // Re-resolve every live overlay file against the merged `base + overlay` world.
     for i in 0u64..live_ov.len() {
-        resolve_file_facts(idx, defs, live_ov[i].clone(), mut call_map, mut dep_map, mut inh_map)
+        resolve_file_facts(idx, live_ov[i], mut edges)
     }
+    edges.settle()
 
     assemble_snapshot(
         base_tag,
@@ -1277,8 +1340,8 @@ pub fn snapshot_from_bytes(
         move file_paths,
         move file_langs,
         move defs,
-        move materialize_calls(call_map),
-        move materialize_deps(dep_map),
-        move materialize_inherits(inh_map),
+        move materialize_calls(edges.calls),
+        move materialize_deps(edges.deps),
+        move materialize_inherits(edges.inherits),
     )
 }

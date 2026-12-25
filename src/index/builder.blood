@@ -7,34 +7,46 @@ namespace spoor.index
 // linear-time 16-bit counting sort.
 
 pub fn raw_file_graph_from_facts(file_id: u32, rel: str, move facts: spoor.symbols.FileGraphFacts) -> spoor.graph.RawFileGraph {
-    let defs: Vec<spoor.graph.RawDef> = Vec.with_capacity(facts.defs.len())
-    for d in facts.defs {
+    let spoor.symbols.FileGraphFacts { lang, defs: f_defs, imports: f_imports, inherits: f_inherits, calls: f_calls } = move facts
+    let defs: Vec<spoor.graph.RawDef> = Vec.with_capacity(f_defs.len())
+    for d in move f_defs {
+        let spoor.symbols.GraphDefFact { name, kind, enclosing, line, end_line, sig_hash, exported } = move d
         defs.push(spoor.graph.RawDef {
-            name: d.name.clone(), kind: d.kind.clone(), enclosing: d.enclosing.clone(),
-            line: d.line, end_line: d.end_line, sig_hash: d.sig_hash, exported: d.exported,
+            name: move name, kind: move kind, enclosing: move enclosing,
+            line: line, end_line: end_line, sig_hash: sig_hash, exported: exported,
         })
     }
-    let imports: Vec<spoor.graph.RawImport> = Vec.with_capacity(facts.imports.len())
-    for im in facts.imports {
-        imports.push(spoor.graph.RawImport { raw_target: im.raw_target.clone(), symbol: im.symbol.clone(), line: im.line })
+    let imports: Vec<spoor.graph.RawImport> = Vec.with_capacity(f_imports.len())
+    for im in move f_imports {
+        let spoor.symbols.GraphImportFact { raw_target, symbol, line } = move im
+        imports.push(spoor.graph.RawImport { raw_target: move raw_target, symbol: move symbol, line: line })
     }
-    let inherits: Vec<spoor.graph.RawInherit> = Vec.with_capacity(facts.inherits.len())
-    for ih in facts.inherits {
-        inherits.push(spoor.graph.RawInherit { child: ih.child.clone(), parent: ih.parent.clone(), line: ih.line })
+    let inherits: Vec<spoor.graph.RawInherit> = Vec.with_capacity(f_inherits.len())
+    for ih in move f_inherits {
+        let spoor.symbols.GraphInheritFact { child, parent, line } = move ih
+        inherits.push(spoor.graph.RawInherit { child: move child, parent: move parent, line: line })
     }
-    let calls: Vec<spoor.graph.RawCall> = Vec.with_capacity(facts.calls.len())
-    for c in facts.calls {
-        calls.push(spoor.graph.RawCall { caller: c.caller.clone(), callee: c.callee.clone(), qualifier: c.qualifier.clone(), line: c.line })
+    let calls: Vec<spoor.graph.RawCall> = Vec.with_capacity(f_calls.len())
+    for c in move f_calls {
+        let spoor.symbols.GraphCallFact { caller, callee, qualifier, line } = move c
+        calls.push(spoor.graph.RawCall { caller: move caller, callee: move callee, qualifier: move qualifier, line: line })
     }
     spoor.graph.RawFileGraph {
         file_id: file_id,
         rel: rel.clone(),
-        lang: facts.lang.clone(),
+        lang: move lang,
         defs: move defs,
         imports: move imports,
         inherits: move inherits,
         calls: move calls,
     }
+}
+
+/// The graph facts of a text file; its id is not known yet.
+priv fn gathered_graph(rel: str, d: [u8]) -> Option<spoor.graph.RawFileGraph> {
+    let facts: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(rel, d)
+    if facts.lang.len() == 0u64 { return .None }
+    .Some(raw_file_graph_from_facts(0u32, rel, move facts))
 }
 
 priv struct GatheredFile {
@@ -44,7 +56,7 @@ priv struct GatheredFile {
     size: i64,
     binary: bool,
     hidden: bool,
-    graph_facts: Option<spoor.symbols.FileGraphFacts> = .None,
+    graph: Option<spoor.graph.RawFileGraph> = .None,
 }
 
 priv struct WorkerGather {
@@ -166,10 +178,9 @@ pub fn build_base_in(
                 } else if gf.hidden {
                     hidden_text_count += 1u32
                 }
-                if move gf.graph_facts is .Some(facts) {
-                    if facts.lang.len() > 0u64 {
-                        raw_graphs.push(raw_file_graph_from_facts(dense_id, gf.rel, move facts))
-                    }
+                if move gf.graph is .Some(graph) {
+                    graph.file_id = dense_id
+                    raw_graphs.push(move graph)
                 }
                 let flags: u16 = (if gf.binary { FILE_FLAG_BINARY } else { 0u16 })
                     | (if gf.hidden { FILE_FLAG_HIDDEN } else { 0u16 })
@@ -190,28 +201,37 @@ pub fn build_base_in(
     file_count = dense_id
     let t1: u64 = now_ms()
 
-    // Phase B: parallel 256-shard counting sort + delta-varint/dense-bitset encoding.
+    // Phase B: parallel 256-shard counting sort + delta-varint/dense-bitset encoding,
+    // while the Code Graph is resolved. It is bound to the base when that has its tag.
     let encoded: Vec<EncodedShard> = []
-    if width <= 1u64 {
-        for b in 0u64..256u64 {
-            let chunks: Vec<Vec<u64>> = std.mem.take(mut bucket_chunks[b])
-            encoded.push(encode_shard(b, chunks, remap.view_of(), file_count))
+    let graph_bytes: Vec<u8> = []
+    scope {
+        let graph_task: std.tasks.Task<Vec<u8>, std.tasks.NoError> = fork {
+            let (bytes, _stats) = spoor.graph.encode_graph_parallel(0u64, wall_ms(), raw_graphs)
+            bytes
         }
-    } else {
-        let s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>> = std.sync.Shared.new(move bucket_chunks)
-        let s_remap: std.sync.Shared<Vec<u32>> = std.sync.Shared.new(move remap)
-        let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-        let res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>> = std.sync.Shared.new_mutex([])
-        scope {
-            spawn_encode_workers(width, s_chunks, s_remap, cur, res, file_count)
+        if width <= 1u64 {
+            for b in 0u64..256u64 {
+                let chunks: Vec<Vec<u64>> = std.mem.take(mut bucket_chunks[b])
+                encoded.push(encode_shard(b, chunks, remap.view_of(), file_count))
+            }
+        } else {
+            let s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>> = std.sync.Shared.new(move bucket_chunks)
+            let s_remap: std.sync.Shared<Vec<u32>> = std.sync.Shared.new(move remap)
+            let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+            let res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>> = std.sync.Shared.new_mutex([])
+            scope {
+                spawn_encode_workers(width, s_chunks, s_remap, cur, res, file_count)
+            }
+            res.with_mutex({ mut all: Vec<EncodedShard> =>
+                encoded = std.mem.take(mut all)
+            })
+            std.sync.Shared.release_mutex(move res)
+            std.sync.Shared.release_atomic(move cur)
+            std.sync.Shared.release(move s_remap)
+            std.sync.Shared.release(move s_chunks)
         }
-        res.with_mutex({ mut all: Vec<EncodedShard> =>
-            encoded = std.mem.take(mut all)
-        })
-        std.sync.Shared.release_mutex(move res)
-        std.sync.Shared.release_atomic(move cur)
-        std.sync.Shared.release(move s_remap)
-        std.sync.Shared.release(move s_chunks)
+        graph_bytes = std.tasks.Task.join_ok(move graph_task)
     }
 
     encoded.sort_by_key({ (es: EncodedShard) -> u64 => std.u64.MAX - es.bucket })
@@ -302,7 +322,7 @@ pub fn build_base_in(
     let _ = remove(delta_path_in(idx_dir))
     let _ = remove(spoor.graph.graph_delta_path_in(idx_dir))
     remove_legacy_sqlite_in(idx_dir)
-    let _ = try spoor.graph.build_graph_in(idx_dir, hdr_hash, raw_graphs)
+    let _ = try spoor.graph.write_graph_in(idx_dir, hdr_hash, mut graph_bytes)
 
     Built {
         files: file_count.to_u64(),
@@ -359,12 +379,7 @@ priv fn gather_worker(
             if !read_unchanged_into(f, mut read_buf) { continue }
             let d: [u8] = read_buf.view_of()
             let binary: bool = spoor.files.is_binary(d)
-            let gf_opt: Option<spoor.symbols.FileGraphFacts> = if !binary {
-                let gf: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(f.rel, d)
-                if gf.lang.len() > 0u64 { .Some(move gf) } else { .None }
-            } else {
-                .None
-            }
+            let graph: Option<spoor.graph.RawFileGraph> = if binary { .None } else { gathered_graph(f.rel, d) }
             local_files.push(GatheredFile {
                 orig_idx: idx,
                 rel: f.rel.clone(),
@@ -372,7 +387,7 @@ priv fn gather_worker(
                 size: f.size,
                 binary: binary,
                 hidden: spoor.files.is_hidden_rel(f.rel),
-                graph_facts: move gf_opt,
+                graph: move graph,
             })
             if !binary {
                 tset.extract_to_shards(d, idx.to_u32(), mut shards)
@@ -397,12 +412,7 @@ priv fn gather_range(files: Vec<spoor.files.WalkRow>, start: u64, end: u64) -> W
         if !read_unchanged_into(f, mut read_buf) { continue }
         let d: [u8] = read_buf.view_of()
         let binary: bool = spoor.files.is_binary(d)
-        let gf_opt: Option<spoor.symbols.FileGraphFacts> = if !binary {
-            let gf: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(f.rel, d)
-            if gf.lang.len() > 0u64 { .Some(move gf) } else { .None }
-        } else {
-            .None
-        }
+        let graph: Option<spoor.graph.RawFileGraph> = if binary { .None } else { gathered_graph(f.rel, d) }
         local_files.push(GatheredFile {
             orig_idx: idx,
             rel: f.rel.clone(),
@@ -410,7 +420,7 @@ priv fn gather_range(files: Vec<spoor.files.WalkRow>, start: u64, end: u64) -> W
             size: f.size,
             binary: binary,
             hidden: spoor.files.is_hidden_rel(f.rel),
-            graph_facts: move gf_opt,
+            graph: move graph,
         })
         if !binary {
             tset.extract_to_shards(d, idx.to_u32(), mut shards)

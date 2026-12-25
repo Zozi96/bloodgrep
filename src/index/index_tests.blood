@@ -27,6 +27,16 @@ test "every spelling of the root finds the same files" {
     }
 }
 
+test "one cache folder per root, in any letter case where case folds" {
+    let a: str = cached_dir_for_canon_in("/Some/Root", "/cache")
+    let b: str = cached_dir_for_canon_in("/some/root", "/cache")
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
+        assert a == b
+    } else {
+        assert a != b
+    }
+}
+
 test "legacy .bloodgrep index directory migrates to .spoor" {
     provide { std.sys.Host } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-migrate")?

@@ -58,14 +58,29 @@ priv fn compare(rows: Vec<Row>, files: Vec<spoor.files.WalkRow>) -> Diff {
 /// Read `f` into reusable `buf` iff its mtime and size still match `f` before and after read.
 pub fn read_unchanged_into(f: spoor.files.WalkRow, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     buf.clear()
-    try {
-        if !unchanged(f)? { return false }
-        std.sys.Fs.read_into(f.abspath, mut buf)?
-        unchanged(f)?
-    } catch { std.sys.IoError { .. } => false }
+    let fd: std.os.Fd = match (try std.sys.Fs.open(f.abspath, .ReadNonBlockNoFollow)) {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    let read: bool = try { read_all_of(fd, f, mut buf)? } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    read
 }
 
-priv fn unchanged(f: spoor.files.WalkRow) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st: std.sys.Stat = std.sys.Fs.stat(f.abspath)?
-    st.modified.ns == f.mtime_ns && st.len.to_i64() == f.size
+/// The open file is asked if it is still `f`, not its path: that is one search
+/// for the path in place of three, and it is what is read that has to match.
+priv fn read_all_of(fd: std.os.Fd, f: spoor.files.WalkRow, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !unchanged(fd, f)? { return false }
+    let size: u64 = f.size.to_u64()
+    // With room for one byte more, a file that grew is seen to have.
+    buf.reserve(size + 1u64)
+    while buf.len() < size {
+        if std.sys.Fs.read_some(fd, mut buf)? == 0u64 { return false }
+    }
+    buf.len() == size && unchanged(fd, f)?
+}
+
+priv fn unchanged(fd: std.os.Fd, f: spoor.files.WalkRow) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    st.kind == .File && st.modified.ns == f.mtime_ns && st.len.to_i64() == f.size
 }

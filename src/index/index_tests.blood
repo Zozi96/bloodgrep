@@ -220,3 +220,35 @@ test "a mapped base keeps its snapshot while rebuilt atomically" {
         }
     }
 }
+
+test "only a file that is as it was walked is read" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-unchanged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        // More than a read gives at a time.
+        let long: str = "needle\n".repeat(200_000)
+        std.sys.write_text("$root/a.txt", long)?
+        std.sys.write_text("$root/empty.txt", "")?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for f in walk_all(root) {
+            assert read_unchanged_into(f, mut buf)
+            assert buf.len() == f.size.to_u64()
+            if f.rel == "empty.txt" { continue }
+            assert std.bytes.eq(buf.view_of(), long)
+            let other: spoor.files.WalkRow = f.clone()
+            other.mtime_ns -= 1
+            assert !read_unchanged_into(other, mut buf)
+            for size in [f.size - 1, f.size + 1] {
+                other = f.clone()
+                other.size = size
+                assert !read_unchanged_into(other, mut buf)
+            }
+            std.sys.Fs.rename(f.abspath, "$root/moved")?
+            assert !read_unchanged_into(f, mut buf)
+            // Nor is it followed to where it was moved.
+            std.sys.Fs.symlink("$root/moved", f.abspath)?
+            assert !read_unchanged_into(f, mut buf)
+        }
+    }
+}

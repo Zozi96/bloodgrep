@@ -30,7 +30,7 @@ Upgrade the pinned toolchain to Blood **0.0.21**, drop `bsqlite`, and add `watch
 Replace SQLite with two immutable/append-style binary little-endian segment files under `<repo>/.bloodgrep/`:
 
 - **`base.bgi` (`BGIDX001` ... `BGIEND01`):** 96-byte header (including `binary_count` for O(1) `ruled_out` calculation and `header_hash`), canonical repo root, 32-byte O(1) file records, UTF-8 path arena, 257-entry first-byte trigram fanout table, 16-byte trigram directory (bit 31 selects dense bitset vs delta-varint postings), and postings blob.
-- **Parallel builder (`src/index/builder.blood`):** Extracts trigrams into 256 shards using a generation-stamped `TrigramSet` and AVX2 ASCII lowercasing, sorts each shard with 16-bit counting sort, and encodes dense bitsets or delta-varints.
+- **Parallel builder (`src/index/builder.blood`):** Extracts trigrams into 256 shards using a bitmap `TrigramSet` and AVX2 ASCII lowercasing, sorts each shard with 16-bit counting sort, and encodes dense bitsets or delta-varints.
 - **`delta.bgi` (`BGDEL001` ... `BGDEND01`):** Bound to `base.header_hash`, holding tombstones, newly added/changed file records, and overlay postings. Compacts into a fresh `base.bgi` when stale IDs exceed 15% or overlay files exceed 2,000.
 - **Parent-index discovery & exact scope:** `find_index_root` walks upward from subdirectories and filters **Nomination** results by `rel_prefix` with matching display formatting (`format_display`). When a valid **Index** exists, the 2,000-file floor is skipped; broadened filters (`--hidden`, `--no-ignore`, `--include-noise`) explicitly degrade to **Scan** on stderr.
 - **Zero-walk disk mode (`--no-daemon`):** Maps `base.bgi` + `delta.bgi` via `std.sys.Fs.mmap_ro_fd` without walking (including `all_live_mmap` for no-literal queries); `--fresh` forces a parallel walk+stat freshness check.
@@ -68,7 +68,7 @@ Extending ADR-0001 while keeping dependencies strictly acyclic:
 
 ## Consequences
 
-- `package.blood` declares `ffi: Ffi { symbols: ["setsockopt"] }` solely so Blood's built-in `std.os.Libc` service can be provided for `std.os.stream_options` (`TCP_NODELAY`) and `watch.Watch.next_batch`; there is no custom C or Rust code.
+- `package.blood` declares `ffi: Ffi { symbols: ["mallopt", "setsockopt"] }`: `setsockopt` for socket timeouts, and so that Blood's built-in `std.os.Libc` service can be provided for `std.os.stream_options` (`TCP_NODELAY`) and `watch.Watch.next_batch`; `mallopt`, on Linux only and only in `spoor index`, so that glibc opens the heap of each worker at once. There is no custom C or Rust code.
 - Cold **Index** builds, on-disk **Index** size, `--no-daemon` disk queries, and daemon RAM queries all improve dramatically over SQLite while keeping exact result parity with `--scan`.
 - Users can opt out of the daemon per invocation (`--no-daemon`) or force disk freshness checks (`--fresh`).
 - See [BENCHMARKS.md](../../BENCHMARKS.md) for measured numbers on the 51k synthetic and Django corpora.

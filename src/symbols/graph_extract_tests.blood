@@ -1,46 +1,73 @@
 namespace spoor.symbols
 
-priv fn find_def(facts: FileGraphFacts, name: str) -> Option<GraphDefFact> {
+/// A definition in plain text.
+priv struct DefText {
+    name: str = "",
+    kind: str = "",
+    enclosing: str = "",
+    line: u32 = 0,
+    end_line: u32 = 0,
+    sig_hash: u64 = 0,
+    exported: bool = false,
+}
+
+priv fn defs_of(facts: FileGraphFacts) -> Vec<DefText> {
+    let out: Vec<DefText> = []
     for d in facts.defs {
+        out.push(DefText {
+            name: facts.names.name(d.name).to_owned(),
+            kind: facts.names.name(d.kind).to_owned(),
+            enclosing: facts.names.name(d.enclosing).to_owned(),
+            line: d.line,
+            end_line: d.end_line,
+            sig_hash: d.sig_hash,
+            exported: d.exported,
+        })
+    }
+    out
+}
+
+priv fn find_def(facts: FileGraphFacts, name: str) -> Option<DefText> {
+    for d in defs_of(facts) {
         if d.name == name { return .Some(d.clone()) }
     }
     .None
 }
 
-priv fn must_def(facts: FileGraphFacts, name: str) -> GraphDefFact {
+priv fn must_def(facts: FileGraphFacts, name: str) -> DefText {
     match find_def(facts, name) {
         .Some(d) => d,
         .None => {
             assert false
-            GraphDefFact { name: "", kind: "", enclosing: "", line: 0, end_line: 0, sig_hash: 0, exported: false }
+            DefText {}
         },
     }
 }
 
 priv fn has_import(facts: FileGraphFacts, target: str, sym: str) -> bool {
     for imp in facts.imports {
-        if imp.raw_target == target && imp.symbol == sym { return true }
+        if facts.names.name(imp.raw_target) == target && facts.names.name(imp.symbol) == sym { return true }
     }
     false
 }
 
 priv fn has_inherit(facts: FileGraphFacts, child: str, parent: str) -> bool {
     for inh in facts.inherits {
-        if inh.child == child && inh.parent == parent { return true }
+        if facts.names.name(inh.child) == child && facts.names.name(inh.parent) == parent { return true }
     }
     false
 }
 
 priv fn has_call(facts: FileGraphFacts, caller: str, callee: str, qual: str) -> bool {
     for c in facts.calls {
-        if c.caller == caller && c.callee == callee && c.qualifier == qual { return true }
+        if facts.names.name(c.caller) == caller && facts.names.name(c.callee) == callee && facts.names.name(c.qualifier) == qual { return true }
     }
     false
 }
 
 priv fn any_call_named(facts: FileGraphFacts, callee: str) -> bool {
     for c in facts.calls {
-        if c.callee == callee { return true }
+        if facts.names.name(c.callee) == callee { return true }
     }
     false
 }
@@ -78,10 +105,10 @@ def helper(v):
     assert !any_call_named(f, "if")
     assert !any_call_named(f, "run")
 
-    let run_def: GraphDefFact = must_def(f, "run")
+    let run_def: DefText = must_def(f, "run")
     assert run_def.kind == "method" && run_def.enclosing == "Child" && run_def.exported
     assert run_def.line == 10 && run_def.end_line >= 13
-    let inner_def: GraphDefFact = must_def(f, "_inner")
+    let inner_def: DefText = must_def(f, "_inner")
     assert !inner_def.exported
 
     // sig_hash ignores inline comments, leading/trailing spaces, and body edits.
@@ -206,7 +233,7 @@ func privFn() {}
     assert has_inherit(f, "Payer", "Stringer")
     assert must_def(f, "New").exported
     assert !must_def(f, "privFn").exported
-    let pay_def: GraphDefFact = must_def(f, "Pay")
+    let pay_def: DefText = must_def(f, "Pay")
     assert pay_def.kind == "method"
     assert has_call(f, "Tree.Pay", "helper", "")
     assert has_call(f, "New", "Println", "fmt")
@@ -347,4 +374,70 @@ test "graph_extract: binary and prose files bail out empty, large buffer stays f
     let big: FileGraphFacts = extract_file_graph("big.py", buf.view_of())
     assert big.defs.len() == 200
     assert big.calls.len() == 200
+}
+
+test "graph_extract: a stray `>` before any `<` does not trap (issue 12)" {
+    let cs: str = r#"internal abstract class CimAsyncOperation : IDisposable
+    {
+        this.actionQueue = new ConcurrentQueue<CimBaseAction>();
+"#
+    let facts: FileGraphFacts = extract_file_graph("t.cs", std.bytes.of_str(cs))
+    assert must_def(facts, "CimAsyncOperation").kind == "class"
+    assert has_inherit(facts, "CimAsyncOperation", "IDisposable")
+
+    let cpp: str = r#"class Range {
+    bool wide() { return size > limit; }
+    int size = a > b ? a : b; int next(int step) { return step >> 1; }
+};
+bool Range::ends(int at) { return at > size; }
+"#
+    let facts2: FileGraphFacts = extract_file_graph("t.cpp", std.bytes.of_str(cpp))
+    assert must_def(facts2, "next").enclosing == "Range"
+    assert must_def(facts2, "ends").enclosing == "Range"
+}
+
+test "past_angles_in only answers for a `<`" {
+    let c: Vec<u8> = std.bytes.of_str("a > b, Map<str, Vec<u8>>(x) <=> y")
+    assert past_angles_in(c.view_of(), 0) == 0
+    assert past_angles_in(c.view_of(), 2) == 2
+    assert past_angles_in(c.view_of(), 10) == 24
+    assert past_angles_in(c.view_of(), c.len()) == c.len()
+}
+
+test "graph_extract: a typedef body beyond reach does not hang" {
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("typedef struct {\n")
+    for i in 0u64..3000u64 { src.push_str("    int field_$i;\n") }
+    src.push_str("} Big;\nint after(int x) { return x; }\n")
+    let facts: FileGraphFacts = extract_file_graph("big.h", src.view_of())
+    assert must_def(facts, "after").kind == "function"
+}
+
+test "graph_extract: a PHP comment ends at `?>` on its line only" {
+    let php: str = "<?php\n// it's fun() ?> no() <?php yes();\n# off() and it's\nalso();\n// fine\nlast(); ?>\nnever()\n"
+    let facts: FileGraphFacts = extract_file_graph("a.php", php)
+    for name in ["yes", "also", "last"] { assert any_call_named(facts, name) }
+    for name in ["fun", "no", "off", "never"] { assert !any_call_named(facts, name) }
+}
+
+test "names, strings and signatures of any length end where they do" {
+    // They are looked through 32 bytes at a time, and byte by byte near the end.
+    for n in 1u64..70u64 {
+        let name: str = "n".repeat(n)
+        for rest in ["", " ".repeat(40u64)] {
+            let quoted: str = "'$name\\'$name'$rest"
+            assert string_end(quoted, 0u64, false) == 2u64 * n + 4u64
+            assert string_end("'$name\n$rest'", 0u64, false) == n + 1u64
+            assert string_end("'$name\n$rest'", 0u64, true) == n + 3u64 + rest.len()
+            assert string_end("'$name\\", 0u64, true) == n + 2u64
+            let facts: FileGraphFacts = extract_file_graph("a.js", "function $name(a = {b: ';'}, [c]) { '$name'; $name() }$rest")
+            assert facts.defs.len() == 1u64 && facts.names.name(facts.defs[0].name) == name
+            assert facts.calls.len() == 1u64 && facts.names.name(facts.calls[0].callee) == name
+            // What follows the signature is not in its hash.
+            let same: FileGraphFacts = extract_file_graph("a.js", "function $name(a = {b: ';'}, [c]) { }")
+            let other: FileGraphFacts = extract_file_graph("a.js", "function $name(a = {b: ';'}, [d]) { }")
+            assert facts.defs[0].sig_hash == same.defs[0].sig_hash
+            assert facts.defs[0].sig_hash != other.defs[0].sig_hash
+        }
+    }
 }

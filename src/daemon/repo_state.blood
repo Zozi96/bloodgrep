@@ -321,11 +321,11 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                         let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
                         let facts: spoor.symbols.FileGraphFacts = if binary {
-                            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                            spoor.symbols.FileGraphFacts {}
                         } else {
                             spoor.symbols.extract_file_graph(rel, data)
                         }
-                        r.graph_overlay.add_file(new_id, rel, spoor.index.raw_file_graph_from_facts(new_id, rel, move facts), now_wall)
+                        r.graph_overlay.add_file(new_id, rel, spoor.graph.RawFileGraph { file_id: new_id, rel: rel.clone(), facts: move facts }, now_wall)
                         r.graph_dirty = true
                         let kind: ChangeKind = if existed { .Modified } else { .Added }
                         if !r.journal.note_kind(rel, kind, now_wall, prev_id) { r.lose_track() }
@@ -380,11 +380,11 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { 
         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
         let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
         let facts: spoor.symbols.FileGraphFacts = if binary {
-            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+            spoor.symbols.FileGraphFacts {}
         } else {
             spoor.symbols.extract_file_graph(f.rel, data)
         }
-        r.graph_overlay.add_file(new_id, f.rel, spoor.index.raw_file_graph_from_facts(new_id, f.rel, move facts), now_wall)
+        r.graph_overlay.add_file(new_id, f.rel, spoor.graph.RawFileGraph { file_id: new_id, rel: f.rel.clone(), facts: move facts }, now_wall)
         r.graph_dirty = true
         let kind: ChangeKind = if existed { .Modified } else { .Added }
         if !r.journal.note_kind(f.rel, kind, now_wall, prev_id) { r.lose_track() }
@@ -485,6 +485,7 @@ pub fn RepoState.plan_query_expr(
         types_not: req.types_not.clone(),
     }
     let has_pf: bool = path_filters.has_path_filters()
+    let paths: TargetPaths = TargetPaths.of(r.root, req)
 
     if spoor.index.can_nominate_groups(groups.clone()) {
         let base_hits: Vec<u32> = try { spoor.index.base_hits_for_groups(base_bytes, r.base_hdr, groups.clone())? } catch { _ => [] }
@@ -502,7 +503,7 @@ pub fn RepoState.plan_query_expr(
             if (try spoor.index.base_file_at(base_bytes, r.base_hdr, id)) is .Ok(fe) {
                 if has_pf && !path_filters.matches_rel(spoor.index.strip_rel_prefix(fe.path, req.rel_prefix)) { continue }
                 base_text_matched += 1u64
-                targets.push(make_target(r.root, req.rel_prefix, req.display_root, id, fe.path, fe.mtime_ns))
+                targets.push(paths.target(id, fe.path, fe.mtime_ns))
             }
         }
         let delta_live_text: u64 = 0u64
@@ -520,7 +521,7 @@ pub fn RepoState.plan_query_expr(
             delta_live_text += 1u64
             if spoor.index.contains_sorted(ov_hits, f.id) {
                 delta_text_matched += 1u64
-                targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone(), f.mtime_ns))
+                targets.push(paths.target(f.id, f.path, f.mtime_ns))
             }
         }
         let ruled_out: u64 = if prefix_empty && !has_pf {
@@ -589,7 +590,7 @@ pub fn RepoState.plan_query_expr(
                 binary += 1u64
                 continue
             }
-            targets.push(make_target(r.root, req.rel_prefix, req.display_root, i, fe.path, fe.mtime_ns))
+            targets.push(paths.target(i, fe.path, fe.mtime_ns))
         }
     }
     let ov_added: u64 = 0u64
@@ -603,7 +604,7 @@ pub fn RepoState.plan_query_expr(
             continue
         }
         ov_added += 1u64
-        targets.push(make_target(r.root, req.rel_prefix, req.display_root, f.id, f.path.clone(), f.mtime_ns))
+        targets.push(paths.target(f.id, f.path, f.mtime_ns))
     }
     if ov_added > 0u64 {
         targets.sort_by_key({ (t: TargetFile) -> str => t.display.clone() })
@@ -729,10 +730,35 @@ priv fn RepoState.note_changes(r: RepoState, mut targets: Vec<TargetFile>, req: 
     for t in mut targets { t.changed_ms = by_display.lookup(t.display) ?? 0 }
 }
 
-priv fn make_target(repo_root: str, rel_prefix: str, display_root: str, file_id: u32, rel: str, mtime_ns: i64) -> TargetFile {
-    let abspath: str = join_repo_path(repo_root, rel)
-    let display: str = spoor.index.format_display(rel_prefix, display_root, rel)
-    TargetFile { file_id: file_id, abspath: abspath, display: display, mtime_ns: mtime_ns }
+/// What goes before every path of one answer. The repository and display roots
+/// are the same for all of its targets, so they are worked out once, not per file.
+priv struct TargetPaths {
+    abs_head: str,
+    /// Ready to prepend when the whole repository is searched (no `rel_prefix`).
+    display_head: str,
+    rel_prefix: str,
+    display_root: str,
+}
+
+priv fn TargetPaths.of(repo_root: str, req: SearchRequest) -> TargetPaths {
+    // `format_display` of a one-character path shows what goes before any path.
+    let shown: str = spoor.index.format_display("", req.display_root, "x")
+    let sb: [u8] = std.bytes.of_str(shown)
+    TargetPaths {
+        abs_head: join_repo_path(repo_root, ""),
+        display_head: std.text.from_utf8_slice(sb[0u64..sb.len - 1u64]) ?? "",
+        rel_prefix: req.rel_prefix.clone(),
+        display_root: req.display_root.clone(),
+    }
+}
+
+priv fn TargetPaths.target(p: TargetPaths, file_id: u32, rel: str, mtime_ns: i64) -> TargetFile {
+    let display: str = if p.rel_prefix.len() == 0u64 {
+        "${p.display_head}$rel"
+    } else {
+        spoor.index.format_display(p.rel_prefix, p.display_root, rel)
+    }
+    TargetFile { file_id: file_id, abspath: "${p.abs_head}$rel", display: move display, mtime_ns: mtime_ns }
 }
 
 /// Persist dirty overlay atomically to `delta.bgi`, or compact into a fresh `base.bgi`
@@ -912,11 +938,11 @@ pub fn RepoState.apply_refresh(
                 let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                 let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
                 let facts: spoor.symbols.FileGraphFacts = if binary {
-                    spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                    spoor.symbols.FileGraphFacts {}
                 } else {
                     spoor.symbols.extract_file_graph(rel, data)
                 }
-                r.graph_overlay.add_file(new_id, rel, spoor.index.raw_file_graph_from_facts(new_id, rel, move facts), now_wall)
+                r.graph_overlay.add_file(new_id, rel, spoor.graph.RawFileGraph { file_id: new_id, rel: rel.clone(), facts: move facts }, now_wall)
                 r.graph_dirty = true
                 r.arch_cache = Map.new()
                 let kind: ChangeKind = if existed { .Modified } else { .Added }

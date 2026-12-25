@@ -507,39 +507,51 @@ pub fn GraphSnapshot.out_degree_def(s: GraphSnapshot, def_id: u32) -> u64 {
 
 // ---------------- string interner ----------------
 
+/// The string table of a graph, and where in it each string is.
 pub struct Interner {
     pub buf: std.bytes.Bytes,
-    pub table: Map<str, u32>,
+    names: spoor.symbols.NameTable,
+    /// By the number of a name.
+    at: Vec<u32>,
 }
 
-pub fn Interner.new() -> Interner {
+/// For about so many strings.
+pub fn Interner.with_room(strings: u64) -> Interner {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     // Offset 0 always holds the empty string `""` (length 0).
     buf.push_u16_le(0u16)
-    let table: Map<str, u32> = Map.new()
-    table.insert("", 0u32)
-    Interner { buf: buf, table: table }
+    Interner { buf: buf, names: spoor.symbols.NameTable.with_room(strings), at: [0u32] }
 }
 
 pub fn Interner.intern(mut it: Interner, s: str) -> u32 {
-    if s.len() == 0u64 { return 0u32 }
-    if it.table.lookup(s) is .Some(off) { return off }
-    let raw: [u8] = std.bytes.of_str(s)
-    let len: u64 = raw.len
-    let clipped: str = s.clone()
-    if len > 65535u64 {
-        len = 65535u64
-        while len > 0u64 && (raw[len] & 0xC0u8) == 0x80u8 { len -= 1u64 }
-        clipped = std.text.from_utf8_slice(raw[0u64..len]) ?? ""
-        if clipped.len() == 0u64 { return 0u32 }
-        if it.table.lookup(clipped) is .Some(off) { return off }
-    }
-    let off: u32 = it.buf.len().to_u32()
-    let slice: [u8] = std.bytes.of_str(clipped)
-    it.buf.push_u16_le(slice.len.to_u16())
-    it.buf.push_bytes(slice)
-    it.table.insert(clipped, off)
-    off
+    let raw: [u8] = clipped(s)
+    if raw.len == 0u64 { return 0u32 }
+    let n: u64 = it.names.number(s[0u64..raw.len]).to_u64()
+    if n == it.at.len() { it.at.push(it.append(raw)) }
+    it.at[n]
+}
+
+/// `intern` for one that is not going to come again: it is not remembered.
+pub fn Interner.intern_last(mut it: Interner, s: str) -> u32 {
+    let raw: [u8] = clipped(s)
+    let n: u32 = it.names.find(raw)
+    if n == spoor.symbols.NO_NAME { it.append(raw) } else { it.at[n.to_u64()] }
+}
+
+priv fn Interner.append(mut it: Interner, raw: [u8]) -> u32 {
+    let at: u32 = it.buf.len().to_u32()
+    it.buf.push_u16_le(raw.len.to_u16())
+    it.buf.push_bytes(raw)
+    at
+}
+
+/// As much of `s` as a length of 16 bits allows.
+priv fn clipped(s: str) -> [u8] from { s } {
+    let raw: [u8] = s
+    if raw.len <= 65535u64 { return raw }
+    let len: u64 = 65535u64
+    while len > 0u64 && (raw[len] & 0xC0u8) == 0x80u8 { len -= 1u64 }
+    raw[0u64..len]
 }
 
 pub fn read_interned_str(

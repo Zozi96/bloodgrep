@@ -73,6 +73,22 @@ class Mcp:
             self.proc.kill()
 
 
+def dir_size(p):
+    return sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(p) for f in fs)
+
+
+def isolated_env(base):
+    """An environment whose daemon and user cache live under `base`."""
+    return {**os.environ, "SPOOR_RUNTIME_DIR": os.path.join(base, "rt"), "SPOOR_CACHE_DIR": os.path.join(base, "cache")}
+
+
+def index_size(root, env):
+    """Bytes of the index of `root`, wherever the binary keeps it: `<root>/.spoor/`
+    (up to v0.2.0, or `--local`) or the user cache (v0.3.0 on). `env` must come
+    from isolated_env and have indexed nothing else."""
+    return dir_size(os.path.join(root, ".spoor")) + dir_size(env["SPOOR_CACHE_DIR"])
+
+
 def grep_files(corpus, pattern, under="django"):
     out = subprocess.run(["grep", "-rlw", "--include=*.py", "-e", pattern, os.path.join(corpus, under)],
                          capture_output=True, text=True).stdout.splitlines()
@@ -117,11 +133,14 @@ def main():
         shutil.copytree(args.corpus, corpus, ignore=shutil.ignore_patterns(".spoor", ".codegraph"))
     spoor = os.path.abspath(args.spoor)
 
+    env = isolated_env(work)
+
     t0 = time.monotonic()
-    if not os.path.exists(os.path.join(corpus, ".spoor")):
-        subprocess.run([spoor, "index", corpus], check=True, stdout=subprocess.DEVNULL)
+    if index_size(corpus, env) == 0:
+        subprocess.run([spoor, "index", corpus], check=True, stdout=subprocess.DEVNULL, env=env)
     spoor_index_ms = round((time.monotonic() - t0) * 1000)
-    spoor_index_bytes = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(corpus, ".spoor")) for f in fs)
+    spoor_index_bytes = index_size(corpus, env)
+    assert spoor_index_bytes > 0, "no index found after `spoor index`"
 
     cg_index_ms = 0
     cg_index_bytes = 0
@@ -130,7 +149,7 @@ def main():
         if not os.path.exists(os.path.join(corpus, ".codegraph")):
             subprocess.run([args.codegraph, "init", corpus], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cg_index_ms = round((time.monotonic() - t0) * 1000)
-        cg_index_bytes = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(corpus, ".codegraph")) for f in fs)
+        cg_index_bytes = dir_size(os.path.join(corpus, ".codegraph"))
 
     # Ground truth, from the corpus itself.
     # Django bb4be85 audit: only wsgi.py (L124) and exception.py (L43, L56) actually
@@ -142,12 +161,10 @@ def main():
     }
     assert "django/db/models/query.py" in gt["queryset_files"]
 
-    S = Mcp([spoor, "mcp"], cwd=corpus, env={"SPOOR_RUNTIME_DIR": os.path.join(work, "rt")})
+    S = Mcp([spoor, "mcp"], cwd=corpus, env=env)
     C = None if args.spoor_only else Mcp([args.codegraph, "serve", "--mcp"], cwd=corpus)
     s_search = S.pick("search_code")
-    s_def = S.pick("find_symbol")
-    s_refs = S.pick("find_references")
-    s_explore = S.pick("explore")
+    s_graph = S.pick("graph")
     # CodeGraph's MCP server (1.6.7) exposes a single tool, codegraph_explore;
     # query/callers/node exist only in its CLI. The MCP arm therefore answers
     # everything with explore, and the CLI is measured as its own arm, with
@@ -159,6 +176,15 @@ def main():
 
     def spoor_search(pattern, **kw):
         return (S, s_search, {"pattern": pattern, "path": corpus, **kw})
+
+    def spoor_graph(mode, target):
+        """A Code Graph question: one `graph` tool with a mode since v0.3.0, a
+        tool per question before it."""
+        if s_graph:
+            return (S, s_graph, {"mode": mode, "target": target, "path": corpus})
+        old = {"def": "find_symbol", "callers": "find_references", "explore": "explore"}[mode]
+        extra = {"mode": "callers"} if mode == "callers" else {}
+        return (S, S.pick(old), {"name": target, "path": corpus, **extra})
 
     def cg_query(q):
         return (C, c_explore, {"query": q})
@@ -175,7 +201,7 @@ def main():
             "id": "def-class",
             "task": "Where is the class QuerySet defined?",
             "arms": {
-                "spoor": [spoor_search("class QuerySet")] if not s_def else [(S, s_def, {"name": "QuerySet", "path": corpus})],
+                "spoor": [spoor_graph("def", "QuerySet")],
                 "codegraph": [cg_query("QuerySet")],
                 "codegraph-cli": [cg_cli("query", "QuerySet")],
             },
@@ -185,7 +211,7 @@ def main():
             "id": "def-function",
             "task": "Where is get_wsgi_application defined?",
             "arms": {
-                "spoor": [spoor_search("def get_wsgi_application")] if not s_def else [(S, s_def, {"name": "get_wsgi_application", "path": corpus})],
+                "spoor": [spoor_graph("def", "get_wsgi_application")],
                 "codegraph": [cg_query("get_wsgi_application")],
                 "codegraph-cli": [cg_cli("query", "get_wsgi_application")],
             },
@@ -195,7 +221,7 @@ def main():
             "id": "callers",
             "task": "Which handler files call get_response?",
             "arms": {
-                "spoor": [spoor_search("get_response")] if not s_refs else [(S, s_refs, {"name": "get_response", "path": corpus, "mode": "callers"})],
+                "spoor": [spoor_graph("callers", "get_response")],
                 "codegraph": [cg_query("get_response callers")],
                 "codegraph-cli": [cg_cli("callers", "get_response")],
             },
@@ -205,7 +231,7 @@ def main():
             "id": "explore",
             "task": "Understand QuerySet before editing it: its definition and who uses it",
             "arms": {
-                "spoor": [spoor_search("class QuerySet"), spoor_search("QuerySet")] if not s_explore else [(S, s_explore, {"name": "QuerySet", "path": corpus})],
+                "spoor": [spoor_graph("explore", "QuerySet")],
                 "codegraph": [cg_query("QuerySet")],
                 "codegraph-cli": [cg_cli("explore", "QuerySet")],
             },
@@ -278,7 +304,7 @@ def main():
     S.close()
     if C is not None:
         C.close()
-    subprocess.run([spoor, "daemon", "stop"], stdout=subprocess.DEVNULL, env={**os.environ, "SPOOR_RUNTIME_DIR": os.path.join(work, "rt")})
+    subprocess.run([spoor, "daemon", "stop"], stdout=subprocess.DEVNULL, env=env)
     totals = {a: {"pass": sum(r["arms"][a]["pass"] for r in report["cases"]), "bytes": sum(r["arms"][a]["bytes"] for r in report["cases"]),
                   "calls": sum(r["arms"][a]["calls"] for r in report["cases"]), "ms": sum(r["arms"][a]["ms"] for r in report["cases"])}
               for a in SHOW_ARMS}

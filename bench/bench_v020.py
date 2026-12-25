@@ -6,18 +6,19 @@ Measures all four axes on real Django and the synthetic 51k-file Rust corpus:
      seeds 1/2/3 via bench/recall.py) and synth51k (Rust overlay with 30 defs
      in src/pkg199/ called across 40 early packages).
   2. Tokens per agent task (10 fixed tasks): raw scanner (rg and unlimited walk)
-     vs spoor v0.2.0 agent tools (ranked search, def, callers, explore, C3
+     vs spoor agent tools (ranked search, def, callers, explore, C3
      near-miss, C5 --also batch, C2 MCP session repeat, C4 rollup survey).
   3. Final N1->N4 MCP 6-task eval on Django (via bench/agent_eval.py --spoor-only).
-  4. Guardrails & v0.2.0 vs v0.1.0 comparison: index size, cold/noop build,
+  4. Guardrails, --spoor against --baseline: index size, cold/noop build,
      search -l Q1-Q5 latency, 3-way parity, idle daemon RSS, live edit freshness,
      and C6 hook size/latency.
 
 Usage:
-  python3 bench/bench_v020.py --spoor ./spoor --baseline /path/to/v0.1.0/spoor \
+  python3 bench/bench_v020.py --spoor ./spoor --baseline /path/to/older/spoor \
       --django /path/to/django --synth /path/to/synth51k [--json OUT]
 """
 import argparse
+import atexit
 import json
 import os
 import shutil
@@ -29,21 +30,34 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "bench"))
-from agent_eval import Mcp, grep_files
+from agent_eval import Mcp, grep_files, index_size, isolated_env
 
 
 def toks(nbytes):
     return (nbytes + 3) // 4
 
 
-def dir_size(p):
-    return sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(p) for f in fs)
+def version_of(binp):
+    return "v" + timed([binp, "--version"])[1].split()[-1].lstrip("v")
+
+
+def drop_local_index(root):
+    """Remove `<root>/.spoor/`: v0.3.0 on prefers it to the user cache, so one
+    left by the baseline would be measured as its own."""
+    shutil.rmtree(os.path.join(root, ".spoor"), ignore_errors=True)
 
 
 def timed(argv, env=None, stdin_text=None, cwd=None):
     t0 = time.perf_counter()
     p = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, env=env, cwd=cwd)
     return p.returncode, p.stdout, p.stderr, (time.perf_counter() - t0) * 1000.0
+
+
+def index_for(binp, root, env):
+    """Index `root` in `env`. A search never builds an index: without one it
+    scans, and the numbers would be those of the scan."""
+    rc, _, err, _ = timed([binp, "index", root], env=env)
+    assert rc == 0 and index_size(root, env) > 0, f"{binp} left no index for {root} (rc {rc}): {err}"
 
 
 def median_runs(argv, runs=7, env=None):
@@ -246,32 +260,33 @@ def bench_tasks(spoor, django, synth, env):
 
 
 def bench_guardrails(spoor, baseline, django, synth):
-    print("\n=== Axis 4: Guardrails (v0.2.0 vs v0.1.0, Blood 0.0.22) ===", flush=True)
+    base_v, new_v = version_of(baseline), version_of(spoor)
+    if base_v == new_v:
+        base_v += "-baseline"
+    print(f"\n=== Axis 4: Guardrails ({new_v} vs {base_v}) ===", flush=True)
     out = {"index": {}, "latency": {}, "parity": {}, "rss": {}, "freshness": {}, "hooks": {}}
 
     # Index cold/noop/size comparison.
-    for label, binp in [("v0.1.0", baseline), ("v0.2.0", spoor)]:
+    for label, binp in [(base_v, baseline), (new_v, spoor)]:
         rt = tempfile.mkdtemp(prefix=f"spoor-idx-{label}-")
-        env = {**os.environ, "SPOOR_RUNTIME_DIR": rt}
         try:
             out["index"][label] = {}
             for cname, path in [("django", django), ("synth51k", synth)]:
-                sp_dir = os.path.join(path, ".spoor")
-                if os.path.exists(sp_dir):
-                    shutil.rmtree(sp_dir)
+                drop_local_index(path)
+                env = isolated_env(os.path.join(rt, cname))
                 rc, _, _, cold_ms = timed([binp, "index", path, "--no-daemon"], env=env)
-                sz = dir_size(sp_dir)
+                sz = index_size(path, env)
+                assert rc == 0 and sz > 0, f"{label} left no index for {cname} (rc {rc})"
                 noop_ms = statistics.median([timed([binp, "index", path, "--no-daemon"], env=env)[3] for _ in range(3)])
                 out["index"][label][cname] = {"rc": rc, "cold_ms": round(cold_ms, 1), "noop_ms": round(noop_ms, 1), "bytes": sz}
                 print(f"INDEX {label} {cname}: cold={cold_ms:.1f}ms noop={noop_ms:.1f}ms size={sz:,}B", flush=True)
         finally:
-            timed([binp, "daemon", "stop"], env=env)
             shutil.rmtree(rt, ignore_errors=True)
 
     # Idle daemon RSS.
-    for label, binp in [("v0.1.0", baseline), ("v0.2.0", spoor)]:
+    for label, binp in [(base_v, baseline), (new_v, spoor)]:
         rt = tempfile.mkdtemp(prefix=f"spoor-rss-{label}-")
-        env = {**os.environ, "SPOOR_RUNTIME_DIR": rt}
+        env = isolated_env(rt)
         try:
             timed([binp, "daemon", "start"], env=env)
             time.sleep(0.2)
@@ -306,50 +321,62 @@ def bench_guardrails(spoor, baseline, django, synth):
         ]),
     ]
     # Latency -l Q1-Q5: interleaved alternating A/B runs to eliminate CPU drift.
-    rt1 = tempfile.mkdtemp(prefix="spoor-lat-v010-")
-    rt2 = tempfile.mkdtemp(prefix="spoor-lat-v020-")
-    e1 = {**os.environ, "SPOOR_RUNTIME_DIR": rt1}
-    e2 = {**os.environ, "SPOOR_RUNTIME_DIR": rt2}
+    rt1 = tempfile.mkdtemp(prefix="spoor-lat-base-")
+    rt2 = tempfile.mkdtemp(prefix="spoor-lat-next-")
+    e1 = isolated_env(rt1)
+    e2 = isolated_env(rt2)
     try:
-        for binp, e in [(baseline, e1), (spoor, e2)]:
+        # Each binary works on its own copy: a `.spoor/` left by the baseline would
+        # be preferred to the new binary's index, and be in an older format. The
+        # copies' paths are equally long, since an answer repeats them per file.
+        assert len(rt1) == len(rt2)
+        roots1, roots2 = {}, {}
+        for cname, root, _ in qspecs:
+            for rt, roots in ((rt1, roots1), (rt2, roots2)):
+                roots[cname] = shutil.copytree(root, os.path.join(rt, cname), symlinks=True,
+                                               ignore=shutil.ignore_patterns(".spoor"))
+        for binp, e, roots in [(baseline, e1, roots1), (spoor, e2, roots2)]:
             timed([binp, "daemon", "start"], env=e)
-            for _, root, _ in qspecs:
+            for root in roots.values():
+                index_for(binp, root, e)
                 timed([binp, "search", "[0-9]{4}", root, "-l", "--budget", "0", "--max-files", "0", "--max-per-file", "0"], env=e)
-        out["latency"]["v0.1.0"] = {}
-        out["latency"]["v0.2.0"] = {}
+        out["latency"][base_v] = {}
+        out["latency"][new_v] = {}
         for cname, root, queries in qspecs:
             for qname, pat, extra in queries:
-                c1 = [baseline, "search", *extra, pat, root, "-l", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]
-                c2 = [spoor, "search", *extra, pat, root, "-l", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]
+                c1 = [baseline, "search", *extra, pat, roots1[cname], "-l", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]
+                c2 = [spoor, "search", *extra, pat, roots2[cname], "-l", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]
                 _, o1, _, _ = timed(c1, env=e1)
                 _, o2, _, _ = timed(c2, env=e2)
                 f1, f2 = len(o1.splitlines()), len(o2.splitlines())
                 t1, t2 = [], []
-                for i in range(9):
-                    order = [("v0.1.0", c1, e1, t1), ("v0.2.0", c2, e2, t2)] if i % 2 == 0 else [("v0.2.0", c2, e2, t2), ("v0.1.0", c1, e1, t1)]
+                for i in range(21):
+                    order = [(base_v, c1, e1, t1), (new_v, c2, e2, t2)] if i % 2 == 0 else [(new_v, c2, e2, t2), (base_v, c1, e1, t1)]
                     for _, cmd, e, arr in order:
                         _, _, _, ms = timed(cmd, env=e)
                         arr.append(ms)
                 key = f"{cname} {qname}"
-                out["latency"]["v0.1.0"][key] = {"median_ms": round(statistics.median(t1), 2), "min_ms": round(min(t1), 2), "max_ms": round(max(t1), 2), "files": f1}
-                out["latency"]["v0.2.0"][key] = {"median_ms": round(statistics.median(t2), 2), "min_ms": round(min(t2), 2), "max_ms": round(max(t2), 2), "files": f2}
+                out["latency"][base_v][key] = {"median_ms": round(statistics.median(t1), 2), "min_ms": round(min(t1), 2), "max_ms": round(max(t1), 2), "files": f1}
+                out["latency"][new_v][key] = {"median_ms": round(statistics.median(t2), 2), "min_ms": round(min(t2), 2), "max_ms": round(max(t2), 2), "files": f2}
     finally:
         for binp, e, rt in [(baseline, e1, rt1), (spoor, e2, rt2)]:
             timed([binp, "daemon", "stop"], env=e)
             shutil.rmtree(rt, ignore_errors=True)
 
-    print(f"{'Corpus / Query':34} {'v0.1.0 ms':>10} {'v0.2.0 ms':>10} {'delta':>9} {'files':>11}")
-    for k in out["latency"]["v0.1.0"]:
-        a = out["latency"]["v0.1.0"][k]
-        b = out["latency"]["v0.2.0"][k]
+    print(f"{'Corpus / Query':34} {base_v + ' ms':>10} {new_v + ' ms':>10} {'delta':>9} {'files':>11}")
+    for k in out["latency"][base_v]:
+        a = out["latency"][base_v][k]
+        b = out["latency"][new_v][k]
         pct = (b["median_ms"] - a["median_ms"]) / a["median_ms"] * 100.0 if a["median_ms"] > 0 else 0.0
         print(f"{k:34} {a['median_ms']:10.2f} {b['median_ms']:10.2f} {pct:+8.1f}% {a['files']:5d}/{b['files']:<5d}", flush=True)
 
-    # 3-way parity on v0.2.0 + live edit freshness + C6 hook checks.
+    # 3-way parity on the new binary + live edit freshness + C6 hook checks.
     rt = tempfile.mkdtemp(prefix="spoor-par-")
-    env = {**os.environ, "SPOOR_RUNTIME_DIR": rt}
+    env = isolated_env(rt)
     try:
         timed([spoor, "daemon", "start"], env=env)
+        for _, root, _ in qspecs:
+            index_for(spoor, root, env)
         for cname, root, queries in qspecs:
             for qname, pat, extra in queries:
                 res = {}
@@ -365,7 +392,7 @@ def bench_guardrails(spoor, baseline, django, synth):
 
         # Live edit freshness under daemon.
         timed([spoor, "search", "-l", "class QuerySet", django], env=env)
-        probe_tok = "SPOOR_LIVE_FRESHNESS_PROBE_V020"
+        probe_tok = "SPOOR_LIVE_FRESHNESS_PROBE"
         probe_file = os.path.join(django, "_spoor_live_probe.py")
         try:
             with open(probe_file, "w") as fh:
@@ -438,6 +465,11 @@ def main():
     baseline = os.path.abspath(args.baseline)
     django = os.path.abspath(args.django)
     synth = os.path.abspath(args.synth)
+
+    # Everything below indexes into this cache, never into the user's own.
+    cache = tempfile.mkdtemp(prefix="spoor-bench-cache-")
+    atexit.register(shutil.rmtree, cache, ignore_errors=True)
+    os.environ["SPOOR_CACHE_DIR"] = cache
 
     report = {}
     report["recall_django"] = bench_recall_django(spoor, django)

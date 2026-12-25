@@ -223,15 +223,33 @@ priv fn comment_end(d: [u8], from: u64, nested: bool) -> u64 {
 
 /// The end of the string that the quote at `from` begins. Unless it may go
 /// on over several lines, it ends with its line at the latest.
+@overflow(wrap)
 priv fn string_end(d: [u8], from: u64, lines: bool) -> u64 {
+    let quote: u8 = d[from]
     let i: u64 = from + 1
+    let quotes: simd<u8, 32> = std.simd.u8x32.splat(quote)
+    let escapes: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    let line_ends: simd<u8, 32> = std.simd.u8x32.splat(if lines { quote } else { '\n' })
+    while i + 32 <= d.len {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+        let stops: u32 = (v == quotes).bitmask() | (v == escapes).bitmask() | (v == line_ends).bitmask()
+        if stops == 0 {
+            i += 32
+            continue
+        }
+        i += stops.trailing_zeros().to_u64()
+        if d[i] == quote { return i + 1 }
+        if d[i] != '\\' { return i }
+        i += 2
+    }
     while i < d.len {
-        if d[i] == '\\' {
+        let c: u8 = d[i]
+        if c == quote { return i + 1 }
+        if c == '\\' {
             i += 2
             continue
         }
-        if d[i] == d[from] { return i + 1 }
-        if d[i] == '\n' && !lines { return i }
+        if c == '\n' && !lines { return i }
         i += 1
     }
     d.len
@@ -516,8 +534,12 @@ priv fn skip_space(d: [u8], from: u64) -> u64 {
     i
 }
 
+/// A bit for each byte that is part of a name: letters, digits, `_` and all
+/// beyond ASCII.
+priv const NAME_BYTES: [u64; 4] = [0x03FF000000000000, 0x07FFFFFE87FFFFFE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF]
+
 @inline
-priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9') || c >= 128 }
+priv fn is_name(c: u8) -> bool { (NAME_BYTES[(c >> 6).to_u64()] >> (c & 63).to_u64()) & 1 != 0 }
 
 /// Are names written with hyphens inside, as in `Append-Path`? Elsewhere a
 /// hyphen is a minus.
@@ -566,6 +588,7 @@ priv fn in_value(d: [u8], from: u64) -> bool {
 }
 
 priv fn one_of(word: [u8], words: [str]) -> bool {
-    for w in words { if std.bytes.eq(word, w) { return true } }
+    if word.len == 0 { return false }
+    for w in words { if w.len() == word.len && w.byte(0) == word[0] && std.bytes.eq(word, w) { return true } }
     false
 }

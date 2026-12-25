@@ -1,55 +1,70 @@
 namespace spoor.index
 
 // Parallel cold builder for `base.bgi`.
-// Workers read files into reusable buffers, extract distinct trigrams with
-// an O(1) generation-stamped hash set into 256 shard vectors indexed by
-// `(tri >> 16)`, then sort & encode all 256 shards in parallel using
-// linear-time 16-bit counting sort.
+// Workers read files into reusable buffers and put the distinct trigrams of
+// each in 256 shards by `(tri >> 16)`. Then all shards are sorted and encoded in
+// parallel, using a linear-time 16-bit counting sort.
 
-pub fn raw_file_graph_from_facts(file_id: u32, rel: str, move facts: spoor.symbols.FileGraphFacts) -> spoor.graph.RawFileGraph {
-    let defs: Vec<spoor.graph.RawDef> = Vec.with_capacity(facts.defs.len())
-    for d in facts.defs {
-        defs.push(spoor.graph.RawDef {
-            name: d.name.clone(), kind: d.kind.clone(), enclosing: d.enclosing.clone(),
-            line: d.line, end_line: d.end_line, sig_hash: d.sig_hash, exported: d.exported,
-        })
-    }
-    let imports: Vec<spoor.graph.RawImport> = Vec.with_capacity(facts.imports.len())
-    for im in facts.imports {
-        imports.push(spoor.graph.RawImport { raw_target: im.raw_target.clone(), symbol: im.symbol.clone(), line: im.line })
-    }
-    let inherits: Vec<spoor.graph.RawInherit> = Vec.with_capacity(facts.inherits.len())
-    for ih in facts.inherits {
-        inherits.push(spoor.graph.RawInherit { child: ih.child.clone(), parent: ih.parent.clone(), line: ih.line })
-    }
-    let calls: Vec<spoor.graph.RawCall> = Vec.with_capacity(facts.calls.len())
-    for c in facts.calls {
-        calls.push(spoor.graph.RawCall { caller: c.caller.clone(), callee: c.callee.clone(), qualifier: c.qualifier.clone(), line: c.line })
-    }
-    spoor.graph.RawFileGraph {
-        file_id: file_id,
-        rel: rel.clone(),
-        lang: facts.lang.clone(),
-        defs: move defs,
-        imports: move imports,
-        inherits: move inherits,
-        calls: move calls,
-    }
+/// The most files in a `Gather`: the place of one has 16 bits in a shard.
+priv const GATHER_FILES: u64 = 65536u64
+
+/// The graph facts of a text file; its id is not known yet.
+priv fn gathered_graph(rel: str, d: [u8], mut scratch: spoor.symbols.GraphScratch) -> Option<spoor.graph.RawFileGraph> {
+    let facts: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph_in(rel, d, mut scratch)
+    if facts.lang.len() == 0u64 { return .None }
+    .Some(spoor.graph.RawFileGraph { file_id: 0u32, rel: rel.clone(), facts: move facts })
 }
 
 priv struct GatheredFile {
-    orig_idx: u64,
-    rel: str,
-    mtime_ns: i64,
-    size: i64,
+    /// Its place in the walk.
+    row: u64,
     binary: bool,
-    hidden: bool,
-    graph_facts: Option<spoor.symbols.FileGraphFacts> = .None,
+    graph: Option<spoor.graph.RawFileGraph> = .None,
 }
 
-priv struct WorkerGather {
+/// What a worker found in some of the files.
+priv struct Gather {
     files: Vec<GatheredFile>,
-    shards: Vec<Vec<u64>>,
+    /// The dense ids of `files`, once they have them.
+    ids: Vec<u32> = [],
+    /// By `tri >> 16`. The place in `files` is the lower half of an entry.
+    shards: Vec<Vec<u32>>,
+}
+
+priv fn Gather.new() -> Gather {
+    let g: Gather = Gather { files: [], shards: Vec.with_capacity(256u64) }
+    for _b in 0u64..256u64 { g.shards.push([]) }
+    g
+}
+
+/// Files with ids in a row that are in one `Gather`, up to the id `end`.
+@derive(Copy)
+priv struct Run { gather: u32, end: u32 }
+
+/// What a worker needs to gather, and what it has.
+priv struct Gatherer {
+    trigrams: TrigramSet = TrigramSet.new(),
+    text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64),
+    scratch: spoor.symbols.GraphScratch = spoor.symbols.GraphScratch {},
+    open: Gather = Gather.new(),
+    full: Vec<Gather> = [],
+}
+
+/// Gather `f`, unless it is not as the walk found it any more.
+priv fn Gatherer.add(mut g: Gatherer, row: u64, f: spoor.files.WalkRow) needs { std.sys.Fs } {
+    // The length of a path has 16 bits in the base.
+    if f.rel.len() > 65535u64 || !read_unchanged_into(f, mut g.text) { return }
+    if g.open.files.len() == GATHER_FILES { g.full.push(std.mem.replace(mut g.open, Gather.new())) }
+    let d: [u8] = g.text.view_of()
+    let binary: bool = spoor.files.is_binary(d)
+    if !binary { g.trigrams.extract_to_shards(d, g.open.files.len().to_u16(), mut g.open.shards) }
+    let graph: Option<spoor.graph.RawFileGraph> = if binary { .None } else { gathered_graph(f.rel, d, mut g.scratch) }
+    g.open.files.push(GatheredFile { row: row, binary: binary, graph: move graph })
+}
+
+priv fn Gatherer.finish(move g: Gatherer) -> Vec<Gather> {
+    g.full.push(std.mem.replace(mut g.open, Gather { files: [], shards: [] }))
+    std.mem.take(mut g.full)
 }
 
 priv struct EncodedShard {
@@ -61,12 +76,112 @@ priv struct EncodedShard {
     postings: Vec<u8>,
 }
 
-priv fn new_shards() -> Vec<Vec<u64>> {
-    let shards: Vec<Vec<u64>> = Vec.with_capacity(256u64)
-    for _b in 0u64..256u64 {
-        shards.push([])
+/// The files of a base, by their dense id.
+priv struct FileTable {
+    records: std.bytes.Bytes,
+    paths: std.bytes.Bytes,
+    count: u32 = 0u32,
+    binary: u32 = 0u32,
+    hidden_text: u32 = 0u32,
+    hidden_binary: u32 = 0u32,
+}
+
+priv fn FileTable.push(mut t: FileTable, rel: str, mtime_ns: i64, size: i64, binary: bool, hidden: bool) {
+    if binary {
+        t.binary += 1u32
+        if hidden { t.hidden_binary += 1u32 }
+    } else if hidden {
+        t.hidden_text += 1u32
     }
-    shards
+    let flags: u16 = (if binary { FILE_FLAG_BINARY } else { 0u16 }) | (if hidden { FILE_FLAG_HIDDEN } else { 0u16 })
+    t.records.push_u32_le(t.paths.len().to_u32())
+    t.records.push_u16_le(rel.len().to_u16())
+    t.records.push_u16_le(flags)
+    t.records.push_u64_le(mtime_ns.to_u64())
+    t.records.push_u64_le(size.to_u64())
+    t.records.push_u32_le(t.count)
+    t.records.push_u32_le(0u32)
+    t.paths.push_bytes(rel)
+    t.count += 1u32
+}
+
+/// `base.bgi`, before it is written.
+priv struct BaseImage {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Its header hash, which binds what belongs to it.
+    tag: u64 = 0u64,
+    trigrams: u64 = 0u64,
+    postings: u64 = 0u64,
+}
+
+priv fn assemble_base(home: str, covers_hidden: bool, table: FileTable, move shards: Vec<EncodedShard>) -> BaseImage needs { std.sys.Clock } {
+    shards.sort_by_key({ (es: EncodedShard) -> u64 => es.bucket })
+    let fanout: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FANOUT_LEN)
+    let trigrams: u32 = 0u32
+    let postings: u64 = 0u64
+    let next_bucket: u64 = 0u64
+    for es in shards {
+        while next_bucket <= es.bucket {
+            fanout.push_u32_le(trigrams)
+            next_bucket += 1u64
+        }
+        trigrams += es.trigram_count
+        postings += es.postings_count
+    }
+    while next_bucket <= 256u64 {
+        fanout.push_u32_le(trigrams)
+        next_bucket += 1u64
+    }
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trigrams.to_u64() * 16u64)
+    let postings_len: u64 = 0u64
+    for es in shards {
+        let from: u32 = postings_len.to_u32()
+        for (tri, freq_kind, rel_off, byte_len) in es.dir_entries {
+            dir.push_u32_le(tri)
+            dir.push_u32_le(freq_kind)
+            dir.push_u32_le(from + rel_off)
+            dir.push_u32_le(byte_len)
+        }
+        postings_len += es.postings.len()
+    }
+
+    let root: [u8] = home
+    let files_off: u64 = BASE_HDR_LEN + root.len
+    let paths_off: u64 = files_off + table.records.len()
+    let fanout_off: u64 = paths_off + table.paths.len()
+    let dir_off: u64 = fanout_off + fanout.len()
+    let postings_off: u64 = dir_off + dir.len()
+    let total_len: u64 = postings_off + postings_len + TRAILER_LEN
+    let now: u64 = wall_ms()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(BASE_MAGIC)
+    out.push_u32_le(FORMAT_VERSION)
+    out.push_u32_le(table.binary)
+    out.push_u64_le(now)
+    out.push_u64_le(now)
+    out.push_u32_le(table.count)
+    out.push_u32_le(table.count)
+    out.push_u32_le(trigrams)
+    out.push_u32_le(root.len.to_u32())
+    out.push_u64_le(files_off)
+    out.push_u64_le(paths_off)
+    out.push_u64_le(fanout_off)
+    out.push_u64_le(dir_off)
+    out.push_u64_le(postings_off)
+    out.push_u32_le(if covers_hidden { INDEX_FLAG_HIDDEN } else { 0u32 })
+    out.push_u32_le(table.hidden_text)
+    out.push_u32_le(table.hidden_binary)
+    out.push_u32_le(0u32)
+    let tag: u64 = base_header_hash(out.view_of(), root, total_len)
+    out.push_u64_le(tag)
+    out.push_bytes(root)
+    out.push_bytes(table.records.view_of())
+    out.push_bytes(table.paths.view_of())
+    out.push_bytes(fanout.view_of())
+    out.push_bytes(dir.view_of())
+    for es in shards { out.push_bytes(es.postings.view_of()) }
+    out.push_bytes(BASE_TRAILER)
+    BaseImage { bytes: move out, tag: tag, trigrams: trigrams.to_u64(), postings: postings }
 }
 
 /// Build `base.bgi` atomically from `files` for canonical folder `home` inside `idx_dir`.
@@ -88,482 +203,264 @@ pub fn build_base_in(
     let n: u64 = files.len()
     let width: u64 = if n <= 32u64 { 1u64 } else { std.num.min(std.tasks.Tasks.width(), n) }
 
-    // Phase A: parallel read + trigram extraction into per-worker 256 shards.
-    let worker_outputs: Vec<WorkerGather> = []
+    // Phase A: parallel read + trigram and graph fact extraction.
+    let gathers: Vec<Gather> = []
     if width <= 1u64 {
-        let out: WorkerGather = gather_range(files, 0u64, n)
-        worker_outputs.push(move out)
+        let g: Gatherer = Gatherer {}
+        for row in 0u64..n { g.add(row, files[row]) }
+        gathers = (move g).finish()
     } else {
-        let sf: std.sync.Shared<Vec<spoor.files.WalkRow>> = std.sync.Shared.new(files.clone())
-        let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-        let res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>> = std.sync.Shared.new_mutex([])
-        let chunk: u64 = 64u64
-        scope {
-            spawn_gather_workers(width, sf, cur, res, n, chunk)
-        }
-        res.with_mutex({ mut all: Vec<WorkerGather> =>
-            worker_outputs = std.mem.take(mut all)
-        })
-        std.sync.Shared.release_mutex(move res)
-        std.sync.Shared.release_atomic(move cur)
-        std.sync.Shared.release(move sf)
+        let next: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+        gather_with(width, files, next, mut gathers)
+        std.sync.Shared.release_atomic(move next)
     }
 
-    // Collect valid files sorted by original walk order and assign dense IDs `0..file_count-1`.
-    let all_files: Vec<GatheredFile> = Vec.with_capacity(n)
-    // Transpose shards so `global_shards[bucket]` holds all chunks for bucket `bucket`.
-    let bucket_chunks: Vec<Vec<Vec<u64>>> = Vec.with_capacity(256u64)
-    for _b in 0u64..256u64 { bucket_chunks.push([]) }
-
-    while worker_outputs.len() > 0u64 {
-        match (try worker_outputs.pop()) {
-            .Ok(wg) => {
-                let mut_files: Vec<GatheredFile> = wg.files
-                while mut_files.len() > 0u64 {
-                    match (try mut_files.pop()) {
-                        .Ok(gf) => all_files.push(move gf),
-                        .Err(_) => break,
-                    }
-                }
-                let mut_shards: Vec<Vec<u64>> = wg.shards
-                let bi: u64 = mut_shards.len()
-                while bi > 0u64 {
-                    bi -= 1u64
-                    match (try mut_shards.pop()) {
-                        .Ok(vec) => {
-                            if vec.len() > 0u64 {
-                                bucket_chunks[bi].push(move vec)
-                            }
-                        },
-                        .Err(_) => break,
-                    }
-                }
-            },
-            .Err(_) => break,
+    // The files in walk order, for dense ids `0..file_count-1`.
+    let by_row: Vec<(u32, u32)> = Vec.filled(n, (std.u32.MAX, 0u32))
+    let gathered: u64 = 0u64
+    for k in 0u64..gathers.len() {
+        let at: u64 = 0u64
+        for f in gathers[k].files {
+            by_row[f.row] = (k.to_u32(), at.to_u32())
+            at += 1u64
         }
+        gathers[k].ids = Vec.filled(at, 0u32)
+        gathered += at
     }
-
-    all_files.sort_by_key({ (gf: GatheredFile) -> u64 => std.u64.MAX - gf.orig_idx })
-    let remap: Vec<u32> = Vec.filled(n, std.u32.MAX)
-    let file_count: u32 = all_files.len().to_u32()
-    let files_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_count.to_u64() * FILE_REC_LEN)
-    let paths_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_count.to_u64() * 28u64)
-    let raw_graphs: Vec<spoor.graph.RawFileGraph> = Vec.with_capacity(file_count.to_u64())
-
-    let dense_id: u32 = 0u32
-    let binary_count: u32 = 0u32
-    let hidden_text_count: u32 = 0u32
-    let hidden_binary_count: u32 = 0u32
-    while all_files.len() > 0u64 {
-        match (try all_files.pop()) {
-            .Ok(gf) => {
-                let rel_bytes: [u8] = std.bytes.of_str(gf.rel)
-                if rel_bytes.len > 65535u64 { continue }
-                if gf.orig_idx < n { remap[gf.orig_idx] = dense_id }
-                if gf.binary {
-                    binary_count += 1u32
-                    if gf.hidden { hidden_binary_count += 1u32 }
-                } else if gf.hidden {
-                    hidden_text_count += 1u32
-                }
-                if move gf.graph_facts is .Some(facts) {
-                    if facts.lang.len() > 0u64 {
-                        raw_graphs.push(raw_file_graph_from_facts(dense_id, gf.rel, move facts))
-                    }
-                }
-                let flags: u16 = (if gf.binary { FILE_FLAG_BINARY } else { 0u16 })
-                    | (if gf.hidden { FILE_FLAG_HIDDEN } else { 0u16 })
-                let path_off: u32 = paths_buf.len().to_u32()
-                paths_buf.push_bytes(rel_bytes)
-                files_buf.push_u32_le(path_off)
-                files_buf.push_u16_le(rel_bytes.len.to_u16())
-                files_buf.push_u16_le(flags)
-                files_buf.push_u64_le(gf.mtime_ns.to_u64())
-                files_buf.push_u64_le(gf.size.to_u64())
-                files_buf.push_u32_le(dense_id)
-                files_buf.push_u32_le(0u32)
-                dense_id += 1u32
-            },
-            .Err(_) => break,
+    let table: FileTable = FileTable {
+        records: std.bytes.Bytes.with_capacity(gathered * FILE_REC_LEN),
+        paths: std.bytes.Bytes.with_capacity(gathered * 28u64),
+    }
+    let raw_graphs: Vec<spoor.graph.RawFileGraph> = Vec.with_capacity(gathered)
+    let runs: Vec<Run> = []
+    for row in 0u64..n {
+        let (k, at) = by_row[row]
+        if k == std.u32.MAX { continue }
+        gathers[k.to_u64()].ids[at.to_u64()] = table.count
+        if runs.len() == 0u64 || runs[runs.len() - 1u64].gather != k { runs.push(Run { gather: k, end: 0u32 }) }
+        runs[runs.len() - 1u64].end = table.count + 1u32
+        let binary: bool = gathers[k.to_u64()].files[at.to_u64()].binary
+        if std.mem.take(mut gathers[k.to_u64()].files[at.to_u64()].graph) is .Some(graph) {
+            graph.file_id = table.count
+            raw_graphs.push(move graph)
         }
+        let f: spoor.files.WalkRow = files[row]
+        table.push(f.rel, f.mtime_ns, f.size, binary, spoor.files.is_hidden_rel(f.rel))
     }
-    file_count = dense_id
+    let file_count: u32 = table.count
     let t1: u64 = now_ms()
 
-    // Phase B: parallel 256-shard counting sort + delta-varint/dense-bitset encoding.
+    // Phase B: parallel 256-shard counting sort + delta-varint/dense-bitset encoding,
+    // while the Code Graph is resolved. That takes longer, so the base is written
+    // in the meantime, and then the graph can be bound to it.
     let encoded: Vec<EncodedShard> = []
-    if width <= 1u64 {
-        for b in 0u64..256u64 {
-            let chunks: Vec<Vec<u64>> = std.mem.take(mut bucket_chunks[b])
-            encoded.push(encode_shard(b, chunks, remap.view_of(), file_count))
+    let base: BaseImage = BaseImage {}
+    let graph_bytes: Vec<u8> = []
+    let tmp: str = "${base_path_in(idx_dir)}.tmp.${std.sys.Process.pid()}"
+    let base_staged: std.Result<(), std.sys.IoError> = .Ok(())
+    let graph_staged: bool = false
+    scope {
+        let graph_task: std.tasks.Task<Vec<u8>, std.tasks.NoError> = fork {
+            let (bytes, _stats) = spoor.graph.encode_graph_parallel(0u64, wall_ms(), raw_graphs)
+            bytes
         }
-    } else {
-        let s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>> = std.sync.Shared.new(move bucket_chunks)
-        let s_remap: std.sync.Shared<Vec<u32>> = std.sync.Shared.new(move remap)
-        let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-        let res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>> = std.sync.Shared.new_mutex([])
-        scope {
-            spawn_encode_workers(width, s_chunks, s_remap, cur, res, file_count)
+        if width <= 1u64 {
+            let scratch: ShardScratch = ShardScratch.new()
+            for b in 0u64..256u64 { encoded.push(encode_shard(b, gathers, runs, file_count, mut scratch)) }
+        } else {
+            let next: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+            encode_with(width, gathers, runs, next, file_count, mut encoded)
+            std.sync.Shared.release_atomic(move next)
         }
-        res.with_mutex({ mut all: Vec<EncodedShard> =>
-            encoded = std.mem.take(mut all)
-        })
-        std.sync.Shared.release_mutex(move res)
-        std.sync.Shared.release_atomic(move cur)
-        std.sync.Shared.release(move s_remap)
-        std.sync.Shared.release(move s_chunks)
+        base = assemble_base(home, covers_hidden, table, move encoded)
+        let base_task: std.tasks.Task<std.Result<(), std.sys.IoError>, std.tasks.NoError> = fork {
+            try write_synced(tmp, base.bytes.view_of())
+        }
+        graph_bytes = std.tasks.Task.join_ok(move graph_task)
+        spoor.graph.bind_graph(base.tag, mut graph_bytes)
+        let staging: std.tasks.Task<bool, std.tasks.NoError> = fork {
+            (try spoor.graph.stage_graph_in(idx_dir, graph_bytes)).is_ok()
+        }
+        // To give back what the graph came from takes as long as to write it.
+        raw_graphs.clear()
+        graph_staged = std.tasks.Task.join_ok(move staging)
+        base_staged = std.tasks.Task.join_ok(move base_task)
     }
 
-    encoded.sort_by_key({ (es: EncodedShard) -> u64 => std.u64.MAX - es.bucket })
     let t2: u64 = now_ms()
-
-    // Phase C: assemble `base.bgi` sequentially and atomically rename into place.
-    let root_bytes: [u8] = std.bytes.of_str(home)
-    let files_off: u64 = BASE_HDR_LEN + root_bytes.len
-    let paths_off: u64 = files_off + files_buf.len()
-    let fanout_off: u64 = paths_off + paths_buf.len()
-
-    let fanout_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FANOUT_LEN)
-    let dir_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let postings_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-
-    let tri_total: u32 = 0u32
-    let postings_total: u64 = 0u64
-    let running_off: u64 = 0u64
-    let ordered_shards: Vec<EncodedShard> = Vec.with_capacity(encoded.len())
-    while encoded.len() > 0u64 {
-        match (try encoded.pop()) {
-            .Ok(es) => ordered_shards.push(move es),
-            .Err(_) => break,
-        }
+    // The graph takes its place after its base.
+    let placed: std.Result<(), std.sys.IoError> = try {
+        base_staged?
+        std.sys.Fs.rename(tmp, base_path_in(idx_dir))?
     }
-    let next_bucket: u64 = 0u64
-    for es in ordered_shards {
-        while next_bucket <= es.bucket {
-            fanout_buf.push_u32_le(tri_total)
-            next_bucket += 1u64
-        }
-        let base_p_off: u32 = running_off.to_u32()
-        for (tri, freq_kind, rel_off, byte_len) in es.dir_entries {
-            dir_buf.push_u32_le(tri)
-            dir_buf.push_u32_le(freq_kind)
-            dir_buf.push_u32_le(base_p_off + rel_off)
-            dir_buf.push_u32_le(byte_len)
-        }
-        postings_buf.push_bytes(es.postings.view_of())
-        running_off += es.postings.len()
-        tri_total += es.trigram_count
-        postings_total += es.postings_count
+    if placed is .Err(e) {
+        let _ = remove(tmp)
+        spoor.graph.discard_graph_in(idx_dir)
+        fail e
     }
-    while next_bucket <= 256u64 {
-        fanout_buf.push_u32_le(tri_total)
-        next_bucket += 1u64
-    }
-
-    let dir_off: u64 = fanout_off + fanout_buf.len()
-    let postings_off: u64 = dir_off + dir_buf.len()
-    let total_len: u64 = postings_off + postings_buf.len() + TRAILER_LEN
-    let now: u64 = wall_ms()
-
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
-    out.push_bytes(BASE_MAGIC)
-    out.push_u32_le(FORMAT_VERSION)
-    out.push_u32_le(binary_count)
-    out.push_u64_le(now)
-    out.push_u64_le(now)
-    out.push_u32_le(file_count)
-    out.push_u32_le(file_count)
-    out.push_u32_le(tri_total)
-    out.push_u32_le(root_bytes.len.to_u32())
-    out.push_u64_le(files_off)
-    out.push_u64_le(paths_off)
-    out.push_u64_le(fanout_off)
-    out.push_u64_le(dir_off)
-    let index_flags: u32 = if covers_hidden { INDEX_FLAG_HIDDEN } else { 0u32 }
-    out.push_u64_le(postings_off)
-    out.push_u32_le(index_flags)
-    out.push_u32_le(hidden_text_count)
-    out.push_u32_le(hidden_binary_count)
-    out.push_u32_le(0u32)
-    let hdr_hash: u64 = base_header_hash(out.view_of(), root_bytes, total_len)
-    out.push_u64_le(hdr_hash)
-    out.push_bytes(root_bytes)
-    out.push_bytes(files_buf.view_of())
-    out.push_bytes(paths_buf.view_of())
-    out.push_bytes(fanout_buf.view_of())
-    out.push_bytes(dir_buf.view_of())
-    out.push_bytes(postings_buf.view_of())
-    out.push_bytes(BASE_TRAILER)
-
-    let dest: str = base_path_in(idx_dir)
-    let tmp: str = "$dest.tmp.${std.sys.Process.pid()}"
-    write_synced_atomic(tmp, dest, out.view_of())?
     // Fresh base replaces any previous delta, graph_delta, and legacy SQLite files.
     let _ = remove(delta_path_in(idx_dir))
     let _ = remove(spoor.graph.graph_delta_path_in(idx_dir))
     remove_legacy_sqlite_in(idx_dir)
-    let _ = try spoor.graph.build_graph_in(idx_dir, hdr_hash, raw_graphs)
+    if graph_staged { let _ = try spoor.graph.commit_graph_in(idx_dir) }
 
     Built {
         files: file_count.to_u64(),
-        trigrams: tri_total.to_u64(),
-        postings: postings_total,
-        bytes: total_len,
+        trigrams: base.trigrams,
+        postings: base.postings,
+        bytes: base.bytes.len(),
         collect_ms: t1 - t0,
         files_ms: t2 - t1,
         postings_ms: now_ms() - t2,
     }
 }
 
-priv fn spawn_gather_workers(
-    rem: u64,
-    sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
-    cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>>,
-    n: u64,
-    chunk: u64,
+/// Gather `files` with so many workers.
+priv fn gather_with(
+    workers: u64,
+    files: Vec<spoor.files.WalkRow>,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
+    mut out: Vec<Gather>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
-    if rem == 0u64 { return }
+    if workers == 0u64 { return }
     scope {
-        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
-            gather_worker(sf.share(), cur.share(), res.share(), n, chunk)
-        }
-        spawn_gather_workers(rem - 1u64, sf, cur, res, n, chunk)
-        std.tasks.Task.join_ok(move h)
+        let h: std.tasks.Task<Vec<Gather>, std.tasks.NoError> = fork { gather_worker(files, next) }
+        gather_with(workers - 1u64, files, next, mut out)
+        out.append_move(std.tasks.Task.join_ok(move h))
     }
 }
 
-priv fn gather_worker(
-    move sf: std.sync.Shared<Vec<spoor.files.WalkRow>>,
-    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    move res: std.sync.Shared<std.sync.Mutex<Vec<WorkerGather>>>,
-    n: u64,
-    chunk: u64,
-) needs { std.sys.Fs } {
-    let tset: TrigramSet = TrigramSet.new()
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
-    let local_files: Vec<GatheredFile> = []
-    let shards: Vec<Vec<u64>> = new_shards()
+priv fn gather_worker(files: Vec<spoor.files.WalkRow>, next: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<Gather> needs { std.sys.Fs } {
+    let g: Gatherer = Gatherer {}
     loop {
-        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
-        if start >= n { break }
-        let end: u64 = std.num.min(start + chunk, n)
-        let batch: Vec<(u64, spoor.files.WalkRow)> = sf.with({ (fs: Vec<spoor.files.WalkRow>) -> Vec<(u64, spoor.files.WalkRow)> =>
-            let b: Vec<(u64, spoor.files.WalkRow)> = Vec.with_capacity(end - start)
-            for idx in start..end {
-                b.push((idx, fs[idx].clone()))
-            }
-            b
-        })
-        for (idx, f) in batch {
-            if !read_unchanged_into(f, mut read_buf) { continue }
-            let d: [u8] = read_buf.view_of()
-            let binary: bool = spoor.files.is_binary(d)
-            let gf_opt: Option<spoor.symbols.FileGraphFacts> = if !binary {
-                let gf: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(f.rel, d)
-                if gf.lang.len() > 0u64 { .Some(move gf) } else { .None }
-            } else {
-                .None
-            }
-            local_files.push(GatheredFile {
-                orig_idx: idx,
-                rel: f.rel.clone(),
-                mtime_ns: f.mtime_ns,
-                size: f.size,
-                binary: binary,
-                hidden: spoor.files.is_hidden_rel(f.rel),
-                graph_facts: move gf_opt,
-            })
-            if !binary {
-                tset.extract_to_shards(d, idx.to_u32(), mut shards)
-            }
-        }
+        let from: u64 = next.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(64u64, .Relaxed) })
+        if from >= files.len() { break }
+        for row in from..std.num.min(from + 64u64, files.len()) { g.add(row, files[row]) }
     }
-    res.with_mutex({ mut all: Vec<WorkerGather> =>
-        all.push(WorkerGather { files: move local_files, shards: move shards })
-    })
-    std.sync.Shared.release(move sf)
-    std.sync.Shared.release_atomic(move cur)
-    std.sync.Shared.release_mutex(move res)
+    (move g).finish()
 }
 
-priv fn gather_range(files: Vec<spoor.files.WalkRow>, start: u64, end: u64) -> WorkerGather needs { std.sys.Fs } {
-    let tset: TrigramSet = TrigramSet.new()
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
-    let local_files: Vec<GatheredFile> = Vec.with_capacity(end - start)
-    let shards: Vec<Vec<u64>> = new_shards()
-    for idx in start..end {
-        let f: spoor.files.WalkRow = files[idx].clone()
-        if !read_unchanged_into(f, mut read_buf) { continue }
-        let d: [u8] = read_buf.view_of()
-        let binary: bool = spoor.files.is_binary(d)
-        let gf_opt: Option<spoor.symbols.FileGraphFacts> = if !binary {
-            let gf: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(f.rel, d)
-            if gf.lang.len() > 0u64 { .Some(move gf) } else { .None }
-        } else {
-            .None
-        }
-        local_files.push(GatheredFile {
-            orig_idx: idx,
-            rel: f.rel.clone(),
-            mtime_ns: f.mtime_ns,
-            size: f.size,
-            binary: binary,
-            hidden: spoor.files.is_hidden_rel(f.rel),
-            graph_facts: move gf_opt,
-        })
-        if !binary {
-            tset.extract_to_shards(d, idx.to_u32(), mut shards)
-        }
-    }
-    WorkerGather { files: move local_files, shards: move shards }
-}
-
-priv fn spawn_encode_workers(
-    rem: u64,
-    s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>>,
-    s_remap: std.sync.Shared<Vec<u32>>,
-    cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>>,
+/// Encode the 256 shards with so many workers.
+priv fn encode_with(
+    workers: u64,
+    gathers: Vec<Gather>,
+    runs: Vec<Run>,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
     file_count: u32,
+    mut out: Vec<EncodedShard>,
 ) needs { std.tasks.Tasks } {
-    if rem == 0u64 { return }
+    if workers == 0u64 { return }
     scope {
-        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
-            encode_worker(s_chunks.share(), s_remap.share(), cur.share(), res.share(), file_count)
-        }
-        spawn_encode_workers(rem - 1u64, s_chunks, s_remap, cur, res, file_count)
-        std.tasks.Task.join_ok(move h)
+        let h: std.tasks.Task<Vec<EncodedShard>, std.tasks.NoError> = fork { encode_worker(gathers, runs, next, file_count) }
+        encode_with(workers - 1u64, gathers, runs, next, file_count, mut out)
+        out.append_move(std.tasks.Task.join_ok(move h))
     }
 }
 
 priv fn encode_worker(
-    move s_chunks: std.sync.Shared<Vec<Vec<Vec<u64>>>>,
-    move s_remap: std.sync.Shared<Vec<u32>>,
-    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
-    move res: std.sync.Shared<std.sync.Mutex<Vec<EncodedShard>>>,
+    gathers: Vec<Gather>,
+    runs: Vec<Run>,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
     file_count: u32,
-) {
-    let local: Vec<EncodedShard> = []
+) -> Vec<EncodedShard> {
+    let done: Vec<EncodedShard> = []
+    let scratch: ShardScratch = ShardScratch.new()
     loop {
-        let b: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(1u64, .Relaxed) })
+        let b: u64 = next.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(1u64, .Relaxed) })
         if b >= 256u64 { break }
-        let chunks: Vec<Vec<u64>> = s_chunks.with({ (all: Vec<Vec<Vec<u64>>>) -> Vec<Vec<u64>> =>
-            all[b].clone()
-        })
-        let es: EncodedShard = s_remap.with({ (rm: Vec<u32>) -> EncodedShard =>
-            encode_shard(b, chunks, rm.view_of(), file_count)
-        })
-        local.push(move es)
+        done.push(encode_shard(b, gathers, runs, file_count, mut scratch))
     }
-    res.with_mutex({ mut all: Vec<EncodedShard> =>
-        while local.len() > 0u64 {
-            match (try local.pop()) {
-                .Ok(es) => all.push(move es),
-                .Err(_) => break,
-            }
-        }
-    })
-    std.sync.Shared.release(move s_chunks)
-    std.sync.Shared.release(move s_remap)
-    std.sync.Shared.release_atomic(move cur)
-    std.sync.Shared.release_mutex(move res)
+    done
 }
 
-/// Linear-time 16-bit counting sort + posting encoder for one shard `(tri >> 16) == bucket`.
-priv fn encode_shard(bucket: u64, chunks: Vec<Vec<u64>>, remap: [u32], file_count: u32) -> EncodedShard {
-    let total_entries: u64 = 0u64
-    for ch in chunks { total_entries += ch.len() }
-    if total_entries == 0u64 {
+/// What `encode_shard` needs again for each shard.
+priv struct ShardScratch {
+    /// By the low 16 bits of a trigram: how many entries it has, and then where
+    /// the next one goes. All zero between shards.
+    next: Vec<u32>,
+    ids: Vec<u32>,
+    bits: std.bytes.Bytes,
+}
+
+priv fn ShardScratch.new() -> ShardScratch {
+    ShardScratch { next: Vec.filled(65536u64, 0u32), ids: [], bits: std.bytes.Bytes.new() }
+}
+
+priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, runs: Vec<Run>, file_count: u32, mut s: ShardScratch) -> EncodedShard {
+    let kept: u64 = 0u64
+    for g in gathers {
+        for e in g.shards[bucket] { s.next[(e >> 16).to_u64()] += 1u32 }
+        kept += g.shards[bucket].len()
+    }
+    if kept == 0u64 {
         return EncodedShard { bucket: bucket, trigram_count: 0u32, postings_count: 0u64, dir_entries: [], postings: [] }
     }
-    let counts: Vec<u32> = Vec.filled(65536u64, 0u32)
-    let remapped_count: u64 = 0u64
-    for ch in chunks {
-        for p in ch {
-            let orig: u64 = p & 0xFFFF_FFFFu64
-            if orig < remap.len && remap[orig] != std.u32.MAX {
-                let low16: u64 = (p >> 32) & 0xFFFFu64
-                counts[low16] += 1u32
-                remapped_count += 1u64
-            }
-        }
-    }
-    if remapped_count == 0u64 {
-        return EncodedShard { bucket: bucket, trigram_count: 0u32, postings_count: 0u64, dir_entries: [], postings: [] }
-    }
-    let offsets: Vec<u32> = Vec.filled(65536u64, 0u32)
+    // The trigrams there are, and where the ids of each begin.
+    let present: Vec<(u32, u32)> = []
     let acc: u32 = 0u32
-    for k in 0u64..65536u64 {
-        offsets[k] = acc
-        acc += counts[k]
-    }
-    let ids_flat: Vec<u32> = Vec.filled(remapped_count, 0u32)
-    for ch in chunks {
-        for p in ch {
-            let orig: u64 = p & 0xFFFF_FFFFu64
-            if orig < remap.len {
-                let dense: u32 = remap[orig]
-                if dense != std.u32.MAX {
-                    let low16: u64 = (p >> 32) & 0xFFFFu64
-                    let dst: u64 = offsets[low16].to_u64()
-                    ids_flat[dst] = dense
-                    offsets[low16] += 1u32
-                }
-            }
+    let none: simd<u32, 8> = std.simd.u32x8.splat(0u32)
+    for eighth in 0u64..8192u64 {
+        // Few of them are there.
+        let some: u32 = (std.simd.u32x8.load_slice(s.next, eighth * 8u64) != none).bitmask()
+        while some != 0u32 {
+            let low16: u64 = eighth * 8u64 + some.trailing_zeros().to_u64()
+            some &= some - 1u32
+            present.push((low16.to_u32(), acc))
+            let cnt: u32 = s.next[low16]
+            s.next[low16] = acc
+            acc += cnt
         }
     }
-    let dir_entries: Vec<(u32, u32, u32, u32)> = []
-    let postings: std.bytes.Bytes = std.bytes.Bytes.with_capacity(remapped_count)
+    if s.ids.len() < kept { s.ids = Vec.filled(kept, 0u32) }
+    // The entries of a gather are in the order of its files. One run of files after
+    // the other, the ids of each trigram come in order.
+    let done: Vec<u64> = Vec.filled(gathers.len(), 0u64)
+    for r in runs {
+        let g: Gather = gathers[r.gather.to_u64()]
+        let entries: Vec<u32> = g.shards[bucket]
+        let at: u64 = done[r.gather.to_u64()]
+        while at < entries.len() {
+            let e: u32 = entries[at]
+            let id: u32 = g.ids[(e & 0xFFFFu32).to_u64()]
+            if id >= r.end { break }
+            let low16: u64 = (e >> 16).to_u64()
+            let dst: u32 = s.next[low16]
+            s.ids[dst.to_u64()] = id
+            s.next[low16] = dst + 1u32
+            at += 1u64
+        }
+        done[r.gather.to_u64()] = at
+    }
+    let dir_entries: Vec<(u32, u32, u32, u32)> = Vec.with_capacity(present.len())
+    let postings: std.bytes.Bytes = std.bytes.Bytes.with_capacity(kept)
     let high_bits: u32 = (bucket.to_u32()) << 16
     let bitset_bytes: u64 = (file_count.to_u64() + 7u64) / 8u64
-    let run_start: u64 = 0u64
     let postings_count: u64 = 0u64
-    let ids_buf: Vec<u32> = []
-    let bs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-
-    for low16 in 0u64..65536u64 {
-        let cnt: u64 = counts[low16].to_u64()
-        if cnt == 0u64 { continue }
-        let run_end: u64 = run_start + cnt
-        ids_buf.clear()
-        for j in run_start..run_end { ids_buf.push(ids_flat[j]) }
-        run_start = run_end
-        if cnt > 1u64 { ids_buf.sort() }
-        // Deduplicate defensively (in case two chunks somehow carried the same id).
-        let w: u64 = 1u64
-        let prev: u32 = ids_buf[0]
-        for j in 1u64..ids_buf.len() {
-            let v: u32 = ids_buf[j]
-            if v != prev {
-                ids_buf[w] = v
-                prev = v
-                w += 1u32.to_u64()
-            }
-        }
-        if w < ids_buf.len() { ids_buf.truncate(w) }
-
-        let tri: u32 = high_bits | low16.to_u32()
-        let doc_freq: u32 = w.to_u32()
+    for (low16, start) in present {
+        let from: u64 = start.to_u64()
+        let to: u64 = s.next[low16.to_u64()].to_u64()
+        s.next[low16.to_u64()] = 0u32
+        // A worker sees a file once and a file goes to one worker, so no id is
+        // here twice.
+        let doc_freq: u32 = (to - from).to_u32()
         let rel_off: u32 = postings.len().to_u32()
-        let use_bitset: bool = file_count >= 8u32 && w * 8u64 >= file_count.to_u64()
-        if use_bitset {
-            bs_buf.clear()
-            bs_buf.resize(bitset_bytes, 0u8)
-            let bs_mut: [u8] = bs_buf.slice_mut(0u64, bitset_bytes)
-            for id in ids_buf {
+        let tri: u32 = high_bits | low16
+        postings_count += to - from
+        if file_count >= 8u32 && (to - from) * 8u64 >= file_count.to_u64() {
+            s.bits.clear()
+            s.bits.resize(bitset_bytes, 0u8)
+            let set: [u8] = s.bits.slice_mut(0u64, bitset_bytes)
+            for k in from..to {
+                let id: u32 = s.ids[k]
                 let bi: u64 = (id >> 3).to_u64()
-                bs_mut[bi] = bs_mut[bi] | (1u8 << (id & 7u32).to_u8())
+                set[bi] = set[bi] | (1u8 << (id & 7u32).to_u8())
             }
-            postings.push_bytes(bs_buf.view_of())
-            let blen: u32 = bitset_bytes.to_u32()
-            dir_entries.push((tri, DIR_KIND_BITSET | doc_freq, rel_off, blen))
+            postings.push_bytes(s.bits.view_of())
+            dir_entries.push((tri, DIR_KIND_BITSET | doc_freq, rel_off, bitset_bytes.to_u32()))
         } else {
-            pack_ids_into(ids_buf.view_of(), mut postings)
-            let blen: u32 = (postings.len().to_u32()) - rel_off
-            dir_entries.push((tri, doc_freq, rel_off, blen))
+            pack_ids_into(s.ids.view_of()[from..to], mut postings)
+            dir_entries.push((tri, doc_freq, rel_off, postings.len().to_u32() - rel_off))
         }
-        postings_count += w
     }
     EncodedShard {
         bucket: bucket,
@@ -571,5 +468,71 @@ priv fn encode_shard(bucket: u64, chunks: Vec<Vec<u64>>, remap: [u32], file_coun
         postings_count: postings_count,
         dir_entries: move dir_entries,
         postings: std.bytes.Bytes.into_vec(move postings),
+    }
+}
+
+// Here, as private methods are out of reach of other files.
+test "encode_shard gives dense ids in order and leaves its scratch clean" {
+    let s: ShardScratch = ShardScratch.new()
+    // Two workers, of which one had files 2, 3 and 40, and the other 1 and 20.
+    let one: Gather = Gather.new()
+    one.ids = [2u32, 3u32, 40u32]
+    one.shards[1u64] = [0x9_0000u32, 0x7_0001u32, 0x7_0002u32]
+    let other: Gather = Gather.new()
+    other.ids = [1u32, 20u32]
+    other.shards[1u64] = [0x7_0000u32, 0x7_0001u32]
+    let gathers: Vec<Gather> = [move one, move other]
+    let runs: Vec<Run> = [
+        Run { gather: 1u32, end: 2u32 }, Run { gather: 0u32, end: 4u32 },
+        Run { gather: 1u32, end: 21u32 }, Run { gather: 0u32, end: 41u32 },
+    ]
+    for _again in 0u64..2u64 {
+        let e: EncodedShard = encode_shard(1u64, gathers, runs, 100u32, mut s)
+        assert e.trigram_count == 2u32 && e.postings_count == 5u64
+        let (tri, freq, off, len) = e.dir_entries[0]
+        assert tri == 0x1_0007u32 && freq == 4u32
+        assert unpack_ids(e.postings.view_of()[off.to_u64()..(off + len).to_u64()]) == .Some([1u32, 3u32, 20u32, 40u32])
+    }
+}
+
+test "a gather has no more files than 16 bits can tell apart" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-gather")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "abc")?
+        std.sys.write_text("$root/b.txt", "abc")?
+        let files: Vec<spoor.files.WalkRow> = spoor.files.walked(root, spoor.files.Filters { hidden: true })
+        let g: Gatherer = Gatherer {}
+        for _i in 1u64..GATHER_FILES { g.open.files.push(GatheredFile { row: 0u64, binary: true }) }
+        g.add(1u64, files[0])
+        assert g.full.len() == 0u64 && g.open.files.len() == GATHER_FILES
+        g.add(2u64, files[1])
+        let all: Vec<Gather> = (move g).finish()
+        assert all.len() == 2u64 && all[1].files.len() == 1u64 && all[1].files[0].row == 2u64
+        // `ba` of `abc`, whose `c` is the shard, and the place of the file.
+        assert all[0].shards[0x63u64] == [0x6261_FFFFu32]
+        assert all[1].shards[0x63u64] == [0x6261_0000u32]
+    }
+}
+
+test "a base that cannot take its place leaves nothing behind" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-unplaced")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all("$root/src")?
+            std.sys.write_text("$root/src/a.py", "def a():\n    pass\n")?
+            let files: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel("$root/src", spoor.files.Filters { hidden: true })
+            let idx_dir: str = "$root/index"
+            std.sys.Fs.make_dir_all("${base_path_in(idx_dir)}/in the way")?
+            assert (try build_base_in("$root/src", idx_dir, files, true)) is .Err(_)
+            assert std.sys.Fs.list(idx_dir)?.len() == 1u64
+            std.sys.Fs.remove_tree(base_path_in(idx_dir))?
+            assert build_base_in("$root/src", idx_dir, files, true)?.files == 1u64
+            // `base.bgi` and `graph.bgi`
+            assert std.sys.Fs.list(idx_dir)?.len() == 2u64
+        }
     }
 }

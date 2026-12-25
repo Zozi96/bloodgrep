@@ -1,0 +1,133 @@
+namespace spoor.symbols
+
+/// Strings by number, each of them once and all in one buffer: there are too
+/// many names in a repository for each to be an allocation of its own.
+/// Number 0 is the empty one.
+pub struct Names {
+    text: str = "",
+    /// Where each name ends. It starts where the one before does.
+    ends: Vec<u32> = [0],
+}
+
+/// `Names` that new ones can come to.
+pub struct NameTable {
+    pub names: Names = Names {},
+    /// Open addressing by the upper half of the hash, which is the upper half of
+    /// a slot. The lower one is the number of the name. 0 is a free slot.
+    slots: Vec<u64> = [],
+}
+
+impl std.Default for Names {
+    fn default() -> Names { Names {} }
+}
+
+impl std.Default for NameTable {
+    fn default() -> NameTable { NameTable {} }
+}
+
+/// The number of a name that is not there.
+pub const NO_NAME: u32 = 0xFFFF_FFFF
+
+/// The most slots that `NameTable.clear` keeps.
+priv const KEPT_SLOTS: u64 = 1024
+
+pub fn Names.len(t: Names) -> u64 { t.ends.len() }
+
+pub fn Names.name(t: Names, number: u32) -> view str from { t } {
+    if number == 0 { return t.text[0..0] }
+    let n: u64 = number.to_u64()
+    t.text[t.ends[n - 1].to_u64()..t.ends[n].to_u64()]
+}
+
+/// A table that has room for `names` before it grows.
+pub fn NameTable.with_room(names: u64) -> NameTable {
+    let t: NameTable = NameTable {}
+    let size: u64 = 16
+    while size < names * 2 { size *= 2 }
+    t.resize(size)
+    t
+}
+
+pub fn NameTable.len(t: NameTable) -> u64 { t.names.len() }
+
+pub fn NameTable.name(t: NameTable, number: u32) -> view str from { t } { t.names.name(number) }
+
+/// Forget all names, but not the memory they had, if it was not a lot.
+pub fn NameTable.clear(mut t: NameTable) {
+    t.names.text.clear()
+    t.names.ends.truncate(1)
+    if t.slots.len() > KEPT_SLOTS { t.slots = [] } else { std.slice.fill(mut t.slots, 0) }
+}
+
+/// The slot of `name`, or the free one it would take.
+priv fn NameTable.slot(t: NameTable, name: [u8], hash: u64) -> u64 {
+    let mask: u64 = t.slots.len() - 1
+    let at: u64 = hash & mask
+    let text: [u8] = t.names.text
+    while t.slots[at] != 0 {
+        if t.slots[at] >> 32 == hash {
+            let n: u64 = t.slots[at] & 0xFFFF_FFFF
+            let from: u64 = t.names.ends[n - 1].to_u64()
+            let to: u64 = t.names.ends[n].to_u64()
+            if to - from == name.len && std.bytes.eq(text[from..to], name) { break }
+        }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+pub fn NameTable.find(t: NameTable, name: [u8]) -> u32 {
+    if name.len == 0 { return 0 }
+    if t.slots.len() == 0 { return NO_NAME }
+    let slot: u64 = t.slots[t.slot(name, name_hash(name) >> 32)]
+    if slot == 0 { NO_NAME } else { (slot & 0xFFFF_FFFF).to_u32() }
+}
+
+/// The number of `name`, which is the next one if it is new.
+pub fn NameTable.number(mut t: NameTable, name: str) -> u32 {
+    if name.len() == 0 { return 0 }
+    if t.names.ends.len() * 2 > t.slots.len() { t.resize(std.num.max(t.slots.len() * 4, 16)) }
+    let hash: u64 = name_hash(name) >> 32
+    let at: u64 = t.slot(name, hash)
+    if t.slots[at] != 0 { return (t.slots[at] & 0xFFFF_FFFF).to_u32() }
+    let n: u64 = t.names.ends.len()
+    t.names.text.push(name)
+    t.names.ends.push(t.names.text.len().to_u32())
+    t.slots[at] = hash << 32 | n
+    n.to_u32()
+}
+
+/// `size` is a power of two.
+priv fn NameTable.resize(mut t: NameTable, size: u64) {
+    let slots: Vec<u64> = Vec.filled(size, 0)
+    let mask: u64 = size - 1
+    for slot in t.slots {
+        if slot == 0 { continue }
+        let at: u64 = (slot >> 32) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = slot
+    }
+    t.slots = move slots
+}
+
+/// A hash of all of `b`, best in its upper half.
+@overflow(wrap)
+priv fn name_hash(b: [u8]) -> u64 {
+    let n: u64 = b.len
+    let h: u64 = n
+    if n >= 8 {
+        let i: u64 = 0
+        while i + 8 < n {
+            h = (h ^ std.bytes.load_u64_le(b, i)) * 0xD6E8_FEB8_6659_FD93u64
+            h ^= h >> 32
+            i += 8
+        }
+        h ^= std.bytes.load_u64_le(b, n - 8)
+    } else if n >= 4 {
+        h ^= std.bytes.load_u32_le(b, 0).to_u64() ^ std.bytes.load_u32_le(b, n - 4).to_u64() << 32
+    } else if n > 0 {
+        h ^= b[0].to_u64() << 8 ^ b[n / 2].to_u64() << 16 ^ b[n - 1].to_u64() << 24
+    }
+    h *= 0xD6E8_FEB8_6659_FD93u64
+    h ^ (h >> 32)
+}

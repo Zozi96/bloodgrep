@@ -140,7 +140,7 @@ export function InstallStrip({className}: {className?: string}) {
       </div>
 
       <div className={styles.metaRow}>
-        <span>v0.2.0, MIT. Linux x64/arm64 and macOS arm64, SHA-256 verified.</span>
+        <span>v0.3.0, MIT. Linux x64/arm64 and macOS arm64, SHA-256 verified.</span>
         <span className={styles.links}>
           <Link to="/docs/install">Install guide</Link>
           <a

@@ -59,7 +59,8 @@ spoor uninstall [--keep-integrations] [--dry-run] [--yes]
 | `--index` | Use the index even below the 500-file threshold |
 | `--no-daemon` | Read `base.bgi` + `delta.bgi` directly, no daemon |
 | `--fresh` | Force a parallel walk+stat freshness check |
-| `--hidden`, `--no-ignore`, `--include-noise` | Broaden scope beyond index defaults (declares a scan) |
+| `--hidden` | Also search hidden files and folders (the index covers them) |
+| `--no-ignore`, `--include-noise` | Broaden scope beyond the index (declares a scan) |
 | `--` | End of options: the next argument is the pattern, even if it starts with `-` |
 
 Patterns that start with a dash work two ways:

@@ -107,9 +107,9 @@ One daemon per user serves all attached repos:
 
 spoor degrades transparently, and always says so on stderr, when:
 
-- no index exists and the repo is below 500 examinable files,
-- broadened filters (`--hidden`, `--no-ignore`, `--include-noise`) exceed
-  the index scope,
+- the repo has no index, whatever its size,
+- broadened filters (`--no-ignore`, `--include-noise`) exceed the index
+  scope; `--hidden` does not, since the index covers hidden files,
 - the pattern has no literal run of 3+ bytes (for example `[0-9]{4}`);
   even these skip the filesystem walk when an index exists: the daemon
   scans live indexed files from its cache, and `--no-daemon` enumerates

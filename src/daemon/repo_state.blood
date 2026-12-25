@@ -1114,6 +1114,7 @@ pub fn execute_plan_expr(
         // Only to have the times noted; the client applies the window.
         window: spoor.search.Window { session: req.mtime },
         deadline_ms: if req.limit_ms > 0 { spoor.index.now_ms() + req.limit_ms } else { 0 },
+        stop_after: req.stop_after,
         before_ctx: req.before_ctx,
         after_ctx: req.after_ctx,
         expr: req.expr.clone(),
@@ -1147,6 +1148,7 @@ pub fn execute_plan_expr(
         let sc: regex.Scratch = regex.Scratch.new()
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for t in plan.targets {
+            if options.enough(found.len()) { break }
             if options.deadline_ms > 0 && spoor.index.now_ms() >= options.deadline_ms {
                 tally.cut_short = true
                 break
@@ -1177,10 +1179,11 @@ pub fn execute_plan_expr(
     let shared_targets: std.sync.Shared<Vec<TargetFile>> = std.sync.Shared.new(move plan.targets)
     let shared_q: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)> = std.sync.Shared.new((q.clone(), maybe_expr.clone()))
     let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let hits: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
     let results: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>> = std.sync.Shared.new_mutex((spoor.search.Tally {}, 0u64, []))
     let chunk: u64 = if n > 1024u64 { 32u64 } else { 16u64 }
     scope {
-        spawn_daemon_workers(width, shared_targets, shared_q, cursor, results, cache, repo_id, n, chunk, options)
+        spawn_daemon_workers(width, shared_targets, shared_q, cursor, hits, results, cache, repo_id, n, chunk, options)
     }
     let total: u64 = 0u64
     let items: Vec<(u64, spoor.search.FileRec)> = []
@@ -1191,16 +1194,23 @@ pub fn execute_plan_expr(
     })
     std.sync.Shared.release_mutex(move results)
     std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release_atomic(move hits)
     std.sync.Shared.release(move shared_q)
     std.sync.Shared.release(move shared_targets)
     items.sort_by_key({ (it: (u64, spoor.search.FileRec)) -> u64 => std.u64.MAX - it.0 })
     let found: Vec<spoor.search.FileRec> = Vec.with_capacity(items.len())
+    let kept_total: u64 = 0u64
     while items.len() > 0u64 {
+        if options.enough(found.len()) { break }
         match (try items.pop()) {
-            .Ok((_, rec)) => found.push(move rec),
+            .Ok((_, rec)) => {
+                kept_total += rec.total
+                found.push(move rec)
+            },
             .Err(_) => break,
         }
     }
+    if options.stop_after > 0u64 { total = kept_total }
     spoor.search.Found {
         root: req.display_root.clone(),
         filters: filters,
@@ -1221,6 +1231,7 @@ priv fn spawn_daemon_workers(
     st: std.sync.Shared<Vec<TargetFile>>,
     sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    hits: std.sync.Shared<std.sync.Atomic<u64>>,
     res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>>,
     cache: GlobalCache,
     repo_id: u64,
@@ -1237,10 +1248,10 @@ priv fn spawn_daemon_workers(
     scope {
         let h: std.tasks.Task<(), std.tasks.NoError> = fork {
             if move (try c_ch.recv()) is .Ok(w_cache) {
-                daemon_search_worker(st.share(), sq.share(), cur.share(), res.share(), move w_cache, repo_id, n, chunk, options)
+                daemon_search_worker(st.share(), sq.share(), cur.share(), hits.share(), res.share(), move w_cache, repo_id, n, chunk, options)
             }
         }
-        spawn_daemon_workers(rem - 1u64, st, sq, cur, res, cache, repo_id, n, chunk, options)
+        spawn_daemon_workers(rem - 1u64, st, sq, cur, hits, res, cache, repo_id, n, chunk, options)
         std.tasks.Task.join_ok(move h)
     }
     std.sync.Channel.close_drain(move c_ch, { move c: GlobalCache => GlobalCache.release(move c) })
@@ -1250,6 +1261,7 @@ priv fn daemon_search_worker(
     move st: std.sync.Shared<Vec<TargetFile>>,
     move sq: std.sync.Shared<(spoor.query.Query, Option<spoor.query.QueryExpr>)>,
     move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move hits: std.sync.Shared<std.sync.Atomic<u64>>,
     move res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>)>>,
     move cache: GlobalCache,
     repo_id: u64,
@@ -1263,6 +1275,7 @@ priv fn daemon_search_worker(
     let local_tot: u64 = 0u64
     let local_recs: Vec<(u64, spoor.search.FileRec)> = []
     loop {
+        if options.enough(hits.with({ (h: std.sync.Atomic<u64>) -> u64 => h.load(.Acquire) })) { break }
         let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
         if start >= n { break }
         if options.deadline_ms > 0 && spoor.index.now_ms() >= options.deadline_ms {
@@ -1270,6 +1283,7 @@ priv fn daemon_search_worker(
             break
         }
         let end: u64 = std.num.min(start + chunk, n)
+        let recs_before: u64 = local_recs.len()
         let batch: Vec<(u64, TargetFile)> = st.with({ (ts: Vec<TargetFile>) -> Vec<(u64, TargetFile)> =>
             let b: Vec<(u64, TargetFile)> = Vec.with_capacity(end - start)
             for idx in start..end { b.push((idx, ts[idx].clone())) }
@@ -1287,6 +1301,10 @@ priv fn daemon_search_worker(
                 }
             }
         })
+        let got: u64 = local_recs.len() - recs_before
+        if got > 0u64 {
+            hits.with({ h: std.sync.Atomic<u64> => let _ = h.fetch_add(got, .AcqRel) })
+        }
     }
     res.with_mutex({ mut acc: (spoor.search.Tally, u64, Vec<(u64, spoor.search.FileRec)>) =>
         acc.0.join(local_tally)
@@ -1302,6 +1320,7 @@ priv fn daemon_search_worker(
     std.sync.Shared.release(move st)
     std.sync.Shared.release(move sq)
     std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_atomic(move hits)
     std.sync.Shared.release_mutex(move res)
 }
 

@@ -143,6 +143,7 @@ pub struct SearchRequest {
     pub must: Vec<str> = [],
     pub must_not: Vec<str> = [],
     pub near_lines: u64 = 0,
+    pub stop_after: u64 = 0,
 }
 
 pub struct RepoSummary {
@@ -446,6 +447,7 @@ pub fn encode_search_req(token: Vec<u8>, req: SearchRequest) -> Vec<u8> {
     put_str_vec(mut b, req.must)
     put_str_vec(mut b, req.must_not)
     b.push_u64_le(req.near_lines)
+    b.push_u64_le(req.stop_after)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -469,6 +471,7 @@ pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
     let must: Vec<str> = c.str_vec()?
     let must_not: Vec<str> = c.str_vec()?
     let near_lines: u64 = c.u64()?
+    let stop_after: u64 = if c.pos < c.data.len() { c.u64()? } else { 0u64 }
     SearchRequest {
         repo_root: repo_root,
         rel_prefix: rel_prefix,
@@ -498,6 +501,7 @@ pub fn decode_search_req(mut c: Cursor) -> SearchRequest fails { ProtoError } {
         must: move must,
         must_not: move must_not,
         near_lines: near_lines,
+        stop_after: stop_after,
     }
 }
 

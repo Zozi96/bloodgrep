@@ -48,7 +48,7 @@ jobs:
           cd "$RUNNER_TEMP"
           curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$archive"
           echo "${BLOOD_SHA256}  ${archive}" | sha256sum -c -
-          unzip -q "$archive" -d blood-toolchain
+          python -m zipfile -e "$archive" blood-toolchain
           exe=$(find blood-toolchain -name blood.exe | head -n 1)
           cygpath -w "$(cd "$(dirname "$exe")" && pwd)" >> "$GITHUB_PATH"
           "$exe" --version

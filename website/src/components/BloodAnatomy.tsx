@@ -66,13 +66,13 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
       {code: 'namespace spoor.index'},
       {code: ''},
       {
-        code: 'priv const BASE_MAGIC: [u8] = b"BGIDX001"',
-        mark: 'b"BGIDX001"',
+        code: 'priv const BASE_MAGIC: [u8] = b"BGIDX002"',
+        mark: 'b"BGIDX002"',
         cut: 3,
         note: 'immutable base.bgi header magic',
       },
-      {code: 'priv const BASE_TRAILER: [u8] = b"BGIEND01"'},
-      {code: 'priv const FORMAT_VERSION: u32 = 1u32'},
+      {code: 'priv const BASE_TRAILER: [u8] = b"BGIEND02"'},
+      {code: 'priv const FORMAT_VERSION: u32 = 2u32'},
       {code: ''},
       {
         code: '@derive(Copy)',
@@ -102,7 +102,7 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
       {code: '    name: "spoor"'},
       {code: '    version: "0.3.0"'},
       {code: '    entry: "spoor.main"'},
-      {code: '    ffi: Ffi { symbols: ["setsockopt"] }'},
+      {code: '    ffi: Ffi { symbols: ["mallopt", "setsockopt"] }'},
       {code: '    deps: ['},
       {
         code: '        Dep { name: "regex", source: .Blood },',
@@ -111,13 +111,13 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
         note: 'linear-time regex, native Blood pkg',
       },
       {
-        code: '        Dep { name: "walk",  source: .Blood, caps: [.Env, .Fs] },',
+        code: '        Dep { name: "walk",  source: .Blood, caps: [.Env, .Fs], allow_ffi: true },',
         mark: 'caps: [.Env, .Fs]',
         cut: 2,
         note: 'capability-gated directory walker',
       },
       {
-        code: '        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs] }',
+        code: '        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }',
         note: '0 ms freshness drain on query',
       },
       {code: '    ]'},

@@ -21,10 +21,9 @@ content, and in daemon mode watch events drain before every query. The
 one honest exception class is an edit that preserves both mtime and size;
 `spoor index --rebuild` covers it.
 
-## What happens to my v0.1.x index?
-<BloodStamp cut={3}>It is rebuilt</BloodStamp> The SQLite `index.db` format was replaced in 0.2.0 by `base.bgi` +
-`delta.bgi`. The old file is detected, search falls back to a declared
-scan, and the next `spoor index` rebuilds in the new format.
+## What happens to an index from an older version?
+<BloodStamp cut={3}>It is rebuilt</BloodStamp> 0.3.0 changed the format, as 0.2.0 did. spoor notices the old index, scans
+instead and says so, and the next `spoor index` rebuilds it.
 
 ## Is the daemon safe to leave running?
 <BloodStamp cut={4}>Yes</BloodStamp> It binds only `127.0.0.1` on an ephemeral port, requires a 256-bit token

@@ -6,9 +6,9 @@ description: "spoor is indexed code search built for coding agents, written in B
 # Introduction
 
 :::warning[Pre-alpha foundations, stated upfront]
-spoor is written in Blood 0.0.22 (pre-alpha) and is a line-based
-search tool, not a full ripgrep replacement: no context lines, no glob
-filters, no PCRE lookaround. The complete list is on the
+spoor is written in Blood 0.0.22 (pre-alpha) and reads code as text, without
+a parser or LSP. It is not a full ripgrep replacement: no PCRE lookaround,
+no inverted matches, no replacement output. The complete list is on the
 [Status and limits](./limits.md) page.
 :::
 
@@ -18,11 +18,15 @@ and they pay for it twice: in wall-clock time when every query re-scans the
 whole tree, and in context window when results arrive unbounded. spoor
 attacks both:
 
-- **A compact binary `mmap` trigram index** (`base.bgi` + `delta.bgi` in
-  `<repo>/.spoor/`) nominates a small candidate set per query; matches
+- **A compact binary `mmap` trigram index** (`base.bgi` + `delta.bgi`, in
+  your user cache) nominates a small candidate set per query; matches
   are verified in parallel over current file content with a linear-time
   regex engine. The index stores facts, never verdicts: a stale index can
   over-include, it does not hide a match.
+- **A code graph for zero tokens**, built in the same pass: callers, impact,
+  import cycles and dead code, with a stated confidence on every edge.
+- **Edits with a safety net**: renames and replacements across files start as
+  a diff, and roll back if one fails.
 - **A global per-user daemon** keeps indexes mapped, watches attached repos,
   and shares a bounded 256 MiB LRU file-content cache across repos.
 - **Output shaped for context windows**: per-file match caps and a token

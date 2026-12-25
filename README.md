@@ -299,7 +299,7 @@ python3 bench/bench_v03.py ./spoor --post-consolidate --markdown results.md  # t
 - **Single-pass zero-token Code Graph (`BGGPH001`).** Built alongside `base.bgi` in a single file-read pass, `graph.bgi` + `graph_delta.bgi` store compact **Definition** records, resolved imports, inheritance edges, and call edges with explicit **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). Zero LLM tokens, zero embeddings, zero external parsers.
 - **0 ms daemon freshness & Journal.** In daemon mode, every **Query** drains queued `pkg/watch` events synchronously, maintains `GraphOverlay` and the bounded in-memory **Journal** (added, modified, and deleted paths plus symbol signature snapshots), auto-persists dirty overlays to `delta.bgi` / `graph_delta.bgi`, and compacts when stale IDs exceed **15%** or overlay files exceed **2,000**. Pass `--no-daemon` to read `mmap` segments directly, or `--fresh` for a parallel walk+stat sweep.
 - **Declared degradation, never silent.** Whenever a valid **Index** exists, `search` uses it regardless of repo size (`--hidden` is indexed directly in `BGIDX002`). When broadened filters (`--no-ignore`, `--include-noise`) exceed index scope or a **Query** has no **Required Text** (3+ literal bytes in every alternative), `spoor` degrades transparently and explains why on `stderr`.
-- **Scoped, version-bound segments.** An older `BGIDX001` **Index** triggers a clean rebuild with an explicit notice; `graph.bgi` and `graph_delta.bgi` bind to `base.header_hash`.
+- **Scoped, version-bound segments.** With an older `BGIDX001` **Index**, search scans and says so until the next `spoor index` rebuilds it; `graph.bgi` and `graph_delta.bgi` bind to `base.header_hash`.
 
 </details>
 

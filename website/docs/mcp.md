@@ -72,8 +72,8 @@ falling back to that repository's seats when anonymous, or all sessions
 if unindexed. In indexed repos with 20+ files, `SessionStart` also emits
 a compact `hot map` (< 250 tokens), and editing a Tier 1 definition
 referenced in 15+ other files adds a note that points to `graph`. It
-neither blocks nor approves the edit. An agent that loses its context without telling
-should pass `seen: "full"`.
+neither blocks nor approves the edit. An agent that loses its context without
+telling should pass `seen: "full"`.
 
 ## Timeout protection
 

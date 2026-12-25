@@ -43,8 +43,8 @@ function Hero() {
         <InstallStrip />
         <p className={styles.heroWarning}>
           Pre-alpha foundations, stated upfront: pinned to{' '}
-          <a href="#forged-in-blood">Blood</a> 0.0.22, line-based search, no glob
-          filters. <Link to="/docs/limits">Status and limits</Link>
+          <a href="#forged-in-blood">Blood</a> 0.0.22, reads code as text, no AST or
+          PCRE. <Link to="/docs/limits">Status and limits</Link>
         </p>
       </div>
 

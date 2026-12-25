@@ -1,5 +1,5 @@
 ---
-description: "How spoor works: binary mmap trigram index (base.bgi + delta.bgi), nomination and exact verification, the global daemon, freshness, and the token budget."
+description: "How spoor works: binary mmap trigram index (base.bgi + delta.bgi), code graph, nomination and exact verification, the global daemon, freshness, and the token budget."
 sidebar_position: 5
 ---
 
@@ -31,23 +31,26 @@ sidebar_position: 5
     <span className="archBadge" aria-hidden="true">04</span>
     <div className="archStepBody">
       <div className="archStepTitle">mmap trigram index</div>
-      <p><code>base.bgi</code> + <code>delta.bgi</code> per repo. Candidate files only; matches verified exactly.</p>
+      <p><code>base.bgi</code> + <code>delta.bgi</code> per repo, with the code graph beside them. Candidate files only; matches verified exactly.</p>
     </div>
   </li>
   <li className="archStep">
     <span className="archBadge" aria-hidden="true">05</span>
     <div className="archStepBody">
       <div className="archStepTitle">Your files</div>
-      <p>Read at index time and at verification. Never modified, never uploaded.</p>
+      <p>Read at index time and at verification. Never uploaded, and changed only by an edit you ask for.</p>
     </div>
   </li>
 </ol>
 
 ## The index stores facts, never verdicts
 
-A repository index lives in `<repo>/.spoor/` as two binary segments:
+A repository index lives in your user cache (`~/.cache/spoor/indexes/<hash>/`
+on Linux, `~/Library/Caches/spoor/indexes/<hash>/` on macOS), so the
+repository stays clean. `spoor index --local` puts it in `<repo>/.spoor/`
+instead. It has two binary segments for search:
 
-- **`base.bgi`**: the immutable base segment. Header (magic `BGIDX001`,
+- **`base.bgi`**: the immutable base segment. Header (magic `BGIDX002`,
   format version, FNV-1a header hash), file records (path, mtime, size,
   binary flag), a 257-entry first-byte fanout, a trigram directory, and
   postings encoded as dense bitsets or delta-varint lists.
@@ -55,6 +58,11 @@ A repository index lives in `<repo>/.spoor/` as two binary segments:
   header hash, holding new/changed files and tombstones for deleted ones.
   It compacts back into a new base when stale IDs exceed 15% or overlay
   files exceed 2,000.
+
+The same pass writes the **code graph**, `graph.bgi` and its overlay
+`graph_delta.bgi`: definitions, imports and calls, read from the text without
+a model, a parser or an LSP. Each edge says how sure it is:
+`import_resolved`, `scope_resolved` or `name_match`.
 
 <MechanismFigure
   name="trigrams"
@@ -71,10 +79,9 @@ are identical; the parity suite proves this on every release.
 
 <NominationFigure />
 
-An index only serves the folder and format version it was built for. A
-legacy SQLite `index.db` from spoor 0.1.x, a moved/copied tree, or a
-format mismatch makes search fall back to a declared scan until the next
-`spoor index` rebuilds it.
+An index only serves the folder and format version it was built for. With an
+index from spoor 0.2 or older, or in a tree that was moved or copied, search
+falls back to a declared scan until the next `spoor index` rebuilds it.
 
 ## The global daemon
 
@@ -136,8 +143,8 @@ packages (`regex`, `walk`, `watch`) keep the binary small and explicit.
 ```blood
 namespace spoor.index
 
-priv const BASE_MAGIC: [u8] = b"BGIDX001"
-priv const FORMAT_VERSION: u32 = 1u32
+priv const BASE_MAGIC: [u8] = b"BGIDX002"
+priv const FORMAT_VERSION: u32 = 2u32
 
 @derive(Copy)
 pub struct PostingRef {

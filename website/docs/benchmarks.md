@@ -1,5 +1,5 @@
 ---
-description: "Every published spoor benchmark: search, indexing, real projects in many languages, code graph and agent tasks, against ripgrep, grep, git grep, tgrep, bgrep and CodeGraph."
+description: "Every published spoor benchmark: search, indexing, real projects in many languages, code graph and agent tasks, against ripgrep, grep, git grep, ag, ugrep, tgrep, bgrep, CodeGraph and Graphify."
 sidebar_position: 8
 ---
 

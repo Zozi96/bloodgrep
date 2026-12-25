@@ -1,6 +1,6 @@
 ---
 sidebar_position: 2
-description: "spoor's current limits, stated upfront: Blood pre-alpha pin, no context lines or glob filters, regex caps, platform coverage."
+description: "spoor's current limits, stated upfront: Blood pre-alpha pin, platform coverage, no AST or PCRE, regex caps, and when the index cannot help."
 ---
 
 # Status and current limits
@@ -18,17 +18,20 @@ README, upfront, on purpose.
   x86-64 / arm64 and macOS arm64. There is no Intel macOS release.
   Windows uses portable Blood APIs but has no prebuilt binary and is
   untested in CI.
-- **Line-based text search, not AST and not a full `rg` replacement.**
-  No replacement output (`--replace`), inverted matches (`-v`) or PCRE
+- **Lexical, not AST, and not a full `rg` replacement.** Definitions and
+  the code graph are read from the text, without a parser or LSP, and
+  every graph edge states its confidence. In searches there is no
+  replacement output (`--replace`), inverted matches (`-v`) or PCRE
   lookaround/backreferences. The regex cap is 4,096 bytes and the `-F`
-  literal cap is 1 MiB. Agent hooks pass `grep`/`rg` commands without an
-  equivalent through untouched.
-- **Index, freshness, and cache boundaries.** Unindexed repos below
-  500 examinable files scan directly; once indexed, the index is
-  always used. Freshness relies on mtime + size, so an edit that
-  preserves both needs `spoor index --rebuild`. Broadened filters
-  (`--hidden`, `--no-ignore`, `--include-noise`) and queries without
-  required text degrade explicitly on stderr. The daemon's LRU cache
+  literal cap is 1 MiB. Agent hooks pass `grep`/`rg` commands without
+  an equivalent through untouched.
+- **Index, freshness, and cache boundaries.** Without an index, every
+  search scans; agent hooks stay inactive in unindexed repos below 500
+  examinable files. Once indexed, the index is used at any size.
+  Freshness relies on mtime + size, so an edit that preserves both
+  needs `spoor index --rebuild`. The index covers hidden files, but
+  `--no-ignore`, `--include-noise` and queries without required text
+  fall back to a scan and say so on stderr. The daemon's LRU cache
   skips individual files larger than 4 MiB.
 - **Fast-moving agent schemas.** External coding-agent hook and plugin
   formats change quickly; run `spoor doctor` anytime to verify

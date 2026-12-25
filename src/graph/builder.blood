@@ -1050,7 +1050,7 @@ priv struct NodeBytes {
 
 priv fn encode_nodes(files: Vec<RawFileGraph>, order: Vec<u64>, idx: ResolverIndex) -> NodeBytes {
     let def_count: u64 = idx.keys.len()
-    let intern: Interner = Interner.with_room(files.len() + idx.names.len())
+    let intern: Interner = Interner.with_room(files.len())
     let files_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(files.len() * FILE_NODE_LEN)
     for i in order {
         let path_off: u32 = intern.intern(norm_rel_path(files[i].rel))
@@ -1061,7 +1061,8 @@ priv fn encode_nodes(files: Vec<RawFileGraph>, order: Vec<u64>, idx: ResolverInd
         files_buf.push_u16_le(0u16)
     }
 
-    // Where each name is in the string table, once it is there.
+    // Where each name is in the string table, once it is there. Then it does not
+    // come again, and only a path can be the same.
     let name_at: Vec<u32> = Vec.filled(idx.names.len(), spoor.symbols.NO_NAME)
     let defs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(def_count * DEF_REC_LEN)
     let di: u64 = 0u64
@@ -1070,8 +1071,8 @@ priv fn encode_nodes(files: Vec<RawFileGraph>, order: Vec<u64>, idx: ResolverInd
         for d in files[i].facts.defs {
             let key: DefKey = idx.keys[di]
             di += 1u64
-            if name_at[key.name.to_u64()] == spoor.symbols.NO_NAME { name_at[key.name.to_u64()] = intern.intern(names.name(d.name)) }
-            if name_at[key.enclosing.to_u64()] == spoor.symbols.NO_NAME { name_at[key.enclosing.to_u64()] = intern.intern(names.name(d.enclosing)) }
+            if name_at[key.name.to_u64()] == spoor.symbols.NO_NAME { name_at[key.name.to_u64()] = intern.intern_last(names.name(d.name)) }
+            if name_at[key.enclosing.to_u64()] == spoor.symbols.NO_NAME { name_at[key.enclosing.to_u64()] = intern.intern_last(names.name(d.enclosing)) }
             let flags: u8 = if d.exported { DEF_FLAG_EXPORTED } else { 0u8 }
             defs_buf.push_u64_le(d.sig_hash)
             defs_buf.push_u32_le(key.file)

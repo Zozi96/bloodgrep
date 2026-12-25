@@ -524,20 +524,34 @@ pub fn Interner.with_room(strings: u64) -> Interner {
 }
 
 pub fn Interner.intern(mut it: Interner, s: str) -> u32 {
-    let raw: [u8] = s
-    let len: u64 = raw.len
-    if len > 65535u64 {
-        len = 65535u64
-        while len > 0u64 && (raw[len] & 0xC0u8) == 0x80u8 { len -= 1u64 }
-    }
-    if len == 0u64 { return 0u32 }
-    let n: u64 = it.names.number(s[0u64..len]).to_u64()
-    if n == it.at.len() {
-        it.at.push(it.buf.len().to_u32())
-        it.buf.push_u16_le(len.to_u16())
-        it.buf.push_bytes(raw[0u64..len])
-    }
+    let raw: [u8] = clipped(s)
+    if raw.len == 0u64 { return 0u32 }
+    let n: u64 = it.names.number(s[0u64..raw.len]).to_u64()
+    if n == it.at.len() { it.at.push(it.append(raw)) }
     it.at[n]
+}
+
+/// `intern` for one that is not going to come again: it is not remembered.
+pub fn Interner.intern_last(mut it: Interner, s: str) -> u32 {
+    let raw: [u8] = clipped(s)
+    let n: u32 = it.names.find(raw)
+    if n == spoor.symbols.NO_NAME { it.append(raw) } else { it.at[n.to_u64()] }
+}
+
+priv fn Interner.append(mut it: Interner, raw: [u8]) -> u32 {
+    let at: u32 = it.buf.len().to_u32()
+    it.buf.push_u16_le(raw.len.to_u16())
+    it.buf.push_bytes(raw)
+    at
+}
+
+/// As much of `s` as a length of 16 bits allows.
+priv fn clipped(s: str) -> [u8] from { s } {
+    let raw: [u8] = s
+    if raw.len <= 65535u64 { return raw }
+    let len: u64 = 65535u64
+    while len > 0u64 && (raw[len] & 0xC0u8) == 0x80u8 { len -= 1u64 }
+    raw[0u64..len]
 }
 
 pub fn read_interned_str(

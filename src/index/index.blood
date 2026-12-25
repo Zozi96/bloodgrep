@@ -768,7 +768,7 @@ priv fn refresh_locked(root: str, idx_dir: str, files: Vec<spoor.files.WalkRow>,
                     if !known.contains(f.rel) { out.added += 1u64 }
                     let new_id: u32 = ov.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now)
                     let facts: spoor.symbols.FileGraphFacts = if binary {
-                        spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                        spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
                     } else {
                         spoor.symbols.extract_file_graph(f.rel, data)
                     }

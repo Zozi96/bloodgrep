@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Cold index build 3–9× faster than 0.3.0 (#13)**, with a byte-identical **Code Graph**: Django 2,320 → 285 ms, Laravel 1,920 → 215 ms, synth51k 1,030 → 625 ms. Nearly all of the time was the resolution of edges, not their extraction; it now works on interned names and runs alongside the shard encoding. The build is still 1.3–2.5× that of 0.2.0, which has no **Code Graph**: above the +15% guardrail.
+- **Cold index build 2–13× faster than 0.3.0 (#13)**, with byte-identical indexes: Django 2,480 → 210 ms, Laravel 1,990 → 150 ms, synth51k 1,130 → 480 ms. Edges are resolved on interned names, on all cores and alongside the shard encoding; the calls of a file name each thing once; trigrams are told apart by a bitmap and posting lists merged instead of sorted; both files are written at once. Against 0.2.0, which has no **Code Graph**, Django is at +10% and synth51k at −16%, within the +15% guardrail; Laravel, with far more calls for its size, is still at about +60%.
 - **`search -l` on broad queries through the daemon (#14):** the paths of an answer are built with less work per file, 4–6% faster over 51,006 files. Interleaved against 0.2.0, queries that return 2,300 files or more are 2–7% faster.
 
 ## [0.3.0] - 2026-12-24

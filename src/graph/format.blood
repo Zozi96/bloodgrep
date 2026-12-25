@@ -524,7 +524,7 @@ pub fn Interner.new() -> Interner {
 pub fn Interner.intern(mut it: Interner, s: str) -> u32 {
     if s.len() == 0u64 { return 0u32 }
     if it.table.lookup(s) is .Some(off) { return off }
-    let raw: [u8] = std.bytes.of_str(s)
+    let raw: [u8] = s
     let len: u64 = raw.len
     let clipped: str = s.clone()
     if len > 65535u64 {
@@ -535,7 +535,7 @@ pub fn Interner.intern(mut it: Interner, s: str) -> u32 {
         if it.table.lookup(clipped) is .Some(off) { return off }
     }
     let off: u32 = it.buf.len().to_u32()
-    let slice: [u8] = std.bytes.of_str(clipped)
+    let slice: [u8] = clipped
     it.buf.push_u16_le(slice.len.to_u16())
     it.buf.push_bytes(slice)
     it.table.insert(clipped, off)

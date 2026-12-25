@@ -157,11 +157,11 @@ pub fn GraphOverlay.encode(ov: GraphOverlay, updated_ms: u64) -> Vec<u8> {
             push_lstr(mut payload, ih.parent)
             payload.push_u32_le(ih.line)
         }
-        payload.push_u32_le(f.calls.len().to_u32())
-        for cl in f.calls {
-            push_lstr(mut payload, cl.caller)
-            push_lstr(mut payload, cl.callee)
-            push_lstr(mut payload, cl.qualifier)
+        payload.push_u32_le(f.calls.items.len().to_u32())
+        for cl in f.calls.items {
+            push_lstr(mut payload, f.calls.name(cl.caller))
+            push_lstr(mut payload, f.calls.name(cl.callee))
+            push_lstr(mut payload, f.calls.name(cl.qualifier))
             payload.push_u32_le(cl.line)
         }
         kept_files += 1u32
@@ -253,13 +253,13 @@ pub fn GraphOverlay.from_delta_bytes(d: [u8], base_tag: u64) -> GraphOverlay fai
 
         let call_count: u32 = read_u32(d, mut cur, end)?
         if call_count.to_u64() * 10u64 > end - cur { fail spoor.index.Fault.Damaged }
-        let calls: Vec<RawCall> = Vec.with_capacity(call_count.to_u64())
+        let calls: spoor.symbols.GraphCalls = spoor.symbols.GraphCalls {}
         for _j in 0u32..call_count {
             let caller: str = read_lstr(d, mut cur, end)?
             let callee: str = read_lstr(d, mut cur, end)?
             let qualifier: str = read_lstr(d, mut cur, end)?
             let line: u32 = read_u32(d, mut cur, end)?
-            calls.push(RawCall { caller: caller, callee: callee, qualifier: qualifier, line: line })
+            calls.push(caller, callee, qualifier, line)
         }
 
         let facts: RawFileGraph = RawFileGraph {

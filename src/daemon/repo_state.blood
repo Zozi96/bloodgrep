@@ -321,7 +321,7 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                         let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
                         let facts: spoor.symbols.FileGraphFacts = if binary {
-                            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
                         } else {
                             spoor.symbols.extract_file_graph(rel, data)
                         }
@@ -380,7 +380,7 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { 
         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
         let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
         let facts: spoor.symbols.FileGraphFacts = if binary {
-            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
         } else {
             spoor.symbols.extract_file_graph(f.rel, data)
         }
@@ -938,7 +938,7 @@ pub fn RepoState.apply_refresh(
                 let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                 let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
                 let facts: spoor.symbols.FileGraphFacts = if binary {
-                    spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: [] }
+                    spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
                 } else {
                     spoor.symbols.extract_file_graph(rel, data)
                 }

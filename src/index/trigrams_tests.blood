@@ -67,3 +67,24 @@ test "streaming varint and bitset intersections match sorted intersect" {
     assert unpacked == b
 }
 
+
+test "a reused TrigramSet starts empty for each file" {
+    let tset: TrigramSet = TrigramSet.new()
+    let shards: Vec<Vec<u64>> = new_shards()
+    tset.extract_to_shards("abcabc", 0u32, mut shards)
+    tset.extract_to_shards("ABCDEF", 1u32, mut shards)
+    tset.extract_to_shards("ab", 2u32, mut shards)
+    let key: u64 = (trigram_key('a', 'b', 'c') & 0xFFFFu32).to_u64() << 32
+    assert shards[0x63u64] == [key, key | 1u64]
+    assert tset.extract_vec("abcd").len() == 2u64
+    assert tset.extract_vec("abcd").len() == 2u64
+}
+
+test "merge_runs sorts what several workers found" {
+    let spare: Vec<u32> = []
+    let ids: Vec<u32> = [99u32, 4u32, 9u32, 1u32, 5u32, 30u32, 2u32, 0u32, 7u32]
+    merge_runs(mut ids, 1u64, 8u64, mut spare)
+    assert ids == [99u32, 0u32, 1u32, 2u32, 4u32, 5u32, 9u32, 30u32, 7u32]
+    merge_runs(mut ids, 0u64, 1u64, mut spare)
+    assert ids[0] == 99u32
+}

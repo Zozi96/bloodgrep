@@ -32,15 +32,15 @@ priv fn has_inherit(facts: FileGraphFacts, child: str, parent: str) -> bool {
 }
 
 priv fn has_call(facts: FileGraphFacts, caller: str, callee: str, qual: str) -> bool {
-    for c in facts.calls {
-        if c.caller == caller && c.callee == callee && c.qualifier == qual { return true }
+    for c in facts.calls.items {
+        if facts.calls.name(c.caller) == caller && facts.calls.name(c.callee) == callee && facts.calls.name(c.qualifier) == qual { return true }
     }
     false
 }
 
 priv fn any_call_named(facts: FileGraphFacts, callee: str) -> bool {
-    for c in facts.calls {
-        if c.callee == callee { return true }
+    for c in facts.calls.items {
+        if facts.calls.name(c.callee) == callee { return true }
     }
     false
 }
@@ -346,7 +346,7 @@ test "graph_extract: binary and prose files bail out empty, large buffer stays f
     }
     let big: FileGraphFacts = extract_file_graph("big.py", buf.view_of())
     assert big.defs.len() == 200
-    assert big.calls.len() == 200
+    assert big.calls.items.len() == 200
 }
 
 test "graph_extract: a stray `>` before any `<` does not trap (issue 12)" {
@@ -384,4 +384,25 @@ test "graph_extract: a typedef body beyond reach does not hang" {
     src.push_str("} Big;\nint after(int x) { return x; }\n")
     let facts: FileGraphFacts = extract_file_graph("big.h", src.view_of())
     assert must_def(facts, "after").kind == "function"
+}
+
+test "graph_extract: names of calls are numbered once" {
+    let c: GraphCalls = GraphCalls {}
+    for round in 0u32..2u32 {
+        // Past the few that are searched one by one, and past a rehash.
+        for i in 0u32..500u32 {
+            c.push("caller", "f$i", "", i)
+            assert c.name(c.items[(round * 500u32 + i).to_u64()].callee) == "f$i"
+        }
+        assert c.names.len() == 502u64
+    }
+    assert c.items[3].callee == c.items[503].callee && c.items[3].caller == c.items[503].caller
+    assert c.items[0].qualifier == 0u32 && c.name(0u32) == ""
+}
+
+test "graph_extract: a PHP comment ends at `?>` on its line only" {
+    let php: str = "<?php\n// it's fun() ?> no() <?php yes();\n# off() and it's\nalso();\n// fine\nlast(); ?>\nnever()\n"
+    let facts: FileGraphFacts = extract_file_graph("a.php", php)
+    for name in ["yes", "also", "last"] { assert any_call_named(facts, name) }
+    for name in ["fun", "no", "off", "never"] { assert !any_call_named(facts, name) }
 }

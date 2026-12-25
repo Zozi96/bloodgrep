@@ -569,6 +569,12 @@ priv fn has_index_marker(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
 /// a pre-planted symlink); a stale tmp from a crashed run is removed once
 /// and the create retried (Opus review L14).
 pub fn write_synced_atomic(tmp_path: str, dest_path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_synced(tmp_path, bytes)?
+    std.sys.Fs.rename(tmp_path, dest_path)?
+}
+
+/// The first half of `write_synced_atomic`: nothing is at its place yet.
+pub fn write_synced(tmp_path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd: std.os.Fd = match (try std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)) {
         .Ok(f) => f,
         .Err(_) => {
@@ -588,5 +594,4 @@ pub fn write_synced_atomic(tmp_path: str, dest_path: str, bytes: [u8]) needs { s
             fail e
         },
     }
-    std.sys.Fs.rename(tmp_path, dest_path)?
 }

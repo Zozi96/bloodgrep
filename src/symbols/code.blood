@@ -516,8 +516,12 @@ priv fn skip_space(d: [u8], from: u64) -> u64 {
     i
 }
 
+/// A bit for each byte that is part of a name: letters, digits, `_` and all
+/// beyond ASCII.
+priv const NAME_BYTES: [u64; 4] = [0x03FF000000000000, 0x07FFFFFE87FFFFFE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF]
+
 @inline
-priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9') || c >= 128 }
+priv fn is_name(c: u8) -> bool { (NAME_BYTES[(c >> 6).to_u64()] >> (c & 63).to_u64()) & 1 != 0 }
 
 /// Are names written with hyphens inside, as in `Append-Path`? Elsewhere a
 /// hyphen is a minus.
@@ -566,6 +570,7 @@ priv fn in_value(d: [u8], from: u64) -> bool {
 }
 
 priv fn one_of(word: [u8], words: [str]) -> bool {
-    for w in words { if w.len() == word.len && std.bytes.eq(word, w) { return true } }
+    if word.len == 0 { return false }
+    for w in words { if w.len() == word.len && w.byte(0) == word[0] && std.bytes.eq(word, w) { return true } }
     false
 }

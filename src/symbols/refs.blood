@@ -320,6 +320,8 @@ priv fn is_call_keyword(word: [u8], lang: Language) -> bool {
         let w: Vec<u8> = std.bytes.of_str(lower)
         return one_of(w, CALL_KEYWORDS_POWERSHELL) || one_of(w, CALL_KEYWORDS) || one_of(w, CALL_KEYWORDS_2) || one_of(w, CALL_KEYWORDS_3)
     }
+    // All of them are in lower case or begin with `_`, and none is longer.
+    if word.len < 2 || word.len > 14 || word[0] < '_' { return false }
     if lang == .CSharp && one_of(word, CALL_KEYWORDS_CSHARP) || (lang is .C | .Cpp) && one_of(word, CALL_KEYWORDS_C) || lang == .Java && one_of(word, CALL_KEYWORDS_JAVA) { return true }
     one_of(word, CALL_KEYWORDS) || one_of(word, CALL_KEYWORDS_2) || one_of(word, CALL_KEYWORDS_3)
 }

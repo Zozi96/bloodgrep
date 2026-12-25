@@ -1,7 +1,7 @@
 namespace spoor.index
 
 // Index primitives: trigrams over ASCII-lowercased content, reusable
-// open-addressed deduplicator, delta-varint/dense-bitset posting lists,
+// bitmap deduplicator, delta-varint/dense-bitset posting lists,
 // and streaming sorted-set intersection/union.
 
 @inline
@@ -14,79 +14,37 @@ priv fn trigram_key(b0: u8, b1: u8, b2: u8) -> u32 {
     b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
 }
 
-/// Reusable L1/L2-friendly open-addressed hash set with generation stamps
-/// for O(1) reset between files and zero per-file sorting.
+/// Reusable deduplicator of trigrams: one bit for each of the 2^24 there are.
+/// Text uses few of the words, close together, and a reset clears only those.
 pub struct TrigramSet {
-    keys: Vec<u32>,
-    stamps: Vec<u32>,
-    gen: u32,
-    mask: u64,
-    count: u64,
+    bits: Vec<u64>,
+    /// The words of `bits` that are not zero.
+    used: Vec<u32>,
     lower_buf: std.bytes.Bytes,
 }
 
 pub fn TrigramSet.new() -> TrigramSet {
-    let cap: u64 = 8192u64
-    let keys: Vec<u32> = Vec.filled(cap, 0u32)
-    let stamps: Vec<u32> = Vec.filled(cap, 0u32)
     TrigramSet {
-        keys: move keys,
-        stamps: move stamps,
-        gen: 1u32,
-        mask: cap - 1u64,
-        count: 0u64,
+        bits: Vec.filled(1u64 << 18, 0u64),
+        used: Vec.with_capacity(4096u64),
         lower_buf: std.bytes.Bytes.with_capacity(16384u64),
     }
 }
 
 pub fn TrigramSet.reset(mut s: TrigramSet) {
-    s.count = 0u64
-    if s.gen == std.u32.MAX {
-        for i in 0u64..s.stamps.len() { s.stamps[i] = 0u32 }
-        s.gen = 1u32
-    } else {
-        s.gen += 1u32
-    }
+    for w in s.used { s.bits[w.to_u64()] = 0u64 }
+    s.used.clear()
 }
 
 @inline
-@overflow(wrap)
 priv fn TrigramSet.insert(mut s: TrigramSet, tri: u32) -> bool {
-    if s.count * 2u64 >= s.keys.len() {
-        s.grow()
-    }
-    let h: u64 = (tri.wrapping_mul(2654435761u32) >> 12).to_u64()
-    let i: u64 = h & s.mask
-    while s.stamps[i] == s.gen {
-        if s.keys[i] == tri { return false }
-        i = (i + 1u64) & s.mask
-    }
-    s.stamps[i] = s.gen
-    s.keys[i] = tri
-    s.count += 1u64
+    let w: u64 = (tri >> 6).to_u64()
+    let bit: u64 = 1u64 << (tri & 63u32).to_u64()
+    let old: u64 = s.bits[w]
+    if (old & bit) != 0u64 { return false }
+    if old == 0u64 { s.used.push(w.to_u32()) }
+    s.bits[w] = old | bit
     true
-}
-
-@overflow(wrap)
-priv fn TrigramSet.grow(mut s: TrigramSet) {
-    let old_cap: u64 = s.keys.len()
-    let new_cap: u64 = old_cap * 2u64
-    let new_mask: u64 = new_cap - 1u64
-    let new_keys: Vec<u32> = Vec.filled(new_cap, 0u32)
-    let new_stamps: Vec<u32> = Vec.filled(new_cap, 0u32)
-    let gen: u32 = s.gen
-    for k in 0u64..old_cap {
-        if s.stamps[k] == gen {
-            let tri: u32 = s.keys[k]
-            let i: u64 = (tri.wrapping_mul(2654435761u32) >> 12).to_u64() & new_mask
-            while new_stamps[i] == gen { i = (i + 1u64) & new_mask }
-            new_stamps[i] = gen
-            new_keys[i] = tri
-        }
-    }
-    s.keys = move new_keys
-    s.stamps = move new_stamps
-    s.mask = new_mask
 }
 
 /// Bulk-lowercase `data` into `out` via AVX2 SIMD (A-Z -> a-z, other bytes verbatim).
@@ -123,19 +81,22 @@ pub fn TrigramSet.extract_to_shards(mut s: TrigramSet, data: [u8], file_id: u32,
     s.reset()
     lowercase_ascii_simd(data, mut s.lower_buf)
     let low: [u8] = s.lower_buf.view_of()
-    let n: u64 = low.len
     let id_u64: u64 = file_id.to_u64()
-    let rolling: u32 = (low[0].to_u32() << 8) | (low[1].to_u32() << 16)
-    let i: u64 = 2u64
-    while i < n {
-        rolling = (rolling >> 8) | (low[i].to_u32() << 16)
-        if s.insert(rolling) {
-            let bucket: u64 = (rolling >> 16).to_u64()
-            let packed: u64 = ((rolling & 0xFFFFu32).to_u64() << 32) | id_u64
-            shards[bucket].push(packed)
-        }
-        i += 1u64
+    let rolling: u64 = (low[0].to_u64() << 8) | (low[1].to_u64() << 16)
+    // The same as `insert`, but this loop is most of an index build: it keeps
+    // what it needs out of `s`.
+    let bits: Vec<u64> = std.mem.take(mut s.bits)
+    for b in low[2u64..low.len] {
+        rolling = (rolling >> 8) | (b.to_u64() << 16)
+        let w: u64 = rolling >> 6
+        let bit: u64 = 1u64 << (rolling & 63u64)
+        let old: u64 = bits[w]
+        if (old & bit) != 0u64 { continue }
+        if old == 0u64 { s.used.push(w.to_u32()) }
+        bits[w] = old | bit
+        shards[rolling >> 16].push(((rolling & 0xFFFFu64) << 32) | id_u64)
     }
+    s.bits = move bits
 }
 
 /// Extract distinct trigrams of `data` as a Vec<u32> (for watcher/overlay single-file updates).

@@ -11,12 +11,12 @@ const TRIGRAMS = Array.from({length: QUERY.length - 2}, (_, i) =>
 
 const MCP_TOOLS = [
   'search_code',
-  'find_symbol',
-  'find_references',
-  'explore',
-  'index_repo',
-  'index_status',
-  'drop_index',
+  'find_files',
+  'read_code',
+  'graph',
+  'workspace_changes',
+  'edit_code',
+  'index_manage',
 ] as const;
 
 const index = (i: number) => ({'--i': i}) as CSSProperties;

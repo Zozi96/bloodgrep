@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- spoor is built with Blood **0.0.23** (was 0.0.22). Building from source needs that version, and Blood now keeps its build cache in `~/.cache/blood` instead of `.blood/` in the repository. Results and the **Index** format are the same, so no rebuild is needed.
+
 ### Fixed
 
 - `spoor --help` lists `spoor index --local` and `spoor setup --allow-tools`.

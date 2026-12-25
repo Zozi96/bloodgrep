@@ -41,7 +41,7 @@ spoor doctor      # checks the binary, the daemon and your agents
 The installer downloads the latest release for **macOS arm64**, **Linux x86-64** or **Linux arm64**, verifies its SHA-256 checksum against `SHA256SUMS.txt`, installs to `~/.local/bin/spoor`, and runs `spoor setup` for any agent it detects.
 
 > [!WARNING]
-> **Pre-alpha foundations, stated upfront.** spoor is pinned to Blood `0.0.22`, a young language that changes fast. The engine is lexical (no AST or LSP), Windows has no prebuilt binary, and there is no PCRE lookaround. Read [status and current limits](#status--current-limits) before adopting it.
+> **Pre-alpha foundations, stated upfront.** spoor is pinned to Blood `0.0.23`, a young language that changes fast. The engine is lexical (no AST or LSP), Windows has no prebuilt binary, and there is no PCRE lookaround. Read [status and current limits](#status--current-limits) before adopting it.
 
 <details>
 <summary><strong>Choose a version, a folder, or skip agent setup</strong></summary>
@@ -56,7 +56,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/s
 </details>
 
 <details>
-<summary><strong>Build from source (pinned Blood 0.0.22 and Clang 16+)</strong></summary>
+<summary><strong>Build from source (pinned Blood 0.0.23 and Clang 16+)</strong></summary>
 
 <br>
 
@@ -567,8 +567,8 @@ Text output that leaves something out says how much in its last line (also with 
 
 ## Status and current limits
 
-- **Blood is pre-alpha:** its compiler and standard library change fast, so spoor pins Blood **0.0.22** and a newer one may not build it. This only matters if you build from source; the [installer](#install) brings a ready binary.
-- **Platform & CI coverage:** Prebuilt binaries and the release CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.22` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
+- **Blood is pre-alpha:** its compiler and standard library change fast, so spoor pins Blood **0.0.23** and a newer one may not build it. This only matters if you build from source; the [installer](#install) brings a ready binary.
+- **Platform & CI coverage:** Prebuilt binaries and the release CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.23` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is untested in CI**.
 - **Pure-Blood lexical engine (no AST or LSP dependency):** Definitions, the **Code Graph** (`BGGPH001`), and **Structured Edits** run deterministically in pure Blood with **0 LLM tokens** and no external `tree-sitter`/LSP processes. **15 Tier-1 languages** (Python, Go, Rust, Ruby, PHP, JS/TS, Kotlin, Swift, Blood, PowerShell, Shell, C#, Java, C, C++) plus Tier 2 generic coverage. Every **Code Graph** edge declares its **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). No PCRE lookaround/backreferences or `-z` compressed-archive search, inverted matches (`-v`) or replacement output (regex cap `4,096 B`, `-F` literal cap `1 MiB`).
 - **Index, freshness & cache boundaries:** **Index** and **Code Graph** segments live in the platform user cache by default (`~/.cache/spoor/indexes/<hash>/` on Linux, opt-in `--local` for `<repo>/.spoor/`, auto-detecting any existing `<repo>/.spoor/`). Unindexed repos below **500 examinable files** keep hooks inactive (indexed repos stay active at any size). Freshness relies on `mtime + size` — an edit that preserves both needs `spoor index --rebuild`. Broadened filters (`--no-ignore`, `--include-noise`) and queries without **Required Text** degrade explicitly on `stderr`; `--hidden` is covered directly in `BGIDX002`. The daemon's LRU RAM cache skips individual files larger than **4 MiB**.
 - **Fast-moving agent schemas:** External coding-agent hook and plugin formats change quickly; run `spoor doctor` anytime to verify installed integrations.

@@ -1,5 +1,5 @@
 ---
-description: "Install spoor: one-line installer with checksum verification, from-source build with pinned Blood 0.0.22, doctor, uninstall."
+description: "Install spoor: one-line installer with checksum verification, from-source build with pinned Blood 0.0.23, doctor, uninstall."
 sidebar_position: 3
 ---
 
@@ -34,7 +34,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/s
 
 ## From source
 
-Requires Blood **0.0.22** (pinned) and Clang 16+:
+Requires Blood **0.0.23** (pinned) and Clang 16+:
 
 ```sh
 git clone https://github.com/Zozi96/spoor.git && cd spoor

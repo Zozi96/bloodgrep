@@ -7,12 +7,12 @@ edges and say so in your report when you hit one.
 
 ## Build from source
 
-spoor pins **Blood 0.0.22** exactly (see `package.lock`); other Blood
+spoor pins **Blood 0.0.23** exactly (see `package.lock`); other Blood
 versions may not compile it yet.
 
 Install Blood with the official installer from the
 [anomalyco/blood](https://github.com/anomalyco/blood) repo, make sure
-`blood --version` reports 0.0.22, then:
+`blood --version` reports 0.0.23, then:
 
 ```sh
 git clone https://github.com/Zozi96/spoor.git && cd spoor

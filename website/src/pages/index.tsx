@@ -43,7 +43,7 @@ function Hero() {
         <InstallStrip />
         <p className={styles.heroWarning}>
           Pre-alpha foundations, stated upfront: pinned to{' '}
-          <a href="#forged-in-blood">Blood</a> 0.0.22, reads code as text, no AST or
+          <a href="#forged-in-blood">Blood</a> 0.0.23, reads code as text, no AST or
           PCRE. <Link to="/docs/limits">Status and limits</Link>
         </p>
       </div>
@@ -131,7 +131,7 @@ export default function Home(): ReactNode {
                 rel="noopener noreferrer">
                 Blood
               </a>{' '}
-              language, pinned at 0.0.22: typed effects, compile-time ownership
+              language, pinned at 0.0.23: typed effects, compile-time ownership
               with no garbage collector, and native binaries.{' '}
               <a
                 href="https://blood-lang.org/"

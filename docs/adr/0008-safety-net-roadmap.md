@@ -95,7 +95,7 @@ Before the gate, because they are worth it either way:
 
 1. Feed removed and renamed **Definitions** from the **Journal** into `dangling`, in CLI and MCP, with a test that renames without `--removed-def`.
 2. Run the gate.
-3. Windows trial: move to Blood 0.0.23, whose Windows x64 build is experimental, then build and test on a Windows CI runner. Nothing is published. It ends in a list of what fails.
+3. Windows trial on Blood 0.0.23, whose Windows x64 build is experimental: `.github/workflows/windows-trial.yml` builds and tests on a Windows runner. Nothing is published. It ends in a list of what fails.
 
 After the gate:
 

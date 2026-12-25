@@ -324,7 +324,7 @@ export function BloodAnatomy({className}: {className?: string}) {
 
       <div className={styles.foot}>
         <span>
-          Blood 0.0.22 (pre-alpha), no garbage collector, no custom C or Rust files
+          Blood 0.0.23 (pre-alpha), no garbage collector, no custom C or Rust files
         </span>
         <a
           className={styles.sourceLink}

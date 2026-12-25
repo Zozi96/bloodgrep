@@ -1,0 +1,834 @@
+{
+ "schema": "spoor.bench/v1",
+ "title": "spoor 0.3.0 after the #12-#15 fixes: every corpus, every rival",
+ "date": "2026-12-24",
+ "release": "0.3.0",
+ "build": "spoor 0.3.0 (84f9d19, post-fix), Blood 0.0.22",
+ "machine": "AMD EPYC, 4 vCPUs (shared), 7.8 GiB RAM, Linux x86-64",
+ "method": "Median of 7 runs after 1 warmup (5 on corpora with 16,000+ files), warm cache, file names only (-l). Cold builds are single runs after deleting the index, except the guardrail A/B (interleaved median of 5). ripgrep 14.1.0, tgrep 1.3.3, ag 2.2.0, ugrep 5.0.0, Graphify 0.9.133.",
+ "source": "v030-postfix-completion-2026-12-24",
+ "corpora": {
+  "django": {
+   "label": "Django",
+   "detail": "7,109 files, 110 MB"
+  },
+  "synthetic": {
+   "label": "Synthetic 51k",
+   "detail": "51,008 files, 168 MB"
+  }
+ },
+ "tables": [
+  {
+   "id": "search-django",
+   "topic": "search",
+   "title": "Django, five queries",
+   "corpus": "django",
+   "unit": "ms",
+   "scale": "row",
+   "race": true,
+   "columns": [
+    {
+     "id": "spoor",
+     "label": "spoor",
+     "tool": "spoor"
+    },
+    {
+     "id": "rg",
+     "label": "ripgrep",
+     "tool": "ripgrep"
+    },
+    {
+     "id": "grep",
+     "label": "grep -r",
+     "tool": "grep"
+    },
+    {
+     "id": "git-grep",
+     "label": "git grep",
+     "tool": "git grep"
+    },
+    {
+     "id": "tgrep",
+     "label": "tgrep",
+     "tool": "tgrep",
+     "note": "Prints every matching line instead of file names, so its times are not like for like."
+    },
+    {
+     "id": "ag",
+     "label": "ag",
+     "tool": "ag"
+    },
+    {
+     "id": "ugrep",
+     "label": "ugrep",
+     "tool": "ugrep"
+    }
+   ],
+   "rows": [
+    {
+     "label": "Q1 needle",
+     "query": "class QuerySet",
+     "files": 4,
+     "values": {
+      "spoor": 3.18,
+      "rg": 198.26,
+      "grep": 335.97,
+      "tgrep": 11.08,
+      "ag": 376.53,
+      "ugrep": 272.73,
+      "git-grep": 111.2
+     }
+    },
+    {
+     "label": "Q2 regex",
+     "query": "def [a-z_]+_handler",
+     "files": 37,
+     "values": {
+      "spoor": 3.71,
+      "rg": 195.42,
+      "grep": 331.84,
+      "tgrep": 16.29,
+      "ag": 478.43,
+      "ugrep": 198.0,
+      "git-grep": 518.15
+     }
+    },
+    {
+     "label": "Q3 broad",
+     "query": "from django",
+     "files": 2300,
+     "values": {
+      "spoor": 7.4,
+      "rg": 206.47,
+      "grep": 301.93,
+      "tgrep": 137.35,
+      "ag": 380.18,
+      "ugrep": 197.04,
+      "git-grep": 118.85
+     }
+    },
+    {
+     "label": "Q4 no literal",
+     "query": "[0-9]{4}",
+     "files": 2766,
+     "values": {
+      "spoor": 9.96,
+      "rg": 214.88,
+      "grep": 355.73,
+      "tgrep": 383.25,
+      "ag": 523.39,
+      "ugrep": 192.18,
+      "git-grep": 267.25
+     }
+    },
+    {
+     "label": "Q5 fixed",
+     "query": "def get",
+     "files": 468,
+     "values": {
+      "spoor": 3.89,
+      "rg": 188.23,
+      "grep": 337.42,
+      "tgrep": 43.42,
+      "ag": 369.46,
+      "ugrep": 195.08,
+      "git-grep": 168.57
+     }
+    }
+   ]
+  },
+  {
+   "id": "search-synthetic",
+   "topic": "search",
+   "title": "Synthetic 51k, five queries",
+   "corpus": "synthetic",
+   "unit": "ms",
+   "scale": "row",
+   "race": true,
+   "columns": [
+    {
+     "id": "spoor",
+     "label": "spoor",
+     "tool": "spoor"
+    },
+    {
+     "id": "rg",
+     "label": "ripgrep",
+     "tool": "ripgrep"
+    },
+    {
+     "id": "grep",
+     "label": "grep -r",
+     "tool": "grep"
+    },
+    {
+     "id": "tgrep",
+     "label": "tgrep",
+     "tool": "tgrep",
+     "note": "Prints every matching line instead of file names, so its times are not like for like."
+    },
+    {
+     "id": "ag",
+     "label": "ag",
+     "tool": "ag"
+    },
+    {
+     "id": "ugrep",
+     "label": "ugrep",
+     "tool": "ugrep"
+    }
+   ],
+   "rows": [
+    {
+     "label": "Q1 needle",
+     "query": "ZQX_NEEDLE_SYMBOL",
+     "files": 6,
+     "values": {
+      "spoor": 2.84,
+      "rg": 625.28,
+      "grep": 1213.42,
+      "tgrep": 24.9,
+      "ag": 1601.02,
+      "ugrep": 1610.89
+     }
+    },
+    {
+     "label": "Q2 regex",
+     "query": "fn [a-z_]+_handler",
+     "files": 1021,
+     "values": {
+      "spoor": 4.13,
+      "rg": 627.73,
+      "grep": 1316.98,
+      "tgrep": 62.74,
+      "ag": 3116.73,
+      "ugrep": 878.09
+     }
+    },
+    {
+     "label": "Q3 ubiquitous",
+     "query": "compute_total",
+     "files": 51006,
+     "values": {
+      "spoor": 79.2,
+      "rg": 1415.36,
+      "grep": 945.38,
+      "tgrep": 1876.6,
+      "ag": 1715.82,
+      "ugrep": 862.6
+     }
+    },
+    {
+     "label": "Q4 no literal",
+     "query": "[0-9]{4}",
+     "files": 51006,
+     "values": {
+      "spoor": 78.97,
+      "rg": 1394.9,
+      "grep": 1106.01,
+      "tgrep": 2247.44,
+      "ag": 3329.39,
+      "ugrep": 873.82
+     }
+    },
+    {
+     "label": "Q5 fixed",
+     "query": "// def fake(",
+     "files": 0,
+     "values": {
+      "spoor": 2.47,
+      "rg": 621.64,
+      "grep": 1093.77,
+      "tgrep": 23.02,
+      "ag": 12.17,
+      "ugrep": 1285.54
+     }
+    }
+   ],
+   "note": "The corpus is not a git repository, so git grep does not apply. bgrep figures from the v0.3.0 release run stand (Django 117.77 / 108.36 / 176.49 / 118.95 / 221.14 ms; synth51k 606.31 / 600.94 / 592.88 / 510.59 / 588.41 ms)."
+  },
+  {
+   "id": "languages-search",
+   "topic": "languages",
+   "title": "Search per project (post-fix)",
+   "scale": "column",
+   "note": "All 13 projects now index; the five that crashed at the 0.3.0 release build (PowerShell, ASP.NET Core, Linux, LLVM, Blood) are measured indexed. Broad queries on Linux and LLVM stay slow; see issue #18.",
+   "columns": [
+    {
+     "id": "n",
+     "label": "Needle",
+     "unit": "ms"
+    },
+    {
+     "id": "nf",
+     "label": "Files",
+     "unit": "files"
+    },
+    {
+     "id": "m",
+     "label": "Medium regex",
+     "unit": "ms"
+    },
+    {
+     "id": "mf",
+     "label": "Files",
+     "unit": "files"
+    },
+    {
+     "id": "b",
+     "label": "Broad",
+     "unit": "ms"
+    },
+    {
+     "id": "bf",
+     "label": "Files",
+     "unit": "files"
+    }
+   ],
+   "rows": [
+    {
+     "label": "Laravel (PHP)",
+     "values": {
+      "n": 5.08,
+      "nf": 6,
+      "m": 22.97,
+      "mf": 963,
+      "b": 24.08,
+      "bf": 2934
+     }
+    },
+    {
+     "label": "ASP.NET Core (C#)",
+     "values": {
+      "n": 3.4,
+      "nf": 11,
+      "m": 18.73,
+      "mf": 4484,
+      "b": 21.35,
+      "bf": 11086
+     }
+    },
+    {
+     "label": "Next.js (TypeScript)",
+     "values": {
+      "n": 8.13,
+      "nf": 1,
+      "m": 309.14,
+      "mf": 5298,
+      "b": 13.62,
+      "bf": 747
+     }
+    },
+    {
+     "label": "Kubernetes (Go)",
+     "values": {
+      "n": 28.55,
+      "nf": 1,
+      "m": 138.13,
+      "mf": 4621,
+      "b": 286.42,
+      "bf": 19514
+     }
+    },
+    {
+     "label": "Tokio (Rust)",
+     "values": {
+      "n": 5.02,
+      "nf": 2,
+      "m": 5.09,
+      "mf": 83,
+      "b": 8.32,
+      "bf": 503
+     }
+    },
+    {
+     "label": "FastAPI (Python)",
+     "values": {
+      "n": 7.15,
+      "nf": 2,
+      "m": 9.2,
+      "mf": 537,
+      "b": 12.29,
+      "bf": 1009
+     }
+    },
+    {
+     "label": "Linux kernel (C)",
+     "values": {
+      "n": 7.89,
+      "nf": 11,
+      "m": 10.57,
+      "mf": 2264,
+      "b": 8092.05,
+      "bf": 42323
+     }
+    },
+    {
+     "label": "LLVM (C++)",
+     "values": {
+      "n": 46.47,
+      "nf": 454,
+      "m": 28577.38,
+      "mf": 4906,
+      "b": 2512.16,
+      "bf": 12389
+     }
+    },
+    {
+     "label": "Bash-it (Bash)",
+     "values": {
+      "n": 3.4,
+      "nf": 2,
+      "m": 5.65,
+      "mf": 176,
+      "b": 5.1,
+      "bf": 154
+     }
+    },
+    {
+     "label": "PowerShell",
+     "values": {
+      "n": 3.02,
+      "nf": 1,
+      "m": 4.83,
+      "mf": 121,
+      "b": 3.49,
+      "bf": 256
+     }
+    },
+    {
+     "label": "Rails (Ruby)",
+     "values": {
+      "n": 3.65,
+      "nf": 2,
+      "m": 27.64,
+      "mf": 239,
+      "b": 14.21,
+      "bf": 1333
+     }
+    },
+    {
+     "label": "Blood",
+     "values": {
+      "n": 3.0,
+      "nf": 1,
+      "m": 9.23,
+      "mf": 2111,
+      "b": 14.89,
+      "bf": 5648
+     }
+    },
+    {
+     "label": "Spring Boot (Java)",
+     "values": {
+      "n": 7.55,
+      "nf": 26,
+      "m": 87.35,
+      "mf": 2664,
+      "b": 120.57,
+      "bf": 10236
+     }
+    }
+   ]
+  },
+  {
+   "id": "languages-index",
+   "topic": "languages",
+   "title": "Index per project (post-fix)",
+   "scale": "column",
+   "columns": [
+    {
+     "id": "files",
+     "label": "Files",
+     "unit": "files"
+    },
+    {
+     "id": "build",
+     "label": "Cold build",
+     "unit": "ms"
+    },
+    {
+     "id": "noop",
+     "label": "Re-index, no changes",
+     "unit": "ms"
+    },
+    {
+     "id": "base",
+     "label": "Search index",
+     "unit": "bytes"
+    },
+    {
+     "id": "graph",
+     "label": "Graph",
+     "unit": "bytes"
+    },
+    {
+     "id": "both",
+     "label": "Both",
+     "unit": "bytes"
+    }
+   ],
+   "rows": [
+    {
+     "label": "Laravel (PHP)",
+     "values": {
+      "files": 3559,
+      "build": 579.9,
+      "noop": 18.4,
+      "base": 2840331,
+      "graph": 5472653,
+      "both": 8312984
+     }
+    },
+    {
+     "label": "ASP.NET Core (C#)",
+     "values": {
+      "files": 17845,
+      "build": 2385.1,
+      "noop": 143.4,
+      "base": 13433047,
+      "graph": 14987817,
+      "both": 28420864
+     }
+    },
+    {
+     "label": "Next.js (TypeScript)",
+     "values": {
+      "files": 37797,
+      "build": 2826.1,
+      "noop": 497.6,
+      "base": 18488160,
+      "graph": 11380999,
+      "both": 29869159
+     }
+    },
+    {
+     "label": "Kubernetes (Go)",
+     "values": {
+      "files": 32126,
+      "build": 5066.9,
+      "noop": 254.8,
+      "base": 26875784,
+      "graph": 36418697,
+      "both": 63294481
+     }
+    },
+    {
+     "label": "Tokio (Rust)",
+     "values": {
+      "files": 903,
+      "build": 226.9,
+      "noop": 7.9,
+      "base": 1163618,
+      "graph": 1696451,
+      "both": 2860069
+     }
+    },
+    {
+     "label": "FastAPI (Python)",
+     "values": {
+      "files": 3309,
+      "build": 649.5,
+      "noop": 17.7,
+      "base": 6087589,
+      "graph": 847369,
+      "both": 6934958
+     }
+    },
+    {
+     "label": "Linux kernel (C)",
+     "values": {
+      "files": 98359,
+      "build": 26427.3,
+      "noop": 702.4,
+      "base": 117800796,
+      "graph": 110879222,
+      "both": 228680018
+     }
+    },
+    {
+     "label": "LLVM (C++)",
+     "values": {
+      "files": 196154,
+      "build": 33106.1,
+      "noop": 1404.5,
+      "base": 149204076,
+      "graph": 110334293,
+      "both": 259538369
+     }
+    },
+    {
+     "label": "Bash-it (Bash)",
+     "values": {
+      "files": 503,
+      "build": 108.7,
+      "noop": 6.8,
+      "base": 860577,
+      "graph": 66781,
+      "both": 927358
+     }
+    },
+    {
+     "label": "PowerShell",
+     "values": {
+      "files": 4581,
+      "build": 1395.9,
+      "noop": 32.7,
+      "base": 6272791,
+      "graph": 2869035,
+      "both": 9141826
+     }
+    },
+    {
+     "label": "Rails (Ruby)",
+     "values": {
+      "files": 5086,
+      "build": 820.2,
+      "noop": 30.5,
+      "base": 5958288,
+      "graph": 5177589,
+      "both": 11135877
+     }
+    },
+    {
+     "label": "Blood",
+     "values": {
+      "files": 13603,
+      "build": 3766.7,
+      "noop": 32.3,
+      "base": 15608261,
+      "graph": 15751961,
+      "both": 31360222
+     }
+    },
+    {
+     "label": "Spring Boot (Java)",
+     "values": {
+      "files": 12013,
+      "build": 1392.8,
+      "noop": 190.0,
+      "base": 8486417,
+      "graph": 12862114,
+      "both": 21348531
+     }
+    }
+   ]
+  },
+  {
+   "id": "graphify",
+   "topic": "graph",
+   "title": "Graphify 0.9.133 on Django (code-only build)",
+   "scale": "column",
+   "note": "Graphify is Graphify-Labs/graphify (PyPI graphifyy), installed in an isolated venv for this run. Its build is headless AST extraction with no LLM (graphify extract --code-only). Every query loads the 60 MB graph.json, hence the 1.2-5.4 s floor. spoor callers/impact/explore figures are from bench_v020 and the v0.3.0 release run on the same corpus.",
+   "columns": [
+    {
+     "id": "build",
+     "label": "Build",
+     "unit": "ms"
+    },
+    {
+     "id": "size",
+     "label": "Graph on disk",
+     "unit": "bytes"
+    },
+    {
+     "id": "def",
+     "label": "def QuerySet",
+     "unit": "ms"
+    },
+    {
+     "id": "callers",
+     "label": "callers (qualified)",
+     "unit": "ms"
+    },
+    {
+     "id": "impact",
+     "label": "Impact / affected",
+     "unit": "ms"
+    },
+    {
+     "id": "explore",
+     "label": "Explore / query",
+     "unit": "ms"
+    }
+   ],
+   "rows": [
+    {
+     "label": "Graphify 0.9.133",
+     "values": {
+      "build": 174000,
+      "size": 176476756,
+      "def": 1216.35,
+      "callers": 1442.0,
+      "impact": 5005.63,
+      "explore": 5432.48
+     }
+    },
+    {
+     "label": "spoor 0.3.0 post-fix",
+     "values": {
+      "build": 621.6,
+      "size": 12391109,
+      "def": 18.7,
+      "callers": 15.7,
+      "impact": 6.02,
+      "explore": 21.5
+     }
+    }
+   ]
+  },
+  {
+   "id": "guardrails",
+   "topic": "versions",
+   "title": "Limits checked for 0.3.0 after the #12-#15 fixes",
+   "columns": [
+    {
+     "id": "a",
+     "label": "0.2.0",
+     "tool": "spoor"
+    },
+    {
+     "id": "b",
+     "label": "0.3.0 post-fix",
+     "tool": "spoor"
+    },
+    {
+     "id": "delta",
+     "label": "Change"
+    },
+    {
+     "id": "limit",
+     "label": "Limit"
+    },
+    {
+     "id": "status",
+     "label": "Status"
+    }
+   ],
+   "rows": [
+    {
+     "label": "Index size \u2014 Django",
+     "values": {
+      "a": "7,184,939 B",
+      "b": "7,230,422 B",
+      "delta": "+0.6%",
+      "limit": "\u2264 +20%",
+      "status": "PASS"
+     }
+    },
+    {
+     "label": "Index size \u2014 synth51k",
+     "values": {
+      "a": "6,081,970 B",
+      "b": "6,085,318 B",
+      "delta": "+0.05%",
+      "limit": "\u2264 +20%",
+      "status": "PASS"
+     }
+    },
+    {
+     "label": "Cold build \u2014 Django",
+     "values": {
+      "a": "689.2 ms",
+      "b": "621.6 ms",
+      "delta": "-9.8%",
+      "limit": "\u2264 +15%",
+      "status": "PASS"
+     }
+    },
+    {
+     "label": "Cold build \u2014 synth51k",
+     "values": {
+      "a": "1,878.3 ms",
+      "b": "1,496.5 ms",
+      "delta": "-20.3%",
+      "limit": "\u2264 +15%",
+      "status": "PASS"
+     }
+    },
+    {
+     "label": "Cold build \u2014 Laravel",
+     "values": {
+      "a": "330.4 ms",
+      "b": "437.4 ms",
+      "delta": "+32.4%",
+      "limit": "\u2014",
+      "status": "NOTE"
+     }
+    },
+    {
+     "label": "No-op re-index \u2014 Django",
+     "values": {
+      "a": "76.8 ms",
+      "b": "70.2 ms",
+      "delta": "-8.6%",
+      "limit": "\u2264 250 ms",
+      "status": "PASS"
+     }
+    },
+    {
+     "label": "No-op re-index \u2014 synth51k",
+     "values": {
+      "a": "193.0 ms",
+      "b": "197.6 ms",
+      "delta": "+2.4%",
+      "limit": "\u2264 250 ms",
+      "status": "PASS"
+     }
+    },
+    {
+     "label": "search -l latency (10 queries)",
+     "values": {
+      "a": "baseline",
+      "b": "-8.5% to +10.8%",
+      "delta": "counts identical 10/10",
+      "limit": "\u00b15%",
+      "status": "PASS with note"
+     }
+    },
+    {
+     "label": "Daemon idle RssAnon",
+     "values": {
+      "a": "1,336 kB",
+      "b": "1,656 kB",
+      "delta": "+320 kB",
+      "limit": "\u2264 +1 MB",
+      "status": "PASS"
+     }
+    }
+   ]
+  },
+  {
+   "id": "tests",
+   "topic": "versions",
+   "title": "Test suites (post-fix build)",
+   "note": "The failure as root is a test that needs a permission error, which root never gets.",
+   "columns": [
+    {
+     "id": "root",
+     "label": "As root"
+    },
+    {
+     "id": "user",
+     "label": "As a normal user"
+    }
+   ],
+   "rows": [
+    {
+     "label": "`blood test`",
+     "values": {
+      "root": "262/263 passed \u2014 1 failure (see note)",
+      "user": "263/263 passed"
+     }
+    },
+    {
+     "label": "`tests/test_cli.sh ./spoor`",
+     "values": {
+      "root": "10 known root-artifact failures (previous run)",
+      "user": "212/212 passed \u2014 ALL CLI TESTS PASSED"
+     }
+    }
+   ]
+  }
+ ]
+}

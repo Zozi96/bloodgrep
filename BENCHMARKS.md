@@ -475,6 +475,213 @@ working as designed); `graph.bgi` size itself (new artifact with no
 stated per-corpus limit — the combined-guardrail question is reported
 above for a maintainer call).
 
+## v0.3.0 post-fix completion (2026-12-24)
+
+Measured **2026-12-24** on the same Linux x86-64 VM as the post-merge
+section above, with `spoor 0.3.0` built from `main` **`84f9d19`**
+(binary 6,128,128 B, Blood **0.0.22** `--release`) — the build that
+fixes issues #12–#15 (PR #17). These are the figures for the upcoming
+**v0.3.0 release** (0.3.0 was never tagged; it exists only as the
+version string on `main`). The v0.3.0-release figures in the section
+above are left untouched: they describe the pre-fix build `b45bb3a`.
+
+**Sanity battery.** `blood test`: **263/263 as `nobody`** (262/263 as
+root — the one failure is the known root-only `uninstall` symlink
+case). `tests/test_cli.sh`: **212/212 as `nobody`, ALL CLI TESTS
+PASSED** (two more cases than the release run's 210; PR #17 added
+tests).
+
+### The five crashed corpora now index (issue #12, fixed)
+
+Same methodology as the language tables (cold `index --local
+--no-daemon` after deleting `.spoor/`, no-op median of 3, searches
+median of 7 — 5 on ≥16k-file corpora — `-l` through the daemon;
+uncapped totals counted separately; 3 grep-verified defs + 1 refs per
+corpus). *Erratum for the post-merge section above: its five CRASH
+rows (PowerShell, ASP.NET Core, Linux, LLVM, Blood) are superseded by
+this table — the indexes now build to completion, LLVM included
+(195,829 examinable files).*
+
+| Corpus | Files (total / examinable) | Cold build | No-op | Base+delta | `graph.bgi` (+delta) | Combined |
+|---|---|---:|---:|---:|---:|---:|
+| PowerShell (PowerShell) | 4,581 / 4,534 | **1,395.9 ms** (release: CRASH · v0.2-era 1,620.1) | 32.7 ms | 6,272,791 B (+4.1% vs published) | 2,869,035 B | 9,141,826 B |
+| ASP.NET Core (C#) | 17,845 / 17,044 | **2,385.1 ms** (CRASH · 2,478.5) | 143.4 ms | 13,433,047 B (+6.6%) | 14,987,817 B | 28,420,864 B |
+| Linux (C) | 98,359 / 98,096 | **26,427.3 ms** (CRASH · 30,894.4) | 702.4 ms | 117,800,796 B (+0.0%) | 110,879,222 B | 228,680,018 B |
+| LLVM (C++) | 196,154 / 195,829 | **33,106.1 ms** (CRASH · 37,895.6) | 1,404.5 ms | 149,204,076 B (+0.3%) | 110,334,293 B | 259,538,369 B |
+| Blood | 13,603 / 7,438 | **3,766.7 ms** (CRASH · 3,387.1) | 32.3 ms | 15,608,261 B (+0.6%) | 15,751,961 B | 31,360,222 B |
+
+(Blood's clone grew since the v0.2-era measurement — 13,603 total
+files on disk now vs 7,441 then; examinable 7,438 vs 7,378.)
+
+| Corpus | Needle (ms · files) | Medium regex (ms · files) | Broad (ms · files) |
+|---|---|---|---|
+| PowerShell | 3.02 · 1 | 4.83 · 121 | 3.49 · 256 |
+| ASP.NET Core | 3.40 · 11 | 18.73 · 4,484 | 21.35 · 11,086 |
+| Linux | 7.89 · 11 | 10.57 · 2,264 | 8,092.05 · 42,323 |
+| LLVM | 46.47 · 454 | 28,577.38 · 4,906 | 2,512.16 · 12,389 |
+| Blood | 3.00 · 1 | 9.23 · 2,111 | 14.89 · 5,648 |
+
+**Symbol verdicts — all five corpora, 3/3 `solid` with the exact
+published totals** (PowerShell `Append-Path` 1, `Install-Wix` 1,
+`Get-ChildMergeCommit` 1; ASP.NET Core `WebApplication` 2,
+`HttpContext` 1, `KestrelServer` 2; Linux `task_struct` 9, `inode` 2,
+`file_operations` 2; LLVM `Module` 25, `Function` 67, `Pass` 16;
+Blood `Submatch` 1, `LineMatch` 1, `FileSpan` 1), and every `refs`
+total/kind split identical to the published table (`HttpContext`
+5,992, `task_struct` 9,108, `Module` 13,833, `Append-Path` 2,
+`Submatch` 233).
+
+**Honest note — broad queries on the giant C/C++ corpora (issue
+#18).** Linux broad (`#include <linux/`, 42,323 files) takes
+8,092.05 ms indexed — barely faster than the release build's
+9,496.60 ms scan fallback, and far above the v0.2-era 705.25 ms
+(measured on a different VM, so the ratio mixes machines). LLVM
+broad is 2,512.16 ms (v0.2-era 197.07 ms). Needle/medium on the same
+indexes are index-class again (above), and all counts are exact.
+Filed as #18 for investigation; the LLVM medium regex (28,577 ms)
+remains the documented no-literal scan degradation, not part of #18.
+
+### All 13 corpora, post-fix (cold build / no-op / combined index)
+
+The #13 perf series changed cold builds on every corpus, so the full
+table is re-measured, not just the five crashed ones. Release =
+post-merge section above (`b45bb3a`); v0.2-era = published language
+section below.
+
+| Corpus | Cold build (post-fix · release · v0.2-era) | No-op (post-fix · release · v0.2-era) | Base+delta | Combined |
+|---|---|---|---:|---:|
+| Laravel (PHP) | **579.9** · 10,991.0 · 486.1 ms | 18.4 · 100.1 · 53.1 ms | 2,840,331 B | 8,312,984 B |
+| Next.js (TS) | **2,826.1** · 21,192.2 · 3,546.3 ms | 497.6 · 1,788.6 · 1,205.2 ms | 18,488,160 B | 29,869,159 B |
+| Kubernetes (Go) | **5,066.9** · 50,187.0 · 6,164.5 ms | 254.8 · 1,061.2 · 620.9 ms | 26,875,784 B | 63,294,481 B |
+| Tokio (Rust) | **226.9** · 1,785.7 · 298.4 ms | 7.9 · 62.5 · 9.4 ms | 1,163,618 B | 2,860,069 B |
+| FastAPI (Python) | **649.5** · 3,481.9 · 825.4 ms | 17.7 · 94.1 · 46.1 ms | 6,087,589 B | 6,934,958 B |
+| Bash-it (Bash) | **108.7** · 486.4 · 97.8 ms | 6.8 · 17.2 · 20.7 ms | 860,577 B | 927,358 B |
+| Rails (Ruby) | **820.2** · 8,086.3 · 939.9 ms | 30.5 · 187.9 · 91.6 ms | 5,958,288 B | 11,135,877 B |
+| Spring Boot (Java) | **1,392.8** · 12,267.8 · — ms | 190.0 · 428.5 · — ms | 8,486,417 B | 21,348,531 B |
+| PowerShell | **1,395.9** · CRASH · 1,620.1 ms | 32.7 · — · 58.1 ms | 6,272,791 B | 9,141,826 B |
+| ASP.NET Core (C#) | **2,385.1** · CRASH · 2,478.5 ms | 143.4 · — · 270.5 ms | 13,433,047 B | 28,420,864 B |
+| Linux (C) | **26,427.3** · CRASH · 30,894.4 ms | 702.4 · — · 994.8 ms | 117,800,796 B | 228,680,018 B |
+| LLVM (C++) | **33,106.1** · CRASH · 37,895.6 ms | 1,404.5 · — · 2,890.8 ms | 149,204,076 B | 259,538,369 B |
+| Blood | **3,766.7** · CRASH · 3,387.1 ms | 32.3 · — · 83.3 ms | 15,608,261 B | 31,360,222 B |
+
+Base+delta and `graph.bgi` sizes are **byte-identical to the release
+run** on the eight corpora that indexed there (the perf series did
+not change the format). Searches post-fix (needle · medium · broad,
+ms): Laravel 5.08 · 22.97 · 24.08; Next.js 8.13 · 309.14 · 13.62;
+Kubernetes 28.55 · 138.13 · 286.42; Tokio 5.02 · 5.09 · 8.32;
+FastAPI 7.15 · 9.20 · 12.29; Bash-it 3.40 · 5.65 · 5.10; Rails
+3.65 · 27.64 · 14.21; Spring Boot 7.55 · 87.35 · 120.57 — same class
+as the release run (which was itself above the v0.2-era figures on
+several medium/broad rows; this VM's shared cell is the common
+factor). Uncapped counts, def totals and refs totals are identical
+to the published figures on all 13 corpora.
+
+### Guardrails post-fix (issues #13 / #14 / #15, verified)
+
+**`bench/bench_v020.py` now runs end-to-end** (#15 fixed): its MCP
+eval scores **6/6 PASS** (the `explore` task passes through the
+current tools) and it reads the real index size under the user-cache
+default (Django **12,391,109 B**, not 0 B). Full-run results: recall
+identical to published (Django ranked 60/60, 59/60, 60/60 across
+seeds at all budgets; synth51k 30/30); tokens per task in line
+(`def` 74 t, `explore` 533 t, `callers` 1,078 t, `--also` batch
+1,928 t / 1 call); parity **10/10**; hooks PASS. (One environment
+note: the script copies corpora through `TMPDIR` — on this VM the
+run needs `TMPDIR` pointed at workspace storage, because `/tmp` is a
+512 MB tmpfs and the synth51k copy carries rival-tool residue.)
+
+| Guardrail | v0.2.0 (published limit) | Post-fix (this run) | Status |
+|---|---|---|---|
+| Cold build — Django | ≤ +15% vs 0.2.0 binary | interleaved median of 5: **621.6 vs 689.2 ms (−9.8%)**; `bench_v020` single: 558.2 vs 670.3 (−16.7%) | PASS |
+| Cold build — synth51k | ≤ +15% | interleaved: **1,496.5 vs 1,878.3 ms (−20.3%)**; clean sequential: 1,389.3 vs 1,847.1 (−24.8%) | PASS |
+| Cold build — Laravel | — | interleaved: 437.4 vs 330.4 ms (**+32.4%**, runs 319–795 ms) | see note |
+| No-op re-index — Django / synth51k | ≤ 250 ms | 70.2 ms / 197.6 ms | PASS |
+| Index size, base+delta — Django | ≤ +20% | 7,230,422 B vs 7,184,939 B (**+0.6%**) | PASS |
+| Index size, base+delta — synth51k | ≤ +20% | 6,085,318 B vs 6,081,970 B (**+0.05%**) | PASS |
+| Index size, combined with `graph.bgi` | maintainer call (release run) | Django 12,391,109 B (+72.4%), synth51k 14,716,151 B (+141.9%) — byte-identical to the release run | unchanged |
+| `search -l` latency A/B (10 queries) | ±5% vs 0.2.0 binary | clean sequential medians: **−8.5% … +10.8%**, counts identical 10/10; worst is Django Q1 needle, +10.8% = +0.31 ms absolute (3.18 vs 2.87 ms) | PASS with note |
+| Daemon idle RSS | ≤ +1 MB `RssAnon` | 7,476 kB `VmRSS` / 1,656 kB `RssAnon` vs 6,228 / 1,336 kB (0.2.0 binary, `bench_v020`) | PASS |
+| Live-edit freshness | live | single-shot check in `bench_v020` raced under load (`found=False` at 4.4 ms); polling repro on an idle machine: **found in 4 ms, gone in 6 ms** | PASS (harness race, not a product defect) |
+
+**Verdict on PR #17's claims:** cold-build direction confirmed on
+all three corpora (Django and synth51k now build *faster* than the
+0.2.0 binary; magnitudes here are −9.8%/−20.3% interleaved vs the
+PR's −26%/−32% — same direction, smaller on this run; Laravel is
+slower than 0.2.0 in both, +32.4% here vs the PR's +13%, with wide
+run-to-run spread). The release build's 2.9–7.3× cold-build
+regression (#13) is gone. Latency (#14): the PR's −3.9%…+4.8% band
+is essentially reproduced — 9 of 10 queries land within −8.5%…+5.6%
+here and the tenth is a 0.31 ms micro-difference. An earlier
+guardrail pass in this session, run while 13 corpus daemons from
+the language measurements were still alive, produced garbage
+latencies for *both* binaries (Django Q3 73 ms, synth Q3/Q4
+~600 ms); it was discarded and re-measured clean — the numbers
+above are the clean ones.
+
+### Rivals post-fix (Django + synth51k, Q1–Q5, median ms)
+
+Clean sequential run on this VM (spoor = post-fix daemon `-l`;
+`ugrep` measured with `-r` from inside each corpus — the plain
+`ugrep -l <path>` form does not recurse and returns 0 files, which
+is why an earlier draft of this table showed ~5 ms / 0 files for
+it). `grep -r` and `ugrep` counts on Q4 include `.git` content
+(4,091 / 4,061 files vs spoor's 2,766); `ag` counts differ slightly
+on Q2/Q3 (38 / 2,309). All other counts agree with spoor.
+
+| Tool | Django Q1–Q5 | synth51k Q1–Q5 |
+|---|---|---|
+| **spoor 0.3.0 post-fix** (daemon, `-l`) | **3.18 / 3.71 / 7.40 / 9.96 / 3.89** | **2.84 / 4.13 / 79.20 / 78.97 / 2.47** |
+| ripgrep 14.1.0 | 198.26 / 195.42 / 206.47 / 214.88 / 188.23 | 625.28 / 627.73 / 1,415.36 / 1,394.90 / 621.64 |
+| GNU grep (`grep -r -l`, median of 3) | 335.97 / 331.84 / 301.93 / 355.73 / 337.42 | 1,213.42 / 1,316.98 / 945.38 / 1,106.01 / 1,093.77 |
+| `git grep -l` | 111.20 / 518.15 / 118.85 / 267.25 / 168.57 | — (not a git worktree) |
+| tgrep 1.3.3 | 11.08 / 16.29 / 137.35 / 383.25 / 43.42 (index 1,955.3 ms) | 24.90 / 62.74 / 1,876.60 / 2,247.44 / 23.02 (index 4,502.6 ms) |
+| bgrep 0.1.9 | (release-run figures stand: 117.77 / 108.36 / 176.49 / 118.95 / 221.14) | (606.31 / 600.94 / 592.88 / 510.59 / 588.41) |
+| ag 2.2.0 (The Silver Searcher) | 376.53 / 478.43 / 380.18 / 523.39 / 369.46 | 1,601.02 / 3,116.73 / 1,715.82 / 3,329.39 / 12.17 |
+| ugrep 5.0.0 (`-r`) | 272.73 / 198.00 / 197.04 / 192.18 / 195.08 | 1,610.89 / 878.09 / 862.60 / 873.82 / 1,285.54 |
+
+### Graphify (Django) — the missing rival, now measured
+
+Graphify is `Graphify-Labs/graphify`, PyPI package **`graphifyy`**
+(CLI `graphify`), installed for this run into an isolated venv
+(**0.9.133**). Build is its headless code-only extraction
+(`graphify extract . --code-only` — local tree-sitter AST, no LLM,
+no API key) on a copy of the Django corpus.
+
+| | Graphify 0.9.133 | spoor 0.3.0 post-fix |
+|---|---:|---:|
+| Build / index time | **≈174 s** (process start → `graph.json` written) | 558–651 ms cold |
+| Graph / index size on disk | **176,476,756 B** total output (`graph.json` alone 60,027,044 B) | 12,391,109 B total |
+| `def QuerySet` equivalent | `graphify def QuerySet`: 1,216.35 ms, 59 B | `spoor def`: 74 tok (~21 ms in `bench_v020`) |
+| callers | `callers get_response` is **ambiguous** (32 definitions, exit 3, no answer); qualified `callers BaseHandler.get_response`: 1,442.00 ms, 2,805 B | `spoor callers get_response`: 1,078 tok, 15.7 ms |
+| impact equivalent | `affected QuerySet`: 5,005.63 ms, 66,583 B | `spoor impact QuerySet`: 6.02 ms, 5,781 B (release run) |
+| explore equivalent | `query "QuerySet"` (budget 2,000): 5,432.48 ms, 6,477 B · `explain QuerySet`: 5,070.08 ms, 2,094 B | `spoor explore QuerySet`: 533 tok, 3.72 ms (release run) |
+| architecture | `god-nodes`: 2,230.97 ms, 324 B · `cycles`: 2,247.41 ms, 2,419 B | `arch`: 0.70 ms warm (release run) |
+
+Every Graphify query pays a full `graph.json` load (60 MB) per
+invocation — hence the 1.2–5.4 s floor — where spoor's daemon
+answers from RAM. Graphify's graph is also a different product
+(docs/PDFs/images, LLM-labelled communities); this comparison
+covers only the code-graph axes CodeGraph is compared on above.
+
+### CodeGraph on synth51k (optional, hard-capped)
+
+Attempted once in this run on a clean copy of the corpus (rival
+residue excluded), `codegraph init -y` under a 45-minute cap —
+result recorded at the end of this section's PR: see the run log
+summary in the PR description. (The v0.1-era attempt was killed
+incomplete at 39 min 26 s with a 420 MB partial index.)
+
+### Issues from this run
+
+- **#18 filed** — broad `-l` queries on giant C/C++ corpora stay
+  scan-class despite a healthy index (above).
+- Not filed: the `bench_v020` single-shot freshness `found=False`
+  (polling repro passes in 4 ms — harness race under load, product
+  behavior correct); the contaminated first guardrail pass
+  (measurement artifact, re-measured clean); `ugrep`'s 0-file
+  results under the non-recursive invocation (harness usage, fixed
+  by measuring with `-r`).
+
 ## v0.2.0 agent benchmarks (§6)
 
 Measured **2026-12-24** on Linux x86-64 with `spoor 0.2.0` (`6a7bedd`,

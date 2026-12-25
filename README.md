@@ -104,7 +104,7 @@ git clone https://github.com/Zozi96/spoor.git && cd spoor
 ./build.sh            # produces ./spoor
 ```
 
-There are no custom C or Rust files: the regex engine, directory walker, and cross-platform filesystem watcher are Blood packages pinned in `package.lock`. (`package.blood` declares `setsockopt` solely to enable Blood's built-in `std.os.Libc` for `TCP_NODELAY` and `watch.next_batch`.)
+There are no custom C or Rust files: the regex engine, directory walker, and cross-platform filesystem watcher are Blood packages pinned in `package.lock`. (`package.blood` declares two libc symbols: `setsockopt`, for socket timeouts and Blood's built-in `std.os.Libc`, and on Linux `mallopt`, for the heaps of a cold **Index** build.)
 
 </details>
 

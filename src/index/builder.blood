@@ -494,3 +494,45 @@ test "encode_shard gives dense ids in order and leaves its scratch clean" {
         assert unpack_ids(e.postings.view_of()[off.to_u64()..(off + len).to_u64()]) == .Some([1u32, 3u32, 20u32, 40u32])
     }
 }
+
+test "a gather has no more files than 16 bits can tell apart" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-gather")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text("$root/a.txt", "abc")?
+        std.sys.write_text("$root/b.txt", "abc")?
+        let files: Vec<spoor.files.WalkRow> = spoor.files.walked(root, spoor.files.Filters { hidden: true })
+        let g: Gatherer = Gatherer {}
+        for _i in 1u64..GATHER_FILES { g.open.files.push(GatheredFile { row: 0u64, binary: true }) }
+        g.add(1u64, files[0])
+        assert g.full.len() == 0u64 && g.open.files.len() == GATHER_FILES
+        g.add(2u64, files[1])
+        let all: Vec<Gather> = (move g).finish()
+        assert all.len() == 2u64 && all[1].files.len() == 1u64 && all[1].files[0].row == 2u64
+        // `ba` of `abc`, whose `c` is the shard, and the place of the file.
+        assert all[0].shards[0x63u64] == [0x6261_FFFFu32]
+        assert all[1].shards[0x63u64] == [0x6261_0000u32]
+    }
+}
+
+test "a base that cannot take its place leaves nothing behind" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-unplaced")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root: str = tmp.path()
+            std.sys.Fs.make_dir_all("$root/src")?
+            std.sys.write_text("$root/src/a.py", "def a():\n    pass\n")?
+            let files: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel("$root/src", spoor.files.Filters { hidden: true })
+            let idx_dir: str = "$root/index"
+            std.sys.Fs.make_dir_all("${base_path_in(idx_dir)}/in the way")?
+            assert (try build_base_in("$root/src", idx_dir, files, true)) is .Err(_)
+            assert std.sys.Fs.list(idx_dir)?.len() == 1u64
+            std.sys.Fs.remove_tree(base_path_in(idx_dir))?
+            assert build_base_in("$root/src", idx_dir, files, true)?.files == 1u64
+            // `base.bgi` and `graph.bgi`
+            assert std.sys.Fs.list(idx_dir)?.len() == 2u64
+        }
+    }
+}

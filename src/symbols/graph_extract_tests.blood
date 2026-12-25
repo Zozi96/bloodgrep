@@ -419,3 +419,25 @@ test "graph_extract: a PHP comment ends at `?>` on its line only" {
     for name in ["yes", "also", "last"] { assert any_call_named(facts, name) }
     for name in ["fun", "no", "off", "never"] { assert !any_call_named(facts, name) }
 }
+
+test "names, strings and signatures of any length end where they do" {
+    // They are looked through 32 bytes at a time, and byte by byte near the end.
+    for n in 1u64..70u64 {
+        let name: str = "n".repeat(n)
+        for rest in ["", " ".repeat(40u64)] {
+            let quoted: str = "'$name\\'$name'$rest"
+            assert string_end(quoted, 0u64, false) == 2u64 * n + 4u64
+            assert string_end("'$name\n$rest'", 0u64, false) == n + 1u64
+            assert string_end("'$name\n$rest'", 0u64, true) == n + 3u64 + rest.len()
+            assert string_end("'$name\\", 0u64, true) == n + 2u64
+            let facts: FileGraphFacts = extract_file_graph("a.js", "function $name(a = {b: ';'}, [c]) { '$name'; $name() }$rest")
+            assert facts.defs.len() == 1u64 && facts.names.name(facts.defs[0].name) == name
+            assert facts.calls.len() == 1u64 && facts.names.name(facts.calls[0].callee) == name
+            // What follows the signature is not in its hash.
+            let same: FileGraphFacts = extract_file_graph("a.js", "function $name(a = {b: ';'}, [c]) { }")
+            let other: FileGraphFacts = extract_file_graph("a.js", "function $name(a = {b: ';'}, [d]) { }")
+            assert facts.defs[0].sig_hash == same.defs[0].sig_hash
+            assert facts.defs[0].sig_hash != other.defs[0].sig_hash
+        }
+    }
+}

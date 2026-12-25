@@ -80,3 +80,16 @@ test "a reused TrigramSet starts empty for each file" {
     assert tset.extract_vec("abcd").len() == 2u64
     assert tset.extract_vec("abcd").len() == 2u64
 }
+
+test "a text longer than any before it has all of its trigrams" {
+    let tset: TrigramSet = TrigramSet.new()
+    let text: str = ""
+    for i in 0u32..12_000u32 { text.push("K$i,") }
+    let found: Vec<u32> = tset.extract_vec(text)
+    assert found.len() > 1000u64
+    found.sort()
+    assert found == distinct_trigrams(text)
+    let few: Vec<u32> = tset.extract_vec("k1,k")
+    few.sort()
+    assert few == distinct_trigrams("k1,k")
+}

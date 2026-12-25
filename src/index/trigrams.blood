@@ -87,14 +87,12 @@ priv fn TrigramSet.distinct(mut s: TrigramSet, data: [u8]) -> u64 {
     n
 }
 
-/// Extract distinct trigrams of `data` into 256 shard vectors indexed by `(tri >> 16)`.
-/// Each entry encodes `((tri & 0xFFFF) << 32) | file_id` for fast 16-bit counting sort.
-pub fn TrigramSet.extract_to_shards(mut s: TrigramSet, data: [u8], file_id: u32, mut shards: Vec<Vec<u64>>) {
+/// Put the distinct trigrams of `data` in 256 shards by `tri >> 16`. The rest of
+/// a trigram is the upper half of an entry, and `file` the lower one.
+pub fn TrigramSet.extract_to_shards(mut s: TrigramSet, data: [u8], file: u16, mut shards: Vec<Vec<u32>>) {
     let n: u64 = s.distinct(data)
-    let id: u64 = file_id.to_u64()
-    for tri in s.found[0u64..n] {
-        shards[(tri >> 16).to_u64()].push(((tri & 0xFFFFu32).to_u64() << 32) | id)
-    }
+    let low: u32 = file.to_u32()
+    for tri in s.found[0u64..n] { shards[(tri >> 16).to_u64()].push((tri << 16) | low) }
 }
 
 /// Extract distinct trigrams of `data` as a Vec<u32> (for watcher/overlay single-file updates).

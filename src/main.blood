@@ -1,7 +1,7 @@
 namespace spoor
 
 // spoor: indexed code search built for agents. An optional
-// persistent binary mmap trigram index (in <repo>/.spoor/)
+// persistent binary mmap trigram index (in the user cache, or <repo>/.spoor/)
 // paired with a global per-user daemon nominates candidate files;
 // every reported match is verified exactly over current file content
 // with a linear-time regex engine. Output is shaped for agent context

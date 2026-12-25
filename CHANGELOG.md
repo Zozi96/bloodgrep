@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `spoor --help` lists `spoor index --local` and `spoor setup --allow-tools`.
+
 ## [0.3.0] - 2026-12-25
 
 Design and measurements: [ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md) and [BENCHMARKS.md](BENCHMARKS.md).

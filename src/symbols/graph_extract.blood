@@ -753,10 +753,11 @@ priv fn GraphScan.emit_inherit(mut g: GraphScan, child: str, parent: str) {
 priv fn GraphScan.emit_call(mut g: GraphScan, pos: u64, to: u64) {
     if g.lang == .Shell { return }
     if g.lang == .Powershell && pos > 0 && g.d[pos - 1] == '-' { return }
+    // Few words have a `(` after them, so ask that first.
+    if !g.is_call_after(to) { return }
     let w: [u8] = g.d[pos..to]
     let has_dot: bool = dot_or_arrow_or_colon_before(g.d, pos, g.line_start)
     if !has_dot && is_call_keyword(w, g.lang) { return }
-    if !g.is_call_after(to) { return }
     let callee: str = std.text.from_utf8_lossy(w)
     let qual: str = if has_dot { graph_qualifier_before(g.d, pos, g.line_start) } else { "" }
     let caller: str = g.enclosing_caller()
@@ -2097,7 +2098,10 @@ priv fn GraphScan.g_c(mut g: GraphScan, from: u64, to: u64, first: bool) -> u64 
         let last_e: u64 = 0
         while i < g.d.len && g.d[i] != ';' && g.d[i] != '=' {
             if g.d[i] == '{' {
-                i = past_group_in(g.d, i)
+                // Nothing closes it within reach: go on inside the braces.
+                let p: u64 = past_group_in(g.d, i)
+                if p <= i { return to }
+                i = p
                 continue
             }
             if is_name(g.d[i]) {

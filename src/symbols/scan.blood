@@ -162,7 +162,10 @@ priv fn word_end_in(c: [u8], from: u64) -> u64 {
     i
 }
 
+/// The position after the `>` that closes the `<` at `from`, or `from` itself
+/// if there is no `<` there or nothing closes it on the line.
 priv fn past_angles_in(c: [u8], from: u64) -> u64 {
+    if from >= c.len() || c[from] != '<' { return from }
     let depth: u64 = 0
     let i: u64 = from
     let end: u64 = std.num.min(c.len(), from + REACH)

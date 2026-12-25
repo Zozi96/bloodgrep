@@ -912,6 +912,25 @@ assert not os.path.exists(os.path.join(repo,".spoor"))
 assert run("status",repo).returncode==0
 assert cache_dir in run("status",repo).stdout
 PYEOF
+
+# C-family files where a type is not followed by `<` index without a trap (issue 12)
+mkdir -p "$WORK/cfam"
+cat >"$WORK/cfam/op.cs" <<'EOF'
+internal abstract class CimAsyncOperation : IDisposable
+{
+    private ConcurrentQueue<CimBaseAction> queue = new ConcurrentQueue<CimBaseAction>();
+}
+EOF
+cat >"$WORK/cfam/range.cpp" <<'EOF'
+class Range {
+    int next(int step) { return step >> 1; }
+};
+bool Range::ends(int at) { return at > size; }
+EOF
+"$TRI" index --local "$WORK/cfam" >/dev/null 2>&1; RC=$?
+check "C# and C++ index exit 0" 0 "$RC"
+contains "C# base type reaches the graph" "$("$TRI" def CimAsyncOperation "$WORK/cfam" 2>/dev/null)" "op.cs"
+
 "$TRI" daemon stop >/dev/null 2>&1 || true
 
 if [ "$FAIL" = 0 ]; then say "ALL CLI TESTS PASSED"; else say "CLI TESTS FAILED"; exit 1; fi

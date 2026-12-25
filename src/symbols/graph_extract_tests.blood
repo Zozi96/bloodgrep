@@ -348,3 +348,40 @@ test "graph_extract: binary and prose files bail out empty, large buffer stays f
     assert big.defs.len() == 200
     assert big.calls.len() == 200
 }
+
+test "graph_extract: a stray `>` before any `<` does not trap (issue 12)" {
+    let cs: str = r#"internal abstract class CimAsyncOperation : IDisposable
+    {
+        this.actionQueue = new ConcurrentQueue<CimBaseAction>();
+"#
+    let facts: FileGraphFacts = extract_file_graph("t.cs", std.bytes.of_str(cs))
+    assert must_def(facts, "CimAsyncOperation").kind == "class"
+    assert has_inherit(facts, "CimAsyncOperation", "IDisposable")
+
+    let cpp: str = r#"class Range {
+    bool wide() { return size > limit; }
+    int size = a > b ? a : b; int next(int step) { return step >> 1; }
+};
+bool Range::ends(int at) { return at > size; }
+"#
+    let facts2: FileGraphFacts = extract_file_graph("t.cpp", std.bytes.of_str(cpp))
+    assert must_def(facts2, "next").enclosing == "Range"
+    assert must_def(facts2, "ends").enclosing == "Range"
+}
+
+test "past_angles_in only answers for a `<`" {
+    let c: Vec<u8> = std.bytes.of_str("a > b, Map<str, Vec<u8>>(x) <=> y")
+    assert past_angles_in(c.view_of(), 0) == 0
+    assert past_angles_in(c.view_of(), 2) == 2
+    assert past_angles_in(c.view_of(), 10) == 24
+    assert past_angles_in(c.view_of(), c.len()) == c.len()
+}
+
+test "graph_extract: a typedef body beyond reach does not hang" {
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("typedef struct {\n")
+    for i in 0u64..3000u64 { src.push_str("    int field_$i;\n") }
+    src.push_str("} Big;\nint after(int x) { return x; }\n")
+    let facts: FileGraphFacts = extract_file_graph("big.h", src.view_of())
+    assert must_def(facts, "after").kind == "function"
+}

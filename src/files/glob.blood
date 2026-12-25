@@ -70,7 +70,7 @@ pub fn matches_type(type_name: str, rel: str) -> bool {
         return has_any_ext(base, [".py", ".pyi", ".pyw"])
     }
     if t == "js" || t == "javascript" {
-        return has_any_ext(base, [".js", ".jsx", ".mjs", ".cjs"])
+        return has_any_ext(base, [".js", ".jsx", ".mjs", ".cjs", ".vue"])
     }
     if t == "ts" || t == "typescript" {
         return has_any_ext(base, [".ts", ".tsx", ".mts", ".cts"])
@@ -79,7 +79,7 @@ pub fn matches_type(type_name: str, rel: str) -> bool {
         return has_any_ext(base, [".go"])
     }
     if t == "java" {
-        return has_any_ext(base, [".java"])
+        return has_any_ext(base, [".java", ".jsp", ".jspx", ".properties"])
     }
     if t == "c" {
         return has_any_ext(base, [".c", ".h"])
@@ -92,10 +92,10 @@ pub fn matches_type(type_name: str, rel: str) -> bool {
     }
     if t == "rb" || t == "ruby" {
         if base == "rakefile" || base == "gemfile" { return true }
-        return has_any_ext(base, [".rb", ".rake", ".gemspec", ".rbw"])
+        return has_any_ext(base, [".rb", ".rake", ".gemspec", ".rbw", ".irbrc", "config.ru"])
     }
     if t == "php" {
-        return has_any_ext(base, [".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".php8", ".phps"])
+        return has_any_ext(base, [".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".php8", ".phps", ".pht"])
     }
     if t == "kt" || t == "kotlin" {
         return has_any_ext(base, [".kt", ".kts"])
@@ -107,16 +107,20 @@ pub fn matches_type(type_name: str, rel: str) -> bool {
         return has_any_ext(base, [".blood"])
     }
     if t == "sh" || t == "shell" {
-        return has_any_ext(base, [".sh", ".bash", ".zsh", ".ksh", ".ash", ".dash"])
+        return has_any_ext(base, [
+            ".sh", ".bash", ".zsh", ".ksh", ".ash", ".dash", ".csh", ".tcsh",
+            ".bashrc", ".zshrc", ".kshrc", ".cshrc", ".tcshrc", ".profile", ".bash_profile",
+            ".bash_login", ".bash_logout", ".zprofile", ".zshenv", ".zlogin", ".zlogout",
+        ])
     }
     if t == "ps1" || t == "powershell" {
-        return has_any_ext(base, [".ps1", ".psm1", ".psd1"])
+        return has_any_ext(base, [".ps1", ".psm1", ".psd1", ".ps1xml", ".cdxml"])
     }
     if t == "md" || t == "markdown" {
-        return has_any_ext(base, [".md", ".markdown", ".mdown", ".mkd", ".mdx"])
+        return has_any_ext(base, [".md", ".markdown", ".mdown", ".mkd", ".mdx", ".mdwn", ".mkdn"])
     }
     if t == "json" {
-        return has_any_ext(base, [".json", ".jsonc", ".json5", ".jsonl", ".ndjson"])
+        return has_any_ext(base, [".json", ".jsonc", ".json5", ".jsonl", ".ndjson", ".sarif"])
     }
     if t == "yaml" || t == "yml" {
         return has_any_ext(base, [".yaml", ".yml"])
@@ -125,16 +129,16 @@ pub fn matches_type(type_name: str, rel: str) -> bool {
         return has_any_ext(base, [".toml"])
     }
     if t == "html" {
-        return has_any_ext(base, [".html", ".htm", ".xhtml"])
+        return has_any_ext(base, [".html", ".htm", ".xhtml", ".ejs"])
     }
     if t == "css" {
         return has_any_ext(base, [".css", ".scss", ".sass", ".less"])
     }
     if t == "sql" {
-        return has_any_ext(base, [".sql", ".ddl", ".dml"])
+        return has_any_ext(base, [".sql", ".ddl", ".dml", ".psql"])
     }
     if t == "xml" {
-        return has_any_ext(base, [".xml", ".xsd", ".xsl", ".xslt", ".svg", ".plist", ".csproj", ".vbproj", ".props", ".targets"])
+        return has_any_ext(base, [".xml", ".xsd", ".xsl", ".xslt", ".xhtml", ".dtd", ".rng", ".sch", ".xjb", ".svg", ".plist", ".csproj", ".vbproj", ".props", ".targets"])
     }
     if t == "proto" || t == "protobuf" {
         return has_any_ext(base, [".proto"])
@@ -146,7 +150,7 @@ pub fn matches_type(type_name: str, rel: str) -> bool {
         return has_any_ext(base, [".lua", ".luau"])
     }
     if t == "elixir" {
-        return has_any_ext(base, [".ex", ".exs"])
+        return has_any_ext(base, [".ex", ".exs", ".eex", ".heex", ".leex", ".livemd"])
     }
     if t == "scala" {
         return has_any_ext(base, [".scala", ".sc", ".sbt"])

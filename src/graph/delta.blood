@@ -134,34 +134,35 @@ pub fn GraphOverlay.encode(ov: GraphOverlay, updated_ms: u64) -> Vec<u8> {
         let f: RawFileGraph = entry.facts
         payload.push_u32_le(entry.file_id)
         push_lstr(mut payload, f.rel)
-        push_lstr(mut payload, f.lang)
-        payload.push_u32_le(f.defs.len().to_u32())
-        for df in f.defs {
-            push_lstr(mut payload, df.name)
-            push_lstr(mut payload, df.kind)
-            push_lstr(mut payload, df.enclosing)
+        push_lstr(mut payload, f.facts.lang)
+        let names: spoor.symbols.Names = f.facts.names
+        payload.push_u32_le(f.facts.defs.len().to_u32())
+        for df in f.facts.defs {
+            push_lstr(mut payload, names.name(df.name))
+            push_lstr(mut payload, names.name(df.kind))
+            push_lstr(mut payload, names.name(df.enclosing))
             payload.push_u32_le(df.line)
             payload.push_u32_le(df.end_line)
             payload.push_u64_le(df.sig_hash)
             payload.push_byte(if df.exported { 1u8 } else { 0u8 })
         }
-        payload.push_u32_le(f.imports.len().to_u32())
-        for im in f.imports {
-            push_lstr(mut payload, im.raw_target)
-            push_lstr(mut payload, im.symbol)
+        payload.push_u32_le(f.facts.imports.len().to_u32())
+        for im in f.facts.imports {
+            push_lstr(mut payload, names.name(im.raw_target))
+            push_lstr(mut payload, names.name(im.symbol))
             payload.push_u32_le(im.line)
         }
-        payload.push_u32_le(f.inherits.len().to_u32())
-        for ih in f.inherits {
-            push_lstr(mut payload, ih.child)
-            push_lstr(mut payload, ih.parent)
+        payload.push_u32_le(f.facts.inherits.len().to_u32())
+        for ih in f.facts.inherits {
+            push_lstr(mut payload, names.name(ih.child))
+            push_lstr(mut payload, names.name(ih.parent))
             payload.push_u32_le(ih.line)
         }
-        payload.push_u32_le(f.calls.items.len().to_u32())
-        for cl in f.calls.items {
-            push_lstr(mut payload, f.calls.name(cl.caller))
-            push_lstr(mut payload, f.calls.name(cl.callee))
-            push_lstr(mut payload, f.calls.name(cl.qualifier))
+        payload.push_u32_le(f.facts.calls.len().to_u32())
+        for cl in f.facts.calls {
+            push_lstr(mut payload, names.name(cl.caller))
+            push_lstr(mut payload, names.name(cl.callee))
+            push_lstr(mut payload, names.name(cl.qualifier))
             payload.push_u32_le(cl.line)
         }
         kept_files += 1u32
@@ -207,20 +208,21 @@ pub fn GraphOverlay.from_delta_bytes(d: [u8], base_tag: u64) -> GraphOverlay fai
     for _i in 0u32..h.file_count {
         let file_id: u32 = read_u32(d, mut cur, end)?
         let rel: str = read_lstr(d, mut cur, end)?
-        let lang: str = read_lstr(d, mut cur, end)?
+        let facts: spoor.symbols.FileGraphFacts = spoor.symbols.FileGraphFacts { lang: read_lstr(d, mut cur, end)? }
+        let names: spoor.symbols.NameTable = spoor.symbols.NameTable {}
 
         let def_count: u32 = read_u32(d, mut cur, end)?
         if def_count.to_u64() * 23u64 > end - cur { fail spoor.index.Fault.Damaged }
-        let defs: Vec<RawDef> = Vec.with_capacity(def_count.to_u64())
+        facts.defs.reserve(def_count.to_u64())
         for _j in 0u32..def_count {
-            let name: str = read_lstr(d, mut cur, end)?
-            let kind: str = read_lstr(d, mut cur, end)?
-            let enclosing: str = read_lstr(d, mut cur, end)?
+            let name: u32 = names.number(read_lstr(d, mut cur, end)?)
+            let kind: u32 = names.number(read_lstr(d, mut cur, end)?)
+            let enclosing: u32 = names.number(read_lstr(d, mut cur, end)?)
             let line: u32 = read_u32(d, mut cur, end)?
             let end_line: u32 = read_u32(d, mut cur, end)?
             let sig_hash: u64 = read_u64(d, mut cur, end)?
             let exp_b: u8 = read_u8(d, mut cur, end)?
-            defs.push(RawDef {
+            facts.defs.push(spoor.symbols.GraphDefFact {
                 name: name,
                 kind: kind,
                 enclosing: enclosing,
@@ -233,47 +235,38 @@ pub fn GraphOverlay.from_delta_bytes(d: [u8], base_tag: u64) -> GraphOverlay fai
 
         let imp_count: u32 = read_u32(d, mut cur, end)?
         if imp_count.to_u64() * 8u64 > end - cur { fail spoor.index.Fault.Damaged }
-        let imports: Vec<RawImport> = Vec.with_capacity(imp_count.to_u64())
+        facts.imports.reserve(imp_count.to_u64())
         for _j in 0u32..imp_count {
-            let raw_target: str = read_lstr(d, mut cur, end)?
-            let symbol: str = read_lstr(d, mut cur, end)?
+            let raw_target: u32 = names.number(read_lstr(d, mut cur, end)?)
+            let symbol: u32 = names.number(read_lstr(d, mut cur, end)?)
             let line: u32 = read_u32(d, mut cur, end)?
-            imports.push(RawImport { raw_target: raw_target, symbol: symbol, line: line })
+            facts.imports.push(spoor.symbols.GraphImportFact { raw_target: raw_target, symbol: symbol, line: line })
         }
 
         let inh_count: u32 = read_u32(d, mut cur, end)?
         if inh_count.to_u64() * 8u64 > end - cur { fail spoor.index.Fault.Damaged }
-        let inherits: Vec<RawInherit> = Vec.with_capacity(inh_count.to_u64())
+        facts.inherits.reserve(inh_count.to_u64())
         for _j in 0u32..inh_count {
-            let child: str = read_lstr(d, mut cur, end)?
-            let parent: str = read_lstr(d, mut cur, end)?
+            let child: u32 = names.number(read_lstr(d, mut cur, end)?)
+            let parent: u32 = names.number(read_lstr(d, mut cur, end)?)
             let line: u32 = read_u32(d, mut cur, end)?
-            inherits.push(RawInherit { child: child, parent: parent, line: line })
+            facts.inherits.push(spoor.symbols.GraphInheritFact { child: child, parent: parent, line: line })
         }
 
         let call_count: u32 = read_u32(d, mut cur, end)?
         if call_count.to_u64() * 10u64 > end - cur { fail spoor.index.Fault.Damaged }
-        let calls: spoor.symbols.GraphCalls = spoor.symbols.GraphCalls {}
         for _j in 0u32..call_count {
-            let caller: str = read_lstr(d, mut cur, end)?
-            let callee: str = read_lstr(d, mut cur, end)?
-            let qualifier: str = read_lstr(d, mut cur, end)?
+            let caller: u32 = names.number(read_lstr(d, mut cur, end)?)
+            let callee: u32 = names.number(read_lstr(d, mut cur, end)?)
+            let qualifier: u32 = names.number(read_lstr(d, mut cur, end)?)
             let line: u32 = read_u32(d, mut cur, end)?
-            calls.push(caller, callee, qualifier, line)
+            facts.calls.push(spoor.symbols.GraphCallFact { caller: caller, callee: callee, qualifier: qualifier, line: line })
         }
 
-        let facts: RawFileGraph = RawFileGraph {
-            file_id: file_id,
-            rel: rel.clone(),
-            lang: lang,
-            defs: defs,
-            imports: imports,
-            inherits: inherits,
-            calls: calls,
-        }
+        facts.names = std.mem.take(mut names.names)
         let idx: u64 = ov.files.len()
         ov.id_to_idx.insert(file_id, idx)
-        ov.files.push(GraphOverlayFile { file_id: file_id, facts: facts })
+        ov.files.push(GraphOverlayFile { file_id: file_id, facts: RawFileGraph { file_id: file_id, rel: rel, facts: move facts } })
     }
     if cur != end { fail spoor.index.Fault.Damaged }
     ov

@@ -295,7 +295,7 @@ priv fn symbol_leaf_name(sym: str) -> str {
 priv fn def_present_in_bytes(rel: str, bytes: [u8], leaf_name: str) -> bool {
     let fg: spoor.symbols.FileGraphFacts = spoor.symbols.extract_file_graph(rel, bytes)
     for d in fg.defs {
-        if d.name == leaf_name { return true }
+        if fg.names.name(d.name) == leaf_name { return true }
     }
     false
 }

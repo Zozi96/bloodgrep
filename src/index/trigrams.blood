@@ -14,37 +14,21 @@ priv fn trigram_key(b0: u8, b1: u8, b2: u8) -> u32 {
     b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
 }
 
-/// Reusable deduplicator of trigrams: one bit for each of the 2^24 there are.
-/// Text uses few of the words, close together, and a reset clears only those.
+/// Reusable deduplicator of trigrams: one bit for each of the 2^24 there are,
+/// all zero between files.
 pub struct TrigramSet {
     bits: Vec<u64>,
-    /// The words of `bits` that are not zero.
-    used: Vec<u32>,
+    /// The distinct trigrams of the last file, and what was left after them.
+    found: Vec<u32>,
     lower_buf: std.bytes.Bytes,
 }
 
 pub fn TrigramSet.new() -> TrigramSet {
     TrigramSet {
         bits: Vec.filled(1u64 << 18, 0u64),
-        used: Vec.with_capacity(4096u64),
+        found: Vec.filled(16384u64, 0u32),
         lower_buf: std.bytes.Bytes.with_capacity(16384u64),
     }
-}
-
-pub fn TrigramSet.reset(mut s: TrigramSet) {
-    for w in s.used { s.bits[w.to_u64()] = 0u64 }
-    s.used.clear()
-}
-
-@inline
-priv fn TrigramSet.insert(mut s: TrigramSet, tri: u32) -> bool {
-    let w: u64 = (tri >> 6).to_u64()
-    let bit: u64 = 1u64 << (tri & 63u32).to_u64()
-    let old: u64 = s.bits[w]
-    if (old & bit) != 0u64 { return false }
-    if old == 0u64 { s.used.push(w.to_u32()) }
-    s.bits[w] = old | bit
-    true
 }
 
 /// Bulk-lowercase `data` into `out` via AVX2 SIMD (A-Z -> a-z, other bytes verbatim).
@@ -74,48 +58,50 @@ priv fn lowercase_ascii_simd(data: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
+/// Put the distinct trigrams of `data` at the start of `s.found`, in the order
+/// they come, and say how many they are.
+@overflow(wrap)
+priv fn TrigramSet.distinct(mut s: TrigramSet, data: [u8]) -> u64 {
+    if data.len < 3u64 { return 0u64 }
+    lowercase_ascii_simd(data, mut s.lower_buf)
+    let low: [u8] = s.lower_buf.view_of()
+    // This loop is a big part of an index build: it keeps what it needs out of `s`.
+    let bits: Vec<u64> = std.mem.take(mut s.bits)
+    let found: Vec<u32> = std.mem.take(mut s.found)
+    if found.len() < low.len { found = Vec.filled(low.len * 2u64, 0u32) }
+    let rolling: u64 = (low[0].to_u64() << 8) | (low[1].to_u64() << 16)
+    let n: u64 = 0u64
+    for b in low[2u64..low.len] {
+        rolling = (rolling >> 8) | (b.to_u64() << 16)
+        let old: u64 = bits[rolling >> 6]
+        let new: u64 = old | (1u64 << (rolling & 63u64))
+        bits[rolling >> 6] = new
+        // Nothing predicts whether a trigram is new, so this has no branch:
+        // one that is not leaves its place to the next.
+        found[n] = rolling.to_u32()
+        n += if new != old { 1u64 } else { 0u64 }
+    }
+    for tri in found[0u64..n] { bits[(tri >> 6).to_u64()] = 0u64 }
+    s.bits = move bits
+    s.found = move found
+    n
+}
+
 /// Extract distinct trigrams of `data` into 256 shard vectors indexed by `(tri >> 16)`.
 /// Each entry encodes `((tri & 0xFFFF) << 32) | file_id` for fast 16-bit counting sort.
 pub fn TrigramSet.extract_to_shards(mut s: TrigramSet, data: [u8], file_id: u32, mut shards: Vec<Vec<u64>>) {
-    if data.len < 3u64 { return }
-    s.reset()
-    lowercase_ascii_simd(data, mut s.lower_buf)
-    let low: [u8] = s.lower_buf.view_of()
-    let id_u64: u64 = file_id.to_u64()
-    let rolling: u64 = (low[0].to_u64() << 8) | (low[1].to_u64() << 16)
-    // The same as `insert`, but this loop is most of an index build: it keeps
-    // what it needs out of `s`.
-    let bits: Vec<u64> = std.mem.take(mut s.bits)
-    for b in low[2u64..low.len] {
-        rolling = (rolling >> 8) | (b.to_u64() << 16)
-        let w: u64 = rolling >> 6
-        let bit: u64 = 1u64 << (rolling & 63u64)
-        let old: u64 = bits[w]
-        if (old & bit) != 0u64 { continue }
-        if old == 0u64 { s.used.push(w.to_u32()) }
-        bits[w] = old | bit
-        shards[rolling >> 16].push(((rolling & 0xFFFFu64) << 32) | id_u64)
+    let n: u64 = s.distinct(data)
+    let id: u64 = file_id.to_u64()
+    for tri in s.found[0u64..n] {
+        shards[(tri >> 16).to_u64()].push(((tri & 0xFFFFu32).to_u64() << 32) | id)
     }
-    s.bits = move bits
 }
 
 /// Extract distinct trigrams of `data` as a Vec<u32> (for watcher/overlay single-file updates).
 pub fn TrigramSet.extract_vec(mut s: TrigramSet, data: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = []
-    if data.len < 3u64 { return out }
-    s.reset()
-    lowercase_ascii_simd(data, mut s.lower_buf)
-    let low: [u8] = s.lower_buf.view_of()
-    let n: u64 = low.len
-    let rolling: u32 = (low[0].to_u32() << 8) | (low[1].to_u32() << 16)
-    let i: u64 = 2u64
-    while i < n {
-        rolling = (rolling >> 8) | (low[i].to_u32() << 16)
-        if s.insert(rolling) {
-            out.push(rolling)
-        }
-        i += 1u64
-    }
+    let n: u64 = s.distinct(data)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for tri in s.found[0u64..n] { out.push(tri) }
     out
 }
 

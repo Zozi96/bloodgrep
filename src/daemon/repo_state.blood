@@ -321,11 +321,11 @@ pub fn RepoState.drain_watcher(mut r: RepoState, cache: GlobalCache) needs { std
                         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                         let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
                         let facts: spoor.symbols.FileGraphFacts = if binary {
-                            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
+                            spoor.symbols.FileGraphFacts {}
                         } else {
                             spoor.symbols.extract_file_graph(rel, data)
                         }
-                        r.graph_overlay.add_file(new_id, rel, spoor.index.raw_file_graph_from_facts(new_id, rel, move facts), now_wall)
+                        r.graph_overlay.add_file(new_id, rel, spoor.graph.RawFileGraph { file_id: new_id, rel: rel.clone(), facts: move facts }, now_wall)
                         r.graph_dirty = true
                         let kind: ChangeKind = if existed { .Modified } else { .Added }
                         if !r.journal.note_kind(rel, kind, now_wall, prev_id) { r.lose_track() }
@@ -380,11 +380,11 @@ pub fn RepoState.reconcile(mut r: RepoState, cache: GlobalCache) -> u64 needs { 
         let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
         let new_id: u32 = r.overlay.add_file(f.rel.clone(), f.mtime_ns, f.size, binary, tris, now_wall)
         let facts: spoor.symbols.FileGraphFacts = if binary {
-            spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
+            spoor.symbols.FileGraphFacts {}
         } else {
             spoor.symbols.extract_file_graph(f.rel, data)
         }
-        r.graph_overlay.add_file(new_id, f.rel, spoor.index.raw_file_graph_from_facts(new_id, f.rel, move facts), now_wall)
+        r.graph_overlay.add_file(new_id, f.rel, spoor.graph.RawFileGraph { file_id: new_id, rel: f.rel.clone(), facts: move facts }, now_wall)
         r.graph_dirty = true
         let kind: ChangeKind = if existed { .Modified } else { .Added }
         if !r.journal.note_kind(f.rel, kind, now_wall, prev_id) { r.lose_track() }
@@ -938,11 +938,11 @@ pub fn RepoState.apply_refresh(
                 let tris: Vec<u32> = if binary { [] } else { tset.extract_vec(data) }
                 let new_id: u32 = r.overlay.add_file(rel.clone(), s.modified.ns, s.len.to_i64(), binary, tris, now_wall)
                 let facts: spoor.symbols.FileGraphFacts = if binary {
-                    spoor.symbols.FileGraphFacts { lang: "", defs: [], imports: [], inherits: [], calls: spoor.symbols.GraphCalls {} }
+                    spoor.symbols.FileGraphFacts {}
                 } else {
                     spoor.symbols.extract_file_graph(rel, data)
                 }
-                r.graph_overlay.add_file(new_id, rel, spoor.index.raw_file_graph_from_facts(new_id, rel, move facts), now_wall)
+                r.graph_overlay.add_file(new_id, rel, spoor.graph.RawFileGraph { file_id: new_id, rel: rel.clone(), facts: move facts }, now_wall)
                 r.graph_dirty = true
                 r.arch_cache = Map.new()
                 let kind: ChangeKind = if existed { .Modified } else { .Added }

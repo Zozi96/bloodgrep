@@ -223,15 +223,18 @@ priv fn comment_end(d: [u8], from: u64, nested: bool) -> u64 {
 
 /// The end of the string that the quote at `from` begins. Unless it may go
 /// on over several lines, it ends with its line at the latest.
+@overflow(wrap)
 priv fn string_end(d: [u8], from: u64, lines: bool) -> u64 {
+    let quote: u8 = d[from]
     let i: u64 = from + 1
     while i < d.len {
-        if d[i] == '\\' {
+        let c: u8 = d[i]
+        if c == quote { return i + 1 }
+        if c == '\\' {
             i += 2
             continue
         }
-        if d[i] == d[from] { return i + 1 }
-        if d[i] == '\n' && !lines { return i }
+        if c == '\n' && !lines { return i }
         i += 1
     }
     d.len

@@ -1,46 +1,73 @@
 namespace spoor.symbols
 
-priv fn find_def(facts: FileGraphFacts, name: str) -> Option<GraphDefFact> {
+/// A definition in plain text.
+priv struct DefText {
+    name: str = "",
+    kind: str = "",
+    enclosing: str = "",
+    line: u32 = 0,
+    end_line: u32 = 0,
+    sig_hash: u64 = 0,
+    exported: bool = false,
+}
+
+priv fn defs_of(facts: FileGraphFacts) -> Vec<DefText> {
+    let out: Vec<DefText> = []
     for d in facts.defs {
+        out.push(DefText {
+            name: facts.names.name(d.name).to_owned(),
+            kind: facts.names.name(d.kind).to_owned(),
+            enclosing: facts.names.name(d.enclosing).to_owned(),
+            line: d.line,
+            end_line: d.end_line,
+            sig_hash: d.sig_hash,
+            exported: d.exported,
+        })
+    }
+    out
+}
+
+priv fn find_def(facts: FileGraphFacts, name: str) -> Option<DefText> {
+    for d in defs_of(facts) {
         if d.name == name { return .Some(d.clone()) }
     }
     .None
 }
 
-priv fn must_def(facts: FileGraphFacts, name: str) -> GraphDefFact {
+priv fn must_def(facts: FileGraphFacts, name: str) -> DefText {
     match find_def(facts, name) {
         .Some(d) => d,
         .None => {
             assert false
-            GraphDefFact { name: "", kind: "", enclosing: "", line: 0, end_line: 0, sig_hash: 0, exported: false }
+            DefText {}
         },
     }
 }
 
 priv fn has_import(facts: FileGraphFacts, target: str, sym: str) -> bool {
     for imp in facts.imports {
-        if imp.raw_target == target && imp.symbol == sym { return true }
+        if facts.names.name(imp.raw_target) == target && facts.names.name(imp.symbol) == sym { return true }
     }
     false
 }
 
 priv fn has_inherit(facts: FileGraphFacts, child: str, parent: str) -> bool {
     for inh in facts.inherits {
-        if inh.child == child && inh.parent == parent { return true }
+        if facts.names.name(inh.child) == child && facts.names.name(inh.parent) == parent { return true }
     }
     false
 }
 
 priv fn has_call(facts: FileGraphFacts, caller: str, callee: str, qual: str) -> bool {
-    for c in facts.calls.items {
-        if facts.calls.name(c.caller) == caller && facts.calls.name(c.callee) == callee && facts.calls.name(c.qualifier) == qual { return true }
+    for c in facts.calls {
+        if facts.names.name(c.caller) == caller && facts.names.name(c.callee) == callee && facts.names.name(c.qualifier) == qual { return true }
     }
     false
 }
 
 priv fn any_call_named(facts: FileGraphFacts, callee: str) -> bool {
-    for c in facts.calls.items {
-        if facts.calls.name(c.callee) == callee { return true }
+    for c in facts.calls {
+        if facts.names.name(c.callee) == callee { return true }
     }
     false
 }
@@ -78,10 +105,10 @@ def helper(v):
     assert !any_call_named(f, "if")
     assert !any_call_named(f, "run")
 
-    let run_def: GraphDefFact = must_def(f, "run")
+    let run_def: DefText = must_def(f, "run")
     assert run_def.kind == "method" && run_def.enclosing == "Child" && run_def.exported
     assert run_def.line == 10 && run_def.end_line >= 13
-    let inner_def: GraphDefFact = must_def(f, "_inner")
+    let inner_def: DefText = must_def(f, "_inner")
     assert !inner_def.exported
 
     // sig_hash ignores inline comments, leading/trailing spaces, and body edits.
@@ -206,7 +233,7 @@ func privFn() {}
     assert has_inherit(f, "Payer", "Stringer")
     assert must_def(f, "New").exported
     assert !must_def(f, "privFn").exported
-    let pay_def: GraphDefFact = must_def(f, "Pay")
+    let pay_def: DefText = must_def(f, "Pay")
     assert pay_def.kind == "method"
     assert has_call(f, "Tree.Pay", "helper", "")
     assert has_call(f, "New", "Println", "fmt")
@@ -346,7 +373,7 @@ test "graph_extract: binary and prose files bail out empty, large buffer stays f
     }
     let big: FileGraphFacts = extract_file_graph("big.py", buf.view_of())
     assert big.defs.len() == 200
-    assert big.calls.items.len() == 200
+    assert big.calls.len() == 200
 }
 
 test "graph_extract: a stray `>` before any `<` does not trap (issue 12)" {
@@ -384,20 +411,6 @@ test "graph_extract: a typedef body beyond reach does not hang" {
     src.push_str("} Big;\nint after(int x) { return x; }\n")
     let facts: FileGraphFacts = extract_file_graph("big.h", src.view_of())
     assert must_def(facts, "after").kind == "function"
-}
-
-test "graph_extract: names of calls are numbered once" {
-    let c: GraphCalls = GraphCalls {}
-    for round in 0u32..2u32 {
-        // Past the few that are searched one by one, and past a rehash.
-        for i in 0u32..500u32 {
-            c.push("caller", "f$i", "", i)
-            assert c.name(c.items[(round * 500u32 + i).to_u64()].callee) == "f$i"
-        }
-        assert c.names.len() == 502u64
-    }
-    assert c.items[3].callee == c.items[503].callee && c.items[3].caller == c.items[503].caller
-    assert c.items[0].qualifier == 0u32 && c.name(0u32) == ""
 }
 
 test "graph_extract: a PHP comment ends at `?>` on its line only" {

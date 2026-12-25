@@ -2,10 +2,58 @@ namespace spoor.graph
 
 // ---------------- tests ----------------
 
-/// `(caller, callee, qualifier, line)` each.
-priv fn calls_of(calls: [(str, str, str, u32)]) -> spoor.symbols.GraphCalls {
-    let out: spoor.symbols.GraphCalls = spoor.symbols.GraphCalls {}
-    for (caller, callee, qualifier, line) in calls { out.push(caller, callee, qualifier, line) }
+// What a file has for the graph, in plain text.
+
+priv struct DefText {
+    name: str,
+    kind: str,
+    enclosing: str,
+    line: u32,
+    end_line: u32,
+    sig_hash: u64,
+    exported: bool,
+}
+
+priv struct FileText {
+    file_id: u32,
+    rel: str,
+    lang: str,
+    defs: Vec<DefText>,
+    /// `(raw_target, symbol, line)` each.
+    imports: Vec<(str, str, u32)>,
+    /// `(child, parent, line)` each.
+    inherits: Vec<(str, str, u32)>,
+    /// `(caller, callee, qualifier, line)` each.
+    calls: Vec<(str, str, str, u32)>,
+}
+
+priv fn raw_file(t: FileText) -> RawFileGraph {
+    let names: spoor.symbols.NameTable = spoor.symbols.NameTable {}
+    let f: spoor.symbols.FileGraphFacts = spoor.symbols.FileGraphFacts { lang: t.lang.clone() }
+    for d in t.defs {
+        f.defs.push(spoor.symbols.GraphDefFact {
+            name: names.number(d.name), kind: names.number(d.kind), enclosing: names.number(d.enclosing),
+            line: d.line, end_line: d.end_line, sig_hash: d.sig_hash, exported: d.exported,
+        })
+    }
+    for (target, symbol, line) in t.imports {
+        f.imports.push(spoor.symbols.GraphImportFact { raw_target: names.number(target), symbol: names.number(symbol), line: line })
+    }
+    for (child, parent, line) in t.inherits {
+        f.inherits.push(spoor.symbols.GraphInheritFact { child: names.number(child), parent: names.number(parent), line: line })
+    }
+    for (caller, callee, qualifier, line) in t.calls {
+        f.calls.push(spoor.symbols.GraphCallFact {
+            caller: names.number(caller), callee: names.number(callee), qualifier: names.number(qualifier), line: line,
+        })
+    }
+    f.names = std.mem.take(mut names.names)
+    RawFileGraph { file_id: t.file_id, rel: t.rel.clone(), facts: move f }
+}
+
+priv fn raw_files(all: Vec<FileText>) -> Vec<RawFileGraph> {
+    let out: Vec<RawFileGraph> = []
+    for t in all { out.push(raw_file(t)) }
     out
 }
 
@@ -17,8 +65,8 @@ priv fn mk_def(
     end_line: u32,
     sig_hash: u64,
     exported: bool,
-) -> RawDef {
-    RawDef {
+) -> DefText {
+    DefText {
         name: name.clone(),
         kind: kind.clone(),
         enclosing: enclosing.clone(),
@@ -53,8 +101,8 @@ test "build_graph_in roundtrip resolves imports, inherits, calls, and all confid
         let idx_dir: str = "${tmp.path()}/idx"
         let base_tag: u64 = 0xCAFE_BABE_1234_5678u64
 
-        let files: Vec<RawFileGraph> = [
-            RawFileGraph {
+        let files: Vec<FileText> = [
+            FileText {
                 file_id: 0u32,
                 rel: "pkg/base.py",
                 lang: "python",
@@ -65,11 +113,11 @@ test "build_graph_in roundtrip resolves imports, inherits, calls, and all confid
                 ],
                 imports: [],
                 inherits: [],
-                calls: calls_of([
+                calls: [
                     ("BaseModel.save", "validate", "", 4u32),
-                ]),
+                ],
             },
-            RawFileGraph {
+            FileText {
                 file_id: 1u32,
                 rel: "pkg/sub/views.py",
                 lang: "python",
@@ -78,17 +126,17 @@ test "build_graph_in roundtrip resolves imports, inherits, calls, and all confid
                     mk_def("handle", "method", "UserView", 8u32, 18u32, 0x555u64, true),
                 ],
                 imports: [
-                    RawImport { raw_target: "..base", symbol: "BaseModel", line: 1u32 },
+                    ("..base", "BaseModel", 1u32),
                 ],
                 inherits: [
-                    RawInherit { child: "UserView", parent: "BaseModel", line: 5u32 },
+                    ("UserView", "BaseModel", 5u32),
                 ],
-                calls: calls_of([
+                calls: [
                     ("UserView.handle", "save", "BaseModel", 10u32),
                     ("UserView.handle", "unique_audit", "", 12u32),
-                ]),
+                ],
             },
-            RawFileGraph {
+            FileText {
                 file_id: 2u32,
                 rel: "pkg/audit.py",
                 lang: "python",
@@ -97,11 +145,11 @@ test "build_graph_in roundtrip resolves imports, inherits, calls, and all confid
                 ],
                 imports: [],
                 inherits: [],
-                calls: calls_of([]),
+                calls: [],
             },
         ]
 
-        let built: GraphBuilt = build_graph_in(idx_dir, base_tag, files)?
+        let built: GraphBuilt = build_graph_in(idx_dir, base_tag, raw_files(files))?
         assert built.files == 3u64
         assert built.defs == 6u64
         assert built.file_deps == 1u64
@@ -177,52 +225,52 @@ test "build_graph_in roundtrip resolves imports, inherits, calls, and all confid
 
 test "multi-language import resolver handles JS/TS, Rust, Go, Java, C/C++, and Blood" {
     provide { std.sys.Host } {
-        let files: Vec<RawFileGraph> = [
-            RawFileGraph { file_id: 0u32, rel: "web/src/util.ts", lang: "typescript", defs: [mk_def("fmt", "function", "", 1u32, 2u32, 1u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-            RawFileGraph {
+        let files: Vec<FileText> = [
+            FileText { file_id: 0u32, rel: "web/src/util.ts", lang: "typescript", defs: [mk_def("fmt", "function", "", 1u32, 2u32, 1u64, true)], imports: [], inherits: [], calls: [] },
+            FileText {
                 file_id: 1u32, rel: "web/src/app.ts", lang: "typescript",
                 defs: [mk_def("render", "function", "", 1u32, 4u32, 2u64, true)],
-                imports: [RawImport { raw_target: "./util", symbol: "fmt", line: 1u32 }],
-                inherits: [], calls: calls_of([]),
+                imports: [("./util", "fmt", 1u32)],
+                inherits: [], calls: [],
             },
-            RawFileGraph { file_id: 2u32, rel: "src/core/mod.rs", lang: "rust", defs: [mk_def("Core", "struct", "", 1u32, 3u32, 3u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-            RawFileGraph {
+            FileText { file_id: 2u32, rel: "src/core/mod.rs", lang: "rust", defs: [mk_def("Core", "struct", "", 1u32, 3u32, 3u64, true)], imports: [], inherits: [], calls: [] },
+            FileText {
                 file_id: 3u32, rel: "src/net/client.rs", lang: "rust",
                 defs: [mk_def("Client", "struct", "", 1u32, 3u32, 4u64, true)],
-                imports: [RawImport { raw_target: "crate::core::Core", symbol: "Core", line: 1u32 }],
-                inherits: [], calls: calls_of([]),
+                imports: [("crate::core::Core", "Core", 1u32)],
+                inherits: [], calls: [],
             },
-            RawFileGraph { file_id: 4u32, rel: "internal/cfg/load.go", lang: "go", defs: [mk_def("Load", "function", "", 1u32, 3u32, 5u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-            RawFileGraph {
+            FileText { file_id: 4u32, rel: "internal/cfg/load.go", lang: "go", defs: [mk_def("Load", "function", "", 1u32, 3u32, 5u64, true)], imports: [], inherits: [], calls: [] },
+            FileText {
                 file_id: 5u32, rel: "cmd/srv/main.go", lang: "go",
                 defs: [mk_def("main", "function", "", 1u32, 3u32, 6u64, false)],
-                imports: [RawImport { raw_target: "github.com/acme/repo/internal/cfg", symbol: "Load", line: 3u32 }],
-                inherits: [], calls: calls_of([]),
+                imports: [("github.com/acme/repo/internal/cfg", "Load", 3u32)],
+                inherits: [], calls: [],
             },
-            RawFileGraph { file_id: 6u32, rel: "src/main/java/com/acme/UserService.java", lang: "java", defs: [mk_def("UserService", "class", "", 1u32, 5u32, 7u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-            RawFileGraph {
+            FileText { file_id: 6u32, rel: "src/main/java/com/acme/UserService.java", lang: "java", defs: [mk_def("UserService", "class", "", 1u32, 5u32, 7u64, true)], imports: [], inherits: [], calls: [] },
+            FileText {
                 file_id: 7u32, rel: "src/main/java/com/acme/Controller.java", lang: "java",
                 defs: [mk_def("Controller", "class", "", 1u32, 5u32, 8u64, true)],
-                imports: [RawImport { raw_target: "com.acme.UserService", symbol: "UserService", line: 2u32 }],
-                inherits: [], calls: calls_of([]),
+                imports: [("com.acme.UserService", "UserService", 2u32)],
+                inherits: [], calls: [],
             },
-            RawFileGraph { file_id: 8u32, rel: "include/wire.h", lang: "c", defs: [mk_def("decode_hdr", "function", "", 1u32, 2u32, 9u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-            RawFileGraph {
+            FileText { file_id: 8u32, rel: "include/wire.h", lang: "c", defs: [mk_def("decode_hdr", "function", "", 1u32, 2u32, 9u64, true)], imports: [], inherits: [], calls: [] },
+            FileText {
                 file_id: 9u32, rel: "lib/parser.c", lang: "c",
                 defs: [mk_def("parse", "function", "", 1u32, 4u32, 10u64, true)],
-                imports: [RawImport { raw_target: "wire.h", symbol: "", line: 1u32 }],
-                inherits: [], calls: calls_of([]),
+                imports: [("wire.h", "", 1u32)],
+                inherits: [], calls: [],
             },
-            RawFileGraph { file_id: 10u32, rel: "src/graph/helper.blood", lang: "blood", defs: [mk_def("graph_helper", "function", "", 1u32, 2u32, 11u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-            RawFileGraph {
+            FileText { file_id: 10u32, rel: "src/graph/helper.blood", lang: "blood", defs: [mk_def("graph_helper", "function", "", 1u32, 2u32, 11u64, true)], imports: [], inherits: [], calls: [] },
+            FileText {
                 file_id: 11u32, rel: "src/cli/run.blood", lang: "blood",
                 defs: [mk_def("run_cli", "function", "", 1u32, 4u32, 12u64, true)],
-                imports: [RawImport { raw_target: "spoor.graph", symbol: "graph_helper", line: 1u32 }],
-                inherits: [], calls: calls_of([]),
+                imports: [("spoor.graph", "graph_helper", 1u32)],
+                inherits: [], calls: [],
             },
         ]
 
-        let (bytes, stats) = encode_graph(42u64, 1000u64, files)
+        let (bytes, stats) = encode_graph(42u64, 1000u64, raw_files(files))
         assert stats.file_deps == 6u64
         let snap: GraphSnapshot = snapshot_from_bytes(bytes.view_of(), 42u64, .None)?
         assert snap.dependencies_of(1u32)[0].to_file == 0u32
@@ -240,9 +288,9 @@ test "corrupt, truncated, and mismatched base_tag graph files are rejected" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let idx_dir: str = "${tmp.path()}/idx"
         let base_tag: u64 = 0x1234_5678u64
-        let _ = build_graph_in(idx_dir, base_tag, [
-            RawFileGraph { file_id: 0u32, rel: "a.py", lang: "python", defs: [mk_def("foo", "function", "", 1u32, 2u32, 1u64, true)], imports: [], inherits: [], calls: calls_of([]) },
-        ])?
+        let _ = build_graph_in(idx_dir, base_tag, raw_files([
+            FileText { file_id: 0u32, rel: "a.py", lang: "python", defs: [mk_def("foo", "function", "", 1u32, 2u32, 1u64, true)], imports: [], inherits: [], calls: [] },
+        ]))?
 
         // Mismatched base_tag rejected.
         let wrong_res: std.Result<(std.ReadMap, GraphHeader), spoor.index.Fault> = try open_graph_map_in(idx_dir, base_tag + 1u64)
@@ -301,63 +349,63 @@ test "GraphOverlay add, replace, tombstone, and persist_in merge deterministical
         let idx_dir: str = "${tmp.path()}/idx"
         let base_tag: u64 = 9999u64
 
-        let base_files: Vec<RawFileGraph> = [
-            RawFileGraph {
+        let base_files: Vec<FileText> = [
+            FileText {
                 file_id: 0u32, rel: "a.py", lang: "python",
                 defs: [mk_def("caller_fn", "function", "", 1u32, 4u32, 1u64, true)],
                 imports: [
-                    RawImport { raw_target: "./b", symbol: "keep_fn", line: 1u32 },
-                    RawImport { raw_target: "./gone", symbol: "gone_fn", line: 2u32 },
+                    ("./b", "keep_fn", 1u32),
+                    ("./gone", "gone_fn", 2u32),
                 ],
                 inherits: [],
-                calls: calls_of([
+                calls: [
                     ("caller_fn", "keep_fn", "", 3u32),
                     ("caller_fn", "gone_fn", "", 4u32),
-                ]),
+                ],
             },
-            RawFileGraph {
+            FileText {
                 file_id: 1u32, rel: "b.py", lang: "python",
                 defs: [
                     mk_def("keep_fn", "function", "", 1u32, 2u32, 10u64, true),
                     mk_def("removed_fn", "function", "", 3u32, 4u32, 11u64, true),
                 ],
-                imports: [], inherits: [], calls: calls_of([]),
+                imports: [], inherits: [], calls: [],
             },
-            RawFileGraph {
+            FileText {
                 file_id: 2u32, rel: "gone.py", lang: "python",
                 defs: [mk_def("gone_fn", "function", "", 1u32, 2u32, 20u64, true)],
-                imports: [], inherits: [], calls: calls_of([]),
+                imports: [], inherits: [], calls: [],
             },
         ]
-        let _ = build_graph_in(idx_dir, base_tag, base_files)?
+        let _ = build_graph_in(idx_dir, base_tag, raw_files(base_files))?
 
         // Simulate: delete gone.py (2), replace b.py (1 -> 10) with updated sig_hash and new_fn calling caller_fn,
         // add brand new c.py (11) importing a.py and calling caller_fn, and tombstone-after-add on temp (12).
         let ov: GraphOverlay = GraphOverlay.new(base_tag)
         ov.tombstone(2u32, 100u64)
         ov.tombstone(1u32, 100u64)
-        ov.add_file(10u32, "b.py", RawFileGraph {
+        ov.add_file(10u32, "b.py", raw_file(FileText {
             file_id: 10u32, rel: "b.py", lang: "python",
             defs: [
                 mk_def("keep_fn", "function", "", 1u32, 3u32, 99u64, true),
                 mk_def("added_in_b", "function", "", 5u32, 8u32, 101u64, true),
             ],
-            imports: [RawImport { raw_target: "./a", symbol: "caller_fn", line: 1u32 }],
+            imports: [("./a", "caller_fn", 1u32)],
             inherits: [],
-            calls: calls_of([("added_in_b", "caller_fn", "", 6u32)]),
-        }, 101u64)
-        ov.add_file(11u32, "c.py", RawFileGraph {
+            calls: [("added_in_b", "caller_fn", "", 6u32)],
+        }), 101u64)
+        ov.add_file(11u32, "c.py", raw_file(FileText {
             file_id: 11u32, rel: "c.py", lang: "python",
             defs: [mk_def("entry_c", "function", "", 1u32, 3u32, 202u64, true)],
-            imports: [RawImport { raw_target: "./a", symbol: "caller_fn", line: 1u32 }],
+            imports: [("./a", "caller_fn", 1u32)],
             inherits: [],
-            calls: calls_of([("entry_c", "caller_fn", "", 2u32)]),
-        }, 102u64)
-        ov.add_file(12u32, "temp.py", RawFileGraph {
+            calls: [("entry_c", "caller_fn", "", 2u32)],
+        }), 102u64)
+        ov.add_file(12u32, "temp.py", raw_file(FileText {
             file_id: 12u32, rel: "temp.py", lang: "python",
             defs: [mk_def("ephemeral", "function", "", 1u32, 2u32, 303u64, true)],
-            imports: [], inherits: [], calls: calls_of([]),
-        }, 103u64)
+            imports: [], inherits: [], calls: [],
+        }), 103u64)
         ov.tombstone(12u32, 104u64)
 
         ov.persist_in(idx_dir, 4242u32)?
@@ -395,33 +443,33 @@ test "GraphOverlay add, replace, tombstone, and persist_in merge deterministical
 
 test "high-fan-out name_match is capped at 16 while qualified name still resolves" {
     provide { std.sys.Host } {
-        let files: Vec<RawFileGraph> = []
+        let files: Vec<FileText> = []
         for i in 0u32..20u32 {
             let enc: str = if i == 7u32 { "Special" } else { "Type$i" }
-            files.push(RawFileGraph {
+            files.push(FileText {
                 file_id: i, rel: "mod$i.py", lang: "python",
                 defs: [
                     mk_def("get", "method", enc, 1u32, 2u32, i.to_u64(), true),
                     mk_def("helper16", "function", "", 3u32, 4u32, i.to_u64() + 100u64, true),
                 ],
-                imports: [], inherits: [], calls: calls_of([]),
+                imports: [], inherits: [], calls: [],
             })
         }
         // Only keep 16 defs of `helper16` by replacing last 4 files' second def name.
         for i in 16u32..20u32 {
             files[i.to_u64()].defs[1].name = "other$i"
         }
-        files.push(RawFileGraph {
+        files.push(FileText {
             file_id: 20u32, rel: "client.py", lang: "python",
             defs: [mk_def("run", "function", "", 1u32, 6u32, 500u64, true)],
             imports: [], inherits: [],
-            calls: calls_of([
+            calls: [
                 ("run", "get", "", 2u32),
                 ("run", "get", "Special", 3u32),
                 ("run", "helper16", "", 4u32),
-            ]),
+            ],
         })
-        let (bytes, _stats) = encode_graph(777u64, 1u64, files)
+        let (bytes, _stats) = encode_graph(777u64, 1u64, raw_files(files))
         let snap: GraphSnapshot = snapshot_from_bytes(bytes.view_of(), 777u64, .None)?
         let run_id: u32 = snap.defs_named("run")[0]
         let callees: Vec<CallEdge> = snap.callees_of(run_id)
@@ -447,7 +495,7 @@ test "graph.bgi encoding is deterministic and compact" {
     let files_a: Vec<RawFileGraph> = []
     let files_b: Vec<RawFileGraph> = []
     for i in 0u32..200u32 {
-        let defs: Vec<RawDef> = []
+        let defs: Vec<DefText> = []
         let calls: Vec<(str, str, str, u32)> = []
         for j in 0u32..5u32 {
             defs.push(mk_def("fn_${i}_${j}", "function", "Cls$i", j * 10u32 + 1u32, j * 10u32 + 8u32, (i * 10u32 + j).to_u64(), true))
@@ -456,14 +504,14 @@ test "graph.bgi encoding is deterministic and compact" {
             calls.push(("Cls$i.fn_${i}_${j}", "fn_${i}_${j + 1u32}", "", j * 10u32 + 2u32))
         }
         let next: u32 = (i + 1u32) % 200u32
-        let fg: RawFileGraph = RawFileGraph {
+        let fg: FileText = FileText {
             file_id: i, rel: "pkg/m$i.py", lang: "python",
             defs: defs,
-            imports: [RawImport { raw_target: "./m$next", symbol: "fn_${next}_0", line: 1u32 }],
+            imports: [("./m$next", "fn_${next}_0", 1u32)],
             inherits: [],
-            calls: calls_of(calls),
+            calls: calls,
         }
-        files_a.push(fg.clone())
+        files_a.push(raw_file(fg))
     }
     let k: u64 = files_a.len()
     while k > 0u64 {

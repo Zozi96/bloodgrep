@@ -2,47 +2,19 @@ namespace spoor.graph
 
 // Deterministic pure-Blood Code Graph builder, multi-language import resolver,
 // call/inherit edge resolver with explicit Edge Confidence, and overlay merger.
-//
-// `RawDef`, `RawImport`, `RawInherit`, and `RawFileGraph` mirror
-// `spoor.symbols.FileGraphFacts` 1:1 so indexing adapts extracted facts with
-// zero duplication.
 
 priv const AMBIGUOUS_ID: u32 = 0xFFFF_FFFFu32
+priv const NO_FILE: u32 = 0xFFFF_FFFEu32
 priv const DIR_FILES_CAP: u64 = 64u64
 priv const IMPORT_CALL_CAP: u64 = 16u64
 
-// ---------------- builder input types (1:1 with spoor.symbols.FileGraphFacts) ----------------
+// ---------------- builder input ----------------
 
-pub struct RawDef {
-    pub name: str,
-    pub kind: str,
-    pub enclosing: str,
-    pub line: u32,
-    pub end_line: u32,
-    pub sig_hash: u64,
-    pub exported: bool,
-}
-
-pub struct RawImport {
-    pub raw_target: str,
-    pub symbol: str,
-    pub line: u32,
-}
-
-pub struct RawInherit {
-    pub child: str,
-    pub parent: str,
-    pub line: u32,
-}
-
+/// What a file has for the graph.
 pub struct RawFileGraph {
     pub file_id: u32,
     pub rel: str,
-    pub lang: str,
-    pub defs: Vec<RawDef>,
-    pub imports: Vec<RawImport>,
-    pub inherits: Vec<RawInherit>,
-    pub calls: spoor.symbols.GraphCalls,
+    pub facts: spoor.symbols.FileGraphFacts,
 }
 
 @derive(Copy)
@@ -75,31 +47,21 @@ priv fn norm_rel_path(raw: str) -> str {
     if raw.len() == 0u64 { return "" }
     if is_normal_path(raw) { return raw.clone() }
     let b: [u8] = raw
-    let parts: Vec<str> = []
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
     let i: u64 = 0u64
     while i < b.len {
-        while i < b.len && (b[i] == '/' || b[i] == '\\') { i += 1u64 }
-        if i >= b.len { break }
         let start: u64 = i
         while i < b.len && b[i] != '/' && b[i] != '\\' { i += 1u64 }
-        let seg: str = std.text.from_utf8_slice(b[start..i]) ?? ""
-        if seg == "" || seg == "." { continue }
-        if seg == ".." {
-            if parts.len() == 0u64 { return "" }
-            let _ = try parts.pop()
+        let len: u64 = i - start
+        i += 1u64
+        if len == 0u64 || len == 1u64 && b[start] == '.' { continue }
+        if len == 2u64 && b[start] == '.' && b[start + 1u64] == '.' {
+            if out.len() == 0u64 { return "" }
+            out.truncate(std.bytes.rfind_byte(out.view_of(), '/') ?? 0u64)
             continue
         }
-        parts.push(seg)
-    }
-    join_parts(parts, "/")
-}
-
-priv fn join_parts(parts: Vec<str>, sep: str) -> str {
-    if parts.len() == 0u64 { return "" }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parts.len() * 12u64)
-    for idx in 0u64..parts.len() {
-        if idx > 0u64 { out.push_str(sep) }
-        out.push_str(parts[idx])
+        if out.len() > 0u64 { out.push_byte('/') }
+        out.push_bytes(b[start..start + len])
     }
     out.to_str() ?? ""
 }
@@ -109,57 +71,41 @@ priv fn segment_count(path: str) -> u64 {
     if path.len() == 0u64 { 0u64 } else { std.bytes.count_byte(path, '/') + 1u64 }
 }
 
-priv fn dir_of_rel(rel: str) -> str {
-    match std.bytes.rfind_byte(rel, '/') {
-        .None => "",
-        .Some(pos) => {
-            let b: [u8] = rel
-            std.text.from_utf8_slice(b[0u64..pos]) ?? ""
-        },
-    }
+priv fn dir_of_rel(rel: str) -> view str from { rel } {
+    rel[0u64..std.bytes.rfind_byte(rel, '/') ?? 0u64]
 }
 
-priv fn base_of_rel(rel: str) -> str {
+priv fn base_of_rel(rel: str) -> view str from { rel } {
     match std.bytes.rfind_byte(rel, '/') {
         .None => rel,
-        .Some(pos) => {
-            let b: [u8] = rel
-            std.text.from_utf8_slice(b[pos + 1u64..b.len]) ?? rel
-        },
+        .Some(pos) => rel[pos + 1u64..rel.len()],
     }
 }
 
-priv fn strip_ext(path: str) -> str {
-    let b: [u8] = path
-    let slash: u64 = match std.bytes.rfind_byte(b, '/') {
+priv fn strip_ext(path: str) -> view str from { path } {
+    let slash: u64 = match std.bytes.rfind_byte(path, '/') {
         .None => 0u64,
         .Some(p) => p + 1u64,
     }
-    match std.bytes.rfind_byte(b, '.') {
+    match std.bytes.rfind_byte(path, '.') {
         .None => path,
-        .Some(dot) => {
-            if dot > slash {
-                std.text.from_utf8_slice(b[0u64..dot]) ?? path
-            } else {
-                path
-            }
-        },
+        .Some(dot) => if dot > slash { path[0u64..dot] } else { path },
     }
 }
 
 /// The last `n` segments of a normalized path; empty if it has fewer.
-priv fn tail_segments(path_no_ext: str, n: u64) -> str {
+priv fn tail_segments(path_no_ext: str, n: u64) -> view str from { path_no_ext } {
     let b: [u8] = path_no_ext
     let left: u64 = n
     let i: u64 = b.len
     while i > 0u64 {
         if b[i - 1u64] == '/' {
             left -= 1u64
-            if left == 0u64 { return std.text.from_utf8_slice(b[i..b.len]) ?? "" }
+            if left == 0u64 { return path_no_ext[i..b.len] }
         }
         i -= 1u64
     }
-    if left == 1u64 && b.len > 0u64 { path_no_ext.clone() } else { "" }
+    if left == 1u64 { path_no_ext } else { path_no_ext[0u64..0u64] }
 }
 
 priv fn is_barrel_stem(stem: str) -> bool {
@@ -178,18 +124,6 @@ priv fn edge_key(a: u32, b: u32) -> u64 {
     (a.to_u64() << 32) | b.to_u64()
 }
 
-priv fn record_unique(mut m: Map<str, u32>, key: str, fid: u32) {
-    if key.len() == 0u64 { return }
-    match m.lookup(key) {
-        .None => m.insert(key.clone(), fid),
-        .Some(prev) => {
-            if prev != fid && prev != AMBIGUOUS_ID {
-                m.insert(key.clone(), AMBIGUOUS_ID)
-            }
-        },
-    }
-}
-
 // ---------------- resolver indices ----------------
 
 /// What resolving asks about a definition, with its names as numbers.
@@ -203,15 +137,12 @@ priv struct DefKey {
     is_type: bool,
 }
 
-/// The number of a name that no definition has.
-priv const NO_NAME: u32 = 0xFFFF_FFFFu32
-
 /// Files by path, and definitions by name. Add all files and definitions,
 /// then `seal` it, and then ask.
 priv struct ResolverIndex {
     paths: PathIndex,
     /// Names and enclosing names of definitions; the empty one is 0.
-    names: Map<str, u32>,
+    names: spoor.symbols.NameTable,
     /// By `def_id`.
     keys: Vec<DefKey>,
     /// `by_file[name_off[n]..name_off[n + 1]]` are the definitions named `n`
@@ -227,22 +158,34 @@ priv struct ResolverIndex {
 
 /// Files by what an import may call them.
 priv struct PathIndex {
-    path_to_fid: Map<str, u32>,
-    stem_to_fid: Map<str, u32>,
-    tail3_to_fid: Map<str, u32>,
-    tail2_to_fid: Map<str, u32>,
-    base_stem_to_fid: Map<str, u32>,
-    base_name_to_fid: Map<str, u32>,
-    dir_index_to_fid: Map<str, u32>,
-    dir_files: Map<str, Vec<u32>>,
+    names: spoor.symbols.NameTable,
+    /// By the number of a name.
+    called: Vec<CalledFiles>,
+    /// The files right in a directory, up to `DIR_FILES_CAP`.
+    dirs: Vec<Vec<u32>>,
+}
+
+/// For each way to call a file, the one that has the name: `NO_FILE`, or
+/// `AMBIGUOUS_ID` if they are many.
+@derive(Copy)
+priv struct CalledFiles {
+    path: u32 = NO_FILE,
+    /// The path without the extension, and the last segments of that.
+    stem: u32 = NO_FILE,
+    tail3: u32 = NO_FILE,
+    tail2: u32 = NO_FILE,
+    base_stem: u32 = NO_FILE,
+    base_name: u32 = NO_FILE,
+    /// The directory of a file like `index.ts`.
+    dir_index: u32 = NO_FILE,
+    /// Of `PathIndex.dirs`, or `NO_FILE`.
+    dir: u32 = NO_FILE,
 }
 
 priv fn ResolverIndex.new() -> ResolverIndex {
-    let names: Map<str, u32> = Map.new()
-    names.insert("", 0u32)
     ResolverIndex {
         paths: PathIndex.new(),
-        names: move names,
+        names: spoor.symbols.NameTable {},
         keys: [],
         name_off: [],
         by_file: [],
@@ -253,54 +196,68 @@ priv fn ResolverIndex.new() -> ResolverIndex {
 }
 
 priv fn PathIndex.new() -> PathIndex {
-    PathIndex {
-        path_to_fid: Map.new(),
-        stem_to_fid: Map.new(),
-        tail3_to_fid: Map.new(),
-        tail2_to_fid: Map.new(),
-        base_stem_to_fid: Map.new(),
-        base_name_to_fid: Map.new(),
-        dir_index_to_fid: Map.new(),
-        dir_files: Map.new(),
-    }
+    PathIndex { names: spoor.symbols.NameTable {}, called: [CalledFiles {}], dirs: [] }
+}
+
+priv fn PathIndex.find(idx: PathIndex, name: str) -> CalledFiles {
+    let n: u32 = idx.names.find(name)
+    if n == spoor.symbols.NO_NAME { CalledFiles {} } else { idx.called[n.to_u64()] }
+}
+
+priv fn PathIndex.number(mut idx: PathIndex, name: str) -> u64 {
+    let n: u64 = idx.names.number(name).to_u64()
+    if n == idx.called.len() { idx.called.push(CalledFiles {}) }
+    n
+}
+
+/// `fid` has a name that `before` had.
+priv fn one_file(before: u32, fid: u32) -> u32 {
+    if before == NO_FILE || before == fid { fid } else { AMBIGUOUS_ID }
 }
 
 priv fn PathIndex.add_file(mut idx: PathIndex, fid: u32, raw_rel: str) {
     let rel: str = norm_rel_path(raw_rel)
     if rel.len() == 0u64 { return }
-    let stem: str = strip_ext(rel)
-    record_unique(mut idx.stem_to_fid, stem, fid)
-    let t3: str = tail_segments(stem, 3u64)
-    if t3.len() > 0u64 { record_unique(mut idx.tail3_to_fid, t3, fid) }
-    let t2: str = tail_segments(stem, 2u64)
-    if t2.len() > 0u64 { record_unique(mut idx.tail2_to_fid, t2, fid) }
-    let bname: str = base_of_rel(rel)
-    let bstem: str = strip_ext(bname)
-    record_unique(mut idx.base_name_to_fid, bname, fid)
-    let barrel: bool = is_barrel_stem(bstem)
-    if !barrel { record_unique(mut idx.base_stem_to_fid, bstem, fid) }
-    let dir: str = dir_of_rel(rel)
-    if barrel && dir.len() > 0u64 { record_unique(mut idx.dir_index_to_fid, dir, fid) }
-    if dir.len() > 0u64 {
-        let fids: Vec<u32> = idx.dir_files.remove(dir) ?? []
-        if fids.len() < DIR_FILES_CAP { fids.push(fid) }
-        idx.dir_files.insert(dir, move fids)
+    let path: u64 = idx.number(rel)
+    idx.called[path].path = fid
+    let stem: view str = strip_ext(rel)
+    let n: u64 = idx.number(stem)
+    idx.called[n].stem = one_file(idx.called[n].stem, fid)
+    let t3: view str = tail_segments(stem, 3u64)
+    if t3.len() > 0u64 {
+        let n: u64 = idx.number(t3)
+        idx.called[n].tail3 = one_file(idx.called[n].tail3, fid)
     }
-    idx.path_to_fid.insert(rel, fid)
-}
-
-priv fn ResolverIndex.number(mut idx: ResolverIndex, name: str) -> u32 {
-    if name.len() == 0u64 { return 0u32 }
-    if idx.names.lookup(name) is .Some(n) { return n }
-    let n: u32 = idx.names.len().to_u32()
-    idx.names.insert(name.clone(), n)
-    n
+    let t2: view str = tail_segments(stem, 2u64)
+    if t2.len() > 0u64 {
+        let n: u64 = idx.number(t2)
+        idx.called[n].tail2 = one_file(idx.called[n].tail2, fid)
+    }
+    let bname: view str = base_of_rel(rel)
+    let name: u64 = idx.number(bname)
+    idx.called[name].base_name = one_file(idx.called[name].base_name, fid)
+    let bstem: view str = strip_ext(bname)
+    let barrel: bool = is_barrel_stem(bstem)
+    if !barrel {
+        let n: u64 = idx.number(bstem)
+        idx.called[n].base_stem = one_file(idx.called[n].base_stem, fid)
+    }
+    let dir: view str = dir_of_rel(rel)
+    if dir.len() == 0u64 { return }
+    let d: u64 = idx.number(dir)
+    if barrel { idx.called[d].dir_index = one_file(idx.called[d].dir_index, fid) }
+    if idx.called[d].dir == NO_FILE {
+        idx.called[d].dir = idx.dirs.len().to_u32()
+        idx.dirs.push([])
+    }
+    let k: u64 = idx.called[d].dir.to_u64()
+    if idx.dirs[k].len() < DIR_FILES_CAP { idx.dirs[k].push(fid) }
 }
 
 /// Definitions come in the order of their `def_id`, without gaps.
 priv fn ResolverIndex.add_def(mut idx: ResolverIndex, file: u32, name: str, enclosing: str, kind: str, line: u32, end_line: u32) {
-    let n: u32 = idx.number(name)
-    let e: u32 = idx.number(enclosing)
+    let n: u32 = idx.names.number(name)
+    let e: u32 = idx.names.number(enclosing)
     idx.keys.push(DefKey { file: file, name: n, enclosing: e, line: line, end_line: end_line, is_type: is_type_kind(kind) })
 }
 
@@ -347,16 +304,15 @@ priv fn ResolverIndex.seal(mut idx: ResolverIndex) {
     idx.file_defs = move order
 }
 
-/// The number of `name`, or `NO_NAME` if no definition is called or
+/// The number of `name`, or `spoor.symbols.NO_NAME` if no definition is called or
 /// enclosed by it.
 priv fn ResolverIndex.number_of(idx: ResolverIndex, name: str) -> u32 {
-    if name.len() == 0u64 { return 0u32 }
-    idx.names.lookup(name) ?? NO_NAME
+    idx.names.find(name)
 }
 
 /// Where the definitions called `name` are in `by_file` and `by_enclosing`.
 priv fn ResolverIndex.named(idx: ResolverIndex, name: u32) -> (u64, u64) {
-    if name == 0u32 || name == NO_NAME { return (0u64, 0u64) }
+    if name == 0u32 || name == spoor.symbols.NO_NAME { return (0u64, 0u64) }
     (idx.name_off[name.to_u64()].to_u64(), idx.name_off[name.to_u64() + 1u64].to_u64())
 }
 
@@ -380,7 +336,7 @@ priv fn ResolverIndex.named_in_file(idx: ResolverIndex, name: u32, file: u32) ->
 /// The part of `by_enclosing` with the definitions of `enclosing.name`.
 /// Empty if there are more than `NAME_MATCH_FANOUT_CAP`.
 priv fn ResolverIndex.qualified(idx: ResolverIndex, enclosing: u32, name: u32) -> (u64, u64) {
-    if enclosing == 0u32 || enclosing == NO_NAME { return (0u64, 0u64) }
+    if enclosing == 0u32 || enclosing == spoor.symbols.NO_NAME { return (0u64, 0u64) }
     let (lo, hi) = idx.named(name)
     let end: u64 = hi
     while lo < hi {
@@ -401,70 +357,57 @@ priv const BARREL_FILES: [str; 6] = [
     "__init__.py", "mod.rs", "index.ts", "index.tsx", "index.js", "index.jsx",
 ]
 
+/// The file, if it is only one.
+priv fn sole_file(fid: u32) -> Option<u32> {
+    if fid == NO_FILE || fid == AMBIGUOUS_ID { .None } else { .Some(fid) }
+}
+
 priv fn probe_exact_path(idx: ResolverIndex, candidate: str) -> Option<u32> {
-    let norm: str = norm_rel_path(candidate)
+    exact_path(idx, norm_rel_path(candidate))
+}
+
+/// `norm` is a normalized path, here and below.
+priv fn exact_path(idx: ResolverIndex, norm: str) -> Option<u32> {
     if norm.len() == 0u64 { return .None }
-    if idx.paths.path_to_fid.lookup(norm) is .Some(fid) { return .Some(fid) }
-    if idx.paths.stem_to_fid.lookup(norm) is .Some(fid) {
-        if fid != AMBIGUOUS_ID { return .Some(fid) }
-        return .None
-    }
-    // No file is `norm` with an extension: `stem_to_fid` would have it.
-    if !idx.paths.dir_index_to_fid.contains(norm) { return .None }
+    let f: CalledFiles = idx.paths.find(norm)
+    if f.path != NO_FILE { return .Some(f.path) }
+    // No file is `norm` with an extension if this has none.
+    if f.stem != NO_FILE { return sole_file(f.stem) }
+    if f.dir_index == NO_FILE { return .None }
     for bf in BARREL_FILES {
-        let bpath: str = "$norm/$bf"
-        if idx.paths.path_to_fid.lookup(bpath) is .Some(fid) { return .Some(fid) }
+        let barrel: CalledFiles = idx.paths.find("$norm/$bf")
+        if barrel.path != NO_FILE { return .Some(barrel.path) }
     }
     .None
 }
 
 priv fn probe_unique_suffix(idx: ResolverIndex, path_cand: str) -> Option<u32> {
-    let whole: str = norm_rel_path(path_cand)
-    let norm: str = strip_ext(whole)
-    if norm.len() == 0u64 { return .None }
-    if idx.paths.stem_to_fid.lookup(norm) is .Some(fid) {
-        if fid != AMBIGUOUS_ID { return .Some(fid) }
-        return .None
-    }
-    if idx.paths.dir_index_to_fid.lookup(norm) is .Some(fid) {
-        if fid != AMBIGUOUS_ID { return .Some(fid) }
-        return .None
-    }
-    let segments: u64 = segment_count(norm)
+    unique_suffix(idx, norm_rel_path(path_cand))
+}
+
+priv fn unique_suffix(idx: ResolverIndex, norm: str) -> Option<u32> {
+    let stem: view str = strip_ext(norm)
+    if stem.len() == 0u64 { return .None }
+    let f: CalledFiles = idx.paths.find(stem)
+    if f.stem != NO_FILE { return sole_file(f.stem) }
+    if f.dir_index != NO_FILE { return sole_file(f.dir_index) }
+    let segments: u64 = segment_count(stem)
     if segments >= 3u64 {
-        let t3: str = tail_segments(norm, 3u64)
-        if idx.paths.tail3_to_fid.lookup(t3) is .Some(fid) {
-            if fid != AMBIGUOUS_ID { return .Some(fid) }
-            return .None
-        }
+        let t3: CalledFiles = idx.paths.find(tail_segments(stem, 3u64))
+        if t3.tail3 != NO_FILE { return sole_file(t3.tail3) }
     }
     if segments >= 2u64 {
-        let t2: str = tail_segments(norm, 2u64)
-        if idx.paths.tail2_to_fid.lookup(t2) is .Some(fid) {
-            if fid != AMBIGUOUS_ID { return .Some(fid) }
-            return .None
-        }
+        let t2: CalledFiles = idx.paths.find(tail_segments(stem, 2u64))
+        if t2.tail2 != NO_FILE { return sole_file(t2.tail2) }
     }
     // Check base filename with extension (e.g. C/C++ #include "local.h").
-    let bname: str = base_of_rel(whole)
-    if bname != whole {
-        if idx.paths.base_name_to_fid.lookup(bname) is .Some(fid) {
-            if fid != AMBIGUOUS_ID { return .Some(fid) }
-            return .None
-        }
-    } else if std.bytes.find_byte(bname, 0u64, bname.len(), '.') < bname.len() {
-        if idx.paths.base_name_to_fid.lookup(bname) is .Some(fid) {
-            if fid != AMBIGUOUS_ID { return .Some(fid) }
-            return .None
-        }
+    let bname: view str = base_of_rel(norm)
+    if segments > 1u64 || bname.contains(".") {
+        let base: CalledFiles = idx.paths.find(bname)
+        if base.base_name != NO_FILE { return sole_file(base.base_name) }
     }
     // Only fall back to bare stem when target had a single segment.
-    if segments == 1u64 {
-        if idx.paths.base_stem_to_fid.lookup(norm) is .Some(fid) {
-            if fid != AMBIGUOUS_ID { return .Some(fid) }
-        }
-    }
-    .None
+    if segments == 1u64 { sole_file(f.base_stem) } else { .None }
 }
 
 priv fn replace_str_all(s: str, from: str, to: str) -> str {
@@ -510,16 +453,18 @@ priv fn ascend_dir(dir: str, levels: u64) -> Option<str> {
     let cur: str = dir.clone()
     for _i in 0u64..levels {
         if cur.len() == 0u64 { return .None }
-        cur = dir_of_rel(cur)
+        cur = dir_of_rel(cur).to_owned()
     }
     .Some(cur)
 }
 
 priv fn resolve_dir_with_symbol(idx: ResolverIndex, dir: str, symbol: str) -> Option<u32> {
-    let .Some(fids) = idx.paths.dir_files.get_view(dir) else { return .None }
+    let d: u32 = idx.paths.find(dir).dir
+    if d == NO_FILE { return .None }
+    let fids: Vec<u32> = idx.paths.dirs[d.to_u64()]
     if fids.len() == 1u64 { return .Some(fids[0]) }
     let name: u32 = idx.number_of(symbol)
-    if name == 0u32 || name == NO_NAME { return .None }
+    if name == 0u32 || name == spoor.symbols.NO_NAME { return .None }
     let matched: u32 = AMBIGUOUS_ID
     for i in 0u64..fids.len() {
         let fid: u32 = fids[i]
@@ -538,17 +483,17 @@ priv fn resolve_import_target(
     idx: ResolverIndex,
     from_dir: str,
     lang: str,
-    imp: RawImport,
+    raw: str,
+    symbol: str,
 ) -> Option<u32> {
-    let raw: str = imp.raw_target
     if raw.len() == 0u64 { return .None }
 
     // 1. Slash-relative imports (`./foo`, `../bar`, C `#include "local.h"`).
     if raw.starts_with("./") || raw.starts_with("../") {
         let joined: str = if from_dir.len() > 0u64 { "$from_dir/$raw" } else { raw }
         if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
-        if imp.symbol.len() > 0u64 {
-            let with_sym: str = "$joined/${imp.symbol}"
+        if symbol.len() > 0u64 {
+            let with_sym: str = "$joined/$symbol"
             if probe_exact_path(idx, with_sym) is .Some(fid) { return .Some(fid) }
         }
         return .None
@@ -571,11 +516,11 @@ priv fn resolve_import_target(
         }
         if joined.len() > 0u64 {
             if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
-            if imp.symbol.len() > 0u64 {
-                if probe_exact_path(idx, "$joined/${imp.symbol}") is .Some(fid) { return .Some(fid) }
+            if symbol.len() > 0u64 {
+                if probe_exact_path(idx, "$joined/$symbol") is .Some(fid) { return .Some(fid) }
             }
-        } else if imp.symbol.len() > 0u64 {
-            if probe_exact_path(idx, imp.symbol) is .Some(fid) { return .Some(fid) }
+        } else if symbol.len() > 0u64 {
+            if probe_exact_path(idx, symbol) is .Some(fid) { return .Some(fid) }
         }
         return .None
     }
@@ -587,7 +532,7 @@ priv fn resolve_import_target(
             if probe_exact_path(idx, "src/$slash") is .Some(fid) { return .Some(fid) }
             if probe_exact_path(idx, slash) is .Some(fid) { return .Some(fid) }
             // Strip trailing item name (`crate::foo::bar::Item` -> `src/foo/bar.rs`).
-            let parent: str = dir_of_rel(slash)
+            let parent: view str = dir_of_rel(slash)
             if parent.len() > 0u64 {
                 if probe_exact_path(idx, "src/$parent") is .Some(fid) { return .Some(fid) }
                 if probe_exact_path(idx, parent) is .Some(fid) { return .Some(fid) }
@@ -598,14 +543,14 @@ priv fn resolve_import_target(
             let .Some(base_dir) = ascend_dir(from_dir, hops) else { return .None }
             let joined: str = if base_dir.len() > 0u64 { "$base_dir/$slash" } else { slash }
             if probe_exact_path(idx, joined) is .Some(fid) { return .Some(fid) }
-            let parent: str = dir_of_rel(joined)
+            let parent: view str = dir_of_rel(joined)
             if parent.len() > 0u64 {
                 if probe_exact_path(idx, parent) is .Some(fid) { return .Some(fid) }
             }
             return .None
         }
         if probe_unique_suffix(idx, slash) is .Some(fid) { return .Some(fid) }
-        let parent: str = dir_of_rel(slash)
+        let parent: view str = dir_of_rel(slash)
         if parent.len() > 0u64 {
             if probe_unique_suffix(idx, parent) is .Some(fid) { return .Some(fid) }
         }
@@ -625,23 +570,23 @@ priv fn resolve_import_target(
         let slash: str = replace_str_all(raw, ".", "/")
         if probe_exact_path(idx, slash) is .Some(fid) { return .Some(fid) }
         if probe_unique_suffix(idx, slash) is .Some(fid) { return .Some(fid) }
-        if imp.symbol.len() > 0u64 {
-            if probe_exact_path(idx, "$slash/${imp.symbol}") is .Some(fid) { return .Some(fid) }
-            if probe_unique_suffix(idx, "$slash/${imp.symbol}") is .Some(fid) { return .Some(fid) }
+        if symbol.len() > 0u64 {
+            if probe_exact_path(idx, "$slash/$symbol") is .Some(fid) { return .Some(fid) }
+            if probe_unique_suffix(idx, "$slash/$symbol") is .Some(fid) { return .Some(fid) }
         }
         // Try directory-level package resolution (Go/Blood/Java package with unique symbol def).
-        if resolve_dir_with_symbol(idx, slash, imp.symbol) is .Some(fid) { return .Some(fid) }
+        if resolve_dir_with_symbol(idx, slash, symbol) is .Some(fid) { return .Some(fid) }
         if lang == "blood" {
-            if resolve_dir_with_symbol(idx, "src/$slash", imp.symbol) is .Some(fid) {
+            if resolve_dir_with_symbol(idx, "src/$slash", symbol) is .Some(fid) {
                 return .Some(fid)
             }
-            let last: str = base_of_rel(slash)
-            if resolve_dir_with_symbol(idx, "src/$last", imp.symbol) is .Some(fid) {
+            let last: view str = base_of_rel(slash)
+            if resolve_dir_with_symbol(idx, "src/$last", symbol) is .Some(fid) {
                 return .Some(fid)
             }
         }
         // Java/Python `pkg.sub.Symbol`: strip trailing segment to find defining file.
-        let parent: str = dir_of_rel(slash)
+        let parent: view str = dir_of_rel(slash)
         if parent.len() > 0u64 {
             if probe_exact_path(idx, parent) is .Some(fid) { return .Some(fid) }
             if probe_unique_suffix(idx, parent) is .Some(fid) { return .Some(fid) }
@@ -652,18 +597,18 @@ priv fn resolve_import_target(
     // 6. Slash paths (Go module imports `example.com/repo/pkg/sub`, JS/TS alias paths).
     let norm: str = norm_rel_path(raw)
     if norm.len() == 0u64 { return .None }
-    if probe_exact_path(idx, norm) is .Some(fid) { return .Some(fid) }
-    if probe_unique_suffix(idx, norm) is .Some(fid) { return .Some(fid) }
+    if exact_path(idx, norm) is .Some(fid) { return .Some(fid) }
+    if unique_suffix(idx, norm) is .Some(fid) { return .Some(fid) }
     // Go package directory suffix match against `tail_segments`.
-    if resolve_dir_with_symbol(idx, norm, imp.symbol) is .Some(fid) { return .Some(fid) }
+    if resolve_dir_with_symbol(idx, norm, symbol) is .Some(fid) { return .Some(fid) }
     let segments: u64 = segment_count(norm)
     if segments >= 2u64 {
-        let t2: str = tail_segments(norm, 2u64)
-        if resolve_dir_with_symbol(idx, t2, imp.symbol) is .Some(fid) { return .Some(fid) }
+        let t2: view str = tail_segments(norm, 2u64)
+        if resolve_dir_with_symbol(idx, t2, symbol) is .Some(fid) { return .Some(fid) }
     }
     if segments >= 3u64 {
-        let t3: str = tail_segments(norm, 3u64)
-        if resolve_dir_with_symbol(idx, t3, imp.symbol) is .Some(fid) { return .Some(fid) }
+        let t3: view str = tail_segments(norm, 3u64)
+        if resolve_dir_with_symbol(idx, t3, symbol) is .Some(fid) { return .Some(fid) }
     }
     .None
 }
@@ -800,8 +745,8 @@ priv const UNKNOWN_NAME: u32 = 0xFFFF_FFFEu32
 
 /// `number_of` the name with the number `n` in `calls`, kept in `numbers`.
 @inline
-priv fn number_in(idx: ResolverIndex, calls: spoor.symbols.GraphCalls, n: u32, mut numbers: Vec<u32>) -> u32 {
-    if numbers[n.to_u64()] == UNKNOWN_NAME { numbers[n.to_u64()] = idx.number_of(calls.names[n.to_u64()]) }
+priv fn number_in(idx: ResolverIndex, names: spoor.symbols.Names, n: u32, mut numbers: Vec<u32>) -> u32 {
+    if numbers[n.to_u64()] == UNKNOWN_NAME { numbers[n.to_u64()] = idx.number_of(names.name(n)) }
     numbers[n.to_u64()]
 }
 
@@ -814,29 +759,34 @@ priv fn resolve_file_facts(idx: ResolverIndex, f: RawFileGraph, mut out: Edges) 
     let calls_from: u64 = out.calls.items.len()
     let deps_from: u64 = out.deps.items.len()
     let inherits_from: u64 = out.inherits.items.len()
-    let sym_slot: Map<str, u64> = Map.new()
+    let names: spoor.symbols.Names = f.facts.names
+    // By the number in `names` of an imported symbol, one more than its place in `sym_files`.
+    let sym_slot: Vec<u32> = []
     let sym_files: Vec<Vec<u32>> = []
-    let from_dir: str = if f.imports.len() > 0u64 { dir_of_rel(norm_rel_path(f.rel)) } else { "" }
-    for imp in f.imports {
-        let .Some(target_fid) = resolve_import_target(idx, from_dir, f.lang, imp) else { continue }
+    let rel: str = if f.facts.imports.len() > 0u64 { norm_rel_path(f.rel) } else { "" }
+    let from_dir: view str = dir_of_rel(rel)
+    for imp in f.facts.imports {
+        let .Some(target_fid) = resolve_import_target(idx, from_dir, f.facts.lang, names.name(imp.raw_target), names.name(imp.symbol)) else { continue }
         if imported_set.insert(target_fid) {
             imported_files.push(target_fid)
             out.deps.record(fid, target_fid, 0u32, CONF_IMPORT_RESOLVED)
         }
-        if imp.symbol.len() == 0u64 { continue }
-        if sym_slot.lookup(imp.symbol) is .Some(slot) {
-            if sym_files[slot].len() < IMPORT_CALL_CAP { sym_files[slot].push(target_fid) }
-        } else {
-            sym_slot.insert(imp.symbol.clone(), sym_files.len())
+        if imp.symbol == 0u32 { continue }
+        if sym_slot.len() == 0u64 { sym_slot = Vec.filled(names.len(), 0u32) }
+        let slot: u64 = sym_slot[imp.symbol.to_u64()].to_u64()
+        if slot == 0u64 {
             sym_files.push([target_fid])
+            sym_slot[imp.symbol.to_u64()] = sym_files.len().to_u32()
+        } else if sym_files[slot - 1u64].len() < IMPORT_CALL_CAP {
+            sym_files[slot - 1u64].push(target_fid)
         }
     }
 
     // 2. Resolve inheritance / implementation edges.
-    for inh in f.inherits {
-        let child: u32 = type_in_file(idx, fid, idx.number_of(inh.child))
+    for inh in f.facts.inherits {
+        let child: u32 = type_in_file(idx, fid, idx.number_of(names.name(inh.child)))
         if child == AMBIGUOUS_ID { continue }
-        let parent_name: u32 = idx.number_of(inh.parent)
+        let parent_name: u32 = idx.number_of(names.name(inh.parent))
         // Step 1: same-file scope -> CONF_SCOPE_RESOLVED.
         let parent: u32 = type_in_file(idx, fid, parent_name)
         if parent != AMBIGUOUS_ID {
@@ -866,18 +816,18 @@ priv fn resolve_file_facts(idx: ResolverIndex, f: RawFileGraph, mut out: Edges) 
     let named: u32 = AMBIGUOUS_ID
     let hits: Vec<u32> = []
     // What each name of the calls is in `idx`, once a call needs it.
-    let numbers: Vec<u32> = Vec.filled(f.calls.names.len(), UNKNOWN_NAME)
+    let numbers: Vec<u32> = Vec.filled(names.len(), UNKNOWN_NAME)
     // The caller and qualifier of the last call of each name.
-    let before: Vec<(u32, u32)> = Vec.filled(f.calls.names.len(), (0u32, 0u32))
-    for call in f.calls.items {
-        let name: u32 = number_in(idx, f.calls, call.callee, mut numbers)
+    let before: Vec<(u32, u32)> = Vec.filled(names.len(), (0u32, 0u32))
+    for call in f.facts.calls {
+        let name: u32 = number_in(idx, names, call.callee, mut numbers)
         // Most calls go to what is not in the repository.
         let (all_lo, all_hi) = idx.named(name)
         if all_lo == all_hi { continue }
         let line: u32 = call.line
         if call.caller != caller {
             caller = call.caller
-            named = if caller != 0u32 { named_caller(idx, fid, f.calls.name(caller)) } else { AMBIGUOUS_ID }
+            named = if caller != 0u32 { named_caller(idx, fid, names.name(caller)) } else { AMBIGUOUS_ID }
         }
         if named != AMBIGUOUS_ID {
             // The same call again gives the same edges, of which the first line stays.
@@ -888,7 +838,7 @@ priv fn resolve_file_facts(idx: ResolverIndex, f: RawFileGraph, mut out: Edges) 
         if from == AMBIGUOUS_ID { continue }
         let caller_enc: u32 = idx.keys[from.to_u64()].enclosing
         let qualified: bool = call.qualifier != 0u32
-        let qualifier: u32 = number_in(idx, f.calls, call.qualifier, mut numbers)
+        let qualifier: u32 = number_in(idx, names, call.qualifier, mut numbers)
 
         // Step 1: same-file scope -> CONF_SCOPE_RESOLVED.
         hits.clear()
@@ -910,15 +860,10 @@ priv fn resolve_file_facts(idx: ResolverIndex, f: RawFileGraph, mut out: Edges) 
 
         // Step 2: imported target file's matching def -> CONF_IMPORT_RESOLVED.
         if imported_files.len() > 0u64 {
-            let slot: Option<u64> = if sym_files.len() == 0u64 {
-                .None
-            } else if qualified {
-                sym_slot.lookup(f.calls.name(call.qualifier))
-            } else {
-                sym_slot.lookup(f.calls.name(call.callee))
-            }
-            if slot is .Some(sl) {
-                for tfid in sym_files[sl] {
+            let sym: u32 = if qualified { call.qualifier } else { call.callee }
+            let slot: u64 = if sym_slot.len() == 0u64 { 0u64 } else { sym_slot[sym.to_u64()].to_u64() }
+            if slot != 0u64 {
+                for tfid in sym_files[slot - 1u64] {
                     let (a, b) = idx.named_in_file(name, tfid)
                     for k in a..b {
                         if hits.len() >= IMPORT_CALL_CAP { break }
@@ -927,13 +872,13 @@ priv fn resolve_file_facts(idx: ResolverIndex, f: RawFileGraph, mut out: Edges) 
                     }
                 }
             }
-            if hits.len() == 0u64 && (!qualified || qualifier != NO_NAME) && all_hi - all_lo <= IMPORT_CALL_CAP {
+            if hits.len() == 0u64 && (!qualified || qualifier != spoor.symbols.NO_NAME) && all_hi - all_lo <= IMPORT_CALL_CAP {
                 // All of them fit, so the order does not matter.
                 for k in all_lo..all_hi {
                     let to: DefKey = idx.keys[idx.by_file[k].to_u64()]
                     if (!qualified || to.enclosing == qualifier) && imported_set.contains(to.file) { hits.push(idx.by_file[k]) }
                 }
-            } else if hits.len() == 0u64 && (!qualified || qualifier != NO_NAME) {
+            } else if hits.len() == 0u64 && (!qualified || qualifier != spoor.symbols.NO_NAME) {
                 for tfid in imported_files {
                     let (a, b) = idx.named_in_file(name, tfid)
                     for k in a..b {
@@ -1009,15 +954,22 @@ priv fn in_order(files: Vec<RawFileGraph>) -> Vec<u64> {
 
 priv fn index_paths(files: Vec<RawFileGraph>, order: Vec<u64>) -> PathIndex {
     let paths: PathIndex = PathIndex.new()
+    // Files of one directory share names, and the rest of a path has five of its own.
+    paths.names = spoor.symbols.NameTable.with_room(order.len() * 5u64)
     for i in order { paths.add_file(files[i].file_id, files[i].rel) }
     paths
 }
 
 priv fn index_defs(files: Vec<RawFileGraph>, order: Vec<u64>) -> ResolverIndex {
     let idx: ResolverIndex = ResolverIndex.new()
+    let defs: u64 = 0u64
+    for i in order { defs += files[i].facts.defs.len() }
+    idx.names = spoor.symbols.NameTable.with_room(defs)
+    idx.keys.reserve(defs)
     for i in order {
-        for df in files[i].defs {
-            idx.add_def(files[i].file_id, df.name, df.enclosing, df.kind, df.line, std.num.max(df.line, df.end_line))
+        let names: spoor.symbols.Names = files[i].facts.names
+        for df in files[i].facts.defs {
+            idx.add_def(files[i].file_id, names.name(df.name), names.name(df.enclosing), names.name(df.kind), df.line, std.num.max(df.line, df.end_line))
         }
     }
     idx.seal()
@@ -1090,21 +1042,22 @@ priv fn encode_nodes(files: Vec<RawFileGraph>, order: Vec<u64>, idx: ResolverInd
         let path_off: u32 = intern.intern(norm_rel_path(files[i].rel))
         files_buf.push_u32_le(files[i].file_id)
         files_buf.push_u32_le(path_off)
-        files_buf.push_byte(lang_to_id(files[i].lang))
+        files_buf.push_byte(lang_to_id(files[i].facts.lang))
         files_buf.push_byte(0u8)
         files_buf.push_u16_le(0u16)
     }
 
     // Where each name is in the string table, once it is there.
-    let name_at: Vec<u32> = Vec.filled(idx.names.len(), NO_NAME)
+    let name_at: Vec<u32> = Vec.filled(idx.names.len(), spoor.symbols.NO_NAME)
     let defs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(def_count * DEF_REC_LEN)
     let di: u64 = 0u64
     for i in order {
-        for d in files[i].defs {
+        let names: spoor.symbols.Names = files[i].facts.names
+        for d in files[i].facts.defs {
             let key: DefKey = idx.keys[di]
             di += 1u64
-            if name_at[key.name.to_u64()] == NO_NAME { name_at[key.name.to_u64()] = intern.intern(d.name) }
-            if name_at[key.enclosing.to_u64()] == NO_NAME { name_at[key.enclosing.to_u64()] = intern.intern(d.enclosing) }
+            if name_at[key.name.to_u64()] == spoor.symbols.NO_NAME { name_at[key.name.to_u64()] = intern.intern(names.name(d.name)) }
+            if name_at[key.enclosing.to_u64()] == spoor.symbols.NO_NAME { name_at[key.enclosing.to_u64()] = intern.intern(names.name(d.enclosing)) }
             let flags: u8 = if d.exported { DEF_FLAG_EXPORTED } else { 0u8 }
             defs_buf.push_u64_le(d.sig_hash)
             defs_buf.push_u32_le(key.file)
@@ -1112,7 +1065,7 @@ priv fn encode_nodes(files: Vec<RawFileGraph>, order: Vec<u64>, idx: ResolverInd
             defs_buf.push_u32_le(name_at[key.enclosing.to_u64()])
             defs_buf.push_u32_le(key.line)
             defs_buf.push_u32_le(key.end_line)
-            defs_buf.push_byte(kind_to_id(d.kind))
+            defs_buf.push_byte(kind_to_id(names.name(d.kind)))
             defs_buf.push_byte(flags)
             defs_buf.push_u16_le(0u16)
         }
@@ -1378,24 +1331,25 @@ pub fn snapshot_from_bytes(
         let norm: str = norm_rel_path(f.rel)
         file_ids.push(f.file_id)
         file_paths.insert(f.file_id, norm.clone())
-        file_langs.insert(f.file_id, f.lang)
+        file_langs.insert(f.file_id, f.facts.lang)
         idx.paths.add_file(f.file_id, norm)
-        for df in f.defs {
+        let names: spoor.symbols.Names = f.facts.names
+        for df in f.facts.defs {
             let new_id: u32 = defs.len().to_u32()
             let end_line: u32 = if df.end_line >= df.line { df.end_line } else { df.line }
             let nd: DefRec = DefRec {
                 def_id: new_id,
                 file_id: f.file_id,
-                name: df.name.clone(),
-                kind: df.kind.clone(),
-                enclosing: df.enclosing.clone(),
+                name: names.name(df.name).to_owned(),
+                kind: names.name(df.kind).to_owned(),
+                enclosing: names.name(df.enclosing).to_owned(),
                 line: df.line,
                 end_line: end_line,
                 sig_hash: df.sig_hash,
                 exported: df.exported,
             }
-            new_exact.insert("${f.file_id}\0${df.enclosing}\0${df.name}\0${df.kind}", new_id)
-            new_named.insert("${f.file_id}\0${df.enclosing}\0${df.name}", new_id)
+            new_exact.insert("${f.file_id}\0${nd.enclosing}\0${nd.name}\0${nd.kind}", new_id)
+            new_named.insert("${f.file_id}\0${nd.enclosing}\0${nd.name}", new_id)
             idx.add_def(nd.file_id, nd.name, nd.enclosing, nd.kind, nd.line, nd.end_line)
             defs.push(nd)
         }

@@ -1,0 +1,28 @@
+namespace spoor.symbols
+
+test "a name table numbers each name once, in the order they come" {
+    let t: NameTable = NameTable {}
+    assert t.find("name0") == NO_NAME
+    for pass in 0u32..2u32 {
+        for i in 0u32..500u32 {
+            assert t.find("name$i") == if pass == 0u32 { NO_NAME } else { i + 1u32 }
+            assert t.number("name$i") == i + 1u32
+        }
+    }
+    assert t.len() == 501u64
+    assert t.name(1u32) == "name0" && t.name(500u32) == "name499"
+    assert t.number("") == 0u32 && t.find("") == 0u32 && t.name(0u32) == ""
+}
+
+test "names of any length differ by any of their bytes" {
+    let t: NameTable = NameTable {}
+    let seen: u32 = 0u32
+    for len in 1u64..40u64 {
+        for at in 0u64..len {
+            let b: Vec<u8> = Vec.filled(len, 'a')
+            b[at] = 'b'
+            seen += 1u32
+            assert t.number(std.text.from_utf8_lossy(b.view_of())) == seen
+        }
+    }
+}

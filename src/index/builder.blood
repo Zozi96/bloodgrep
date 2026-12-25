@@ -37,6 +37,10 @@ priv fn Gather.new() -> Gather {
     g
 }
 
+/// Files with ids in a row that are in one `Gather`, up to the id `end`.
+@derive(Copy)
+priv struct Run { gather: u32, end: u32 }
+
 /// What a worker needs to gather, and what it has.
 priv struct Gatherer {
     trigrams: TrigramSet = TrigramSet.new(),
@@ -228,10 +232,13 @@ pub fn build_base_in(
         paths: std.bytes.Bytes.with_capacity(gathered * 28u64),
     }
     let raw_graphs: Vec<spoor.graph.RawFileGraph> = Vec.with_capacity(gathered)
+    let runs: Vec<Run> = []
     for row in 0u64..n {
         let (k, at) = by_row[row]
         if k == std.u32.MAX { continue }
         gathers[k.to_u64()].ids[at.to_u64()] = table.count
+        if runs.len() == 0u64 || runs[runs.len() - 1u64].gather != k { runs.push(Run { gather: k, end: 0u32 }) }
+        runs[runs.len() - 1u64].end = table.count + 1u32
         let binary: bool = gathers[k.to_u64()].files[at.to_u64()].binary
         if std.mem.take(mut gathers[k.to_u64()].files[at.to_u64()].graph) is .Some(graph) {
             graph.file_id = table.count
@@ -259,10 +266,10 @@ pub fn build_base_in(
         }
         if width <= 1u64 {
             let scratch: ShardScratch = ShardScratch.new()
-            for b in 0u64..256u64 { encoded.push(encode_shard(b, gathers, file_count, mut scratch)) }
+            for b in 0u64..256u64 { encoded.push(encode_shard(b, gathers, runs, file_count, mut scratch)) }
         } else {
             let next: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-            encode_with(width, gathers, next, file_count, mut encoded)
+            encode_with(width, gathers, runs, next, file_count, mut encoded)
             std.sync.Shared.release_atomic(move next)
         }
         base = assemble_base(home, covers_hidden, table, move encoded)
@@ -337,25 +344,31 @@ priv fn gather_worker(files: Vec<spoor.files.WalkRow>, next: std.sync.Shared<std
 priv fn encode_with(
     workers: u64,
     gathers: Vec<Gather>,
+    runs: Vec<Run>,
     next: std.sync.Shared<std.sync.Atomic<u64>>,
     file_count: u32,
     mut out: Vec<EncodedShard>,
 ) needs { std.tasks.Tasks } {
     if workers == 0u64 { return }
     scope {
-        let h: std.tasks.Task<Vec<EncodedShard>, std.tasks.NoError> = fork { encode_worker(gathers, next, file_count) }
-        encode_with(workers - 1u64, gathers, next, file_count, mut out)
+        let h: std.tasks.Task<Vec<EncodedShard>, std.tasks.NoError> = fork { encode_worker(gathers, runs, next, file_count) }
+        encode_with(workers - 1u64, gathers, runs, next, file_count, mut out)
         out.append_move(std.tasks.Task.join_ok(move h))
     }
 }
 
-priv fn encode_worker(gathers: Vec<Gather>, next: std.sync.Shared<std.sync.Atomic<u64>>, file_count: u32) -> Vec<EncodedShard> {
+priv fn encode_worker(
+    gathers: Vec<Gather>,
+    runs: Vec<Run>,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
+    file_count: u32,
+) -> Vec<EncodedShard> {
     let done: Vec<EncodedShard> = []
     let scratch: ShardScratch = ShardScratch.new()
     loop {
         let b: u64 = next.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(1u64, .Relaxed) })
         if b >= 256u64 { break }
-        done.push(encode_shard(b, gathers, file_count, mut scratch))
+        done.push(encode_shard(b, gathers, runs, file_count, mut scratch))
     }
     done
 }
@@ -366,44 +379,14 @@ priv struct ShardScratch {
     /// the next one goes. All zero between shards.
     next: Vec<u32>,
     ids: Vec<u32>,
-    merged: Vec<u32>,
     bits: std.bytes.Bytes,
 }
 
 priv fn ShardScratch.new() -> ShardScratch {
-    ShardScratch { next: Vec.filled(65536u64, 0u32), ids: [], merged: [], bits: std.bytes.Bytes.new() }
+    ShardScratch { next: Vec.filled(65536u64, 0u32), ids: [], bits: std.bytes.Bytes.new() }
 }
 
-/// Sort `ids[from..to]`, which is a few ascending runs, one from each worker.
-priv fn merge_runs(mut ids: Vec<u32>, from: u64, to: u64, mut spare: Vec<u32>) {
-    let sorted: u64 = from + 1u64
-    while sorted < to && ids[sorted - 1u64] <= ids[sorted] { sorted += 1u64 }
-    while sorted < to {
-        let end: u64 = sorted + 1u64
-        while end < to && ids[end - 1u64] <= ids[end] { end += 1u64 }
-        // Merge the run into what is sorted, from the back.
-        spare.clear()
-        for k in sorted..end { spare.push(ids[k]) }
-        let a: u64 = sorted
-        let b: u64 = spare.len()
-        let at: u64 = end
-        while b > 0u64 {
-            at -= 1u64
-            if a > from && ids[a - 1u64] > spare[b - 1u64] {
-                a -= 1u64
-                ids[at] = ids[a]
-            } else {
-                b -= 1u64
-                ids[at] = spare[b]
-            }
-        }
-        sorted = end
-    }
-}
-
-/// Linear-time 16-bit counting sort + posting encoder for one shard `(tri >> 16) == bucket`.
-/// `remap` gives the dense ids of files, or is empty if they have them already.
-priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, file_count: u32, mut s: ShardScratch) -> EncodedShard {
+priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, runs: Vec<Run>, file_count: u32, mut s: ShardScratch) -> EncodedShard {
     let kept: u64 = 0u64
     for g in gathers {
         for e in g.shards[bucket] { s.next[(e >> 16).to_u64()] += 1u32 }
@@ -429,13 +412,24 @@ priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, file_count: u32, mut s: 
         }
     }
     if s.ids.len() < kept { s.ids = Vec.filled(kept, 0u32) }
-    for g in gathers {
-        for e in g.shards[bucket] {
+    // The entries of a gather are in the order of its files. One run of files after
+    // the other, the ids of each trigram come in order.
+    let done: Vec<u64> = Vec.filled(gathers.len(), 0u64)
+    for r in runs {
+        let g: Gather = gathers[r.gather.to_u64()]
+        let entries: Vec<u32> = g.shards[bucket]
+        let at: u64 = done[r.gather.to_u64()]
+        while at < entries.len() {
+            let e: u32 = entries[at]
+            let id: u32 = g.ids[(e & 0xFFFFu32).to_u64()]
+            if id >= r.end { break }
             let low16: u64 = (e >> 16).to_u64()
             let dst: u32 = s.next[low16]
-            s.ids[dst.to_u64()] = g.ids[(e & 0xFFFFu32).to_u64()]
+            s.ids[dst.to_u64()] = id
             s.next[low16] = dst + 1u32
+            at += 1u64
         }
+        done[r.gather.to_u64()] = at
     }
     let dir_entries: Vec<(u32, u32, u32, u32)> = Vec.with_capacity(present.len())
     let postings: std.bytes.Bytes = std.bytes.Bytes.with_capacity(kept)
@@ -464,7 +458,6 @@ priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, file_count: u32, mut s: 
             postings.push_bytes(s.bits.view_of())
             dir_entries.push((tri, DIR_KIND_BITSET | doc_freq, rel_off, bitset_bytes.to_u32()))
         } else {
-            merge_runs(mut s.ids, from, to, mut s.merged)
             pack_ids_into(s.ids.view_of()[from..to], mut postings)
             dir_entries.push((tri, doc_freq, rel_off, postings.len().to_u32() - rel_off))
         }
@@ -481,16 +474,20 @@ priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, file_count: u32, mut s: 
 // Here, as private methods are out of reach of other files.
 test "encode_shard gives dense ids in order and leaves its scratch clean" {
     let s: ShardScratch = ShardScratch.new()
-    // Two workers, of which one had files 3, 40 and 2, and the other 1 and 20.
+    // Two workers, of which one had files 2, 3 and 40, and the other 1 and 20.
     let one: Gather = Gather.new()
-    one.ids = [3u32, 40u32, 2u32]
-    one.shards[1u64] = [0x7_0000u32, 0x7_0001u32, 0x9_0002u32]
+    one.ids = [2u32, 3u32, 40u32]
+    one.shards[1u64] = [0x9_0000u32, 0x7_0001u32, 0x7_0002u32]
     let other: Gather = Gather.new()
     other.ids = [1u32, 20u32]
     other.shards[1u64] = [0x7_0000u32, 0x7_0001u32]
     let gathers: Vec<Gather> = [move one, move other]
+    let runs: Vec<Run> = [
+        Run { gather: 1u32, end: 2u32 }, Run { gather: 0u32, end: 4u32 },
+        Run { gather: 1u32, end: 21u32 }, Run { gather: 0u32, end: 41u32 },
+    ]
     for _again in 0u64..2u64 {
-        let e: EncodedShard = encode_shard(1u64, gathers, 100u32, mut s)
+        let e: EncodedShard = encode_shard(1u64, gathers, runs, 100u32, mut s)
         assert e.trigram_count == 2u32 && e.postings_count == 5u64
         let (tri, freq, off, len) = e.dir_entries[0]
         assert tri == 0x1_0007u32 && freq == 4u32

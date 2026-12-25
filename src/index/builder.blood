@@ -415,12 +415,18 @@ priv fn encode_shard(bucket: u64, gathers: Vec<Gather>, file_count: u32, mut s: 
     // The trigrams there are, and where the ids of each begin.
     let present: Vec<(u32, u32)> = []
     let acc: u32 = 0u32
-    for low16 in 0u64..65536u64 {
-        let cnt: u32 = s.next[low16]
-        if cnt == 0u32 { continue }
-        present.push((low16.to_u32(), acc))
-        s.next[low16] = acc
-        acc += cnt
+    let none: simd<u32, 8> = std.simd.u32x8.splat(0u32)
+    for eighth in 0u64..8192u64 {
+        // Few of them are there.
+        let some: u32 = (std.simd.u32x8.load_slice(s.next, eighth * 8u64) != none).bitmask()
+        while some != 0u32 {
+            let low16: u64 = eighth * 8u64 + some.trailing_zeros().to_u64()
+            some &= some - 1u32
+            present.push((low16.to_u32(), acc))
+            let cnt: u32 = s.next[low16]
+            s.next[low16] = acc
+            acc += cnt
+        }
     }
     if s.ids.len() < kept { s.ids = Vec.filled(kept, 0u32) }
     for g in gathers {

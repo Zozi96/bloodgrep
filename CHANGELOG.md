@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Index crash on C#, C++ and PowerShell corpora (#12):** a type name not followed by `<` sent the generics scanner below zero (`integer_overflow` in `past_angles_in`). Aspnetcore, PowerShell, Blood, Linux and LLVM now index. A `typedef` whose body is longer than 20 KB no longer hangs the build.
+- **Benchmark harnesses against v0.3.0 (#15):** `bench/bench_v020.py` measures the index wherever the binary keeps it (`<repo>/.spoor/` or the user cache), fails if there is none, gives each binary its own corpus copy, cache and daemon, and labels results with the versions measured. `bench/agent_eval.py` asks its questions through the consolidated `graph` tool (6/6), or through the older tools on older binaries.
+
+### Changed
+
+- **Cold index build 3–9× faster than 0.3.0 (#13)**, with a byte-identical **Code Graph**: Django 2,320 → 285 ms, Laravel 1,920 → 215 ms, synth51k 1,030 → 625 ms. Nearly all of the time was the resolution of edges, not their extraction; it now works on interned names and runs alongside the shard encoding. The build is still 1.3–2.5× that of 0.2.0, which has no **Code Graph**: above the +15% guardrail.
+- **`search -l` on broad queries through the daemon (#14):** the paths of an answer are built with less work per file, 4–6% faster over 51,006 files. Interleaved against 0.2.0, queries that return 2,300 files or more are 2–7% faster.
+
 ## [0.3.0] - 2026-12-24
 
 Design and measurements: [ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md) and [BENCHMARKS.md](BENCHMARKS.md).

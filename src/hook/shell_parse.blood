@@ -342,10 +342,14 @@ priv fn has_extension(glob: str) -> bool {
 
 priv fn base_name(cmd: str) -> str {
     let bs: [u8] = std.bytes.of_str(cmd)
-    match std.bytes.rfind_byte(bs, '/') {
-        .Some(pos) => std.text.from_utf8_slice(bs[pos + 1u64..bs.len]) ?? cmd.clone(),
-        .None => cmd.clone(),
+    let i: u64 = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '/' || bs[i] == '\\' {
+            return std.text.from_utf8_slice(bs[i + 1u64..bs.len]) ?? cmd.clone()
+        }
     }
+    cmd.clone()
 }
 
 /// True when `type_name` is supported by `spoor.files.matches_type` (`-t`/`-T`).
@@ -637,11 +641,7 @@ pub fn parse_shell_search(raw_cmd: str) -> Option<ParsedSearch> {
             have_pattern = true
         } else if !have_path {
             if a == "-" { return .None }
-            out.path = if cd_dir.len() > 0u64 && !a.starts_with("/") {
-                if a == "." { cd_dir.clone() } else { "$cd_dir/$a" }
-            } else {
-                a
-            }
+            out.path = join_cd_path(cd_dir, a)
             have_path = true
         } else {
             // Multiple explicit paths: pass through conservatively.
@@ -715,8 +715,13 @@ pub fn parse_shell_files(raw_cmd: str) -> Option<ParsedFiles> {
     .None
 }
 
+priv fn is_abs_shell_path(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    std.os.target() is .Windows && (p.starts_with("\\") || (p.len() >= 2u64 && std.text.is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == ':'))
+}
+
 priv fn join_cd_path(cd_dir: str, a: str) -> str {
-    if cd_dir.len() > 0u64 && !a.starts_with("/") {
+    if cd_dir.len() > 0u64 && !is_abs_shell_path(a) {
         if a == "." { cd_dir.clone() } else { "$cd_dir/$a" }
     } else {
         a.clone()

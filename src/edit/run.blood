@@ -128,8 +128,22 @@ priv fn gather_edit_files(
 priv fn display_to_repo_rel(display: str, root: str, rel_prefix: str) -> str {
     let norm_d: str = spoor.files.normalize_sep(display)
     let norm_r: str = spoor.files.normalize_sep(root)
-    let sub: str = if norm_r != "." && norm_r != "/" && norm_d.starts_with("$norm_r/") {
-        norm_d[norm_r.len() + 1u64..norm_d.len()].clone()
+    while norm_r.len() > 1u64 && norm_r.ends_with("/") {
+        if std.os.target() is .Windows && norm_r.len() == 3u64 && std.text.is_ascii_alpha(norm_r.byte(0u64)) && norm_r.byte(1u64) == ':' {
+            break
+        }
+        norm_r = norm_r[0u64..norm_r.len() - 1u64].clone()
+    }
+    let prefix: str = if norm_r.ends_with("/") { norm_r.clone() } else { "$norm_r/" }
+    let matches_root: bool = norm_r != "." && norm_r != "/" && (
+        if std.os.target() is .Windows {
+            std.text.ascii_lower_str(norm_d).starts_with(std.text.ascii_lower_str(prefix))
+        } else {
+            norm_d.starts_with(prefix)
+        }
+    )
+    let sub: str = if matches_root {
+        norm_d[prefix.len()..norm_d.len()].clone()
     } else {
         norm_d
     }

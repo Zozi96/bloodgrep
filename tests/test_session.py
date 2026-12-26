@@ -225,7 +225,7 @@ def test_no_proof():
     with open(other, "w") as f:
         f.write(line.replace("aX", "aY"))
     os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
-    os.rename(other, os.path.join(repo, "f0.rs"))
+    os.replace(other, os.path.join(repo, "f0.rs"))
     d = sent_again("moved into place", files=1)
     assert sent(d) == ["f0.rs:1", "f0.rs:2"] and "aY" in next(f for f in d["files"] if f["matches"])["matches"][0]["text"], d
     # More events than the system keeps while the daemon does not look.

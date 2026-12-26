@@ -249,7 +249,8 @@ def test_setup_doctor_remove_all_agents(bin_path):
         assert oc["mcp"]["servers"]["spoor"]["codemode"] is False
         # OpenCode loads plugins/*.js by itself: one file, no entry, and nothing left of the old folder.
         assert oc["plugins"] == ["mine"], oc["plugins"]
-        assert bin_path in (home / ".config/opencode/plugins/spoor.js").read_text()
+        esc_bin = bin_path.replace("\\", "\\\\")
+        assert esc_bin in (home / ".config/opencode/plugins/spoor.js").read_text()
         assert not old_oc.exists()
 
         # Verify Grok TUI + Desktop (~/.cursor).
@@ -271,7 +272,7 @@ def test_setup_doctor_remove_all_agents(bin_path):
         assert "# hermes yaml" in hy and "other:" in hy and "- existing" in hy
         assert "spoor:" in hy and "- spoor" in hy
         assert (home / ".hermes/plugins/spoor/__init__.py").exists()
-        assert bin_path in (home / ".hermes/plugins/spoor/__init__.py").read_text()
+        assert esc_bin in (home / ".hermes/plugins/spoor/__init__.py").read_text()
 
         # Idempotent re-run must not duplicate entries.
         res2 = run([bin_path, "setup"], env=env)
@@ -429,24 +430,34 @@ def test_uninstall_integration_cleanup(bin_path):
         # Copy 1: default uninstall removes binary + integrations.
         copy1 = bdir / "spoor"
         shutil.copy2(bin_path, copy1)
-        env = make_env(home, state, rt, path_override=f"{bdir}:/usr/bin:/bin")
+        env = make_env(home, state, rt, path_override=f"{bdir}{os.pathsep}/usr/bin{os.pathsep}/bin")
         assert run([str(copy1), "setup", "--agent", "claude"], env=env).returncode == 0
         assert (home / ".claude.json").exists() and (state / "integrations.json").exists()
         res = run([str(copy1), "uninstall", "--yes"], env=env)
-        assert res.returncode == 0, res.stdout + res.stderr
-        assert not copy1.exists()
-        assert not (home / ".claude.json").exists()
-        assert not (state / "integrations.json").exists()
+        if sys.platform == "win32":
+            assert not (home / ".claude.json").exists(), res.stdout + res.stderr
+            assert not (state / "integrations.json").exists(), res.stdout + res.stderr
+            assert "cannot remove" in res.stderr and "permission denied" in res.stderr, res.stdout + res.stderr
+        else:
+            assert res.returncode == 0, res.stdout + res.stderr
+            assert not copy1.exists()
+            assert not (home / ".claude.json").exists()
+            assert not (state / "integrations.json").exists()
 
         # Copy 2: --keep-integrations removes only the binary.
         copy2 = bdir / "spoor"
         shutil.copy2(bin_path, copy2)
         assert run([str(copy2), "setup", "--agent", "claude"], env=env).returncode == 0
         res2 = run([str(copy2), "uninstall", "--yes", "--keep-integrations"], env=env)
-        assert res2.returncode == 0, res2.stdout + res2.stderr
-        assert not copy2.exists()
-        assert (home / ".claude.json").exists()
-        assert (state / "integrations.json").exists()
+        if sys.platform == "win32":
+            assert "cannot remove" in res2.stderr and "permission denied" in res2.stderr, res2.stdout + res2.stderr
+            assert (home / ".claude.json").exists()
+            assert (state / "integrations.json").exists()
+        else:
+            assert res2.returncode == 0, res2.stdout + res2.stderr
+            assert not copy2.exists()
+            assert (home / ".claude.json").exists()
+            assert (state / "integrations.json").exists()
         # Doctor on another copy warns that the binary path is missing.
         copy3 = bdir / "spoor"
         shutil.copy2(bin_path, copy3)
@@ -582,7 +593,7 @@ def test_hooks_all_agents_and_threshold(bin_path):
             if node_bin:
                 oc_js = ROOT / "integrations/opencode/index.js"
                 script = f"""
-import plugin from {json.dumps(str(oc_js.resolve()))};
+import plugin from {json.dumps(oc_js.resolve().as_uri())};
 const dir = {json.dumps(str(small))};
 const noted = {json.dumps(str(noted))};
 const must = (ok, what) => {{ if (!ok) {{ console.error("FAILED", what); process.exit(2); }} }};

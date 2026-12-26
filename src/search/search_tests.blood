@@ -236,12 +236,12 @@ test "scan_pipelined agrees with sorted walk and apply_mtime skips stat when kno
                     if seen == .Text {
                         if rec is .Some(r) {
                             want_tot += r.total
-                            want_files.push("${r.path}:${r.total}")
+                            want_files.push("${spoor.files.normalize_sep(r.path)}:${r.total}")
                         }
                     }
                 }
                 let got_files: Vec<str> = []
-                for r in got.files { got_files.push("${r.path}:${r.total}") }
+                for r in got.files { got_files.push("${spoor.files.normalize_sep(r.path)}:${r.total}") }
                 assert got.total == want_tot
                 assert got_files == want_files
             }

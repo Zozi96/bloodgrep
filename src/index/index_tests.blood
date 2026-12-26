@@ -4,6 +4,17 @@ namespace spoor.index
 
 priv fn walk_all(root: str) -> Vec<spoor.files.WalkRow> needs { std.sys.Fs } { spoor.files.walked(root, spoor.files.Filters {}) }
 
+priv fn can_symlink(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return true }
+    let target: str = "$dir/.sym_probe_target"
+    let link: str = "$dir/.sym_probe_link"
+    let _ = try std.sys.Fs.write(target, b"p")
+    let ok: bool = (try std.sys.Fs.symlink(target, link)).is_ok()
+    let _ = try std.sys.Fs.remove(link)
+    let _ = try std.sys.Fs.remove(target)
+    ok
+}
+
 test "every spelling of the root finds the same files" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
@@ -164,13 +175,15 @@ test "a binary index that cannot be trusted is refused, then replaced" {
             assert refusal(root) == ""
 
             // Symlinks are refused before anything is opened, then replaced.
-            std.sys.write_text("$root/outside", "precious")?
-            for path in [base_path_of(root), delta_path_of(root)] {
-                let _ = remove(path)
-                std.sys.Fs.symlink("$root/outside", path)?
-                assert refusal(root).contains("spoor did not make")
-                let _ = refresh(root, walk_all(root), false)?
-                assert refusal(root) == "" && std.sys.Fs.read_text("$root/outside")? == "precious"
+            if can_symlink(root) {
+                std.sys.write_text("$root/outside", "precious")?
+                for path in [base_path_of(root), delta_path_of(root)] {
+                    let _ = remove(path)
+                    std.sys.Fs.symlink("$root/outside", path)?
+                    assert refusal(root).contains("spoor did not make")
+                    let _ = refresh(root, walk_all(root), false)?
+                    assert refusal(root) == "" && std.sys.Fs.read_text("$root/outside")? == "precious"
+                }
             }
 
             // A directory standing at base.bgi cannot be deleted by refresh/drop.
@@ -236,6 +249,7 @@ test "only a file that is as it was walked is read" {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("spoor-unchanged")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root: str = tmp.path()
+        let sym_ok: bool = can_symlink(root)
         // More than a read gives at a time.
         let long: str = "needle\n".repeat(200_000)
         std.sys.write_text("$root/a.txt", long)?
@@ -257,8 +271,10 @@ test "only a file that is as it was walked is read" {
             std.sys.Fs.rename(f.abspath, "$root/moved")?
             assert !read_unchanged_into(f, mut buf)
             // Nor is it followed to where it was moved.
-            std.sys.Fs.symlink("$root/moved", f.abspath)?
-            assert !read_unchanged_into(f, mut buf)
+            if sym_ok {
+                std.sys.Fs.symlink("$root/moved", f.abspath)?
+                assert !read_unchanged_into(f, mut buf)
+            }
         }
     }
 }

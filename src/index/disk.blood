@@ -7,7 +7,7 @@ priv const WRITE_TRIES: u64 = 200u64
 priv const RETRY_MS: i64 = 10i64
 
 pub fn local_dir_of(root: str) -> str {
-    if root == "/" { "/.spoor" } else { "$root/.spoor" }
+    if root == "/" || root.ends_with("/") || root.ends_with("\\") { "${root}.spoor" } else { "$root/.spoor" }
 }
 
 /// Base directory for user-cached indexes (`SPOOR_CACHE_DIR` or platform cache dir).
@@ -109,7 +109,7 @@ pub fn dir_of_mode(root: str, local: bool) -> str needs { std.sys.Fs, std.sys.En
 
 /// Pre-rename index directory (the tool was called "bloodgrep" before the rename to spoor).
 priv fn legacy_dir_of(root: str) -> str {
-    if root == "/" { "/.bloodgrep" } else { "$root/.bloodgrep" }
+    if root == "/" || root.ends_with("/") || root.ends_with("\\") { "${root}.bloodgrep" } else { "$root/.bloodgrep" }
 }
 
 /// One-time migration: if a repo still has a legacy `.bloodgrep/` index and
@@ -265,7 +265,9 @@ pub fn release(move fd: std.os.Fd) needs { std.sys.Fs } {
 /// letters are matched that way; other names cost a rebuild.
 priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
     if a == b { return true }
-    if std.text.ascii_lower_str(a) != std.text.ascii_lower_str(b) { return false }
+    if !(std.os.target() is .Windows) && std.text.ascii_lower_str(a) != std.text.ascii_lower_str(b) {
+        return false
+    }
     let .Some(id) = file_id(a) else { return false }
     file_id(b) == .Some(id)
 }

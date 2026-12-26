@@ -6,6 +6,10 @@
 set -u
 TRI="${1:-./spoor}"
 WORK="$(mktemp -d)"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) IS_WIN=1; WORK="$(cygpath -m "$WORK")" ;;
+    *) IS_WIN=0 ;;
+esac
 export SPOOR_RUNTIME_DIR="$WORK/rt"
 export SPOOR_CACHE_DIR="$WORK/cache"
 trap '"$TRI" daemon stop >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
@@ -214,13 +218,18 @@ mkdir -p "$WORK/spell/sub"
 printf 'SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/sub/a.txt"
 printf '\000SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/b.bin"
 printf 'SPOOR_SPELL_NEEDLE\n' > "$WORK/spell/locked.txt"
-chmod 000 "$WORK/spell/locked.txt"
 TRI_ABS="$(cd "$(dirname "$TRI")" && pwd)/$(basename "$TRI")"
-(cd "$WORK/spell" && "$TRI_ABS" index --local . >/dev/null 2>&1)
-STATUS="$("$TRI" status "$WORK/spell" 2>/dev/null)"
-contains "binary file is remembered" "$STATUS" "files: 2 (1 binary), 0 stale entries"
-contains "only the unreadable file is pending" "$STATUS" "pending: +1 new, ~0 changed, -0 gone (2 unchanged)"
-chmod 644 "$WORK/spell/locked.txt"
+if [ "$IS_WIN" = 0 ]; then
+    chmod 000 "$WORK/spell/locked.txt"
+    (cd "$WORK/spell" && "$TRI_ABS" index --local . >/dev/null 2>&1)
+    STATUS="$("$TRI" status "$WORK/spell" 2>/dev/null)"
+    contains "binary file is remembered" "$STATUS" "files: 2 (1 binary), 0 stale entries"
+    contains "only the unreadable file is pending" "$STATUS" "pending: +1 new, ~0 changed, -0 gone (2 unchanged)"
+    chmod 644 "$WORK/spell/locked.txt"
+else
+    say "skip unreadable-file chmod 000 check (POSIX-only)"
+    (cd "$WORK/spell" && "$TRI_ABS" index --local . >/dev/null 2>&1)
+fi
 OUT="$("$TRI" search SPOOR_SPELL_NEEDLE "$WORK/spell/." --index 2>"$WORK/err")"
 contains "file made readable is found" "$OUT" "locked.txt"
 contains "indexed file is found" "$OUT" "a.txt"
@@ -252,75 +261,79 @@ done
 check "index runs that failed beside drops" 0 "$FAILED"
 "$TRI" index --local "$WORK/spell" >/dev/null 2>&1
 
-chmod a-w "$WORK/spell/.spoor"
-"$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
-check "drop that cannot delete exit 1" 1 "$RC"
-chmod u+w "$WORK/spell/.spoor"
+if [ "$IS_WIN" = 0 ]; then
+    chmod a-w "$WORK/spell/.spoor"
+    "$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
+    check "drop that cannot delete exit 1" 1 "$RC"
+    chmod u+w "$WORK/spell/.spoor"
 
-# a lock that must not be opened may be held by someone else
-chmod 444 "$WORK/spell/.spoor/lock"
-"$TRI" index "$WORK/spell" >/dev/null 2>&1; RC=$?
-check "index with a foreign lock exit 1" 1 "$RC"
-[ -e "$WORK/spell/.spoor/lock" ] && [ ! -w "$WORK/spell/.spoor/lock" ] && say "ok   foreign lock is kept" || { say "FAIL foreign lock was replaced"; FAIL=1; }
-chmod 644 "$WORK/spell/.spoor/lock"
+    # a lock that must not be opened may be held by someone else
+    chmod 444 "$WORK/spell/.spoor/lock"
+    "$TRI" index "$WORK/spell" >/dev/null 2>&1; RC=$?
+    check "index with a foreign lock exit 1" 1 "$RC"
+    [ -e "$WORK/spell/.spoor/lock" ] && [ ! -w "$WORK/spell/.spoor/lock" ] && say "ok   foreign lock is kept" || { say "FAIL foreign lock was replaced"; FAIL=1; }
+    chmod 644 "$WORK/spell/.spoor/lock"
 
-# an index that cannot be looked at is not a missing one
-chmod 000 "$WORK/spell/.spoor"
-lacks "status of an unreadable .spoor" "$("$TRI" status "$WORK/spell" 2>&1)" "no index"
-"$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
-check "drop of an unreadable .spoor exit 1" 1 "$RC"
-chmod 755 "$WORK/spell/.spoor"
+    # an index that cannot be looked at is not a missing one
+    chmod 000 "$WORK/spell/.spoor"
+    lacks "status of an unreadable .spoor" "$("$TRI" status "$WORK/spell" 2>&1)" "no index"
+    "$TRI" drop "$WORK/spell" >/dev/null 2>&1; RC=$?
+    check "drop of an unreadable .spoor exit 1" 1 "$RC"
+    chmod 755 "$WORK/spell/.spoor"
 
-# an index cannot vouch for a folder whose full path is unknown
-mkdir -p "$WORK/closed/repo"
-printf 'SPOOR_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
-"$TRI" index --local "$WORK/closed/repo" >/dev/null 2>&1
-OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search SPOOR_CLOSED_NEEDLE . --index 2>&1)"
-chmod 755 "$WORK/closed"
-contains "index with a made-up folder hides nothing" "$OUT" "a.txt"
-contains "unknown full path is explained" "$OUT" "cannot tell the full path"
+    # an index cannot vouch for a folder whose full path is unknown
+    mkdir -p "$WORK/closed/repo"
+    printf 'SPOOR_CLOSED_NEEDLE\n' > "$WORK/closed/repo/a.txt"
+    "$TRI" index --local "$WORK/closed/repo" >/dev/null 2>&1
+    OUT="$(cd "$WORK/closed/repo" && chmod 000 "$WORK/closed" && "$TRI_ABS" search SPOOR_CLOSED_NEEDLE . --index 2>&1)"
+    chmod 755 "$WORK/closed"
+    contains "index with a made-up folder hides nothing" "$OUT" "a.txt"
+    contains "unknown full path is explained" "$OUT" "cannot tell the full path"
 
-# a .spoor that links elsewhere is left alone
-mkdir -p "$WORK/shipped" "$WORK/outside"
-printf 'SPOOR_LINK_NEEDLE\n' > "$WORK/shipped/a.txt"
-printf 'precious' > "$WORK/outside/base.bgi"
-ln -s "$WORK/outside" "$WORK/shipped/.spoor"
-"$TRI" index "$WORK/shipped" >/dev/null 2>&1; RC=$?
-check "index through a link exit 1" 1 "$RC"
-"$TRI" drop "$WORK/shipped" >/dev/null 2>&1; RC=$?
-check "drop through a link exit 1" 1 "$RC"
-check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/base.bgi")"
-contains "search beside a link scans" "$("$TRI" search SPOOR_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
+    # a .spoor that links elsewhere is left alone
+    mkdir -p "$WORK/shipped" "$WORK/outside"
+    printf 'SPOOR_LINK_NEEDLE\n' > "$WORK/shipped/a.txt"
+    printf 'precious' > "$WORK/outside/base.bgi"
+    ln -s "$WORK/outside" "$WORK/shipped/.spoor"
+    "$TRI" index "$WORK/shipped" >/dev/null 2>&1; RC=$?
+    check "index through a link exit 1" 1 "$RC"
+    "$TRI" drop "$WORK/shipped" >/dev/null 2>&1; RC=$?
+    check "drop through a link exit 1" 1 "$RC"
+    check "file behind the link is untouched" "precious" "$(cat "$WORK/outside/base.bgi")"
+    contains "search beside a link scans" "$("$TRI" search SPOOR_LINK_NEEDLE "$WORK/shipped" --index 2>/dev/null)" "a.txt"
 
-# nor is a file that an unpacked archive linked under an index's names
-mkdir "$WORK/unpacked"
-printf 'SPOOR_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
-"$TRI" index --local "$WORK/unpacked" >/dev/null 2>&1
-printf 'my notes\n' > "$WORK/notes.txt"
-for MODE in hard sym; do
-    rm -f "$WORK/unpacked/.spoor/delta.bgi"
-    if [ "$MODE" = hard ]; then
-        ln "$WORK/notes.txt" "$WORK/unpacked/.spoor/delta.bgi"
-    else
-        ln -s "$WORK/notes.txt" "$WORK/unpacked/.spoor/delta.bgi"
-    fi
-    contains "search beside a $MODE-linked delta.bgi scans" "$("$TRI" search SPOOR_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
-    "$TRI" index "$WORK/unpacked" >/dev/null 2>&1; RC=$?
-    check "index beside a $MODE-linked delta.bgi exit 0" 0 "$RC"
-    check "file $MODE-linked as delta.bgi is untouched" "my notes" "$(cat "$WORK/notes.txt")"
-done
-check "index is used once the links are gone" "" "$("$TRI" search SPOOR_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
+    # nor is a file that an unpacked archive linked under an index's names
+    mkdir "$WORK/unpacked"
+    printf 'SPOOR_TAR_NEEDLE\n' > "$WORK/unpacked/a.txt"
+    "$TRI" index --local "$WORK/unpacked" >/dev/null 2>&1
+    printf 'my notes\n' > "$WORK/notes.txt"
+    for MODE in hard sym; do
+        rm -f "$WORK/unpacked/.spoor/delta.bgi"
+        if [ "$MODE" = hard ]; then
+            ln "$WORK/notes.txt" "$WORK/unpacked/.spoor/delta.bgi"
+        else
+            ln -s "$WORK/notes.txt" "$WORK/unpacked/.spoor/delta.bgi"
+        fi
+        contains "search beside a $MODE-linked delta.bgi scans" "$("$TRI" search SPOOR_TAR_NEEDLE "$WORK/unpacked" --index 2>/dev/null)" "a.txt"
+        "$TRI" index "$WORK/unpacked" >/dev/null 2>&1; RC=$?
+        check "index beside a $MODE-linked delta.bgi exit 0" 0 "$RC"
+        check "file $MODE-linked as delta.bgi is untouched" "my notes" "$(cat "$WORK/notes.txt")"
+    done
+    check "index is used once the links are gone" "" "$("$TRI" search SPOOR_TAR_NEEDLE "$WORK/unpacked" --index 2>&1 >/dev/null)"
 
-# names cannot pass for lines of output, whichever command prints them
-ODD="$WORK/odd
+    # names cannot pass for lines of output, whichever command prints them
+    ODD="$WORK/odd
 root: forged"
-mkdir "$ODD"
-printf 'SPOOR_ODD_NEEDLE\rforged\n' > "$ODD/scope: 9 examined, 0 matched"
-for CMD in "status" "search SPOOR_ODD_NEEDLE --index" "index" "index" "index --rebuild" "status" "search SPOOR_ODD_NEEDLE" "drop" "drop" "nonsense"; do
-    lacks "'$CMD' keeps an odd root on one line" "$("$TRI" $CMD "$ODD" 2>&1 | tr '\r' '\n' | grep '^root: forged\|^forged')" "forged"
-done
-OUT="$(cd "$ODD" && "$TRI_ABS" search SPOOR_ODD_NEEDLE 2>/dev/null)"
-check "a file name like a scope line gets ./" "./scope: 9 examined, 0 matched (1 matches)" "$(printf '%s\n' "$OUT" | head -1)"
+    mkdir "$ODD"
+    printf 'SPOOR_ODD_NEEDLE\rforged\n' > "$ODD/scope: 9 examined, 0 matched"
+    for CMD in "status" "search SPOOR_ODD_NEEDLE --index" "index" "index" "index --rebuild" "status" "search SPOOR_ODD_NEEDLE" "drop" "drop" "nonsense"; do
+        lacks "'$CMD' keeps an odd root on one line" "$("$TRI" $CMD "$ODD" 2>&1 | tr '\r' '\n' | grep '^root: forged\|^forged')" "forged"
+    done
+    OUT="$(cd "$ODD" && "$TRI_ABS" search SPOOR_ODD_NEEDLE 2>/dev/null)"
+    check "a file name like a scope line gets ./" "./scope: 9 examined, 0 matched (1 matches)" "$(printf '%s\n' "$OUT" | head -1)"
+else
+    say "skip chmod/symlink/colon-in-filename checks (POSIX-only)"
+fi
 
 "$TRI" index "$WORK/nowhere" >/dev/null 2>&1; RC=$?
 check "index of a missing folder exit 1" 1 "$RC"
@@ -332,56 +345,60 @@ check "uninstall bad option exit 2" 2 "$RC"
 "$TRI" uninstall extra >/dev/null 2>&1; RC=$?
 check "uninstall extra arg exit 2" 2 "$RC"
 
-mkdir -p "$WORK/un/real" "$WORK/un/path" "$WORK/un/other" "$WORK/un/home"
-cp "$TRI" "$WORK/un/real/spoor"
-chmod +x "$WORK/un/real/spoor"
-ln -s "$WORK/un/real/spoor" "$WORK/un/path/spoor"
-printf 'foreign\n' > "$WORK/un/other/spoor"
+if [ "$IS_WIN" = 0 ]; then
+    mkdir -p "$WORK/un/real" "$WORK/un/path" "$WORK/un/other" "$WORK/un/home"
+    cp "$TRI" "$WORK/un/real/spoor"
+    chmod +x "$WORK/un/real/spoor"
+    ln -s "$WORK/un/real/spoor" "$WORK/un/path/spoor"
+    printf 'foreign\n' > "$WORK/un/other/spoor"
 
-OUT="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --dry-run 2>"$WORK/err")"; RC=$?
-check "uninstall --dry-run exit 0" 0 "$RC"
-contains "uninstall --dry-run lists symlink" "$OUT" "would remove symlink:"
-contains "uninstall --dry-run lists binary" "$OUT" "would remove binary:"
-contains "uninstall --dry-run notes foreign file" "$(cat "$WORK/err")" "different file"
-[ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] && [ -f "$WORK/un/other/spoor" ] \
-    && say "ok   uninstall --dry-run leaves everything intact" || { say "FAIL uninstall --dry-run deleted files"; FAIL=1; }
+    OUT="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --dry-run 2>"$WORK/err")"; RC=$?
+    check "uninstall --dry-run exit 0" 0 "$RC"
+    contains "uninstall --dry-run lists symlink" "$OUT" "would remove symlink:"
+    contains "uninstall --dry-run lists binary" "$OUT" "would remove binary:"
+    contains "uninstall --dry-run notes foreign file" "$(cat "$WORK/err")" "different file"
+    [ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] && [ -f "$WORK/un/other/spoor" ] \
+        && say "ok   uninstall --dry-run leaves everything intact" || { say "FAIL uninstall --dry-run deleted files"; FAIL=1; }
 
-ERR="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall </dev/null 2>&1 >/dev/null)"; RC=$?
-check "uninstall non-TTY without --yes exit 1" 1 "$RC"
-contains "uninstall non-TTY hints --yes" "$ERR" "--yes"
-[ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] \
-    && say "ok   uninstall non-TTY leaves files intact" || { say "FAIL uninstall non-TTY deleted files"; FAIL=1; }
+    ERR="$(PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall </dev/null 2>&1 >/dev/null)"; RC=$?
+    check "uninstall non-TTY without --yes exit 1" 1 "$RC"
+    contains "uninstall non-TTY hints --yes" "$ERR" "--yes"
+    [ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] \
+        && say "ok   uninstall non-TTY leaves files intact" || { say "FAIL uninstall non-TTY deleted files"; FAIL=1; }
 
-chmod a-w "$WORK/un/path"
-PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --yes >/dev/null 2>&1; RC=$?
-chmod u+w "$WORK/un/path"
-check "uninstall with read-only symlink dir exit 1" 1 "$RC"
-[ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] \
-    && say "ok   uninstall keeps binary when symlink removal fails" || { say "FAIL uninstall removed binary after symlink failure"; FAIL=1; }
+    chmod a-w "$WORK/un/path"
+    PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --yes >/dev/null 2>&1; RC=$?
+    chmod u+w "$WORK/un/path"
+    check "uninstall with read-only symlink dir exit 1" 1 "$RC"
+    [ -L "$WORK/un/path/spoor" ] && [ -f "$WORK/un/real/spoor" ] \
+        && say "ok   uninstall keeps binary when symlink removal fails" || { say "FAIL uninstall removed binary after symlink failure"; FAIL=1; }
 
-PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --yes >/dev/null 2>&1; RC=$?
-check "uninstall --yes via symlink exit 0" 0 "$RC"
-[ ! -e "$WORK/un/path/spoor" ] && [ ! -L "$WORK/un/path/spoor" ] && [ ! -e "$WORK/un/real/spoor" ] \
-    && say "ok   uninstall --yes removes symlink and binary" || { say "FAIL uninstall --yes left files"; FAIL=1; }
-check "uninstall leaves foreign file untouched" "foreign" "$(cat "$WORK/un/other/spoor")"
+    PATH="$WORK/un/path:$WORK/un/other:$PATH" HOME="$WORK/un/home" "$WORK/un/path/spoor" uninstall --yes >/dev/null 2>&1; RC=$?
+    check "uninstall --yes via symlink exit 0" 0 "$RC"
+    [ ! -e "$WORK/un/path/spoor" ] && [ ! -L "$WORK/un/path/spoor" ] && [ ! -e "$WORK/un/real/spoor" ] \
+        && say "ok   uninstall --yes removes symlink and binary" || { say "FAIL uninstall --yes left files"; FAIL=1; }
+    check "uninstall leaves foreign file untouched" "foreign" "$(cat "$WORK/un/other/spoor")"
 
-mkdir -p "$WORK/un_short/real" "$WORK/un_short/path"
-cp "$TRI" "$WORK/un_short/real/spoor"
-chmod +x "$WORK/un_short/real/spoor"
-ln -s "$WORK/un_short/real/spoor" "$WORK/un_short/path/spoor"
-PATH="$WORK/un_short/path:$PATH" HOME="$WORK/un/home" "$WORK/un_short/path/spoor" uninstall -y >/dev/null 2>&1; RC=$?
-check "uninstall -y via symlink exit 0" 0 "$RC"
-[ ! -e "$WORK/un_short/path/spoor" ] && [ ! -L "$WORK/un_short/path/spoor" ] && [ ! -e "$WORK/un_short/real/spoor" ] \
-    && say "ok   uninstall -y removes symlink and binary" || { say "FAIL uninstall -y left files"; FAIL=1; }
+    mkdir -p "$WORK/un_short/real" "$WORK/un_short/path"
+    cp "$TRI" "$WORK/un_short/real/spoor"
+    chmod +x "$WORK/un_short/real/spoor"
+    ln -s "$WORK/un_short/real/spoor" "$WORK/un_short/path/spoor"
+    PATH="$WORK/un_short/path:$PATH" HOME="$WORK/un/home" "$WORK/un_short/path/spoor" uninstall -y >/dev/null 2>&1; RC=$?
+    check "uninstall -y via symlink exit 0" 0 "$RC"
+    [ ! -e "$WORK/un_short/path/spoor" ] && [ ! -L "$WORK/un_short/path/spoor" ] && [ ! -e "$WORK/un_short/real/spoor" ] \
+        && say "ok   uninstall -y removes symlink and binary" || { say "FAIL uninstall -y left files"; FAIL=1; }
 
-ODD_UN="$WORK/un_odd
+    ODD_UN="$WORK/un_odd
 forged: line"
-mkdir -p "$ODD_UN/real" "$ODD_UN/path"
-cp "$TRI" "$ODD_UN/real/spoor"
-chmod +x "$ODD_UN/real/spoor"
-ln -s "$ODD_UN/real/spoor" "$ODD_UN/path/spoor"
-OUT="$(PATH="$ODD_UN/path:$PATH" HOME="$WORK/un/home" "$ODD_UN/path/spoor" uninstall --dry-run 2>&1)"
-lacks "uninstall keeps odd dir on one line" "$(printf '%s\n' "$OUT" | grep '^forged: line')" "forged: line"
+    mkdir -p "$ODD_UN/real" "$ODD_UN/path"
+    cp "$TRI" "$ODD_UN/real/spoor"
+    chmod +x "$ODD_UN/real/spoor"
+    ln -s "$ODD_UN/real/spoor" "$ODD_UN/path/spoor"
+    OUT="$(PATH="$ODD_UN/path:$PATH" HOME="$WORK/un/home" "$ODD_UN/path/spoor" uninstall --dry-run 2>&1)"
+    lacks "uninstall keeps odd dir on one line" "$(printf '%s\n' "$OUT" | grep '^forged: line')" "forged: line"
+else
+    say "skip uninstall symlink/chmod/self-unlink checks (POSIX-only)"
+fi
 
 # ---- -l, daemon lifecycle, live watcher freshness, --no-daemon, --fresh, subdir, --hidden ----
 OUT="$("$TRI" search SPOOR_NEEDLE "$SMALL" -l --max-files 2 2>/dev/null)"
@@ -677,7 +694,7 @@ want={"ignored":0,"hidden":0,"noise":0,"binary":0}; text=0
 for base,dirs,names in os.walk(repo):
     if ".git" in dirs: dirs.remove(".git")
     for n in names:
-        rel=os.path.relpath(os.path.join(base,n),repo); why=set()
+        rel=os.path.relpath(os.path.join(base,n),repo).replace("\\","/"); why=set()
         if rel.startswith("gen/") or rel.endswith(".log"): why.add("ignored")
         if rel.startswith("."): why.add("hidden")
         if rel.startswith("node_modules/") or n=="Cargo.lock": why.add("noise")
@@ -911,7 +928,7 @@ assert p_vis.returncode==1 and "3 hidden (--hidden)" in p_vis.stderr and "scanni
 pl=run("index","--local",repo); assert pl.returncode==0,(pl.returncode,pl.stdout,pl.stderr)
 assert os.path.isfile(os.path.join(repo,".spoor","base.bgi"))
 st_local=run("status",repo); assert st_local.returncode==0,st_local.stderr
-assert os.path.join(repo,".spoor","base.bgi") in st_local.stdout,st_local.stdout
+assert os.path.join(repo,".spoor","base.bgi").replace("\\","/") in st_local.stdout.replace("\\","/"),st_local.stdout
 assert "pending: +0 new, ~0 changed, -0 gone" in st_local.stdout,st_local.stdout
 write(".config/added.toml","extra = \"DOT_ADDED_TOK\"\n")
 assert run("index",repo).returncode==0
@@ -923,7 +940,7 @@ assert run("drop",repo).returncode==0
 assert not os.path.exists(os.path.join(repo,".spoor"))
 # after dropping local .spoor/, cached index is visible again
 assert run("status",repo).returncode==0
-assert cache_dir in run("status",repo).stdout
+assert cache_dir.replace("\\","/") in run("status",repo).stdout.replace("\\","/")
 PYEOF
 
 # C-family files where a type is not followed by `<` index without a trap (issue 12)

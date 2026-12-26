@@ -275,7 +275,12 @@ priv struct FsIgPool {
 priv fn trim_root_slash(root: str) -> str {
     let b: [u8] = std.bytes.of_str(root)
     let end: u64 = b.len
-    while end > 1u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') { end -= 1u64 }
+    while end > 1u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        if std.os.target() is .Windows && end == 3u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+            break
+        }
+        end -= 1u64
+    }
     if end == b.len { root.clone() } else { std.text.from_utf8_slice(b[0u64..end]) ?? root.clone() }
 }
 
@@ -284,7 +289,14 @@ priv fn join_fs_rel(parent_rel: str, name: str) -> str {
 }
 
 priv fn join_fs_path(dir_path: str, name: str) -> str {
-    if dir_path == "/" { "/$name" } else { "$dir_path/$name" }
+    let b: [u8] = std.bytes.of_str(dir_path)
+    if b.len == 0u64 { return name.clone() }
+    let last: u8 = b[b.len - 1u64]
+    if last == '/' || last == '\\' { return "$dir_path$name" }
+    if std.os.target() is .Windows && b.len == 2u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+        return "$dir_path$name"
+    }
+    "$dir_path/$name"
 }
 
 priv fn load_ignore_file(mut ig: walk.Ignore, base: str, kind: walk.BaseKind, path: str, tier: walk.Tier) needs { std.sys.Fs } {
@@ -400,16 +412,33 @@ priv fn parent_dir_str(path: str) -> str {
     let i: u64 = b.len
     while i > 0u64 && b[i - 1u64] != '/' && b[i - 1u64] != '\\' { i -= 1u64 }
     if i <= 1u64 {
-        if b.len > 0u64 && (b[0u64] == '/' || b[0u64] == '\\') { return "/" }
+        if b.len > 0u64 && (b[0u64] == '/' || b[0u64] == '\\') {
+            return std.text.from_utf8_slice(b[0u64..1u64]) ?? "/"
+        }
         return path.clone()
+    }
+    if std.os.target() is .Windows {
+        if i == 3u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+            return std.text.from_utf8_slice(b[0u64..3u64]) ?? path.clone()
+        }
+        if i == 2u64 && b[0u64] == '\\' && b[1u64] == '\\' {
+            return path.clone()
+        }
     }
     std.text.from_utf8_slice(b[0u64..i - 1u64]) ?? path.clone()
 }
 
 priv fn ancestor_rel_base(anc: str, abs: str) -> str {
-    let prefix: str = if anc == "/" { "/" } else { "$anc/" }
-    if abs.starts_with(prefix) {
-        let ab: [u8] = std.bytes.of_str(abs)
+    let anc_n: str = normalize_sep(anc)
+    let abs_n: str = normalize_sep(abs)
+    let prefix: str = if anc_n.ends_with("/") { anc_n.clone() } else { "$anc_n/" }
+    let match_abs: bool = if std.os.target() is .Windows {
+        std.text.ascii_lower_str(abs_n).starts_with(std.text.ascii_lower_str(prefix))
+    } else {
+        abs_n.starts_with(prefix)
+    }
+    if match_abs {
+        let ab: [u8] = std.bytes.of_str(abs_n)
         std.text.from_utf8_slice(ab[prefix.len()..ab.len]) ?? ""
     } else {
         ""

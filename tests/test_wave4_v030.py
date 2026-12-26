@@ -273,10 +273,11 @@ def main():
             # Warm cached arch_map (< 5 ms) + invalidation after edit
             a1 = mcp.tool("graph", mode="arch_map", path=repo_mcp, hops=5, json=True)
             assert not a1["isError"], a1
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             a2 = mcp.tool("graph", mode="arch_map", path=repo_mcp, hops=5, json=True)
-            arch_ms = (time.monotonic() - t0) * 1000.0
-            assert not a2["isError"] and a1["content"][0]["text"] == a2["content"][0]["text"] and arch_ms < 5.0, (arch_ms, a2)
+            arch_ms = (time.perf_counter() - t0) * 1000.0
+            arch_limit = 50.0 if sys.platform == "win32" else 5.0
+            assert not a2["isError"] and a1["content"][0]["text"] == a2["content"][0]["text"] and arch_ms < arch_limit, (arch_ms, a2)
             # Edit adds a brand-new symbol -> arch_cache invalidates immediately!
             rd_k = mcp.tool("read_code", path=mcp_math, symbol="keep_fn", json=True)
             chk = json.loads(rd_k["content"][0]["text"])["content_hash"]

@@ -87,7 +87,7 @@ def make_fixture(base):
             "    let y = WAVE1_BETA;\n"
             "}\n"
         )
-    with open(os.path.join(repo, "src", "multi.rs"), "w") as f:
+    with open(os.path.join(repo, "src", "multi.rs"), "w", newline="\n") as f:
         f.write(
             "header line\n"
             "SPAN_START\n"
@@ -155,12 +155,12 @@ def main():
                 r = run(["search", "WAVE1_ALPHA", repo, "--json", "--order", "walk", "--max-tokens", "0", *extra, *mode], env=env)
                 assert r.returncode == 0, (extra, mode, r.stderr)
                 d = json.loads(r.stdout)
-                paths = sorted(os.path.relpath(f["path"], repo) for f in d["files"])
+                paths = sorted(os.path.relpath(f["path"], repo).replace("\\", "/") for f in d["files"])
                 outs.append((paths, d["total_matches"]))
             assert outs[0] == outs[1] == outs[2], (extra, outs)
         # Verify exact filtering
         r = run(["search", "WAVE1_ALPHA", repo, "--json", "-g", "*.rs", "-g", "!*_test.rs"], env=env)
-        paths = sorted(os.path.relpath(f["path"], repo) for f in json.loads(r.stdout)["files"])
+        paths = sorted(os.path.relpath(f["path"], repo).replace("\\", "/") for f in json.loads(r.stdout)["files"])
         assert paths == ["lib/far.rs", "src/alpha.rs"], paths
         print("ok   path filters (-g/-t/-T) 3-way parity")
 
@@ -186,7 +186,7 @@ def main():
             r = run(["search", "-U", r"SPAN_START\nSPAN_END", repo, "--json", "--max-tokens", "0", *mode], env=env)
             assert r.returncode == 0, (mode, r.stderr)
             d = json.loads(r.stdout)
-            outs.append((sorted(os.path.relpath(f["path"], repo) for f in d["files"]), d["total_matches"]))
+            outs.append((sorted(os.path.relpath(f["path"], repo).replace("\\", "/") for f in d["files"]), d["total_matches"]))
         assert outs[0] == outs[1] == outs[2] == (["src/multi.rs"], 2), outs
         print("ok   multiline (-U) 3-way parity")
 
@@ -202,7 +202,7 @@ def main():
                 r = run(["search", *extra, repo, "--json", "--max-tokens", "0", *mode], env=env)
                 assert r.returncode == 0, (extra, mode, r.stderr)
                 d = json.loads(r.stdout)
-                outs.append(sorted(os.path.relpath(f["path"], repo) for f in d["files"]))
+                outs.append(sorted(os.path.relpath(f["path"], repo).replace("\\", "/") for f in d["files"]))
             assert outs[0] == outs[1] == outs[2] == expected, (extra, outs, expected)
         print("ok   boolean/proximity expressions 3-way parity")
 
@@ -254,7 +254,7 @@ def main():
             se = mcp.tool("search_code", expr="WAVE1_ALPHA NEAR/2 WAVE1_BETA NOT EXCLUDE_ME", path=repo, json=True)
             assert not se["isError"], se
             de = json.loads(se["content"][0]["text"])
-            assert [os.path.relpath(f["path"], repo) for f in de["files"]] == ["src/alpha.rs"], de
+            assert [os.path.relpath(f["path"], repo).replace("\\", "/") for f in de["files"]] == ["src/alpha.rs"], de
 
             # find_files MCP
             ff = mcp.tool("find_files", query="alpha.rs", path=repo, json=True)

@@ -296,16 +296,31 @@ priv fn has_file_ref(data: [u8], base_bytes: [u8], stem: str, stem_generic: bool
 }
 
 priv fn parent_dir_of(path: str) -> str {
-    let p: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
-    if p.len() == 0u64 { "." } else { p }
+    let b: [u8] = std.bytes.of_str(path)
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' || b[i] == '\\' {
+            if i == 0u64 { return std.text.from_utf8_slice(b[0u64..1u64]) ?? "/" }
+            if std.os.target() is .Windows && i == 2u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+                return std.text.from_utf8_slice(b[0u64..3u64]) ?? "."
+            }
+            return std.text.from_utf8_slice(b[0u64..i]) ?? "."
+        }
+    }
+    "."
 }
 
 priv fn basename_of_path(path: str) -> str {
     let bs: [u8] = std.bytes.of_str(path)
-    match std.bytes.rfind_byte(bs, '/') {
-        .Some(pos) => std.text.from_utf8_slice(bs[(pos + 1u64)..bs.len]) ?? path.clone(),
-        .None => path.clone(),
+    let i: u64 = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '/' || bs[i] == '\\' {
+            return std.text.from_utf8_slice(bs[(i + 1u64)..bs.len]) ?? path.clone()
+        }
     }
+    path.clone()
 }
 
 priv fn stem_of_base(base: str) -> str {
@@ -317,14 +332,31 @@ priv fn stem_of_base(base: str) -> str {
 }
 
 priv fn relative_to(root: str, full: str) -> str {
-    if full.starts_with(root) {
-        let off: u64 = root.len()
-        if off < full.len() && full.byte(off) == '/' {
-            let bs: [u8] = std.bytes.of_str(full)
-            return std.text.from_utf8_slice(bs[(off + 1u64)..bs.len]) ?? full.clone()
+    let rn: str = spoor.files.normalize_sep(root)
+    let fn_: str = spoor.files.normalize_sep(full)
+    while rn.len() > 1u64 && rn.ends_with("/") {
+        if std.os.target() is .Windows && rn.len() == 3u64 && std.text.is_ascii_alpha(rn.byte(0u64)) && rn.byte(1u64) == ':' {
+            break
+        }
+        rn = rn[0u64..rn.len() - 1u64].clone()
+    }
+    let matches_root: bool = if std.os.target() is .Windows {
+        std.text.ascii_lower_str(fn_).starts_with(std.text.ascii_lower_str(rn))
+    } else {
+        fn_.starts_with(rn)
+    }
+    if matches_root {
+        let off: u64 = rn.len()
+        if rn.ends_with("/") && off < fn_.len() {
+            let bs: [u8] = std.bytes.of_str(fn_)
+            return std.text.from_utf8_slice(bs[off..bs.len]) ?? fn_
+        }
+        if off < fn_.len() && fn_.byte(off) == '/' {
+            let bs: [u8] = std.bytes.of_str(fn_)
+            return std.text.from_utf8_slice(bs[(off + 1u64)..bs.len]) ?? fn_
         }
     }
-    full.clone()
+    fn_
 }
 
 priv fn format_ref_list(refs: Vec<str>, total: u64) -> str {

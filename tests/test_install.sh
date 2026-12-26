@@ -31,7 +31,7 @@ sha256_of() {
 mkdir -p "$WORK/stage"
 cp "$BIN" "$WORK/stage/spoor"
 chmod 0755 "$WORK/stage/spoor"
-GOOD_ARCHIVE="$WORK/spoor-0.3.0-test.tar.gz"
+GOOD_ARCHIVE="$WORK/spoor-0.3.1-test.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$GOOD_ARCHIVE" -C "$WORK/stage" spoor
 GOOD_HASH=$(sha256_of "$GOOD_ARCHIVE")
 GOOD_SUMS="$WORK/SHA256SUMS.txt"
@@ -41,7 +41,7 @@ printf '%s  %s\n' "$GOOD_HASH" "$(basename -- "$GOOD_ARCHIVE")" > "$GOOD_SUMS"
 DEST1="$WORK/bin1"
 if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST1" >/dev/null 2>&1 \
    && [ -x "$DEST1/spoor" ] \
-   && [ "$("$DEST1/spoor" --version)" = "spoor 0.3.0" ] \
+   && [ "$("$DEST1/spoor" --version)" = "spoor 0.3.1" ] \
    && [ -z "$(ls -A "$DEST1" | grep '^\.spoor\.' || true)" ]; then
   pass "happy path install"
 else
@@ -52,7 +52,7 @@ fi
 printf '#!/bin/sh\necho old\n' > "$DEST1/spoor"
 chmod 0755 "$DEST1/spoor"
 if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST1" >/dev/null 2>&1 \
-   && [ "$("$DEST1/spoor" --version)" = "spoor 0.3.0" ] \
+   && [ "$("$DEST1/spoor" --version)" = "spoor 0.3.1" ] \
    && [ -z "$(ls -A "$DEST1" | grep '^\.spoor\.' || true)" ]; then
   pass "re-install over existing binary"
 else
@@ -167,7 +167,7 @@ fi
 DEST10="$WORK/envbin"
 if SPOOR_INSTALL_DIR="$DEST10" sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" >/dev/null 2>&1 \
    && [ -x "$DEST10/spoor" ] \
-   && [ "$("$DEST10/spoor" --version)" = "spoor 0.3.0" ]; then
+   && [ "$("$DEST10/spoor" --version)" = "spoor 0.3.1" ]; then
   pass "SPOOR_INSTALL_DIR respected"
 else
   fail "SPOOR_INSTALL_DIR respected"
@@ -264,13 +264,13 @@ else
 fi
 
 # 16. Archive filename with ':' installs cleanly without GNU tar remote-host exec.
-COLON_ARCHIVE="$WORK/spoor:0.3.0.tar.gz"
+COLON_ARCHIVE="$WORK/spoor:0.3.1.tar.gz"
 cp -- "$GOOD_ARCHIVE" "$COLON_ARCHIVE"
 COLON_SUMS="$WORK/colon.sums"
 printf '%s  %s\n' "$GOOD_HASH" "$(basename -- "$COLON_ARCHIVE")" > "$COLON_SUMS"
 DEST16="$WORK/bin16"
 if sh "$INSTALLER" --archive "$COLON_ARCHIVE" --checksums "$COLON_SUMS" --dir "$DEST16" >/dev/null 2>&1 \
-   && [ "$("$DEST16/spoor" --version)" = "spoor 0.3.0" ]; then
+   && [ "$("$DEST16/spoor" --version)" = "spoor 0.3.1" ]; then
   pass "colon in archive filename handled safely"
 else
   fail "colon in archive filename handled safely"
@@ -283,7 +283,7 @@ DASH_SUMS="$WORK/dash.sums"
 printf '%s  %s\n' "$GOOD_HASH" "$(basename -- "$DASH_ARCHIVE")" > "$DASH_SUMS"
 DEST17="$WORK/bin17"
 if sh "$INSTALLER" --archive "$DASH_ARCHIVE" --checksums "$DASH_SUMS" --dir "$DEST17" >/dev/null 2>&1 \
-   && [ "$("$DEST17/spoor" --version)" = "spoor 0.3.0" ]; then
+   && [ "$("$DEST17/spoor" --version)" = "spoor 0.3.1" ]; then
   pass "leading-dash archive filename handled safely"
 else
   fail "leading-dash archive filename handled safely"
@@ -296,7 +296,7 @@ printf 'keep-me\n' > "$WORK/sentinel"
 ln -s "$WORK/sentinel" "$DEST18/spoor"
 if sh "$INSTALLER" --archive "$GOOD_ARCHIVE" --checksums "$GOOD_SUMS" --dir "$DEST18" >/dev/null 2>&1 \
    && [ ! -L "$DEST18/spoor" ] \
-   && [ "$("$DEST18/spoor" --version)" = "spoor 0.3.0" ] \
+   && [ "$("$DEST18/spoor" --version)" = "spoor 0.3.1" ] \
    && [ "$(cat "$WORK/sentinel")" = "keep-me" ]; then
   pass "existing symlink destination replaced without touching target"
 else

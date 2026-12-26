@@ -373,7 +373,7 @@ export default { id: "spoor", server, setup };
 
 // source: integrations/hermes/plugin.yaml
 pub const HERMES_PLUGIN_YAML: str = r#"name: spoor
-version: 0.3.0
+version: 0.3.1
 description: Indexed code search integration for Hermes Agent (search/glob/find/fd redirection, advisory Dangling Reference checks, and non-mutating session-start daemon warm-up)
 provides_hooks:
   - pre_tool_call

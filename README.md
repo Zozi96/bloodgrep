@@ -11,7 +11,7 @@
 One binary, written in [Blood](https://github.com/anomalyco/blood).
 
 <p>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-dc1f3a?style=flat-square&labelColor=1a1717" alt="version 0.3.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.1-dc1f3a?style=flat-square&labelColor=1a1717" alt="version 0.3.1"></a>
   <a href="#mcp"><img src="https://img.shields.io/badge/MCP-7%20tools-dc1f3a?style=flat-square&labelColor=1a1717" alt="7 MCP tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/agents-6%20native-dc1f3a?style=flat-square&labelColor=1a1717" alt="6 native coding agents"></a>
   <a href="#status--current-limits"><img src="https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x64%2Farm64-dc1f3a?style=flat-square&labelColor=1a1717" alt="macOS arm64, Linux x64 and arm64"></a>
@@ -49,8 +49,8 @@ The installer downloads the latest release for **macOS arm64**, **Linux x86-64**
 <br>
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh -s -- --version 0.3.0 --dir /usr/local/bin --no-setup
-# or: SPOOR_VERSION=0.3.0 SPOOR_INSTALL_DIR=/usr/local/bin SPOOR_NO_SETUP=1
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh -s -- --version 0.3.1 --dir /usr/local/bin --no-setup
+# or: SPOOR_VERSION=0.3.1 SPOOR_INSTALL_DIR=/usr/local/bin SPOOR_NO_SETUP=1
 ```
 
 </details>

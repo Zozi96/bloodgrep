@@ -100,7 +100,7 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
     lines: [
       {code: 'Package {'},
       {code: '    name: "spoor"'},
-      {code: '    version: "0.3.0"'},
+      {code: '    version: "0.3.1"'},
       {code: '    entry: "spoor.main"'},
       {code: '    ffi: Ffi { symbols: ["mallopt", "setsockopt"] }'},
       {code: '    deps: ['},

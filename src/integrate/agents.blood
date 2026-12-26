@@ -710,7 +710,7 @@ priv fn install_agent(agent: str, scope: str, project_dir: str, bin_path: str, d
             // The local plugin only brings the skill: the server and the hooks
             // are in the user files above, and twice would run them twice.
             let cmanifest: str = "$cplugin/.cursor-plugin/plugin.json"
-            let cplugin_json: str = "{\n  \"name\": \"spoor\",\n  \"version\": \"0.3.0\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\"\n}\n"
+            let cplugin_json: str = "{\n  \"name\": \"spoor\",\n  \"version\": \"0.3.1\",\n  \"description\": \"Indexed code search built for agents\",\n  \"skills\": \"skills\"\n}\n"
             write_file(cmanifest, cplugin_json, dry_run)?
             record_unique(mut entry.files, cmanifest)
             record_unique(mut entry.dirs, "$cplugin/.cursor-plugin")

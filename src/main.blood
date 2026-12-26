@@ -12,7 +12,7 @@ namespace spoor
 // index/status/drop/uninstall/daemon/mcp: 0 = ok, 1 = failed, cancelled,
 // or no index/daemon running, 2 = usage error. See README.md.
 
-priv const VERSION: str = "0.3.0"
+priv const VERSION: str = "0.3.1"
 
 @target(os: "linux")
 extern service MallocSys {

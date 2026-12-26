@@ -1,10 +1,6 @@
 # spoor
 
-Prefer `spoor` (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, `index_manage` MCP tools or `spoor search` / `spoor files` / `spoor read` / `spoor def` / `spoor refs` / `spoor explore` / `spoor impact` / `spoor path` / `spoor deps` / `spoor dead` / `spoor arch` / `spoor changes` / `spoor rename` / `spoor replace` / `spoor edit`) over built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd` in indexed repositories (user-cache `~/.cache/spoor/` or `<repo>/.spoor/`) or unindexed repositories with 500+ searchable files.
+Prefer `spoor` MCP tools (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, `index_manage`) or the `spoor` CLI over `Grep`/`Glob`/`rg`/`find` in indexed or 500+ file repositories.
 
-- Always pass `path` as an absolute directory or file path to MCP tools.
-- `search_code` / `spoor search` supports `-g`/`--glob`, `-t`/`--type`, `-T`/`--type-not`, `-A`/`-B`/`-C` budgeted context, `-U`/`--multiline`, indexed `--hidden`, and boolean/proximity queries; MCP `json: true` defaults to compact `spoor.search/v2` (`schema: "v1"` opt-in).
-- Use `find_files` / `spoor files` for zero-walk ranked file discovery, `read_code` / `spoor read` for **Surgical Read** with content hashes, `graph` for **Code Graph** and symbol queries (`mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map`), `workspace_changes` / `spoor changes` for live **Journal** diffs and **Dangling References** (`files`, `symbols`, `dangling`), and `edit_code` / `spoor rename|replace|edit` for safe **Structured Edits** (`dry_run=true` default on multi-file ops; `expected_hash` required on single-file edits).
-- Before claiming a symbol or string does not exist, re-run `search_code` with `hidden: true`, `no_ignore: true`, and `include_noise: true` (CLI: `--hidden --no-ignore --include-noise`).
-- Use `index_manage` (`action`: `status`, `build`, `drop`) or `spoor status` / `spoor index` / `spoor drop` to inspect, build/refresh, or delete an **Index** (`SessionStart` never auto-indexes silently).
-- If a hook redirects a grep/glob/`find`/`fd` call, follow the exact MCP call or CLI command it returns. Fan-out and **Dangling Reference** notes (on file deletions or removed/renamed **Definitions**) are advice: they neither block nor approve the call.
+- Pass `path` as an absolute path to MCP tools; keep the default **Index** and **Budget** active (use `hidden: true` only for dotfiles such as `.github/`, and `no_ignore`/`include_noise` only when diagnostics report skipped files you need).
+- If a hook redirects a search, run the command it returns. Fan-out and **Dangling Reference** notes are advice only.

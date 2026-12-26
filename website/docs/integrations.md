@@ -59,7 +59,9 @@ equivalent, and searches of ignored or generated folders run as they are.
   until then the hook leaves searches with `Grep`. To allow the five tools
   that only read, run `spoor setup --agent claude --allow-tools`.
   `Read(...)` deny rules do not apply to MCP tools, so spoor could then
-  read a file that such a rule protects.
+  read a file that such a rule protects. With `--scope project`, Claude Code
+  applies project `permissions.allow` only after you trust the workspace
+  (for headless `claude -p`, pass `--allowedTools` or use user scope).
 - **Codex** skips new hooks until you approve them in `/hooks`.
 - **Hermes Agent** loads plugins from a project only with
   `HERMES_ENABLE_PROJECT_PLUGINS=1`.

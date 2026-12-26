@@ -403,6 +403,9 @@ priv fn pending_steps(agent: str, scope: str, project_dir: str) -> Vec<str> need
     if agent == "claude" && !spoor.hook.claude_rules_allow("search_code", project_dir) {
         out.push("claude: searches stay with Grep until spoor may run without asking; allow its five read-only tools with `spoor setup --agent claude --allow-tools`")
     }
+    if agent == "claude" && scope == "project" && spoor.hook.claude_rules_allow("search_code", project_dir) {
+        out.push("claude: project-scoped permissions.allow applies only after Claude Code trusts this workspace; for headless `claude -p`, pass `--allowedTools` or use user scope")
+    }
     if agent == "codex" {
         let hooks_path: str = if scope == "project" { "$project_dir/.codex/hooks.json" } else { "${codex_home()}/hooks.json" }
         if !plugin_enabled(agent, project_dir) && !read_text_or_empty("${codex_home()}/config.toml").contains("$hooks_path:pre_tool_use") {

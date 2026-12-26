@@ -345,7 +345,7 @@ def test_claude_permissions_plugin_and_config_dir(bin_path):
         assert hook(bin_path, env, "claude", {**ask, "permission_mode": "bypassPermissions"}) is not None
 
         res = run([bin_path, "setup", "--agent", "claude", "--allow-tools"], env=env)
-        assert res.returncode == 0 and "stay with Grep" not in res.stdout, res.stdout + res.stderr
+        assert res.returncode == 0 and "stay with Grep" not in res.stdout and "trusts this workspace" not in res.stdout, res.stdout + res.stderr
         allow = json.loads(settings.read_text())["permissions"]["allow"]
         assert "Bash(ls *)" in allow and "mcp__spoor__search_code" in allow and len(allow) == 6, allow
         assert not any("edit_code" in r or "index_manage" in r for r in allow), allow
@@ -409,6 +409,10 @@ def test_opencode_v1_and_project_scope(bin_path):
         assert "<!-- spoor:start -->" in (proj / "AGENTS.md").read_text()
         doc_p = run([bin_path, "doctor", "--agent", "grok,hermes,claude", "--scope", "project", "--dir", str(proj)], env=env)
         assert doc_p.returncode == 0, doc_p.stdout + doc_p.stderr
+        res_allow = run([bin_path, "setup", "--agent", "claude", "--scope", "project", "--dir", str(proj), "--allow-tools"], env=env)
+        assert res_allow.returncode == 0 and "trusts this workspace" in res_allow.stdout and "--allowedTools" in res_allow.stdout, res_allow.stdout + res_allow.stderr
+        doc_allow = run([bin_path, "doctor", "--agent", "claude", "--scope", "project", "--dir", str(proj)], env=env)
+        assert doc_allow.returncode == 0 and "trusts this workspace" in doc_allow.stdout and "--allowedTools" in doc_allow.stdout, doc_allow.stdout + doc_allow.stderr
         assert run([bin_path, "setup", "--scope", "project", "--dir", str(proj), "--remove"], env=env).returncode == 0
         print("ok   OpenCode V1 preservation and project-scope setup/doctor/remove work")
 

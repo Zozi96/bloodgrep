@@ -130,7 +130,7 @@ These are skipped by default (in normal text output, the `scope:` line shows whi
 
 A search that finds nothing counts what it skipped for each of these reasons (`"skipped"` in JSON; a file can count for several), files of the repo outside `<path>` (`outside_path`), and files it could not read. No count for a reason means that nothing was skipped for it, so there is no need to search again with that option. The exception is `"partial":true` (in text, `time ran out`): then counts can be too low or missing.
 
-Otherwise, repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). Naming a hidden or noise folder as `path` is not enough in an indexed repo: a search of `/repo/.github` needs `hidden: true`, one of `/repo/bin` needs `include_noise: true`, and one of a folder that git ignores needs `no_ignore: true`. The same goes for a single file.
+Keep the default **Index** and **Budget** on your first search: do **not** pass `--no-ignore` / `no_ignore: true` or `--include-noise` / `include_noise: true` preemptively, because both force a full **Scan** instead of using the **Index**. Only add each option that `"skipped"` reports when you actually need those skipped files (or when explicitly targeting a hidden, ignored, or noise path — naming `/repo/.github` still needs `hidden: true`, `/repo/bin` needs `include_noise: true`, and a git-ignored path needs `no_ignore: true`, including for a single file). Note that `hidden: true` uses a `BGIDX002` **Index** directly without falling back to **Scan**.
 
 ## Index
 
@@ -187,7 +187,7 @@ Hooks activate in any indexed repository or unindexed repository with 500+ searc
 
 Setup prints the steps that only the user can take. Pass them on, and do not take them yourself:
 
-- **Claude Code** asks before each spoor call until a rule allows it, and until then the hook leaves searches with `Grep`. `--allow-tools` adds that rule for `search_code`, `find_files`, `read_code`, `graph` and `workspace_changes`. Ask the user first: `Read(...)` deny rules do not apply to MCP tools, so spoor could then read a file that such a rule protects.
+- **Claude Code** asks before each spoor call until a rule allows it, and until then the hook leaves searches with `Grep`. `--allow-tools` adds that rule for `search_code`, `find_files`, `read_code`, `graph` and `workspace_changes`. Ask the user first: `Read(...)` deny rules do not apply to MCP tools, so spoor could then read a file that such a rule protects. With `--scope project`, Claude Code applies project `permissions.allow` only after you trust the workspace (for headless `claude -p`, pass `--allowedTools` or use user scope).
 - **Codex** skips new hooks until the user approves them in `/hooks`.
 - **Hermes Agent** loads plugins from a project only with `HERMES_ENABLE_PROJECT_PLUGINS=1`.
 
@@ -229,14 +229,10 @@ spoor uninstall --keep-integrations    # remove only the binary and symlinks
 // source: integrations/antigravity/rules/AGENTS.md
 pub const RULE_MD: str = r#"# spoor
 
-Prefer `spoor` (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, `index_manage` MCP tools or `spoor search` / `spoor files` / `spoor read` / `spoor def` / `spoor refs` / `spoor explore` / `spoor impact` / `spoor path` / `spoor deps` / `spoor dead` / `spoor arch` / `spoor changes` / `spoor rename` / `spoor replace` / `spoor edit`) over built-in `Grep`/`Glob` or shell `rg`/`grep`/`git grep`/`find`/`fd` in indexed repositories (user-cache `~/.cache/spoor/` or `<repo>/.spoor/`) or unindexed repositories with 500+ searchable files.
+Prefer `spoor` MCP tools (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`, `edit_code`, `index_manage`) or the `spoor` CLI over `Grep`/`Glob`/`rg`/`find` in indexed or 500+ file repositories.
 
-- Always pass `path` as an absolute directory or file path to MCP tools.
-- `search_code` / `spoor search` supports `-g`/`--glob`, `-t`/`--type`, `-T`/`--type-not`, `-A`/`-B`/`-C` budgeted context, `-U`/`--multiline`, indexed `--hidden`, and boolean/proximity queries; MCP `json: true` defaults to compact `spoor.search/v2` (`schema: "v1"` opt-in).
-- Use `find_files` / `spoor files` for zero-walk ranked file discovery, `read_code` / `spoor read` for **Surgical Read** with content hashes, `graph` for **Code Graph** and symbol queries (`mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map`), `workspace_changes` / `spoor changes` for live **Journal** diffs and **Dangling References** (`files`, `symbols`, `dangling`), and `edit_code` / `spoor rename|replace|edit` for safe **Structured Edits** (`dry_run=true` default on multi-file ops; `expected_hash` required on single-file edits).
-- Before claiming a symbol or string does not exist, re-run `search_code` with `hidden: true`, `no_ignore: true`, and `include_noise: true` (CLI: `--hidden --no-ignore --include-noise`).
-- Use `index_manage` (`action`: `status`, `build`, `drop`) or `spoor status` / `spoor index` / `spoor drop` to inspect, build/refresh, or delete an **Index** (`SessionStart` never auto-indexes silently).
-- If a hook redirects a grep/glob/`find`/`fd` call, follow the exact MCP call or CLI command it returns. Fan-out and **Dangling Reference** notes (on file deletions or removed/renamed **Definitions**) are advice: they neither block nor approve the call.
+- Pass `path` as an absolute path to MCP tools; keep the default **Index** and **Budget** active (use `hidden: true` only for dotfiles such as `.github/`, and `no_ignore`/`include_noise` only when diagnostics report skipped files you need).
+- If a hook redirects a search, run the command it returns. Fan-out and **Dangling Reference** notes are advice only.
 "#
 
 // source: integrations/antigravity/plugin.json

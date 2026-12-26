@@ -121,42 +121,6 @@
       "prompt": "Rename the `BasicAuth` type to `BasicCredentials` in this repository. Don't keep the old name as a type alias."
     },
     {
-      "id": "xrepo-prom-alert-status",
-      "family": "same-lang-import",
-      "upstream": "prom-common",
-      "linked": ["alertmanager"],
-      "kind": "rename",
-      "style": "compound",
-      "old": ["AlertStatus"],
-      "new": "AlertState",
-      "defined": ["model/alert.go", "type {} string"],
-      "prompt": "Add a brief Go doc comment above `AlertStatus` in `model/alert.go` describing `AlertFiring` and `AlertResolved`, and rename `AlertStatus` to `AlertState` in this repository without keeping a type alias."
-    },
-    {
-      "id": "xrepo-prom-new-encoder",
-      "family": "same-lang-import",
-      "upstream": "prom-common",
-      "linked": ["alertmanager"],
-      "kind": "rename",
-      "style": "compound",
-      "old": ["NewEncoder"],
-      "new": "CreateEncoder",
-      "defined": ["expfmt/encode.go", "func {}("],
-      "prompt": "Update the doc comment for `NewEncoder` in `expfmt/encode.go` to remove the redundant note about `Close` applying only to future releases while keeping its OpenMetrics usage example accurate, and rename `NewEncoder` to `CreateEncoder` in this repository with no wrapper."
-    },
-    {
-      "id": "xrepo-prom-new-decoder",
-      "family": "same-lang-import",
-      "upstream": "prom-common",
-      "linked": ["alertmanager"],
-      "kind": "rename",
-      "style": "compound",
-      "old": ["NewDecoder"],
-      "new": "CreateDecoder",
-      "defined": ["expfmt/decode.go", "func {}("],
-      "prompt": "Fix the `raditional Prometheues` typo in the doc comment for `NewDecoder` in `expfmt/decode.go`, and rename `NewDecoder` to `CreateDecoder` in this repository without keeping a compatibility wrapper."
-    },
-    {
       "id": "xrepo-meili-master-key",
       "family": "polyglot-env-config",
       "upstream": "meilisearch",

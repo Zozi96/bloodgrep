@@ -72,7 +72,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer spoor over built-in/shell grep or glob in indexed or 500+ file repos. Always pass absolute path. Tools: search_code (regex/text/expr; json defaults to v2, schema='v1' legacy), find_files (RAM file finder), read_code (Surgical Read + hashes), graph (explore|def|refs|callers|callees|impact|call_path|file_deps|dead_code|arch_map), workspace_changes (files|symbols|dangling), edit_code (rename_symbol|batch_replace|edit_symbol|insert_after_symbol), index_manage (status|build|drop). Before claiming absence, retry search_code with hidden=true, no_ignore=true, include_noise=true. In subagents pass a distinct session or seen='full'.")
+    w.field_str("instructions", "Prefer search_code, find_files, read_code, and graph over grep/glob in indexed or 500+ file repos. Always pass absolute path. Keep default Index and Budget; use hidden=true only for dotfiles and no_ignore/include_noise only when diagnostics report skipped files you need. In subagents pass a distinct session or seen='full'.")
     w.end_object()
     sent(move w)
 }
@@ -148,48 +148,33 @@ priv fn tools(id: std.json.Value) -> str {
     // 1. search_code
     w.begin_object()
     w.field_str("name", "search_code")
-    w.field_str("description", "Indexed trigram + regex/SIMD code search with Budget, ranking, Session memory, and compact JSON v2 (schema='v1' legacy).")
+    w.field_str("description", "Indexed code search with Budget, ranking, and Session memory.")
     write_annotations(mut w, true, false, true)
     let search_props: Vec<(str, str, str)> = [
-        ("pattern", "string", "Regex or literal (omit if expr set)"),
-        ("path", "string", "Root dir or file"),
-        ("fixed", "boolean", "Literal match"),
+        ("pattern", "string", "Regex or literal"),
+        ("path", "string", "Absolute dir or file"),
+        ("fixed", "boolean", "Literal"),
         ("ignore_case", "boolean", ""),
-        ("word", "boolean", "Whole word"),
-        ("multiline", "boolean", "-U multiline"),
-        ("globs", "array", "Include/!exclude globs"),
-        ("types", "array", "Include types"),
-        ("types_not", "array", "Exclude types"),
-        ("before_context", "integer", "-B lines"),
-        ("after_context", "integer", "-A lines"),
-        ("context", "integer", "-C lines"),
-        ("must", "array", "--and terms"),
-        ("must_not", "array", "--not terms"),
-        ("near_lines", "integer", "--near distance"),
-        ("expr", "string", "AND/NOT/NEAR/N query"),
+        ("word", "boolean", ""),
+        ("multiline", "boolean", ""),
+        ("globs", "array", "Include/!exclude"),
+        ("types", "array", ""),
+        ("types_not", "array", ""),
+        ("context", "integer", "±lines"),
+        ("expr", "string", "AND/NOT/NEAR/N"),
         ("budget", "integer", "Tokens (2000, 0=all)"),
-        ("max_per_file", "integer", "Lines/file (5, 0=all)"),
         ("max_files", "integer", "Files (30, 0=all)"),
-        ("max_line_chars", "integer", "Clip chars (180, 0=off)"),
+        ("max_per_file", "integer", "Lines/file (5, 0=all)"),
         ("files_only", "boolean", "Paths + counts"),
         ("files_with_matches", "boolean", "Paths only"),
-        ("hidden", "boolean", ""),
-        ("no_ignore", "boolean", "Forces scan"),
-        ("include_noise", "boolean", "Forces scan"),
-        ("scan", "boolean", "Bypass index"),
-        ("index", "boolean", "Force index"),
-        ("no_daemon", "boolean", ""),
-        ("fresh", "boolean", "Disk freshness check"),
-        ("json", "boolean", "JSON (v2 default)"),
-        ("schema", "string", "v2|v1"),
-        ("cursor", "string", "Next page or rollup group"),
-        ("order", "string", "ranked|walk|recent"),
-        ("overview", "string", "auto|on|off"),
-        ("also", "array", "Up to 9 extra queries"),
-        ("modified_since", "string", "Age (2h,3d) or UTC"),
-        ("changed_this_session", "boolean", ""),
+        ("hidden", "boolean", "Dotfiles"),
+        ("no_ignore", "boolean", "Ignored; scans"),
+        ("include_noise", "boolean", "Generated/vendor; scans"),
+        ("cursor", "string", "Next page/rollup"),
+        ("also", "array", "Extra queries"),
+        ("json", "boolean", ""),
+        ("session", "string", ""),
         ("seen", "string", "refs|delta|full"),
-        ("session", "string", "Session name"),
     ]
     write_props(mut w, search_props, [])
     w.end_object()
@@ -197,22 +182,17 @@ priv fn tools(id: std.json.Value) -> str {
     // 2. find_files
     w.begin_object()
     w.field_str("name", "find_files")
-    w.field_str("description", "Zero-walk file discovery from daemon RAM (walk fallback), ranked by recency/depth/size.")
+    w.field_str("description", "Zero-walk file discovery from daemon RAM.")
     write_annotations(mut w, true, false, true)
     let files_props: Vec<(str, str, str)> = [
-        ("query", "string", "Name/path/fuzzy query"),
-        ("path", "string", "Root dir"),
-        ("globs", "array", "Include/!exclude globs"),
+        ("query", "string", "Name/path/fuzzy"),
+        ("path", "string", "Absolute dir"),
+        ("globs", "array", "Include/!exclude"),
         ("types", "array", ""),
         ("types_not", "array", ""),
-        ("hidden", "boolean", ""),
-        ("no_ignore", "boolean", "Forces walk"),
-        ("include_noise", "boolean", "Forces walk"),
-        ("scan", "boolean", "Force walk"),
-        ("no_daemon", "boolean", ""),
-        ("budget", "integer", "Tokens (2000, 0=all)"),
+        ("hidden", "boolean", "Dotfiles"),
         ("max_files", "integer", "Files (50, 0=all)"),
-        ("json", "boolean", "spoor.files/v1"),
+        ("json", "boolean", ""),
     ]
     write_props(mut w, files_props, [])
     w.end_object()
@@ -220,18 +200,16 @@ priv fn tools(id: std.json.Value) -> str {
     // 3. read_code
     w.begin_object()
     w.field_str("name", "read_code")
-    w.field_str("description", "Surgical Read (range, anchor window, enclosing, symbol, or outline) with FNV-1a hashes and Session memory.")
+    w.field_str("description", "Surgical Read with content hashes and Session memory.")
     write_annotations(mut w, true, false, true)
     let read_props: Vec<(str, str, str)> = [
         ("path", "string", "<file>[#L10[-L25]|:10-25]"),
-        ("context", "integer", "Anchor ±lines (5)"),
-        ("enclosing", "boolean", "Expand to definition"),
-        ("symbol", "string", "Named symbol/Class.method"),
-        ("outline", "boolean", "List file definitions"),
+        ("context", "integer", "±lines (5)"),
+        ("enclosing", "boolean", "Enclosing def"),
+        ("symbol", "string", "Symbol/Class.method"),
+        ("outline", "boolean", "File definitions"),
         ("budget", "integer", "Tokens (2000, 0=all)"),
-        ("max_line_chars", "integer", "Clip chars (200, 0=off)"),
-        ("no_daemon", "boolean", ""),
-        ("json", "boolean", "spoor.read/v1"),
+        ("json", "boolean", ""),
         ("session", "string", ""),
         ("seen", "string", "refs|delta|full"),
     ]
@@ -241,32 +219,19 @@ priv fn tools(id: std.json.Value) -> str {
     // 4. graph
     w.begin_object()
     w.field_str("name", "graph")
-    w.field_str("description", "Code Graph + symbol queries (0 LLM tokens, explicit Edge Confidence): explore, def, refs, callers, callees, impact, call_path, file_deps, dead_code, arch_map.")
+    w.field_str("description", "Code Graph and symbol queries with Edge Confidence.")
     write_annotations(mut w, true, false, true)
     let graph_props: Vec<(str, str, str)> = [
         ("mode", "string", "explore|def|refs|callers|callees|impact|call_path|file_deps|dead_code|arch_map"),
-        ("path", "string", "Root dir or file"),
+        ("path", "string", "Absolute dir or file"),
         ("target", "string", "Symbol, file, or prefix"),
         ("to", "string", "Target for call_path"),
         ("deps_mode", "string", "importers|dependencies|cycles|all"),
         ("hops", "integer", "Hops/depth/top_k"),
-        ("changed", "boolean", "Seed impact from Journal"),
-        ("outline", "boolean", "File outline (mode=def)"),
-        ("budget", "integer", "Tokens (explore 1000, else 2000)"),
-        ("max_per_file", "integer", "Items/file (5, 0=all)"),
-        ("max_files", "integer", "Files (30, 0=all)"),
-        ("max_line_chars", "integer", "Clip chars (180, 0=off)"),
-        ("hidden", "boolean", ""),
-        ("no_ignore", "boolean", ""),
-        ("include_noise", "boolean", ""),
-        ("scan", "boolean", "Bypass index/graph"),
-        ("index", "boolean", "Force index"),
-        ("no_daemon", "boolean", ""),
-        ("fresh", "boolean", ""),
-        ("cursor", "string", "Next page (mode=def)"),
-        ("overview", "string", "auto|on|off"),
-        ("session", "string", "Enables Memory view"),
-        ("seen", "string", "refs|delta|full"),
+        ("changed", "boolean", "Seed from Journal"),
+        ("outline", "boolean", "File outline (def)"),
+        ("budget", "integer", "Tokens"),
+        ("cursor", "string", "Next page (def)"),
         ("json", "boolean", ""),
     ]
     write_props(mut w, graph_props, ["mode"])
@@ -275,16 +240,14 @@ priv fn tools(id: std.json.Value) -> str {
     // 5. workspace_changes
     w.begin_object()
     w.field_str("name", "workspace_changes")
-    w.field_str("description", "Live Journal changes: added/modified/deleted files, symbol diffs, or Dangling References.")
+    w.field_str("description", "Live Journal changes and Dangling References.")
     write_annotations(mut w, true, false, true)
     let changes_props: Vec<(str, str, str)> = [
         ("mode", "string", "files|symbols|dangling"),
-        ("path", "string", "Root dir"),
-        ("since_ms", "integer", "Epoch ms filter (0=all)"),
-        ("deleted", "array", "Deleted rel paths (dangling)"),
-        ("removed_defs", "array", "Removed defs (dangling; default: found)"),
-        ("budget", "integer", "Tokens (2000, 0=all)"),
-        ("no_daemon", "boolean", ""),
+        ("path", "string", "Absolute dir"),
+        ("since_ms", "integer", "Epoch ms (0=all)"),
+        ("deleted", "array", "Deleted paths"),
+        ("removed_defs", "array", "Removed defs"),
         ("json", "boolean", ""),
     ]
     write_props(mut w, changes_props, [])
@@ -293,28 +256,24 @@ priv fn tools(id: std.json.Value) -> str {
     // 6. edit_code
     w.begin_object()
     w.field_str("name", "edit_code")
-    w.field_str("description", "Structured Edits with tiered safety (multi-file defaults dry_run=true; single-file requires expected_hash), rollback, and post-edit Dangling Reference check.")
+    w.field_str("description", "Structured Edits (multi-file defaults dry_run=true; single-file needs expected_hash).")
     write_annotations(mut w, false, true, false)
     let edit_props: Vec<(str, str, str)> = [
         ("op", "string", "rename_symbol|batch_replace|edit_symbol|insert_after_symbol"),
-        ("path", "string", "Root dir or scope"),
-        ("old_name", "string", "rename_symbol source"),
-        ("new_name", "string", "rename_symbol target"),
-        ("pattern", "string", "batch_replace pattern"),
-        ("replacement", "string", "batch_replace text"),
-        ("fixed", "boolean", "Literal pattern"),
-        ("globs", "array", "Include/!exclude globs"),
-        ("types", "array", ""),
-        ("types_not", "array", ""),
+        ("path", "string", "Scope dir"),
+        ("old_name", "string", ""),
+        ("new_name", "string", ""),
+        ("pattern", "string", ""),
+        ("replacement", "string", ""),
+        ("fixed", "boolean", ""),
+        ("globs", "array", "Include/!exclude"),
         ("file", "string", "Single-file target"),
-        ("symbol", "string", "Target definition"),
-        ("new_body", "string", "Replacement body"),
-        ("content", "string", "Inserted content"),
-        ("expected_hash", "string", "Hash from read_code"),
-        ("include_strings", "boolean", ""),
-        ("include_comments", "boolean", ""),
-        ("dry_run", "boolean", "Return Edit Plan"),
-        ("confirm", "boolean", "Confirm multi-file apply"),
+        ("symbol", "string", ""),
+        ("new_body", "string", ""),
+        ("content", "string", ""),
+        ("expected_hash", "string", "From read_code"),
+        ("dry_run", "boolean", "Preview Edit Plan"),
+        ("confirm", "boolean", "Apply multi-file"),
         ("json", "boolean", ""),
     ]
     write_props(mut w, edit_props, ["op"])
@@ -323,14 +282,13 @@ priv fn tools(id: std.json.Value) -> str {
     // 7. index_manage
     w.begin_object()
     w.field_str("name", "index_manage")
-    w.field_str("description", "Inspect, build/refresh, or drop the spoor Index (user cache by default, local=true for <repo>/.spoor/).")
+    w.field_str("description", "Inspect, build, or drop a spoor Index.")
     write_annotations(mut w, false, true, true)
     let manage_props: Vec<(str, str, str)> = [
         ("action", "string", "status|build|drop"),
         ("path", "string", "Repo root"),
-        ("rebuild", "boolean", "Full rebuild (build)"),
-        ("no_daemon", "boolean", "Skip daemon (build)"),
-        ("local", "boolean", "Use <repo>/.spoor/ (build)"),
+        ("rebuild", "boolean", "Full rebuild"),
+        ("local", "boolean", "Use <repo>/.spoor/"),
     ]
     write_props(mut w, manage_props, ["action"])
     w.end_object()

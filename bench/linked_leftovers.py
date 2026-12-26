@@ -14,7 +14,9 @@ Arms:
                with no per-change audit instruction
   stock-blind  no CLAUDE.md
 
-Pre-registered decision gate on `stock-aware` (20 tasks):
+Pre-registered decision gate on `stock-aware` (20 tasks originally; 17 real
+downstream tasks after the #29 audit removed 3 alertmanager homonym tasks and
+excluded generated `dist/`/`build/` artifacts):
   >= 25% missing >= 1 sibling file  problem is real, justifies #29
   < 15% missing >= 1 sibling file   CLAUDE.md + rg already solves it, drop #29
   15% to 25%                        borderline, examine compound vs direct
@@ -44,6 +46,7 @@ sys.path.insert(0, HERE)
 import leftovers as L  # noqa: E402
 
 ARMS = ("stock-aware", "stock-hint", "stock-blind")
+GENERATED_DIRS = frozenset({"dist", "build"})
 GATE_HIGH = 0.25
 GATE_LOW = 0.15
 
@@ -53,13 +56,17 @@ def load_linked():
         return json.load(fh)
 
 
+def _is_generated(rel):
+    return any(part in GENERATED_DIRS for part in rel.replace("\\", "/").split("/")[:-1])
+
+
 def expected_sibling_files(task, trees):
-    """Sorted list of (sibling, rel_path) with whole-word matches outside history."""
+    """Sorted list of (sibling, rel_path) with whole-word matches outside history and dist/build."""
     rx = L.word_re(task["old"])
     pairs = []
     for sib in task["linked"]:
         for rel, text in sorted(trees[sib].items()):
-            if L.is_history(rel):
+            if L.is_history(rel) or _is_generated(rel):
                 continue
             if rx.search(rel) or (any(o in text for o in task["old"]) and rx.search(text)):
                 pairs.append((sib, rel))

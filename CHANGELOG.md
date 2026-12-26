@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Slimmed MCP `tools/list` schemas, `initialize.instructions`, and `RULE_MD`, removing rarely used internal/debug flags from the advertised tool schemas while keeping full runtime compatibility in `spoor mcp`: `tools/list` dropped from 10,433 B (~2,608 tok) to 6,819 B (~1,704 tok; compact envelope 6,345 B), `initialize.instructions` from 637 B (~159 tok) to 324 B (~81 tok), and `RULE_MD` from 2,173 B (~543 tok) to 584 B (~146 tok) — total always-loaded overhead dropped from 13,243 B (~3,310 tok) to 7,727 B (~1,931 tok, −41.7%).
+- Updated `initialize.instructions`, `RULE_MD`, and `skills/spoor/SKILL.md` so agents keep the default **Index** and **Budget** active on their first search instead of passing `no_ignore` / `include_noise` preemptively (both force a full **Scan**).
+
+### Fixed
+
+- `spoor setup --agent claude --scope project --allow-tools` and `spoor doctor --agent claude --scope project` now remind users that project-scoped `permissions.allow` applies only after Claude Code trusts the workspace, and that headless `claude -p` needs `--allowedTools` or user scope.
+
 ## [0.3.2] - 2026-12-26
 
 ### Changed

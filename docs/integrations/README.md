@@ -56,7 +56,7 @@ spoor uninstall --keep-integrations          # remove only the binary and symlin
 
 Setup prints these when they apply, and `spoor doctor` repeats them:
 
-- **Claude Code: allow the tools.** Claude Code runs `grep` without asking, but asks before each spoor call until a rule allows it. Redirecting then would trade a search that runs for a prompt, so the hook leaves searches alone until spoor may run. `spoor setup --agent claude --allow-tools` adds rules for the five tools that only read (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`); `--remove` takes them away. Rules passed with `--allowedTools` are not visible to the hook.
+- **Claude Code: allow the tools.** Claude Code runs `grep` without asking, but asks before each spoor call until a rule allows it. Redirecting then would trade a search that runs for a prompt, so the hook leaves searches alone until spoor may run. `spoor setup --agent claude --allow-tools` adds rules for the five tools that only read (`search_code`, `find_files`, `read_code`, `graph`, `workspace_changes`); `--remove` takes them away. Rules passed with `--allowedTools` are not visible to the hook. With `--scope project`, Claude Code applies project `permissions.allow` only after you trust the workspace (for headless `claude -p`, pass `--allowedTools` or use user scope).
   - `Read(...)` deny rules do not apply to MCP tools. If you protect files with them, spoor can still read those files once it is allowed, unless git ignores them or they are hidden, and a call can lift both limits.
 - **Codex: approve the hooks.** Codex skips new or changed hooks until you approve them in `/hooks`.
 - **Hermes Agent, project scope:** Hermes loads plugins from a project only with `HERMES_ENABLE_PROJECT_PLUGINS=1`.

@@ -122,7 +122,7 @@ These are skipped by default (in normal text output, the `scope:` line shows whi
 
 A search that finds nothing counts what it skipped for each of these reasons (`"skipped"` in JSON; a file can count for several), files of the repo outside `<path>` (`outside_path`), and files it could not read. No count for a reason means that nothing was skipped for it, so there is no need to search again with that option. The exception is `"partial":true` (in text, `time ran out`): then counts can be too low or missing.
 
-Otherwise, repeat the search with all three options before you report that something is not in the repo (in MCP `search_code`, pass `no_ignore: true`, `hidden: true`, and `include_noise: true`). Naming a hidden or noise folder as `path` is not enough in an indexed repo: a search of `/repo/.github` needs `hidden: true`, one of `/repo/bin` needs `include_noise: true`, and one of a folder that git ignores needs `no_ignore: true`. The same goes for a single file.
+Keep the default **Index** and **Budget** on your first search: do **not** pass `--no-ignore` / `no_ignore: true` or `--include-noise` / `include_noise: true` preemptively, because both force a full **Scan** instead of using the **Index**. Only add each option that `"skipped"` reports when you actually need those skipped files (or when explicitly targeting a hidden, ignored, or noise path — naming `/repo/.github` still needs `hidden: true`, `/repo/bin` needs `include_noise: true`, and a git-ignored path needs `no_ignore: true`, including for a single file). Note that `hidden: true` uses a `BGIDX002` **Index** directly without falling back to **Scan**.
 
 ## Index
 

@@ -136,28 +136,42 @@ def main():
     assert by_name["index_manage"]["annotations"] == {
         "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False
     }, by_name["index_manage"]
+    expected_props = {
+        "search_code": {
+            "pattern", "path", "fixed", "ignore_case", "word", "multiline",
+            "globs", "types", "types_not", "context", "expr",
+            "budget", "max_files", "max_per_file", "files_only", "files_with_matches",
+            "hidden", "no_ignore", "include_noise", "cursor", "also",
+            "json", "session", "seen",
+        },
+        "find_files": {
+            "query", "path", "globs", "types", "types_not", "hidden", "max_files", "json",
+        },
+        "read_code": {
+            "path", "context", "enclosing", "symbol", "outline", "budget", "json", "session", "seen",
+        },
+        "graph": {
+            "mode", "path", "target", "to", "deps_mode", "hops", "changed",
+            "outline", "budget", "cursor", "json",
+        },
+        "workspace_changes": {
+            "mode", "path", "since_ms", "deleted", "removed_defs", "json",
+        },
+        "edit_code": {
+            "op", "path", "old_name", "new_name", "pattern", "replacement", "fixed",
+            "globs", "file", "symbol", "new_body", "content", "expected_hash",
+            "dry_run", "confirm", "json",
+        },
+        "index_manage": {
+            "action", "path", "rebuild", "local",
+        },
+    }
+    for tname, want in expected_props.items():
+        got = set(by_name[tname]["inputSchema"]["properties"].keys())
+        assert got == want, (tname, sorted(got - want), sorted(want - got))
     sc_props = by_name["search_code"]["inputSchema"]["properties"]
-    for p in ("pattern", "path", "fixed", "ignore_case", "word", "multiline",
-              "globs", "types", "types_not", "before_context", "after_context", "context",
-              "must", "must_not", "near_lines", "expr", "schema",
-              "budget", "max_per_file", "max_files", "max_line_chars", "files_only", "files_with_matches",
-              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh", "json"):
-        assert p in sc_props, p
-    g_props = by_name["graph"]["inputSchema"]["properties"]
-    for p in ("mode", "path", "target", "to", "deps_mode", "hops", "changed", "outline",
-              "budget", "max_per_file", "max_files", "max_line_chars",
-              "hidden", "no_ignore", "include_noise", "scan", "index", "no_daemon", "fresh",
-              "cursor", "overview", "session", "seen", "json"):
-        assert p in g_props, p
-    e_props = by_name["edit_code"]["inputSchema"]["properties"]
-    for p in ("op", "path", "old_name", "new_name", "pattern", "replacement", "fixed",
-              "globs", "types", "types_not", "file", "symbol", "new_body", "content",
-              "expected_hash", "include_strings", "include_comments", "dry_run", "confirm", "json"):
-        assert p in e_props, p
-    im_props = by_name["index_manage"]["inputSchema"]["properties"]
-    for p in ("action", "path", "rebuild", "no_daemon", "local"):
-        assert p in im_props, p
     raw_len = len(json.dumps(r, separators=(",", ":")).encode("utf-8"))
+    assert raw_len < 6500, f"tools/list schema too large: {raw_len} B"
     print(f"ok   tools/list exposes exactly 7 annotated polymorphic tools ({raw_len} B, ~{raw_len / 4:.0f} tok)")
 
     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -237,7 +251,7 @@ def main():
 
     # The pinned tool list has room for a batch in search_code itself.
     assert sc_props["also"]["type"] == "array" and sc_props["also"]["items"]["required"] == ["pattern"], sc_props
-    assert {"modified_since", "changed_this_session"} <= set(sc_props), sc_props
+    # modified_since and changed_this_session stay accepted at runtime (tested below) even though omitted from the slimmed schema.
     failed, doc = search(47, json=True, budget=1500, also=[{"pattern": "spoor_needle", "ignore_case": True}, {"pattern": "spoorNeedle"}, {"pattern": "ab(?=c)"}, "SPOOR_NEEDLE"])
     doc = json.loads(doc)
     assert not failed and [q["query"] for q in doc["queries"]] == [1, 2, 3, 4, 5], doc

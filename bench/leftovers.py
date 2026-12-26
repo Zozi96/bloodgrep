@@ -311,8 +311,10 @@ def agent_env(run_dir):
     # A run started from inside Claude Code must not look like a part of that session.
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION")}
     runtime = os.path.join(run_dir, "rt")
+    sub_tmp = os.path.join(run_dir, "tmp")
     os.makedirs(runtime, mode=0o700, exist_ok=True)
-    env.update(SPOOR_CACHE_DIR=os.path.join(run_dir, "cache"), SPOOR_RUNTIME_DIR=runtime)
+    os.makedirs(sub_tmp, exist_ok=True)
+    env.update(SPOOR_CACHE_DIR=os.path.join(run_dir, "cache"), SPOOR_RUNTIME_DIR=runtime, TMPDIR=sub_tmp)
     return env
 
 

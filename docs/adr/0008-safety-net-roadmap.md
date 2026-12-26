@@ -1,13 +1,13 @@
 # 0008: The safety net: roadmap for v0.4 to v0.6
 
-- **Status:** Gate closed (2026-12-26): §1 "before the gate" items done; §2–§4 and v0.5 hold dropped; §5 (linked repositories) held for separate validation; §6 still stands.
-- **Date:** 2026-12-25, accepted 2026-12-26, gate closed 2026-12-26
+- **Status:** Closed (2026-12-26): §1 "before the gate" items shipped in v0.3.2; §2–§5 and v0.5 hold dropped; §6 still stands.
+- **Date:** 2026-12-25, accepted 2026-12-26, gate closed and §5 dropped 2026-12-26
 - **Extends:** [0006-v03-architecture-and-roadmap.md](0006-v03-architecture-and-roadmap.md), [0007-hooks-that-do-not-decide.md](0007-hooks-that-do-not-decide.md)
 
 > **Reopened / superseded prior decisions**
 >
 > - _Would have reopened [ADR-0007](0007-hooks-that-do-not-decide.md) §1 (dropped):_ the end-of-turn check (§3–§4) was dropped when the gate closed; hooks still carry no decision.
-> - _Replaces [ADR-0006](0006-v03-architecture-and-roadmap.md) §9_ for the "before the gate" work shipped after v0.3.1, and narrows multi-repo federation (C8), which §8 had deferred to v0.4, to linked repositories (§5): no shared **Index** and no **Code Graph** across repositories. The post-gate v0.4–v0.6 roadmap below is dropped; §5 awaits its own validation before a new roadmap ADR is written.
+> - _Replaces [ADR-0006](0006-v03-architecture-and-roadmap.md) §9_ for the "before the gate" work shipped in v0.3.2. The post-gate v0.4–v0.6 roadmap below, including linked repositories (§5, [#29](https://github.com/Zozi96/spoor/issues/29)), is dropped pending a new roadmap ADR.
 
 ## Context
 
@@ -84,6 +84,12 @@ Although `any leftover` sits at 2 of 60 (`3.3%`, 95% interval `1% to 11%`, exact
 - **The "before the gate" fixes stand** ([#25](https://github.com/Zozi96/spoor/issues/25), [#30](https://github.com/Zozi96/spoor/issues/30), [#31](https://github.com/Zozi96/spoor/issues/31), and the Windows trial record) and ship in the next patch release.
 - **Linked repositories (§5, [#29](https://github.com/Zozi96/spoor/issues/29)) stay open for separate validation, not built yet.** `rg`/grep stays inside the working repository and cannot see a caller in a sibling `web` or `infra` repository, so the single-repo gate did not measure that gap. Before committing to `#29` or writing the next roadmap ADR, test cross-repo leftovers directly and/or compare `--arm spoor` against `stock` on cost, turns, and latency over the existing tasks.
 
+#### Linked repositories and spoor-arm validation, 2026-12-26: #29 dropped
+
+- **Phase 1 (`bench/linked_check.py`, $0):** on 10 pinned repositories, the self-definition filter in §5 dropped 5 of 5 polyglot mirrored types (`0` of `39` files kept because SDKs declare matching interfaces/types), 5 of 6 non-definition wire/CLI probes (`attributesToRetrieve`, `rankingRules`, `/experimental-features`, `/api/batch`, `addopts`) had 0 upstream **Definitions**, and `16.0%` (`64/400`) of sampled unrelated upstream **Definitions** triggered linked mentions.
+- **Phase 2 (`bench/linked_leftovers.py`, [#29](https://github.com/Zozi96/spoor/issues/29)):** auditing the 7 `stock-aware` misses showed 6 were homonym or generated `dist/` false positives (`json.NewEncoder`, `json.NewDecoder`, `alert.AlertStatus`, go-openapi `BasicAuth`, `net/http` `TLSConfig`, and `pocketbase-js/dist/`). Across the 17 tasks with real downstream dependencies, `stock-aware` (3 lines in `CLAUDE.md`) had **`1/17` (`5.9%`)** genuine misses (below the `15%` drop threshold) versus **`15/17` (`88%`)** for `stock-hint` without the audit instruction. `#29` is closed as `wontfix`, and §5 is dropped.
+- **Phase 3 (`bench/leftovers.py --subset compare20`, `spoor 0.3.2` vs `stock`) + `stream-json` traces:** `spoor` left `1/20` (`0/20` breaking) versus `2/20` (`1/20` breaking) for `stock`, and cut median wall time (`228.1 s -> 103.7 s`). Total cost was higher (`$3.49 -> $4.14`, `+18.6%`; `173 -> 213` turns, `+23.1%`), driven largely by `remove-django-prepend-www` (`6 -> 34` turns on a full `/tmp` tmpfs). Trace inspection of 3 clean runs surfaced preemptive `no_ignore`/`include_noise` scans (bypassing the **Index**), a `~3.3k`-token always-loaded MCP/rule footprint, Claude Code ignoring project-scoped `permissions.allow` in untrusted/headless workspaces, and missing `TMPDIR` isolation in `bench/leftovers.py`.
+
 ### 2. Two kinds of finding _(dropped)_
 
 A **Dangling Reference** is certain or it is a mention:
@@ -119,7 +125,7 @@ Every agent gets the same note, the same findings and the same wording. How the 
 
 This comes from documentation and sources, not from running agents. Open points: whether OpenCode V1 and the Grok desktop app have an equivalent, and whether Grok's released version does what its guide says, which one outside test could not confirm. An agent that cannot be sent back gets the list only, and the capability matrix says so.
 
-### 5. Linked repositories _(held pending validation)_
+### 5. Linked repositories _(dropped)_
 
 A name that goes away in `api` can stay in the `fetch` of `web` or in a job of `infra`. `spoor link ../web ../infra`, run in `api`, says that those are to be checked too. `spoor unlink` undoes it, and `spoor status` lists them.
 
@@ -155,7 +161,7 @@ After the gate:
 
 4. Mentions in strings, configuration, documentation and other languages, as a separate group with its own **Budget** ([#27](https://github.com/Zozi96/spoor/issues/27)): **dropped** by the gate.
 5. A moved file is one change with an old and a new path, not a deletion ([#28](https://github.com/Zozi96/spoor/issues/28)): **dropped** by the gate (moves were 0 of 16).
-6. Linked repositories (§5, [#29](https://github.com/Zozi96/spoor/issues/29)): **on hold** pending its own cross-repo validation. If built later, cross-repo mentions are scoped directly to `#29` rather than single-repo `dangling`.
+6. Linked repositories (§5, [#29](https://github.com/Zozi96/spoor/issues/29)): **dropped** after Phase 1/2 audit (`1/17` genuine misses with 3 lines in `CLAUDE.md`, `0/39` mirrored polyglot type files kept by §5's self-def filter).
 
 **Done when** the three rows of the table above are caught, and spoor finds at least 95% of the places that `leftovers.py` finds, on the same 30 tasks. For linked repositories: with `api`, `web` (TypeScript) and `infra` (YAML), renaming a function in `api` lists the line in each of the other two, writes nothing in them, and lists neither after `spoor unlink`.
 

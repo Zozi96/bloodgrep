@@ -5,14 +5,15 @@ namespace spoor.changes
 // happens to have the name of a removed method.
 
 /// The uses in `d`, one for each line, that can mean `g`. `home` is whether this file defined it.
-priv fn uses_of_gone(d: [u8], tags: [u8], lang: spoor.symbols.Language, g: spoor.graph.GoneDef, home: bool) -> Vec<spoor.symbols.RefHit> {
+priv fn uses_of_gone(d: [u8], prep: spoor.symbols.PreparedFile, lang: spoor.symbols.Language, g: spoor.graph.GoneDef, home: bool) -> Vec<spoor.symbols.RefHit> {
     if !speaks(lang, g) { return [] }
-    let refs: spoor.symbols.FileRefs = spoor.symbols.analyze_file(d, lang, g.name, false)
+    let hits: Vec<spoor.symbols.RefHit> = spoor.symbols.analyze_prepared(d, prep, lang, g.name)
+    let tags: [u8] = prep.tags.view_of()
     // A file that imports the name from somewhere else means that one, and
     // one that imports or calls it does not use it for a variable.
     let ours: bool = home || g.telling
     let foreign: bool = false
-    for hit in refs.hits {
+    for hit in hits {
         if hit.kind == .Import {
             let line: [u8] = line_around(d, hit.from)
             if !home && imports_from_elsewhere(line, g) { foreign = true } else { ours = true }
@@ -21,7 +22,7 @@ priv fn uses_of_gone(d: [u8], tags: [u8], lang: spoor.symbols.Language, g: spoor
         }
     }
     let out: Vec<spoor.symbols.RefHit> = []
-    for hit in refs.hits {
+    for hit in hits {
         let counts: bool = match hit.kind {
             .Import => g.bare && !foreign,
             // `total = cart.total()` defines a variable and uses the member.

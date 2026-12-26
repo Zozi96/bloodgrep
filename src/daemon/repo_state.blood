@@ -1376,6 +1376,524 @@ priv fn search_one_cached_expr(
     if spoor.search.wants_mtime(options) { spoor.search.apply_mtime(move res, abspath, known_mtime_ns) } else { move res }
 }
 
+// ---------------- in-daemon def & refs execution ----------------
+
+priv fn define_one_cached(
+    repo_id: u64,
+    t: TargetFile,
+    options: spoor.search.Options,
+    name: str,
+    cache: GlobalCache,
+    mut buf: std.bytes.Bytes,
+) -> (spoor.search.Seen, Option<spoor.search.FileRec>) needs { std.sys.Fs } {
+    match move cache.lookup_mentioning(repo_id, t.file_id, name) {
+        .Some((2u8, _)) => (.Binary, .None),
+        .Some((1u8, _)) => (.Text, .None),
+        .Some((_, bytes)) => {
+            let res: (spoor.search.Seen, Option<spoor.search.FileRec>) = spoor.search.define_from_bytes_text(bytes.view_of(), t.display, options, name)
+            spoor.search.apply_mtime(move res, t.abspath, t.mtime_ns)
+        },
+        .None => {
+            buf.clear()
+            let ok: bool = try {
+                std.sys.Fs.read_into(t.abspath, mut buf)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !ok { return (.Unreadable, .None) }
+            let data: [u8] = buf.view_of()
+            let flags: u8 = spoor.search.compute_buf_flags(data)
+            cache.put(repo_id, t.file_id, data.to_vec(), flags)
+            if (flags & spoor.search.FLAG_BINARY) != 0u8 { return (.Binary, .None) }
+            let res: (spoor.search.Seen, Option<spoor.search.FileRec>) = spoor.search.define_from_bytes_text(data, t.display, options, name)
+            spoor.search.apply_mtime(move res, t.abspath, t.mtime_ns)
+        },
+    }
+}
+
+/// Execute non-outline `spoor def` across all nominated targets using `GlobalCache`
+/// and `PoolTasks` workers, counting mention-only files without returning them.
+pub fn execute_define_plan(
+    move plan: PlanResult,
+    req: DefineRequest,
+    cache: GlobalCache,
+) -> spoor.search.Found needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let filters: spoor.files.Filters = spoor.files.Filters {
+        hidden: req.hidden,
+        globs: req.globs.clone(),
+        types: req.types.clone(),
+        types_not: req.types_not.clone(),
+    }
+    let options: spoor.search.Options = spoor.search.Options {
+        filters: filters.clone(),
+        max_per_file: req.max_per_file,
+        max_line_chars: req.max_line_chars,
+        use_index: .Always,
+        fresh: req.fresh,
+        for_ranking: req.for_ranking,
+        definitions: .Some(req.name.clone()),
+        deadline_ms: if req.limit_ms > 0u64 { spoor.index.now_ms() + req.limit_ms } else { 0u64 },
+    }
+    let n: u64 = plan.targets.len()
+    let repo_id: u64 = plan.repo_id
+    let tally: spoor.search.Tally = spoor.search.Tally { text: plan.ruled_out, binary: plan.binary }
+    let route: spoor.search.Route = plan.route
+    let ruled_out: u64 = plan.ruled_out
+    let watched: spoor.search.Watched = plan.watched
+    let mentions: spoor.search.Mentions = spoor.search.Mentions {}
+    if n == 0u64 {
+        return spoor.search.Found {
+            root: req.display_root.clone(),
+            filters: filters,
+            files: [],
+            total: 0u64,
+            examined: tally.text,
+            binary: tally.binary,
+            route: move route,
+            listing: .Daemon,
+            ruled_out: ruled_out,
+            watched: watched,
+            mentions: mentions,
+        }
+    }
+    let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
+    if n <= 8u64 || width <= 1u64 {
+        let found: Vec<spoor.search.FileRec> = []
+        let total: u64 = 0u64
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for t in plan.targets {
+            if options.deadline_ms > 0u64 && spoor.index.now_ms() >= options.deadline_ms {
+                tally.cut_short = true
+                break
+            }
+            let changed_ms: u64 = t.changed_ms
+            let version: u64 = t.version()
+            let (seen, maybe_rec) = define_one_cached(repo_id, t, options, req.name, cache, mut buf)
+            tally.add(seen)
+            if move maybe_rec is .Some(rec) {
+                if rec.total == 0u64 {
+                    mentions.files += 1u64
+                    if !spoor.symbols.solid(rec.language) { mentions.unsure += 1u64 }
+                } else {
+                    rec.changed_ms = changed_ms
+                    rec.version = version
+                    total += rec.total
+                    found.push(move rec)
+                }
+            }
+        }
+        return spoor.search.Found {
+            root: req.display_root.clone(),
+            filters: filters,
+            files: move found,
+            total: total,
+            examined: tally.text,
+            binary: tally.binary,
+            unreadable: tally.unreadable,
+            route: move route,
+            listing: .Daemon,
+            ruled_out: ruled_out,
+            cut_short: tally.cut_short,
+            watched: watched,
+            mentions: mentions,
+        }
+    }
+    let shared_targets: std.sync.Shared<Vec<TargetFile>> = std.sync.Shared.new(move plan.targets)
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let results: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, spoor.search.Mentions, Vec<(u64, spoor.search.FileRec)>)>> = std.sync.Shared.new_mutex((spoor.search.Tally {}, 0u64, spoor.search.Mentions {}, []))
+    let chunk: u64 = if n > 1024u64 { 32u64 } else { 16u64 }
+    scope {
+        spawn_daemon_define_workers(width, shared_targets, cursor, results, cache, repo_id, n, chunk, options, req.name.clone())
+    }
+    let total: u64 = 0u64
+    let items: Vec<(u64, spoor.search.FileRec)> = []
+    results.with_mutex({ mut acc: (spoor.search.Tally, u64, spoor.search.Mentions, Vec<(u64, spoor.search.FileRec)>) =>
+        tally.join(acc.0)
+        total = acc.1
+        mentions.files = acc.2.files
+        mentions.unsure = acc.2.unsure
+        items = std.mem.take(mut acc.3)
+    })
+    std.sync.Shared.release_mutex(move results)
+    std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release(move shared_targets)
+    items.sort_by_key({ (it: (u64, spoor.search.FileRec)) -> u64 => std.u64.MAX - it.0 })
+    let found: Vec<spoor.search.FileRec> = Vec.with_capacity(items.len())
+    while items.len() > 0u64 {
+        match (try items.pop()) {
+            .Ok((_, rec)) => found.push(move rec),
+            .Err(_) => break,
+        }
+    }
+    spoor.search.Found {
+        root: req.display_root.clone(),
+        filters: filters,
+        files: move found,
+        total: total,
+        examined: tally.text,
+        binary: tally.binary,
+        unreadable: tally.unreadable,
+        route: move route,
+        listing: .Daemon,
+        ruled_out: ruled_out,
+        cut_short: tally.cut_short,
+        watched: watched,
+        mentions: mentions,
+    }
+}
+
+priv fn spawn_daemon_define_workers(
+    rem: u64,
+    st: std.sync.Shared<Vec<TargetFile>>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, spoor.search.Mentions, Vec<(u64, spoor.search.FileRec)>)>>,
+    cache: GlobalCache,
+    repo_id: u64,
+    n: u64,
+    chunk: u64,
+    options: spoor.search.Options,
+    name: str,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    let c_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(c_ch, cache.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => GlobalCache.release(move item),
+    }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try c_ch.recv()) is .Ok(w_cache) {
+                daemon_define_worker(st.share(), cur.share(), res.share(), move w_cache, repo_id, n, chunk, options.clone(), name.clone())
+            }
+        }
+        spawn_daemon_define_workers(rem - 1u64, st, cur, res, cache, repo_id, n, chunk, options, name)
+        std.tasks.Task.join_ok(move h)
+    }
+    std.sync.Channel.close_drain(move c_ch, { move c: GlobalCache => GlobalCache.release(move c) })
+}
+
+priv fn daemon_define_worker(
+    move st: std.sync.Shared<Vec<TargetFile>>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<(spoor.search.Tally, u64, spoor.search.Mentions, Vec<(u64, spoor.search.FileRec)>)>>,
+    move cache: GlobalCache,
+    repo_id: u64,
+    n: u64,
+    chunk: u64,
+    options: spoor.search.Options,
+    name: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let local_tally: spoor.search.Tally = spoor.search.Tally {}
+    let local_tot: u64 = 0u64
+    let local_mentions: spoor.search.Mentions = spoor.search.Mentions {}
+    let local_recs: Vec<(u64, spoor.search.FileRec)> = []
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
+        if start >= n { break }
+        if options.deadline_ms > 0u64 && spoor.index.now_ms() >= options.deadline_ms {
+            local_tally.cut_short = true
+            break
+        }
+        let end: u64 = std.num.min(start + chunk, n)
+        let batch: Vec<(u64, TargetFile)> = st.with({ (ts: Vec<TargetFile>) -> Vec<(u64, TargetFile)> =>
+            let b: Vec<(u64, TargetFile)> = Vec.with_capacity(end - start)
+            for idx in start..end { b.push((idx, ts[idx].clone())) }
+            b
+        })
+        for (idx, t) in batch {
+            let changed_ms: u64 = t.changed_ms
+            let version: u64 = t.version()
+            let (seen, maybe_rec) = define_one_cached(repo_id, t, options, name, cache, mut buf)
+            local_tally.add(seen)
+            if move maybe_rec is .Some(rec) {
+                if rec.total == 0u64 {
+                    local_mentions.files += 1u64
+                    if !spoor.symbols.solid(rec.language) { local_mentions.unsure += 1u64 }
+                } else {
+                    rec.changed_ms = changed_ms
+                    rec.version = version
+                    local_tot += rec.total
+                    local_recs.push((idx, move rec))
+                }
+            }
+        }
+    }
+    res.with_mutex({ mut acc: (spoor.search.Tally, u64, spoor.search.Mentions, Vec<(u64, spoor.search.FileRec)>) =>
+        acc.0.join(local_tally)
+        acc.1 += local_tot
+        acc.2.files += local_mentions.files
+        acc.2.unsure += local_mentions.unsure
+        while local_recs.len() > 0u64 {
+            match (try local_recs.pop()) {
+                .Ok(item) => acc.3.push(move item),
+                .Err(_) => break,
+            }
+        }
+    })
+    GlobalCache.release(move cache)
+    std.sync.Shared.release(move st)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
+priv fn ref_line_snippet(d: [u8], pos: u64, end: u64, max_chars: u64) -> (str, bool) {
+    let from: u64 = pos
+    while from > 0u64 && d[from - 1u64] != '\n' { from -= 1u64 }
+    let to: u64 = std.bytes.find_byte(d, pos, d.len, '\n')
+    if to > from && d[to - 1u64] == '\r' { to -= 1u64 }
+    let raw: str = std.text.from_utf8_lossy(d[from..to])
+    let at: u64 = std.num.min(pos - from, raw.len())
+    let stop: u64 = std.num.min(end - from, raw.len())
+    spoor.search.clip_centered(raw, at, stop, max_chars)
+}
+
+priv fn analyze_ref_bytes(
+    d: [u8],
+    display: str,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+    version: u64,
+) -> Option<DaemonRefFile> {
+    let (lang, language) = spoor.symbols.language_of(display, d)
+    let fr: spoor.symbols.FileRefs = spoor.symbols.analyze_file(d, lang, name, want_callees)
+    if fr.hits.len() == 0u64 && fr.defs.len() == 0u64 { return .None }
+    let defs: Vec<DaemonDefEntry> = []
+    for i in 0u64..fr.defs.len() {
+        let def: spoor.symbols.Definition = fr.defs[i].clone()
+        let (text, clipped) = ref_line_snippet(d, def.from, def.to, max_line_chars)
+        let cals: Vec<spoor.symbols.Callee> = if want_callees && i < fr.def_callees.len() {
+            fr.def_callees[i].callees.clone()
+        } else {
+            []
+        }
+        defs.push(DaemonDefEntry {
+            line: def.line,
+            name: std.text.from_utf8_lossy(d[def.from..def.to]),
+            kind: def.kind,
+            within: def.within,
+            sure: lang.solid(),
+            text: text.trim().clone(),
+            clipped: clipped,
+            callees: move cals,
+        })
+    }
+    let refs: Vec<DaemonRefLine> = []
+    for h in fr.hits {
+        let (text, clipped) = ref_line_snippet(d, h.from, h.to, max_line_chars)
+        refs.push(DaemonRefLine {
+            line: h.line,
+            kind: h.kind,
+            enclosing: h.enclosing.clone(),
+            enclosing_line: h.enclosing_line,
+            text: text.trim().clone(),
+            clipped: clipped,
+        })
+    }
+    refs.sort_by_key({ (r: DaemonRefLine) -> (u64, u64) => (r.kind.rank(), r.line) })
+    .Some(DaemonRefFile {
+        path: display.clone(),
+        language: language,
+        prose_lang: lang == .None,
+        defs: move defs,
+        refs: move refs,
+        version: version,
+    })
+}
+
+/// Status: 1u8 = text, 2u8 = binary, 3u8 = unreadable.
+priv fn refs_one_cached(
+    repo_id: u64,
+    t: TargetFile,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+    cache: GlobalCache,
+    mut buf: std.bytes.Bytes,
+) -> (u8, Option<DaemonRefFile>) needs { std.sys.Fs } {
+    match move cache.lookup_mentioning(repo_id, t.file_id, name) {
+        .Some((2u8, _)) => (2u8, .None),
+        .Some((1u8, _)) => (1u8, .None),
+        .Some((_, bytes)) => (1u8, analyze_ref_bytes(bytes.view_of(), t.display, name, max_line_chars, want_callees, t.version())),
+        .None => {
+            buf.clear()
+            let ok: bool = try {
+                std.sys.Fs.read_into(t.abspath, mut buf)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !ok { return (3u8, .None) }
+            let data: [u8] = buf.view_of()
+            let flags: u8 = spoor.search.compute_buf_flags(data)
+            cache.put(repo_id, t.file_id, data.to_vec(), flags)
+            if (flags & spoor.search.FLAG_BINARY) != 0u8 { return (2u8, .None) }
+            if !spoor.symbols.mentions(data, name) { return (1u8, .None) }
+            (1u8, analyze_ref_bytes(data, t.display, name, max_line_chars, want_callees, t.version()))
+        },
+    }
+}
+
+/// Execute `refs`/`callers`/`callees`/`explore` across all nominated targets
+/// using `GlobalCache` and `PoolTasks` workers.
+/// Note: `examined` counts nominated text files ONLY (does not include `plan.ruled_out`).
+pub fn execute_refs_plan(
+    move plan: PlanResult,
+    req: RefsRequest,
+    cache: GlobalCache,
+) -> RefsResponse needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let n: u64 = plan.targets.len()
+    let repo_id: u64 = plan.repo_id
+    let examined: u64 = 0u64
+    let binary: u64 = plan.binary
+    let unreadable: u64 = 0u64
+    let files: Vec<DaemonRefFile> = []
+    let deadline_ms: u64 = if req.limit_ms > 0u64 { spoor.index.now_ms() + req.limit_ms } else { 0u64 }
+    let route: spoor.search.Route = plan.route
+    let ruled_out: u64 = plan.ruled_out
+    let watched: spoor.search.Watched = plan.watched
+    if n == 0u64 {
+        return RefsResponse {
+            route: move route,
+            watched: watched,
+            examined: 0u64,
+            ruled_out: ruled_out,
+            binary: binary,
+            unreadable: 0u64,
+            files: [],
+        }
+    }
+    let width: u64 = std.num.min(std.tasks.Tasks.width(), n)
+    if n <= 8u64 || width <= 1u64 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for t in plan.targets {
+            if deadline_ms > 0u64 && spoor.index.now_ms() >= deadline_ms { break }
+            let (code, maybe_fe) = refs_one_cached(repo_id, t, req.name, req.max_line_chars, req.want_callees, cache, mut buf)
+            if code == 1u8 { examined += 1u64 }
+            if code == 2u8 { binary += 1u64 }
+            if code == 3u8 { unreadable += 1u64 }
+            if move maybe_fe is .Some(fe) { files.push(move fe) }
+        }
+        return RefsResponse {
+            route: move route,
+            watched: watched,
+            examined: examined,
+            ruled_out: ruled_out,
+            binary: binary,
+            unreadable: unreadable,
+            files: move files,
+        }
+    }
+    let shared_targets: std.sync.Shared<Vec<TargetFile>> = std.sync.Shared.new(move plan.targets)
+    let cursor: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let results: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<DaemonRefFile>)>> = std.sync.Shared.new_mutex((0u64, 0u64, 0u64, []))
+    let chunk: u64 = if n > 1024u64 { 32u64 } else { 16u64 }
+    scope {
+        spawn_daemon_refs_workers(width, shared_targets, cursor, results, cache, repo_id, n, chunk, req.name.clone(), req.max_line_chars, req.want_callees, deadline_ms)
+    }
+    results.with_mutex({ mut acc: (u64, u64, u64, Vec<DaemonRefFile>) =>
+        examined = acc.0
+        binary += acc.1
+        unreadable = acc.2
+        files = std.mem.take(mut acc.3)
+    })
+    std.sync.Shared.release_mutex(move results)
+    std.sync.Shared.release_atomic(move cursor)
+    std.sync.Shared.release(move shared_targets)
+    RefsResponse {
+        route: move route,
+        watched: watched,
+        examined: examined,
+        ruled_out: ruled_out,
+        binary: binary,
+        unreadable: unreadable,
+        files: move files,
+    }
+}
+
+priv fn spawn_daemon_refs_workers(
+    rem: u64,
+    st: std.sync.Shared<Vec<TargetFile>>,
+    cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<DaemonRefFile>)>>,
+    cache: GlobalCache,
+    repo_id: u64,
+    n: u64,
+    chunk: u64,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+    deadline_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if rem == 0u64 { return }
+    let c_ch: std.sync.Channel<GlobalCache> = std.sync.Channel.new(1u64)
+    match move std.sync.Channel.send(c_ch, cache.share()) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => GlobalCache.release(move item),
+    }
+    scope {
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if move (try c_ch.recv()) is .Ok(w_cache) {
+                daemon_refs_worker(st.share(), cur.share(), res.share(), move w_cache, repo_id, n, chunk, name.clone(), max_line_chars, want_callees, deadline_ms)
+            }
+        }
+        spawn_daemon_refs_workers(rem - 1u64, st, cur, res, cache, repo_id, n, chunk, name, max_line_chars, want_callees, deadline_ms)
+        std.tasks.Task.join_ok(move h)
+    }
+    std.sync.Channel.close_drain(move c_ch, { move c: GlobalCache => GlobalCache.release(move c) })
+}
+
+priv fn daemon_refs_worker(
+    move st: std.sync.Shared<Vec<TargetFile>>,
+    move cur: std.sync.Shared<std.sync.Atomic<u64>>,
+    move res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<DaemonRefFile>)>>,
+    move cache: GlobalCache,
+    repo_id: u64,
+    n: u64,
+    chunk: u64,
+    name: str,
+    max_line_chars: u64,
+    want_callees: bool,
+    deadline_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ex: u64 = 0u64
+    let bi: u64 = 0u64
+    let un: u64 = 0u64
+    let local: Vec<DaemonRefFile> = []
+    loop {
+        let start: u64 = cur.with({ (c: std.sync.Atomic<u64>) -> u64 => c.fetch_add(chunk, .Relaxed) })
+        if start >= n { break }
+        if deadline_ms > 0u64 && spoor.index.now_ms() >= deadline_ms { break }
+        let end: u64 = std.num.min(start + chunk, n)
+        let batch: Vec<TargetFile> = st.with({ (ts: Vec<TargetFile>) -> Vec<TargetFile> =>
+            let b: Vec<TargetFile> = Vec.with_capacity(end - start)
+            for idx in start..end { b.push(ts[idx].clone()) }
+            b
+        })
+        for t in batch {
+            let (code, maybe_fe) = refs_one_cached(repo_id, t, name, max_line_chars, want_callees, cache, mut buf)
+            if code == 1u8 { ex += 1u64 }
+            if code == 2u8 { bi += 1u64 }
+            if code == 3u8 { un += 1u64 }
+            if move maybe_fe is .Some(fe) { local.push(move fe) }
+        }
+    }
+    res.with_mutex({ mut acc: (u64, u64, u64, Vec<DaemonRefFile>) =>
+        acc.0 += ex
+        acc.1 += bi
+        acc.2 += un
+        while local.len() > 0u64 {
+            match (try local.pop()) {
+                .Ok(fe) => acc.3.push(move fe),
+                .Err(_) => break,
+            }
+        }
+    })
+    GlobalCache.release(move cache)
+    std.sync.Shared.release(move st)
+    std.sync.Shared.release_atomic(move cur)
+    std.sync.Shared.release_mutex(move res)
+}
+
 // ---------------- RAM cache read & zero-walk file listing ----------------
 
 pub struct ReadFilePlan {

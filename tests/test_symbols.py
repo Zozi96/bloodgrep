@@ -358,6 +358,8 @@ def main():
         ddoc, nddoc, sdoc = json.loads(rd.stdout), json.loads(rnd.stdout), json.loads(rs.stdout)
         assert ddoc["total_definitions"] == nddoc["total_definitions"] == sdoc["total_definitions"] == 12
         assert def_tuples(ddoc) == def_tuples(nddoc) == def_tuples(sdoc)
+        assert ddoc["freshness"]["index"] == "live", ddoc["freshness"]
+        assert nddoc["freshness"]["index"] != "live", nddoc["freshness"]
 
         after_bytes = dir_size(spoor_dir)
         after_entries = dir_entries(spoor_dir)
@@ -399,6 +401,19 @@ def main():
             miss = mcp.find_symbol(name="get_responce", path=repo, json=True)
             assert miss["isError"] is False and any(s["name"] == "get_response" for s in json.loads(miss["content"][0]["text"]).get("suggestions", [])), miss
 
+            # Session memory: repeat def call sees unchanged in_context, edit triggers changed_since_sent.
+            time.sleep(0.05)
+            d_s1 = json.loads(mcp.find_symbol(name="fresh_sym", path=repo, session="sym-sess", json=True)["content"][0]["text"])
+            assert d_s1["freshness"]["index"] == "live" and d_s1["total_definitions"] == 1, d_s1
+            d_s2 = mcp.find_symbol(name="fresh_sym", path=repo, session="sym-sess")
+            d_s2_text = "\n".join(c["text"] for c in d_s2["content"])
+            assert d_s2["isError"] is False and "[in context:" in d_s2_text and "unchanged" in d_s2_text, d_s2
+            write(repo, "fresh_mod.py", "def fresh_sym():\n    return 99\n")
+            time.sleep(0.1)
+            d_s3 = mcp.find_symbol(name="fresh_sym", path=repo, session="sym-sess")
+            d_s3_text = "\n".join(c["text"] for c in d_s3["content"])
+            assert d_s3["isError"] is False and "changed since it was sent" in d_s3_text, d_s3
+
             for bad_args in (
                 {"path": repo},
                 {"name": "pay", "outline": True, "path": shop_py},
@@ -409,7 +424,7 @@ def main():
                 assert err["isError"] is True and err["content"][0]["text"].startswith("graph: "), (bad_args, err)
         finally:
             mcp.close()
-        print("ok   MCP find_symbol supports lookup, outline, pagination, mentions, near-miss, and errors")
+        print("ok   MCP find_symbol supports lookup, outline, pagination, mentions, near-miss, session memory, and errors")
         print("ALL SYMBOL TESTS PASSED")
     finally:
         run_cli(["daemon", "stop"], env)

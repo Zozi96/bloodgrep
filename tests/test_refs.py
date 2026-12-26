@@ -220,6 +220,8 @@ def main():
         rsc = json.loads(run_cli(["refs", "parse_datetime", repo, "--scan", "--json", "--max-per-file", "0"], env).stdout)
         assert rd["total_references"] == rnd["total_references"] == rsc["total_references"]
         assert rd["kinds"] == rnd["kinds"] == rsc["kinds"]
+        assert rd["freshness"]["index"] == "live", rd["freshness"]
+        assert rnd["freshness"]["index"] != "live", rnd["freshness"]
         assert dir_size(spoor_dir) == before_bytes and dir_entries(spoor_dir) == before_entries
 
         write(repo, "src/live.py", "def live_caller():\n    return parse_datetime('now')\n")
@@ -240,12 +242,20 @@ def main():
             assert m2["isError"] is False and "3 definitions across 3 files" in m2["content"][0]["text"], m2
             m3 = mcp.find_references(name="save", path=repo, mode="callees", json=True)
             assert m3["isError"] is False and json.loads(m3["content"][0]["text"])["mode"] == "callees", m3
+            # Session memory: edit live.py and verify refs reports changed since it was sent.
+            time.sleep(0.05)
+            ms1 = mcp.find_references(name="parse_datetime", path=repo, session="refs-sess", json=True)
+            assert ms1["isError"] is False, ms1
+            write(repo, "src/live.py", "def live_caller():\n    return parse_datetime('later')\n")
+            time.sleep(0.1)
+            ms2 = mcp.find_references(name="parse_datetime", path=repo, session="refs-sess")
+            assert ms2["isError"] is False and "changed since it was sent" in "\n".join(c["text"] for c in ms2["content"]), ms2
             for bad in ({}, {"name": "save", "path": repo, "mode": "bogus"}, {"name": "save", "path": repo, "scan": True, "index": True}):
                 err = mcp.find_references(**bad)
                 assert err["isError"] is True and err["content"][0]["text"].startswith("graph: "), (bad, err)
         finally:
             mcp.close()
-        print("ok   MCP find_references supports refs, callers, callees, and error handling")
+        print("ok   MCP find_references supports refs, callers, callees, session memory, and error handling")
         print("ALL REF TESTS PASSED")
     finally:
         run_cli(["daemon", "stop"], env)

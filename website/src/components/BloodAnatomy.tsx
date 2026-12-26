@@ -118,7 +118,7 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
       },
       {
         code: '        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }',
-        note: '0 ms freshness drain on query',
+        note: 'live watch drain on query',
       },
       {code: '    ]'},
       {code: '}'},

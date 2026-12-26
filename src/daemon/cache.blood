@@ -230,6 +230,41 @@ pub fn GlobalCache.read_bytes(
     .Some(move data)
 }
 
+/// Look up `(repo_id, file_id)` in `GlobalCache`.
+/// Returns `.None` on miss; on hit returns `.Some((status, bytes))` where:
+///   0u8 = text file containing whole-word `name` (`bytes` cloned so shard mutex is released before parsing)
+///   1u8 = text file NOT mentioning `name` (`bytes` is empty `[]`, zero copy)
+///   2u8 = binary file (`bytes` is empty `[]`, zero copy)
+pub fn GlobalCache.lookup_mentioning(
+    c: GlobalCache,
+    repo_id: u64,
+    file_id: u32,
+    name: str,
+) -> Option<(u8, Vec<u8>)> {
+    if c.max_bytes == 0u64 { return .None }
+    let idx: u64 = shard_idx(repo_id, file_id)
+    let key: u64 = make_key(repo_id, file_id)
+    std.Vec.view_linear(c.shards)[idx].with_mutex({ (mut sh: ShardLru) -> Option<(u8, Vec<u8>)> =>
+        match sh.index.lookup(key) {
+            .None => .None,
+            .Some(slot) => {
+                if slot != sh.head {
+                    unlink_slot(mut sh, slot)
+                    push_head(mut sh, slot)
+                }
+                let si: u64 = slot.to_u64()
+                if (sh.slots[si].flags & spoor.search.FLAG_BINARY) != 0u8 {
+                    return .Some((2u8, []))
+                }
+                if !spoor.symbols.mentions(sh.slots[si].bytes.view_of(), name) {
+                    return .Some((1u8, []))
+                }
+                .Some((0u8, sh.slots[si].bytes.clone()))
+            },
+        }
+    })
+}
+
 /// Check whether `(repo_id, file_id)` is currently resident in cache (for tests).
 pub fn GlobalCache.contains(c: GlobalCache, repo_id: u64, file_id: u32) -> bool {
     if c.max_bytes == 0u64 { return false }

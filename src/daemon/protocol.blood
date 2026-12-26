@@ -32,6 +32,10 @@ pub const OP_CHANGES: u8 = 17u8
 pub const OP_GRAPH: u8 = 18u8
 /// Synchronously re-index touched files into `overlay`, `graph_overlay`, `GlobalCache`, `Journal`, and `Memory` after a Structured Edit.
 pub const OP_APPLY_REFRESH: u8 = 19u8
+/// Execute non-outline `def` in parallel against daemon `GlobalCache` RAM.
+pub const OP_DEFINE: u8 = 20u8
+/// Execute `refs`/`callers`/`callees`/`explore` in parallel against daemon `GlobalCache` RAM.
+pub const OP_REFS: u8 = 21u8
 
 pub const STATUS_OK: u8 = 0u8
 pub const STATUS_ERR: u8 = 1u8
@@ -651,7 +655,7 @@ pub fn decode_found(mut c: Cursor, root: str, filters: spoor.files.Filters) -> s
 }
 
 pub fn encode_nominate(resp: NominateResponse) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + resp.targets.len() * 128u64)
     b.push_byte(STATUS_OK)
     encode_route(mut b, resp.route)
     b.push_u64_le(resp.ruled_out)
@@ -1085,6 +1089,430 @@ pub fn decode_apply_refresh_resp(mut c: Cursor) -> ApplyRefreshResponse fails { 
     let refreshed: u64 = c.u64()?
     let watched: spoor.search.Watched = decode_watched(mut c)?
     ApplyRefreshResponse { refreshed: refreshed, watched: watched }
+}
+
+// ---------------- OP_DEFINE (20) & OP_REFS (21) ----------------
+
+pub struct DefineRequest {
+    pub repo_root: str,
+    pub rel_prefix: str,
+    pub display_root: str,
+    pub name: str,
+    pub fresh: bool = false,
+    pub hidden: bool = false,
+    pub for_ranking: bool = false,
+    pub max_per_file: u64 = 0,
+    pub max_line_chars: u64 = 0,
+    pub limit_ms: u64 = 0,
+    pub globs: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub types_not: Vec<str> = [],
+}
+
+pub fn encode_define_req(token: Vec<u8>, req: DefineRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_DEFINE)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_prefix)
+    put_str(mut b, req.display_root)
+    put_str(mut b, req.name)
+    let flags: u8 = (if req.fresh { 1u8 } else { 0u8 })
+        | (if req.hidden { 2u8 } else { 0u8 })
+        | (if req.for_ranking { 4u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_u64_le(req.max_per_file)
+    b.push_u64_le(req.max_line_chars)
+    b.push_u64_le(req.limit_ms)
+    put_str_vec(mut b, req.globs)
+    put_str_vec(mut b, req.types)
+    put_str_vec(mut b, req.types_not)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_define_req(mut c: Cursor) -> DefineRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let rel_prefix: str = c.str()?
+    let display_root: str = c.str()?
+    let name: str = c.str()?
+    let flags: u8 = c.u8()?
+    let max_per_file: u64 = c.u64()?
+    let max_line_chars: u64 = c.u64()?
+    let limit_ms: u64 = c.u64()?
+    let globs: Vec<str> = c.str_vec()?
+    let types: Vec<str> = c.str_vec()?
+    let types_not: Vec<str> = c.str_vec()?
+    DefineRequest {
+        repo_root: repo_root,
+        rel_prefix: rel_prefix,
+        display_root: display_root,
+        name: name,
+        fresh: (flags & 1u8) != 0u8,
+        hidden: (flags & 2u8) != 0u8,
+        for_ranking: (flags & 4u8) != 0u8,
+        max_per_file: max_per_file,
+        max_line_chars: max_line_chars,
+        limit_ms: limit_ms,
+        globs: move globs,
+        types: move types,
+        types_not: move types_not,
+    }
+}
+
+pub fn encode_define_resp(found: spoor.search.Found) -> Vec<u8> {
+    let est: u64 = 256u64 + found.files.len() * 128u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    encode_route(mut b, found.route)
+    b.push_u64_le(found.total)
+    b.push_u64_le(found.examined)
+    b.push_u64_le(found.binary)
+    b.push_u64_le(found.unreadable)
+    b.push_u64_le(found.ruled_out)
+    b.push_byte(if found.cut_short { 1u8 } else { 0u8 })
+    encode_watched(mut b, found.watched)
+    b.push_u64_le(found.mentions.files)
+    b.push_u64_le(found.mentions.unsure)
+    b.push_u32_le(found.files.len().to_u32())
+    for f in found.files {
+        put_str(mut b, f.path)
+        put_str(mut b, f.language)
+        b.push_u64_le(f.total)
+        b.push_u64_le(f.mtime_ns.to_u64())
+        b.push_u64_le(f.changed_ms)
+        b.push_u64_le(f.version)
+        b.push_u32_le(f.shown.len().to_u32())
+        for m in f.shown {
+            b.push_u64_le(m.line)
+            put_str(mut b, m.text)
+            b.push_byte((if m.clipped { LINE_CLIPPED } else { 0u8 })
+                | (if m.machine { LINE_MACHINE } else { 0u8 })
+                | ((m.defines & LINE_DEFINES_MASK) << LINE_DEFINES_AT))
+            match m.symbol {
+                .Some(s) => {
+                    b.push_byte(1u8)
+                    put_str(mut b, s.name)
+                    put_str(mut b, s.kind)
+                    put_str(mut b, s.within)
+                    b.push_byte(if s.sure { 1u8 } else { 0u8 })
+                },
+                .None => b.push_byte(0u8),
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_define_resp(mut c: Cursor, root: str, filters: spoor.files.Filters) -> spoor.search.Found fails { ProtoError } {
+    let route: spoor.search.Route = decode_route(mut c)?
+    let total: u64 = c.u64()?
+    let examined: u64 = c.u64()?
+    let binary: u64 = c.u64()?
+    let unreadable: u64 = c.u64()?
+    let ruled_out: u64 = c.u64()?
+    let cut_short: bool = c.u8()? != 0u8
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let m_files: u64 = c.u64()?
+    let m_unsure: u64 = c.u64()?
+    let fcount: u64 = c.u32()?.to_u64()
+    let files: Vec<spoor.search.FileRec> = Vec.with_capacity(fcount)
+    for _i in 0u64..fcount {
+        let path: str = c.str()?
+        let language: str = c.str()?
+        let ftotal: u64 = c.u64()?
+        let mtime_ns: i64 = c.u64()?.to_i64()
+        let changed_ms: u64 = c.u64()?
+        let version: u64 = c.u64()?
+        let mcount: u64 = c.u32()?.to_u64()
+        let shown: Vec<spoor.search.MatchRec> = Vec.with_capacity(mcount)
+        for _j in 0u64..mcount {
+            let line: u64 = c.u64()?
+            let text: str = c.str()?
+            let bits: u8 = c.u8()?
+            let has_sym: u8 = c.u8()?
+            let sym: Option<spoor.search.Symbol> = if has_sym != 0u8 {
+                let sname: str = c.str()?
+                let skind: str = c.str()?
+                let swithin: str = c.str()?
+                let ssure: bool = c.u8()? != 0u8
+                .Some(spoor.search.Symbol { name: sname, kind: skind, within: swithin, sure: ssure })
+            } else {
+                .None
+            }
+            shown.push(spoor.search.MatchRec {
+                line: line,
+                text: text,
+                clipped: (bits & LINE_CLIPPED) != 0u8,
+                defines: (bits >> LINE_DEFINES_AT) & LINE_DEFINES_MASK,
+                machine: (bits & LINE_MACHINE) != 0u8,
+                symbol: move sym,
+            })
+        }
+        files.push(spoor.search.FileRec { path: path, total: ftotal, shown: move shown, mtime_ns: mtime_ns, changed_ms: changed_ms, version: version, language: language })
+    }
+    spoor.search.Found {
+        root: root.clone(),
+        filters: filters.clone(),
+        files: move files,
+        total: total,
+        examined: examined,
+        binary: binary,
+        unreadable: unreadable,
+        route: move route,
+        listing: .Daemon,
+        ruled_out: ruled_out,
+        cut_short: cut_short,
+        watched: watched,
+        mentions: spoor.search.Mentions { files: m_files, unsure: m_unsure },
+    }
+}
+
+pub struct RefsRequest {
+    pub repo_root: str,
+    pub rel_prefix: str,
+    pub display_root: str,
+    pub name: str,
+    pub want_callees: bool = false,
+    pub max_line_chars: u64 = 0,
+    pub fresh: bool = false,
+    pub hidden: bool = false,
+    pub limit_ms: u64 = 0,
+    pub globs: Vec<str> = [],
+    pub types: Vec<str> = [],
+    pub types_not: Vec<str> = [],
+}
+
+pub struct DaemonDefEntry {
+    pub line: u64,
+    pub name: str,
+    pub kind: str,
+    pub within: str,
+    pub sure: bool,
+    pub text: str,
+    pub clipped: bool,
+    pub callees: Vec<spoor.symbols.Callee>,
+}
+
+pub struct DaemonRefLine {
+    pub line: u64,
+    pub kind: spoor.symbols.RefKind,
+    pub enclosing: str,
+    pub enclosing_line: u64,
+    pub text: str,
+    pub clipped: bool,
+}
+
+pub struct DaemonRefFile {
+    pub path: str,
+    pub language: str,
+    pub prose_lang: bool,
+    pub defs: Vec<DaemonDefEntry>,
+    pub refs: Vec<DaemonRefLine>,
+    pub version: u64,
+}
+
+pub struct RefsResponse {
+    pub route: spoor.search.Route,
+    pub watched: spoor.search.Watched = spoor.search.Watched {},
+    pub examined: u64,
+    pub ruled_out: u64,
+    pub binary: u64,
+    pub unreadable: u64,
+    pub files: Vec<DaemonRefFile>,
+}
+
+priv fn ref_kind_tag(k: spoor.symbols.RefKind) -> u8 {
+    match k {
+        .Definition => 0u8,
+        .Call => 1u8,
+        .Reference => 2u8,
+        .Import => 3u8,
+        .Comment => 4u8,
+        .StringLit => 5u8,
+        .Text => 6u8,
+    }
+}
+
+priv fn decode_ref_kind(tag: u8) -> spoor.symbols.RefKind fails { ProtoError } {
+    match tag {
+        0u8 => .Definition,
+        1u8 => .Call,
+        2u8 => .Reference,
+        3u8 => .Import,
+        4u8 => .Comment,
+        5u8 => .StringLit,
+        6u8 => .Text,
+        _ => fail ProtoError { why: "bad ref kind tag" },
+    }
+}
+
+pub fn encode_refs_req(token: Vec<u8>, req: RefsRequest) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_req(token, OP_REFS)
+    put_str(mut b, req.repo_root)
+    put_str(mut b, req.rel_prefix)
+    put_str(mut b, req.display_root)
+    put_str(mut b, req.name)
+    let flags: u8 = (if req.want_callees { 1u8 } else { 0u8 })
+        | (if req.fresh { 2u8 } else { 0u8 })
+        | (if req.hidden { 4u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_u64_le(req.max_line_chars)
+    b.push_u64_le(req.limit_ms)
+    put_str_vec(mut b, req.globs)
+    put_str_vec(mut b, req.types)
+    put_str_vec(mut b, req.types_not)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_refs_req(mut c: Cursor) -> RefsRequest fails { ProtoError } {
+    let repo_root: str = c.str()?
+    let rel_prefix: str = c.str()?
+    let display_root: str = c.str()?
+    let name: str = c.str()?
+    let flags: u8 = c.u8()?
+    let max_line_chars: u64 = c.u64()?
+    let limit_ms: u64 = c.u64()?
+    let globs: Vec<str> = c.str_vec()?
+    let types: Vec<str> = c.str_vec()?
+    let types_not: Vec<str> = c.str_vec()?
+    RefsRequest {
+        repo_root: repo_root,
+        rel_prefix: rel_prefix,
+        display_root: display_root,
+        name: name,
+        want_callees: (flags & 1u8) != 0u8,
+        max_line_chars: max_line_chars,
+        fresh: (flags & 2u8) != 0u8,
+        hidden: (flags & 4u8) != 0u8,
+        limit_ms: limit_ms,
+        globs: move globs,
+        types: move types,
+        types_not: move types_not,
+    }
+}
+
+pub fn encode_refs_resp(resp: RefsResponse) -> Vec<u8> {
+    let est: u64 = 256u64 + resp.files.len() * 256u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if est > 8_388_608u64 { 8_388_608u64 } else { est })
+    b.push_byte(STATUS_OK)
+    encode_route(mut b, resp.route)
+    encode_watched(mut b, resp.watched)
+    b.push_u64_le(resp.examined)
+    b.push_u64_le(resp.ruled_out)
+    b.push_u64_le(resp.binary)
+    b.push_u64_le(resp.unreadable)
+    b.push_u32_le(resp.files.len().to_u32())
+    for f in resp.files {
+        put_str(mut b, f.path)
+        put_str(mut b, f.language)
+        b.push_byte(if f.prose_lang { 1u8 } else { 0u8 })
+        b.push_u64_le(f.version)
+        b.push_u32_le(f.defs.len().to_u32())
+        for d in f.defs {
+            b.push_u64_le(d.line)
+            put_str(mut b, d.name)
+            put_str(mut b, d.kind)
+            put_str(mut b, d.within)
+            put_str(mut b, d.text)
+            let dbits: u8 = (if d.sure { 1u8 } else { 0u8 }) | (if d.clipped { 2u8 } else { 0u8 })
+            b.push_byte(dbits)
+            b.push_u32_le(d.callees.len().to_u32())
+            for cal in d.callees {
+                put_str(mut b, cal.name)
+                b.push_u64_le(cal.line)
+                b.push_u64_le(cal.count)
+            }
+        }
+        b.push_u32_le(f.refs.len().to_u32())
+        for r in f.refs {
+            b.push_u64_le(r.line)
+            let rbits: u8 = ref_kind_tag(r.kind) | (if r.clipped { 128u8 } else { 0u8 })
+            b.push_byte(rbits)
+            put_str(mut b, r.enclosing)
+            b.push_u64_le(r.enclosing_line)
+            put_str(mut b, r.text)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_refs_resp(mut c: Cursor) -> RefsResponse fails { ProtoError } {
+    let route: spoor.search.Route = decode_route(mut c)?
+    let watched: spoor.search.Watched = decode_watched(mut c)?
+    let examined: u64 = c.u64()?
+    let ruled_out: u64 = c.u64()?
+    let binary: u64 = c.u64()?
+    let unreadable: u64 = c.u64()?
+    let fcount: u64 = c.u32()?.to_u64()
+    let files: Vec<DaemonRefFile> = Vec.with_capacity(fcount)
+    for _i in 0u64..fcount {
+        let path: str = c.str()?
+        let language: str = c.str()?
+        let prose_lang: bool = c.u8()? != 0u8
+        let version: u64 = c.u64()?
+        let dcount: u64 = c.u32()?.to_u64()
+        let defs: Vec<DaemonDefEntry> = Vec.with_capacity(dcount)
+        for _j in 0u64..dcount {
+            let line: u64 = c.u64()?
+            let name: str = c.str()?
+            let kind: str = c.str()?
+            let within: str = c.str()?
+            let text: str = c.str()?
+            let dbits: u8 = c.u8()?
+            let ccount: u64 = c.u32()?.to_u64()
+            let callees: Vec<spoor.symbols.Callee> = Vec.with_capacity(ccount)
+            for _k in 0u64..ccount {
+                let cname: str = c.str()?
+                let cline: u64 = c.u64()?
+                let cnt: u64 = c.u64()?
+                callees.push(spoor.symbols.Callee { name: cname, line: cline, count: cnt })
+            }
+            defs.push(DaemonDefEntry {
+                line: line,
+                name: name,
+                kind: kind,
+                within: within,
+                sure: (dbits & 1u8) != 0u8,
+                text: text,
+                clipped: (dbits & 2u8) != 0u8,
+                callees: move callees,
+            })
+        }
+        let rcount: u64 = c.u32()?.to_u64()
+        let refs: Vec<DaemonRefLine> = Vec.with_capacity(rcount)
+        for _j in 0u64..rcount {
+            let line: u64 = c.u64()?
+            let rbits: u8 = c.u8()?
+            let kind: spoor.symbols.RefKind = decode_ref_kind(rbits & 0x07u8)?
+            let clipped: bool = (rbits & 128u8) != 0u8
+            let enclosing: str = c.str()?
+            let enclosing_line: u64 = c.u64()?
+            let text: str = c.str()?
+            refs.push(DaemonRefLine {
+                line: line,
+                kind: kind,
+                enclosing: enclosing,
+                enclosing_line: enclosing_line,
+                text: text,
+                clipped: clipped,
+            })
+        }
+        files.push(DaemonRefFile {
+            path: path,
+            language: language,
+            prose_lang: prose_lang,
+            defs: move defs,
+            refs: move refs,
+            version: version,
+        })
+    }
+    RefsResponse {
+        route: move route,
+        watched: watched,
+        examined: examined,
+        ruled_out: ruled_out,
+        binary: binary,
+        unreadable: unreadable,
+        files: move files,
+    }
 }
 
 pub fn encode_err(status: u8, why: str) -> Vec<u8> {

@@ -82,24 +82,101 @@ pub fn build_file_changes(
     }
 }
 
-priv struct PathKey {
-    text: str,
-    /// True for path-qualified or exact filename patterns (higher confidence on import lines).
-    qualified: bool,
-    /// True if match requires an import/include/require/use/mod line.
-    import_only: bool,
-    /// True if the token may be preceded by `/` (e.g. `./stem` or `../stem`).
-    allow_slash_prefix: bool,
+priv const BYTE_OTHER: u8 = 0u8
+priv const BYTE_IDENT: u8 = 1u8
+priv const BYTE_HYPHEN: u8 = 2u8
+priv const BYTE_DOT: u8 = 3u8
+priv const PREFILTER_CLASS: [u8; 256] = prefilter_classes()
+
+priv fn prefilter_classes() -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        let b: u8 = i.to_u8()
+        out[i] = if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8 {
+            BYTE_IDENT
+        } else if b == '-' {
+            BYTE_HYPHEN
+        } else if b == '.' {
+            BYTE_DOT
+        } else {
+            BYTE_OTHER
+        }
+    }
+    out
 }
 
 priv struct DeletedTarget {
     rel: str,
-    keys: Vec<PathKey>,
+    dedup_name: str,
+    basename: str,
+    stem: str,
+    is_code: bool,
+    is_pkg: bool,
+    generic_stem: bool,
+    full_path_segs: Vec<str>,
+    full_dir_segs: Vec<str>,
+    full_mod_segs: Vec<str>,
+    mod_leaf: str,
+}
+
+priv struct DeletedIndex {
+    targets: Vec<DeletedTarget>,
+    by_basename: Map<str, Vec<u64>>,
+    by_mod_leaf: Map<str, Vec<u64>>,
+    seg_table: spoor.symbols.NameTable,
+    seg_lens: Vec<u64>,
+    dot_table: spoor.symbols.NameTable,
+    dot_lens: Vec<u64>,
+    always_scan: bool,
+}
+
+priv struct GoneFilter {
+    plain_table: spoor.symbols.NameTable,
+    plain_lens: Vec<u64>,
+    plain_defs: Vec<spoor.graph.GoneDef>,
+    other_defs: Vec<spoor.graph.GoneDef>,
+}
+
+priv struct LineRef {
+    segs: Vec<str>,
+    relative: bool,
+    rel_up: u64,
+    has_ext: bool,
+    from_import: bool,
+    match_pos: u64,
+}
+
+priv struct OpenFrom {
+    segs: Vec<str>,
+    relative: bool,
+    rel_up: u64,
+    parens: u64,
+}
+
+priv struct RawDeletedHit {
+    lineno: u64,
+    line_start: u64,
+    code_end: u64,
+    match_pos: u64,
+    from_import: bool,
+    target_rel: str,
+    confidence: str,
 }
 
 priv fn is_generic_stem(stem: str) -> bool {
     let low: str = std.text.ascii_lower_str(stem)
     low == "index" || low == "mod" || low == "__init__" || low == "main" || low == "lib" || low == "utils" || low == "util" || low == "init" || low == "common" || low == "types"
+}
+
+priv fn is_pkg_basename(base: str) -> bool {
+    base == "__init__.py"
+        || base == "mod.rs"
+        || base == "index.ts"
+        || base == "index.tsx"
+        || base == "index.js"
+        || base == "index.jsx"
+        || base == "index.mjs"
+        || base == "index.cjs"
 }
 
 priv fn strip_ext(path: str) -> str {
@@ -114,124 +191,312 @@ priv fn strip_ext(path: str) -> str {
     }
 }
 
-priv fn replace_char(s: str, from: u8, to: u8) -> str {
-    let b: Vec<u8> = std.bytes.of_str(s)
-    for i in 0u64..b.len() {
-        if b[i] == from { b[i] = to }
-    }
-    std.text.from_utf8_slice(b.view_of()) ?? s.clone()
+priv fn has_ext_seg(seg: str) -> bool {
+    let dot: u64 = seg.len()
+    while dot > 0u64 && seg.byte(dot - 1u64) != '.' { dot -= 1u64 }
+    dot > 1u64 && dot < seg.len()
 }
 
-priv fn push_unique_key(mut keys: Vec<PathKey>, text: str, qualified: bool, import_only: bool, allow_slash_prefix: bool) {
-    if text.len() < 2u64 { return }
-    for existing in mut keys {
-        if existing.text == text {
-            if qualified { existing.qualified = true }
-            if !import_only { existing.import_only = false }
-            if allow_slash_prefix { existing.allow_slash_prefix = true }
+priv fn split_segs(path: str) -> Vec<str> {
+    let norm: str = spoor.files.normalize_sep(path)
+    let out: Vec<str> = []
+    for part in norm.split("/") {
+        if part.len() == 0u64 || part == "." { continue }
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn concat_segs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.len() + b.len())
+    for s in a { out.push(s.clone()) }
+    for s in b { out.push(s.clone()) }
+    out
+}
+
+priv fn segs_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn segs_compat(a: Vec<str>, b: Vec<str>) -> bool {
+    let m: u64 = std.num.min(a.len(), b.len())
+    if m < 2u64 { return false }
+    for k in 1u64..=m {
+        if a[a.len() - k] != b[b.len() - k] { return false }
+    }
+    true
+}
+
+priv fn dir_proximity(cand_dir: Vec<str>, dt_dir: Vec<str>) -> u64 {
+    let shared: u64 = 0u64
+    let m: u64 = std.num.min(cand_dir.len(), dt_dir.len())
+    while shared < m && cand_dir[shared] == dt_dir[shared] { shared += 1u64 }
+    let bonus: u64 = if segs_eq(cand_dir, dt_dir) { 1000u64 } else { 0u64 }
+    std.num.min(shared + bonus, 65535u64)
+}
+
+priv fn resolve_rel(cand_dir: Vec<str>, rel_up: u64, segs: Vec<str>) -> (bool, Vec<str>) {
+    if rel_up > cand_dir.len() { return (false, []) }
+    let keep: u64 = cand_dir.len() - rel_up
+    let out: Vec<str> = Vec.with_capacity(keep + segs.len())
+    for i in 0u64..keep { out.push(cand_dir[i].clone()) }
+    for s in segs { out.push(s.clone()) }
+    (true, out)
+}
+
+priv fn push_index_entry(mut m: Map<str, Vec<u64>>, key: str, tid: u64) {
+    if key.len() == 0u64 { return }
+    match m.lookup(key) {
+        .Some(list) => {
+            let next: Vec<u64> = list.clone()
+            next.push(tid)
+            m.insert(key.clone(), move next)
+        },
+        .None => {
+            m.insert(key.clone(), [tid])
+        },
+    }
+}
+
+priv fn add_trigger(
+    mut seg_table: spoor.symbols.NameTable,
+    mut seg_lens: Vec<u64>,
+    mut dot_table: spoor.symbols.NameTable,
+    mut dot_lens: Vec<u64>,
+    mut always_scan: bool,
+    trig: str,
+) {
+    let b: [u8] = std.bytes.of_str(trig)
+    if b.len == 0u64 { return }
+    let has_dot: bool = false
+    for c in b {
+        let cls: u8 = PREFILTER_CLASS[c.to_u64()]
+        if cls == BYTE_OTHER {
+            always_scan = true
             return
         }
+        if cls == BYTE_DOT { has_dot = true }
     }
-    keys.push(PathKey { text: text.clone(), qualified: qualified, import_only: import_only, allow_slash_prefix: allow_slash_prefix })
+    let bit: u64 = 1u64 << std.num.min(b.len, 63u64)
+    let first: u64 = b[0u64].to_u64()
+    if has_dot {
+        let _ = dot_table.number(trig)
+        dot_lens[first] |= bit
+    } else {
+        let _ = seg_table.number(trig)
+        seg_lens[first] |= bit
+    }
 }
 
-priv fn build_deleted_target(raw_rel: str) -> DeletedTarget {
-    let rel: str = spoor.files.normalize_sep(raw_rel)
-    while rel.starts_with("./") { rel = rel[2u64..rel.len()].clone() }
-    let keys: Vec<PathKey> = []
-    push_unique_key(mut keys, rel.clone(), true, false, false)
+priv fn build_deleted_index(sorted_rels: Vec<str>, scope_segs: Vec<str>) -> DeletedIndex {
+    let targets: Vec<DeletedTarget> = Vec.with_capacity(sorted_rels.len())
+    let by_basename: Map<str, Vec<u64>> = Map.new()
+    let by_mod_leaf: Map<str, Vec<u64>> = Map.new()
+    let seg_table: spoor.symbols.NameTable = spoor.symbols.NameTable {}
+    let seg_lens: Vec<u64> = Vec.filled(256u64, 0u64)
+    let dot_table: spoor.symbols.NameTable = spoor.symbols.NameTable {}
+    let dot_lens: Vec<u64> = Vec.filled(256u64, 0u64)
+    let always_scan: bool = false
 
-    let rel_no_ext: str = strip_ext(rel)
-    let is_py_init: bool = rel.ends_with("/__init__.py") || rel == "__init__.py"
-    if rel_no_ext != rel && rel_no_ext.contains("/") {
-        push_unique_key(mut keys, rel_no_ext.clone(), true, false, false)
-        push_unique_key(mut keys, replace_char(rel_no_ext, '/', '.'), true, true, false)
-    }
-    if is_py_init && rel.contains("/") {
-        let pkg_end: u64 = rel.len() - "/__init__.py".len()
-        if pkg_end > 0u64 {
-            let pkg: str = rel[0u64..pkg_end].clone()
-            push_unique_key(mut keys, pkg.clone(), true, false, false)
-            push_unique_key(mut keys, replace_char(pkg, '/', '.'), true, true, false)
-        }
-    }
-
-    // Split path segments to derive basename, stem, and parent/stem.
-    let slash: u64 = rel.len()
-    while slash > 0u64 && rel.byte(slash - 1u64) != '/' { slash -= 1u64 }
-    let basename: str = rel[slash..rel.len()].clone()
-    let stem: str = strip_ext(basename)
-    let generic: bool = is_generic_stem(stem)
-
-    if slash > 0u64 {
-        let p_end: u64 = slash - 1u64
-        let p_start: u64 = p_end
-        while p_start > 0u64 && rel.byte(p_start - 1u64) != '/' { p_start -= 1u64 }
-        let parent: str = rel[p_start..p_end].clone()
-        if parent.len() > 0u64 {
-            push_unique_key(mut keys, "$parent/$basename", true, false, true)
-            if stem.len() > 0u64 {
-                push_unique_key(mut keys, "$parent/$stem", true, false, true)
-                push_unique_key(mut keys, "$parent.$stem", true, true, false)
-            }
-        }
-    }
-
-    if !generic {
-        push_unique_key(mut keys, basename.clone(), true, false, true)
-        if stem.len() >= 3u64 {
-            push_unique_key(mut keys, stem.clone(), false, true, true)
-        }
-    }
-    DeletedTarget { rel: rel, keys: move keys }
-}
-
-priv fn is_path_boundary(b: u8) -> bool {
-    !(
-        (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '-'
-        || b == '.'
-    )
-}
-
-priv fn contains_path_token(line: [u8], key: PathKey) -> bool {
-    let needle: Vec<u8> = std.bytes.of_str(key.text)
-    if needle.len() == 0u64 || needle.len() > line.len { return false }
-    let at: u64 = 0u64
-    while at < line.len {
-        let pos: u64 = std.bytes.find(line, at, line.len, needle.view_of())
-        if pos >= line.len { return false }
-        let end: u64 = pos + needle.len()
-        let left_ok: bool = if pos == 0u64 {
-            true
+    for tid in 0u64..sorted_rels.len() {
+        let rel: str = sorted_rels[tid].clone()
+        let path_segs: Vec<str> = split_segs(rel)
+        if path_segs.len() == 0u64 { continue }
+        let use_scope: Vec<str> = if rel.starts_with("../") { [] } else { scope_segs.clone() }
+        let full_path_segs: Vec<str> = concat_segs(use_scope, path_segs.clone())
+        let full_dir_segs: Vec<str> = if full_path_segs.len() > 1u64 { full_path_segs.slice(0u64, full_path_segs.len() - 1u64) } else { [] }
+        let basename: str = full_path_segs[full_path_segs.len() - 1u64].clone()
+        let stem: str = strip_ext(basename)
+        let (lang, _) = spoor.symbols.language_of(rel, [])
+        let is_code: bool = lang != .None
+        let is_py_init: bool = rel.ends_with("/__init__.py") || rel == "__init__.py"
+        let is_pkg: bool = is_pkg_basename(basename)
+        let full_mod_segs: Vec<str> = if !is_code {
+            []
+        } else if is_py_init && full_path_segs.len() > 1u64 {
+            full_dir_segs.clone()
         } else {
-            let lb: u8 = line[pos - 1u64]
-            if lb == '/' || lb == '\\' {
-                key.allow_slash_prefix
-            } else {
-                is_path_boundary(lb)
-            }
+            let ms: Vec<str> = full_dir_segs.clone()
+            ms.push(stem.clone())
+            ms
         }
-        let right_ok: bool = if end >= line.len {
-            true
+        let mod_leaf: str = if full_mod_segs.len() > 0u64 { full_mod_segs[full_mod_segs.len() - 1u64].clone() } else { "" }
+        let generic_stem: bool = is_generic_stem(if is_py_init && mod_leaf.len() > 0u64 { mod_leaf } else { stem })
+        let dedup_name: str = if is_code && mod_leaf.len() > 0u64 { mod_leaf.clone() } else { basename.clone() }
+
+        let idx_tid: u64 = targets.len()
+        push_index_entry(mut by_basename, basename.clone(), idx_tid)
+        if is_code && mod_leaf.len() > 0u64 {
+            push_index_entry(mut by_mod_leaf, mod_leaf.clone(), idx_tid)
+        }
+        if !is_code {
+            add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, basename.clone())
+        } else if is_py_init && mod_leaf.len() > 0u64 {
+            if !is_generic_stem(mod_leaf) {
+                add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, mod_leaf.clone())
+            } else if full_mod_segs.len() >= 2u64 {
+                add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, full_mod_segs[full_mod_segs.len() - 2u64].clone())
+            } else {
+                add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, basename.clone())
+            }
+        } else if generic_stem && full_path_segs.len() >= 2u64 {
+            add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, full_path_segs[full_path_segs.len() - 2u64].clone())
         } else {
-            let rb: u8 = line[end]
-            // Allow trailing `.js`/`.ts`/`.py`? Only exact boundary or punctuation/space/quote.
-            // If key has no dot and rb == '.', allow dotted attribute/module suffix only when not
-            // turning into an unrelated filename extension unless it's `stem.foo` on an import line.
-            if key.import_only && rb == '.' {
-                true
-            } else {
-                is_path_boundary(rb)
+            add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, basename.clone())
+            if !generic_stem && mod_leaf.len() > 0u64 && mod_leaf != basename {
+                add_trigger(mut seg_table, mut seg_lens, mut dot_table, mut dot_lens, mut always_scan, mod_leaf.clone())
             }
         }
-        if left_ok && right_ok { return true }
-        at = pos + 1u64
+        targets.push(DeletedTarget {
+            rel: rel,
+            dedup_name: dedup_name,
+            basename: basename,
+            stem: stem,
+            is_code: is_code,
+            is_pkg: is_pkg,
+            generic_stem: generic_stem,
+            full_path_segs: move full_path_segs,
+            full_dir_segs: move full_dir_segs,
+            full_mod_segs: move full_mod_segs,
+            mod_leaf: mod_leaf,
+        })
+    }
+    DeletedIndex {
+        targets: move targets,
+        by_basename: move by_basename,
+        by_mod_leaf: move by_mod_leaf,
+        seg_table: move seg_table,
+        seg_lens: move seg_lens,
+        dot_table: move dot_table,
+        dot_lens: move dot_lens,
+        always_scan: always_scan,
+    }
+}
+
+priv fn hit_table(table: spoor.symbols.NameTable, lens: Vec<u64>, slice: [u8]) -> bool {
+    if slice.len == 0u64 { return false }
+    let bit: u64 = 1u64 << std.num.min(slice.len, 63u64)
+    if (lens[slice[0u64].to_u64()] & bit) == 0u64 { return false }
+    table.find(slice) != spoor.symbols.NO_NAME
+}
+
+priv fn file_hits_deleted(idx: DeletedIndex, data: [u8]) -> bool {
+    if idx.targets.len() == 0u64 { return false }
+    if idx.always_scan { return true }
+    let n: u64 = data.len
+    let i: u64 = 0u64
+    while i < n {
+        if PREFILTER_CLASS[data[i].to_u64()] == BYTE_OTHER {
+            i += 1u64
+            continue
+        }
+        let run_start: u64 = i
+        let has_dot: bool = false
+        while i < n {
+            let cls: u8 = PREFILTER_CLASS[data[i].to_u64()]
+            if cls == BYTE_OTHER { break }
+            if cls == BYTE_DOT { has_dot = true }
+            i += 1u64
+        }
+        let s: u64 = run_start
+        let e: u64 = i
+        while s < e && data[s] == '.' { s += 1u64 }
+        while e > s && data[e - 1u64] == '.' { e -= 1u64 }
+        if s >= e { continue }
+        if !has_dot {
+            if hit_table(idx.seg_table, idx.seg_lens, data[s..e]) { return true }
+            continue
+        }
+        if hit_table(idx.dot_table, idx.dot_lens, data[s..e]) { return true }
+        let seg_s: u64 = s
+        let prev_s: u64 = 0u64
+        let prev_e: u64 = 0u64
+        let has_prev: bool = false
+        let j: u64 = s
+        while j <= e {
+            if j == e || data[j] == '.' {
+                if j > seg_s {
+                    if hit_table(idx.seg_table, idx.seg_lens, data[seg_s..j]) { return true }
+                    if has_prev && prev_e + 1u64 == seg_s {
+                        if hit_table(idx.dot_table, idx.dot_lens, data[prev_s..j]) { return true }
+                    }
+                    prev_s = seg_s
+                    prev_e = j
+                    has_prev = true
+                }
+                seg_s = j + 1u64
+            }
+            j += 1u64
+        }
     }
     false
+}
+
+priv fn build_gone_filter(gone: Vec<spoor.graph.GoneDef>, def_set: Set<str>) -> GoneFilter {
+    let plain_table: spoor.symbols.NameTable = spoor.symbols.NameTable {}
+    let plain_lens: Vec<u64> = Vec.filled(256u64, 0u64)
+    let plain_defs: Vec<spoor.graph.GoneDef> = []
+    let other_defs: Vec<spoor.graph.GoneDef> = []
+    let seen: Set<str> = Set.new()
+    for g in gone {
+        if g.name.len() == 0u64 || def_set.contains(g.name) || !seen.insert(g.name.clone()) { continue }
+        let b: [u8] = std.bytes.of_str(g.name)
+        let plain: bool = true
+        for c in b {
+            if PREFILTER_CLASS[c.to_u64()] != BYTE_IDENT {
+                plain = false
+                break
+            }
+        }
+        if plain {
+            let _ = plain_table.number(g.name)
+            plain_lens[b[0u64].to_u64()] |= 1u64 << std.num.min(b.len, 63u64)
+            plain_defs.push(g.clone())
+        } else {
+            other_defs.push(g.clone())
+        }
+    }
+    GoneFilter {
+        plain_table: move plain_table,
+        plain_lens: move plain_lens,
+        plain_defs: move plain_defs,
+        other_defs: move other_defs,
+    }
+}
+
+priv fn matched_gone(gf: GoneFilter, data: [u8]) -> Vec<spoor.graph.GoneDef> {
+    let out: Vec<spoor.graph.GoneDef> = []
+    if gf.plain_defs.len() > 0u64 {
+        let seen_ids: Set<u32> = Set.new()
+        let n: u64 = data.len
+        let i: u64 = 0u64
+        while i < n {
+            if PREFILTER_CLASS[data[i].to_u64()] != BYTE_IDENT {
+                i += 1u64
+                continue
+            }
+            let from: u64 = i
+            while i < n && PREFILTER_CLASS[data[i].to_u64()] == BYTE_IDENT { i += 1u64 }
+            let wlen: u64 = i - from
+            if (gf.plain_lens[data[from].to_u64()] & (1u64 << std.num.min(wlen, 63u64))) == 0u64 { continue }
+            let id: u32 = gf.plain_table.find(data[from..i])
+            if id != spoor.symbols.NO_NAME && id > 0u32 && seen_ids.insert(id) {
+                let idx: u64 = (id - 1u32).to_u64()
+                if idx < gf.plain_defs.len() { out.push(gf.plain_defs[idx].clone()) }
+            }
+        }
+    }
+    for g in gf.other_defs {
+        if spoor.symbols.mentions(data, g.name) { out.push(g.clone()) }
+    }
+    if out.len() > 1u64 {
+        out.sort_by_key({ (g: spoor.graph.GoneDef) -> str => g.name.clone() })
+    }
+    out
 }
 
 priv fn skip_ws(b: [u8], from: u64, to: u64) -> u64 {
@@ -298,6 +563,657 @@ priv fn is_import_or_path_line(line: [u8]) -> bool {
     false
 }
 
+priv fn strip_code_comment(line: [u8]) -> [u8] {
+    let n: u64 = line.len
+    let fws: u64 = skip_ws(line, 0u64, n)
+    let is_dir: bool = fws < n && line[fws] == '#'
+    let in_q: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = line[i]
+        if in_q != 0u8 {
+            if c == '\\' && i + 1u64 < n { i += 2u64; continue }
+            if c == in_q { in_q = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == '\'' || c == '"' {
+            in_q = c
+            i += 1u64
+            continue
+        }
+        if c == '#' && !(is_dir && i == fws) {
+            return line[0u64..i]
+        }
+        if c == '/' && i + 1u64 < n && line[i + 1u64] == '/' {
+            return line[0u64..i]
+        }
+        i += 1u64
+    }
+    line
+}
+
+priv fn parse_path_token(raw: str, from_import: bool, match_pos: u64) -> Option<LineRef> {
+    let s: str = spoor.files.normalize_sep(raw.trim())
+    if s.len() == 0u64 { return .None }
+    let relative: bool = false
+    let rel_up: u64 = 0u64
+    while s.starts_with("./") || s.starts_with("../") {
+        relative = true
+        if s.starts_with("../") {
+            rel_up += 1u64
+            s = s[3u64..s.len()].clone()
+        } else {
+            s = s[2u64..s.len()].clone()
+        }
+    }
+    let segs: Vec<str> = split_segs(s)
+    if segs.len() == 0u64 { return .None }
+    let last: str = segs[segs.len() - 1u64].clone()
+    let has_ext: bool = has_ext_seg(last)
+    .Some(LineRef {
+        segs: move segs,
+        relative: relative,
+        rel_up: rel_up,
+        has_ext: has_ext,
+        from_import: from_import,
+        match_pos: match_pos,
+    })
+}
+
+priv fn parse_quoted_refs(line: [u8]) -> Vec<LineRef> {
+    let out: Vec<LineRef> = []
+    let n: u64 = line.len
+    let fws: u64 = skip_ws(line, 0u64, n)
+    let is_c_inc: bool = false
+    if fws < n && line[fws] == '#' {
+        let j: u64 = skip_ws(line, fws + 1u64, n)
+        let e: u64 = word_end(line, j, n)
+        if e > j && (std.bytes.eq(line[j..e], "include") || std.bytes.eq(line[j..e], "import")) {
+            is_c_inc = true
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = line[i]
+        if c == '"' || c == '\'' || (is_c_inc && c == '<') {
+            let close: u8 = if c == '<' { '>' } else { c }
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            while j < n && line[j] != close {
+                if line[j] == '\\' && close != '>' && j + 1u64 < n { j += 2u64; continue }
+                j += 1u64
+            }
+            if j > start && j < n {
+                if (try std.text.from_utf8_slice(line[start..j])) is .Ok(raw) {
+                    if parse_path_token(raw, true, start) is .Some(lr) {
+                        out.push(move lr)
+                    }
+                }
+            }
+            i = if j < n { j + 1u64 } else { n }
+            continue
+        }
+        if c == '/' && i + 1u64 < n && line[i + 1u64] == '/' { break }
+        if c == '#' && !(is_c_inc && i == fws) { break }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_py_import_items(
+    line: [u8],
+    from_pos: u64,
+    mod_segs: Vec<str>,
+    relative: bool,
+    rel_up: u64,
+    mut out: Vec<LineRef>,
+) {
+    let n: u64 = line.len
+    let i: u64 = from_pos
+    while i < n {
+        while i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == ',' || line[i] == '(' || line[i] == ')') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start: u64 = i
+        let e: u64 = word_end(line, i, n)
+        if e == i {
+            i += 1u64
+            continue
+        }
+        let item: str = std.text.from_utf8_slice(line[start..e]) ?? {
+            i = e
+            continue
+        }
+        let segs: Vec<str> = mod_segs.clone()
+        segs.push(item)
+        out.push(LineRef {
+            segs: move segs,
+            relative: relative,
+            rel_up: rel_up,
+            has_ext: false,
+            from_import: true,
+            match_pos: start,
+        })
+        // Skip optional `as alias` up to the next comma or closing paren.
+        i = e
+        let comma: u64 = std.bytes.find_byte(line, i, n, ',')
+        let rp: u64 = std.bytes.find_byte(line, i, n, ')')
+        let stop: u64 = std.num.min(comma, rp)
+        i = if stop < n { stop + 1u64 } else { n }
+    }
+}
+
+priv fn parse_py_from(line: [u8]) -> (bool, Option<LineRef>, Vec<LineRef>, Option<OpenFrom>) {
+    let code: [u8] = strip_code_comment(line)
+    let n: u64 = code.len
+    let fws: u64 = skip_ws(code, 0u64, n)
+    let kw_end: u64 = word_end(code, fws, n)
+    if kw_end == fws || !std.bytes.eq(code[fws..kw_end], "from") {
+        return (false, .None, [], .None)
+    }
+    let m_start: u64 = skip_ws(code, kw_end, n)
+    let dots: u64 = 0u64
+    let i: u64 = m_start
+    while i < n && code[i] == '.' {
+        dots += 1u64
+        i += 1u64
+    }
+    let relative: bool = dots > 0u64
+    let rel_up: u64 = if dots > 1u64 { dots - 1u64 } else { 0u64 }
+    let mod_start: u64 = i
+    while i < n && code[i] != ' ' && code[i] != '\t' { i += 1u64 }
+    let mod_end: u64 = i
+    let imp_pos: u64 = skip_ws(code, i, n)
+    let imp_end: u64 = word_end(code, imp_pos, n)
+    if imp_end == imp_pos || !std.bytes.eq(code[imp_pos..imp_end], "import") {
+        return (false, .None, [], .None)
+    }
+    let mod_segs: Vec<str> = []
+    if mod_end > mod_start {
+        if (try std.text.from_utf8_slice(code[mod_start..mod_end])) is .Ok(ms) {
+            for part in ms.split(".") {
+                if part.len() > 0u64 { mod_segs.push(part.clone()) }
+            }
+        }
+    }
+    let mod_ref: Option<LineRef> = if mod_segs.len() > 0u64 {
+        .Some(LineRef {
+            segs: mod_segs.clone(),
+            relative: relative,
+            rel_up: rel_up,
+            has_ext: false,
+            from_import: true,
+            match_pos: m_start,
+        })
+    } else {
+        .None
+    }
+    let items_start: u64 = skip_ws(code, imp_end, n)
+    let parens: u64 = 0u64
+    for k in items_start..n {
+        if code[k] == '(' { parens += 1u64 }
+        if code[k] == ')' && parens > 0u64 { parens -= 1u64 }
+    }
+    let items: Vec<LineRef> = []
+    parse_py_import_items(code, items_start, mod_segs.clone(), relative, rel_up, mut items)
+    let next_open: Option<OpenFrom> = if parens > 0u64 {
+        .Some(OpenFrom { segs: mod_segs, relative: relative, rel_up: rel_up, parens: parens })
+    } else {
+        .None
+    }
+    (true, move mod_ref, move items, move next_open)
+}
+
+priv fn parse_module_segs(raw: str) -> (bool, u64, Vec<str>, bool) {
+    let s: str = raw.trim()
+    let has_slash: bool = s.contains("/")
+    if has_slash {
+        let relative: bool = false
+        let rel_up: u64 = 0u64
+        while s.starts_with("./") || s.starts_with("../") {
+            relative = true
+            if s.starts_with("../") {
+                rel_up += 1u64
+                s = s[3u64..s.len()].clone()
+            } else {
+                s = s[2u64..s.len()].clone()
+            }
+        }
+        let segs: Vec<str> = split_segs(s)
+        let has_ext: bool = if segs.len() > 0u64 { has_ext_seg(segs[segs.len() - 1u64]) } else { false }
+        return (relative, rel_up, segs, has_ext)
+    }
+    // Replace Rust `::` and PHP `\` with `.` for unified splitting.
+    let bytes: [u8] = std.bytes.of_str(s)
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < bytes.len {
+        while i < bytes.len && (bytes[i] == '.' || bytes[i] == ':' || bytes[i] == '\\') { i += 1u64 }
+        if i >= bytes.len { break }
+        let start: u64 = i
+        while i < bytes.len && bytes[i] != '.' && bytes[i] != ':' && bytes[i] != '\\' { i += 1u64 }
+        if i > start {
+            if (try std.text.from_utf8_slice(bytes[start..i])) is .Ok(part) {
+                segs.push(part)
+            }
+        }
+    }
+    let relative: bool = false
+    let rel_up: u64 = 0u64
+    let start_idx: u64 = 0u64
+    if start_idx < segs.len() && segs[start_idx] == "crate" {
+        start_idx += 1u64
+    }
+    while start_idx < segs.len() && (segs[start_idx] == "self" || segs[start_idx] == "super") {
+        relative = true
+        if segs[start_idx] == "super" { rel_up += 1u64 }
+        start_idx += 1u64
+    }
+    let out: Vec<str> = if start_idx > 0u64 { segs.slice(start_idx, segs.len()) } else { segs }
+    (relative, rel_up, out, false)
+}
+
+priv fn push_unquoted_clause(clause: str, match_pos: u64, as_file_path: bool, mut out: Vec<LineRef>) {
+    let trimmed: str = clause.trim()
+    while trimmed.ends_with(";") { trimmed = trimmed[0u64..trimmed.len() - 1u64].trim().clone() }
+    if trimmed.len() == 0u64 { return }
+    // Handle Rust brace list `a::b::{c, d}`.
+    let b: [u8] = std.bytes.of_str(trimmed)
+    let lb: u64 = std.bytes.find_byte(b, 0u64, b.len, '{')
+    if lb < b.len {
+        let rb: u64 = std.bytes.find_byte(b, lb + 1u64, b.len, '}')
+        let prefix_str: str = std.text.from_utf8_slice(b[0u64..lb]) ?? ""
+        let (relative, rel_up, pref_segs, _) = parse_module_segs(prefix_str)
+        if rb > lb + 1u64 && rb < b.len {
+            let inner: str = std.text.from_utf8_slice(b[lb + 1u64..rb]) ?? ""
+            for raw_item in inner.split(",") {
+                let it: str = raw_item.trim()
+                let it_b: [u8] = std.bytes.of_str(it)
+                let end: u64 = 0u64
+                while end < it_b.len && it_b[end] != ' ' && it_b[end] != '\t' { end += 1u64 }
+                let head: str = std.text.from_utf8_slice(it_b[0u64..end]) ?? ""
+                if head.len() == 0u64 || head == "*" { continue }
+                if head == "self" {
+                    if pref_segs.len() > 0u64 {
+                        out.push(LineRef { segs: pref_segs.clone(), relative: relative, rel_up: rel_up, has_ext: false, from_import: true, match_pos: match_pos })
+                    }
+                    continue
+                }
+                let (_, _, item_segs, item_ext) = parse_module_segs(head)
+                if item_segs.len() > 0u64 {
+                    out.push(LineRef { segs: concat_segs(pref_segs.clone(), item_segs), relative: relative, rel_up: rel_up, has_ext: item_ext, from_import: true, match_pos: match_pos })
+                }
+            }
+        }
+        return
+    }
+    // Strip trailing `as alias` or whitespace suffix.
+    let end: u64 = 0u64
+    while end < b.len && b[end] != ' ' && b[end] != '\t' && b[end] != ';' { end += 1u64 }
+    let head: str = std.text.from_utf8_slice(b[0u64..end]) ?? ""
+    if head.len() == 0u64 || head == "*" { return }
+    if as_file_path || head.contains("/") {
+        if parse_path_token(head, true, match_pos) is .Some(lr) {
+            out.push(move lr)
+        }
+        return
+    }
+    if head.ends_with(".*") && head.len() > 2u64 {
+        head = head[0u64..head.len() - 2u64].clone()
+    }
+    let (relative, rel_up, segs, has_ext) = parse_module_segs(head)
+    if segs.len() > 0u64 {
+        out.push(LineRef { segs: move segs, relative: relative, rel_up: rel_up, has_ext: has_ext, from_import: true, match_pos: match_pos })
+    }
+}
+
+priv fn parse_unquoted_import(line: [u8]) -> Vec<LineRef> {
+    let code: [u8] = strip_code_comment(line)
+    let n: u64 = code.len
+    let i: u64 = skip_ws(code, 0u64, n)
+    let e: u64 = word_end(code, i, n)
+    if e == i { return [] }
+    let first: [u8] = code[i..e]
+    let as_file_path: bool = std.bytes.eq(first, "source") || std.bytes.eq(first, "load")
+    let rest_start: u64 = skip_ws(code, e, n)
+    if std.bytes.eq(first, "pub") || std.bytes.eq(first, "extern") {
+        let w: u64 = word_end(code, rest_start, n)
+        rest_start = skip_ws(code, w, n)
+    } else if std.bytes.eq(first, "using") {
+        let w: u64 = word_end(code, rest_start, n)
+        if w > rest_start && std.bytes.eq(code[rest_start..w], "static") {
+            rest_start = skip_ws(code, w, n)
+        }
+    }
+    if rest_start >= n { return [] }
+    let out: Vec<LineRef> = []
+    // Split on top-level commas (outside `{...}`).
+    let depth: u64 = 0u64
+    let seg_start: u64 = rest_start
+    let k: u64 = rest_start
+    while k <= n {
+        if k < n {
+            if code[k] == '{' { depth += 1u64 }
+            if code[k] == '}' && depth > 0u64 { depth -= 1u64 }
+        }
+        if k == n || (code[k] == ',' && depth == 0u64) {
+            if k > seg_start {
+                if (try std.text.from_utf8_slice(code[seg_start..k])) is .Ok(clause) {
+                    let pos: u64 = skip_ws(code, seg_start, k)
+                    push_unquoted_clause(clause, pos, as_file_path, mut out)
+                }
+            }
+            seg_start = k + 1u64
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn is_path_run_byte(b: u8) -> bool {
+    PREFILTER_CLASS[b.to_u64()] != BYTE_OTHER || b == '/' || b == '\\'
+}
+
+priv fn parse_non_import_refs(line: [u8], idx: DeletedIndex) -> Vec<LineRef> {
+    let out: Vec<LineRef> = []
+    let n: u64 = line.len
+    let i: u64 = 0u64
+    while i < n {
+        if !is_path_run_byte(line[i]) {
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        let has_slash: bool = false
+        while i < n && is_path_run_byte(line[i]) {
+            if line[i] == '/' || line[i] == '\\' { has_slash = true }
+            i += 1u64
+        }
+        let s: u64 = start
+        let e: u64 = i
+        let keep_rel: bool = s + 1u64 < e && line[s] == '.' && (line[s + 1u64] == '/' || line[s + 1u64] == '\\' || (s + 2u64 < e && line[s + 1u64] == '.' && (line[s + 2u64] == '/' || line[s + 2u64] == '\\')))
+        if !keep_rel {
+            while s < e && line[s] == '.' { s += 1u64 }
+        }
+        while e > s && line[e - 1u64] == '.' { e -= 1u64 }
+        if s >= e { continue }
+        if !has_slash {
+            // Bare tokens on non-import lines only match exact deleted basenames.
+            let tok: str = std.text.from_utf8_slice(line[s..e]) ?? continue
+            if idx.by_basename.lookup(tok) is .Some(_) {
+                out.push(LineRef {
+                    segs: [tok.clone()],
+                    relative: false,
+                    rel_up: 0u64,
+                    has_ext: true,
+                    from_import: false,
+                    match_pos: s,
+                })
+            }
+            continue
+        }
+        let tok: str = std.text.from_utf8_slice(line[s..e]) ?? continue
+        if parse_path_token(tok, false, s) is .Some(lr) {
+            if lr.segs.len() >= 2u64 || (lr.relative && lr.segs.len() >= 1u64) {
+                let last: str = lr.segs[lr.segs.len() - 1u64].clone()
+                if lr.has_ext && idx.by_basename.lookup(last) is .Some(_) {
+                    out.push(move lr)
+                } else if !lr.has_ext && (idx.by_basename.lookup(last) is .Some(_) || idx.by_mod_leaf.lookup(last) is .Some(_)) {
+                    out.push(move lr)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn pack_score(import_resolved: bool, kind_rank: u64, matched_segs: u64, proximity: u64) -> u64 {
+    let conf: u64 = if import_resolved { 1u64 } else { 0u64 }
+    let segs_c: u64 = std.num.min(matched_segs, 255u64)
+    let prox_c: u64 = std.num.min(proximity, 65535u64)
+    (conf << 48) | (kind_rank << 40) | (segs_c << 24) | prox_c
+}
+
+priv fn consider_candidate(
+    mut best_found: bool,
+    mut best_score: u64,
+    mut best_tid: u64,
+    mut best_conf: str,
+    tid: u64,
+    conf_resolved: bool,
+    kind_rank: u64,
+    matched_segs: u64,
+    proximity: u64,
+) {
+    let sc: u64 = pack_score(conf_resolved, kind_rank, matched_segs, proximity)
+    if !best_found || sc > best_score || (sc == best_score && tid < best_tid) {
+        best_found = true
+        best_score = sc
+        best_tid = tid
+        best_conf = if conf_resolved { "import_resolved" } else { "name_match" }
+    }
+}
+
+priv fn match_line_ref(idx: DeletedIndex, full_cand_dir: Vec<str>, r: LineRef, allow_ancestor: bool) -> Option<(u64, str)> {
+    let rlen: u64 = r.segs.len()
+    if rlen == 0u64 { return .None }
+    let last: str = r.segs[rlen - 1u64].clone()
+    let empty_s: Vec<str> = []
+    let (rel_valid, resolved) = if r.relative { resolve_rel(full_cand_dir, r.rel_up, r.segs) } else { (false, empty_s) }
+    let best_found: bool = false
+    let best_score: u64 = 0u64
+    let best_tid: u64 = 0u64
+    let best_conf: str = ""
+
+    if r.has_ext || (!r.from_import && idx.by_basename.lookup(last) is .Some(_)) {
+        if idx.by_basename.lookup(last) is .Some(cands) {
+            for tid in cands {
+                let dt: DeletedTarget = idx.targets[tid]
+                let dsegs: Vec<str> = dt.full_path_segs
+                let prox: u64 = dir_proximity(full_cand_dir, dt.full_dir_segs)
+                if r.relative {
+                    if rel_valid && segs_eq(resolved, dsegs) {
+                        consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 3u64, resolved.len(), prox)
+                    } else if rel_valid && resolved.len() >= 2u64 && dsegs.len() >= 2u64 && segs_compat(resolved, dsegs) {
+                        consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 2u64, std.num.min(resolved.len(), dsegs.len()), prox)
+                    } else if rlen >= 2u64 && dsegs.len() >= 2u64 && segs_compat(r.segs, dsegs) {
+                        consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 2u64, std.num.min(rlen, dsegs.len()), prox)
+                    }
+                } else if rlen == 1u64 {
+                    if !dt.generic_stem {
+                        consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 1u64, 1u64, prox)
+                    }
+                } else if dsegs.len() >= 2u64 && segs_compat(r.segs, dsegs) {
+                    let kr: u64 = if segs_eq(r.segs, dsegs) { 3u64 } else { 2u64 }
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, kr, std.num.min(rlen, dsegs.len()), prox)
+                }
+            }
+        }
+        if best_found { return .Some((best_tid, best_conf)) }
+        if r.has_ext { return .None }
+    }
+
+    if idx.by_mod_leaf.lookup(last) is .Some(cands) {
+        for tid in cands {
+            let dt: DeletedTarget = idx.targets[tid]
+            if !dt.is_code || dt.full_mod_segs.len() == 0u64 { continue }
+            let dsegs: Vec<str> = dt.full_mod_segs
+            let prox: u64 = dir_proximity(full_cand_dir, dt.full_dir_segs)
+            if r.relative {
+                if rel_valid && segs_eq(resolved, dsegs) {
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 3u64, resolved.len(), prox)
+                } else if rel_valid && resolved.len() >= 2u64 && dsegs.len() >= 2u64 && segs_compat(resolved, dsegs) {
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 2u64, std.num.min(resolved.len(), dsegs.len()), prox)
+                } else if rlen >= 2u64 && dsegs.len() >= 2u64 && segs_compat(r.segs, dsegs) {
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 2u64, std.num.min(rlen, dsegs.len()), prox)
+                } else if rlen == 1u64 && !rel_valid && r.from_import && !dt.generic_stem && dt.stem.len() >= 3u64 {
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, false, 1u64, 1u64, prox)
+                }
+            } else if rlen == 1u64 {
+                if segs_eq(dsegs, r.segs) {
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, 3u64, 1u64, prox)
+                } else if r.from_import && !dt.generic_stem && dt.stem.len() >= 3u64 {
+                    consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, false, 1u64, 1u64, prox)
+                }
+            } else if dsegs.len() >= 2u64 && segs_compat(r.segs, dsegs) {
+                let kr: u64 = if segs_eq(r.segs, dsegs) { 3u64 } else { 2u64 }
+                consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, r.from_import, kr, std.num.min(rlen, dsegs.len()), prox)
+            }
+        }
+    }
+    if best_found { return .Some((best_tid, best_conf)) }
+
+    // Package ancestor fallback for deep imports (e.g. `from pkg.sub.mod import sym`).
+    if allow_ancestor && r.from_import && !r.has_ext && rlen >= 2u64 {
+        let k: u64 = rlen - 1u64
+        while k >= 1u64 {
+            let pref: Vec<str> = r.segs.slice(0u64, k)
+            let pleaf: str = pref[k - 1u64].clone()
+            if idx.by_mod_leaf.lookup(pleaf) is .Some(cands) {
+                let empty_p: Vec<str> = []
+                let (rv, res_p) = if r.relative { resolve_rel(full_cand_dir, r.rel_up, pref) } else { (false, empty_p) }
+                for tid in cands {
+                    let dt: DeletedTarget = idx.targets[tid]
+                    if !dt.is_pkg || dt.full_mod_segs.len() == 0u64 { continue }
+                    let dsegs: Vec<str> = dt.full_mod_segs
+                    let prox: u64 = dir_proximity(full_cand_dir, dt.full_dir_segs)
+                    if r.relative {
+                        if rv && segs_eq(res_p, dsegs) {
+                            consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, true, 3u64, res_p.len(), prox)
+                        } else if k >= 2u64 && dsegs.len() >= 2u64 && segs_compat(pref, dsegs) {
+                            consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, true, 2u64, std.num.min(k, dsegs.len()), prox)
+                        }
+                    } else if segs_eq(pref, dsegs) {
+                        consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, true, 3u64, k, prox)
+                    } else if k >= 2u64 && dsegs.len() >= 2u64 && segs_compat(pref, dsegs) {
+                        consider_candidate(mut best_found, mut best_score, mut best_tid, mut best_conf, tid, true, 2u64, std.num.min(k, dsegs.len()), prox)
+                    }
+                }
+                if best_found { return .Some((best_tid, best_conf)) }
+            }
+            k -= 1u64
+        }
+    }
+    .None
+}
+
+priv fn push_line_match(
+    idx: DeletedIndex,
+    mut line_stems: Set<str>,
+    mut line_targets: Set<str>,
+    mut raw_hits: Vec<RawDeletedHit>,
+    lineno: u64,
+    line_start: u64,
+    code_end: u64,
+    match_pos: u64,
+    from_import: bool,
+    tid: u64,
+    conf: str,
+) -> bool {
+    let dt: DeletedTarget = idx.targets[tid]
+    if !line_stems.insert(dt.dedup_name.clone()) { return false }
+    if !line_targets.insert(dt.rel.clone()) { return false }
+    raw_hits.push(RawDeletedHit {
+        lineno: lineno,
+        line_start: line_start,
+        code_end: code_end,
+        match_pos: match_pos,
+        from_import: from_import,
+        target_rel: dt.rel.clone(),
+        confidence: conf.clone(),
+    })
+    true
+}
+
+priv fn is_fast_comment_line(line: [u8], lang: spoor.symbols.Language) -> bool {
+    let fws: u64 = skip_ws(line, 0u64, line.len)
+    if fws >= line.len { return true }
+    let fc: u8 = line[fws]
+    if fc == '#' && (lang is .Python | .Ruby | .Shell | .Powershell | .Hashes) { return true }
+    if fc == '/' && fws + 1u64 < line.len && line[fws + 1u64] == '/' && !(lang is .Python | .Ruby | .Shell | .Powershell | .Hashes | .Dashes | .None) { return true }
+    if fc == '-' && fws + 1u64 < line.len && line[fws + 1u64] == '-' && lang == .Dashes { return true }
+    false
+}
+
+priv fn collect_deleted_hits(idx: DeletedIndex, full_cand_dir: Vec<str>, data: [u8], lang: spoor.symbols.Language) -> Vec<RawDeletedHit> {
+    let raw_hits: Vec<RawDeletedHit> = []
+    let open_from: Option<OpenFrom> = .None
+    let start: u64 = 0u64
+    let lineno: u64 = 1u64
+    while start < data.len {
+        let end: u64 = std.bytes.find_byte(data, start, data.len, '\n')
+        let code_end: u64 = if end > start && data[end - 1u64] == '\r' { end - 1u64 } else { end }
+        if code_end > start {
+            let line_bytes: [u8] = data[start..code_end]
+            if is_fast_comment_line(line_bytes, lang) {
+                start = if end < data.len { end + 1u64 } else { data.len }
+                lineno += 1u64
+                continue
+            }
+            let line_stems: Set<str> = Set.new()
+            let line_targets: Set<str> = Set.new()
+            if open_from is .Some(of) {
+                let code: [u8] = strip_code_comment(line_bytes)
+                let items: Vec<LineRef> = []
+                parse_py_import_items(code, 0u64, of.segs.clone(), of.relative, of.rel_up, mut items)
+                for lr in items {
+                    if match_line_ref(idx, full_cand_dir, lr, false) is .Some((tid, conf)) {
+                        let _ = push_line_match(idx, mut line_stems, mut line_targets, mut raw_hits, lineno, start, code_end, lr.match_pos, true, tid, conf)
+                    }
+                }
+                let depth: u64 = of.parens
+                for k in 0u64..code.len {
+                    if code[k] == '(' { depth += 1u64 }
+                    if code[k] == ')' && depth > 0u64 { depth -= 1u64 }
+                }
+                if depth == 0u64 {
+                    open_from = .None
+                } else {
+                    open_from = .Some(OpenFrom { segs: of.segs, relative: of.relative, rel_up: of.rel_up, parens: depth })
+                }
+            } else if is_import_or_path_line(line_bytes) {
+                let (is_from, mod_ref, item_refs, next_open) = parse_py_from(line_bytes)
+                if is_from {
+                    let any_item: bool = false
+                    for lr in item_refs {
+                        if match_line_ref(idx, full_cand_dir, lr, false) is .Some((tid, conf)) {
+                            let _ = push_line_match(idx, mut line_stems, mut line_targets, mut raw_hits, lineno, start, code_end, lr.match_pos, true, tid, conf)
+                            any_item = true
+                        }
+                    }
+                    if !any_item {
+                        if mod_ref is .Some(mr) {
+                            if match_line_ref(idx, full_cand_dir, mr, true) is .Some((tid, conf)) {
+                                let _ = push_line_match(idx, mut line_stems, mut line_targets, mut raw_hits, lineno, start, code_end, mr.match_pos, true, tid, conf)
+                            }
+                        }
+                    }
+                    open_from = move next_open
+                } else {
+                    let qrefs: Vec<LineRef> = parse_quoted_refs(line_bytes)
+                    let refs: Vec<LineRef> = if qrefs.len() > 0u64 { move qrefs } else { parse_unquoted_import(line_bytes) }
+                    for lr in refs {
+                        if match_line_ref(idx, full_cand_dir, lr, true) is .Some((tid, conf)) {
+                            let _ = push_line_match(idx, mut line_stems, mut line_targets, mut raw_hits, lineno, start, code_end, lr.match_pos, true, tid, conf)
+                        }
+                    }
+                }
+            } else {
+                for lr in parse_non_import_refs(line_bytes, idx) {
+                    if match_line_ref(idx, full_cand_dir, lr, false) is .Some((tid, conf)) {
+                        let _ = push_line_match(idx, mut line_stems, mut line_targets, mut raw_hits, lineno, start, code_end, lr.match_pos, false, tid, conf)
+                    }
+                }
+            }
+        }
+        start = if end < data.len { end + 1u64 } else { data.len }
+        lineno += 1u64
+    }
+    raw_hits
+}
+
 priv fn line_is_only_comment(tags: [u8], start: u64, end: u64, raw: [u8]) -> bool {
     let saw_non_ws: bool = false
     for i in start..end {
@@ -356,16 +1272,32 @@ pub fn find_dangling(
     candidate_files: Vec<(str, Vec<u8>)>,
     budget_tokens: u64,
 ) -> ChangesResult {
+    find_dangling_scoped(repo_root, "", deleted_rels, removed_defs, gone, candidate_files, budget_tokens)
+}
+
+priv fn find_dangling_scoped(
+    repo_root: str,
+    scope_prefix: str,
+    deleted_rels: Vec<str>,
+    removed_defs: Vec<str>,
+    gone: Vec<spoor.graph.GoneDef>,
+    candidate_files: Vec<(str, Vec<u8>)>,
+    budget_tokens: u64,
+) -> ChangesResult {
     let deleted_set: Set<str> = Set.new()
-    let targets: Vec<DeletedTarget> = []
+    let sorted_rels: Vec<str> = []
     for d in deleted_rels {
         if d.len() == 0u64 { continue }
         let norm: str = spoor.files.normalize_sep(d)
         while norm.starts_with("./") { norm = norm[2u64..norm.len()].clone() }
-        if deleted_set.insert(norm.clone()) {
-            targets.push(build_deleted_target(norm))
+        if norm.len() > 0u64 && deleted_set.insert(norm.clone()) {
+            sorted_rels.push(norm)
         }
     }
+    sorted_rels.sort()
+    let scope_segs: Vec<str> = split_segs(scope_prefix)
+    let del_idx: DeletedIndex = build_deleted_index(sorted_rels, scope_segs.clone())
+
     let defs: Vec<str> = []
     let def_set: Set<str> = Set.new()
     for name in removed_defs {
@@ -373,11 +1305,8 @@ pub fn find_dangling(
             defs.push(name.clone())
         }
     }
-    let gone_by: Map<str, spoor.graph.GoneDef> = Map.new()
-    let gone_names: Set<str> = Set.new()
-    for g in gone {
-        if g.name.len() > 0u64 && !def_set.contains(g.name) && gone_names.insert(g.name.clone()) { gone_by.insert(g.name.clone(), g.clone()) }
-    }
+    let gone_filter: GoneFilter = build_gone_filter(gone, def_set)
+
     let found: Vec<DanglingRef> = []
     let seen: Set<str> = Set.new()
     for (cand_raw, bytes) in candidate_files {
@@ -389,68 +1318,14 @@ pub fn find_dangling(
         let (lang, _) = spoor.symbols.language_of(cand, data)
         let found_before: u64 = found.len()
 
-        // 1. Deleted file references (imports, includes, requires, path strings).
-        if targets.len() > 0u64 {
-            let need_file: bool = false
-            for dt in targets {
-                for k in dt.keys {
-                    if std.bytes.find(data, 0u64, data.len, std.bytes.of_str(k.text)) < data.len {
-                        need_file = true
-                        break
-                    }
-                }
-                if need_file { break }
-            }
-            if need_file {
-                let tags: Vec<u8> = if lang != .None {
-                    let (_, t) = spoor.symbols.lex_of(data, lang)
-                    move t
-                } else {
-                    []
-                }
-                let tag_view: [u8] = tags.view_of()
-                let has_tags: bool = tag_view.len == data.len
-                let start: u64 = 0u64
-                let lineno: u64 = 1u64
-                while start < data.len {
-                    let end: u64 = std.bytes.find_byte(data, start, data.len, '\n')
-                    let code_end: u64 = if end > start && data[end - 1u64] == '\r' { end - 1u64 } else { end }
-                    if code_end > start && !(has_tags && line_is_only_comment(tag_view, start, code_end, data)) {
-                        let line_bytes: [u8] = data[start..code_end]
-                        let is_imp: bool = is_import_or_path_line(line_bytes)
-                        for dt in targets {
-                            let matched_conf: str = ""
-                            for k in dt.keys {
-                                if k.import_only && !is_imp { continue }
-                                if contains_path_token(line_bytes, k) {
-                                    if is_imp && k.qualified {
-                                        matched_conf = "import_resolved"
-                                        break
-                                    }
-                                    if matched_conf.len() == 0u64 {
-                                        matched_conf = "name_match"
-                                    }
-                                }
-                            }
-                            if matched_conf.len() > 0u64 {
-                                let dedup: str = "$cand\x00$lineno\x00deleted_file\x00${dt.rel}"
-                                if seen.insert(dedup) {
-                                    found.push(DanglingRef {
-                                        file: cand.clone(),
-                                        line: lineno,
-                                        target: dt.rel.clone(),
-                                        target_kind: "deleted_file",
-                                        snippet: clip_snippet(data, start, code_end),
-                                        confidence: matched_conf,
-                                    })
-                                }
-                            }
-                        }
-                    }
-                    start = if end < data.len { end + 1u64 } else { data.len }
-                    lineno += 1u64
-                }
-            }
+        // 1. Deleted file references (indexed, deduplicated per line, lazy lex verification).
+        let raw_del_hits: Vec<RawDeletedHit> = if del_idx.targets.len() > 0u64 && file_hits_deleted(del_idx, data) {
+            let cand_segs: Vec<str> = split_segs(cand)
+            let cand_dir: Vec<str> = if cand_segs.len() > 1u64 { cand_segs.slice(0u64, cand_segs.len() - 1u64) } else { [] }
+            let full_cand_dir: Vec<str> = if cand.starts_with("../") { cand_dir } else { concat_segs(scope_segs.clone(), cand_dir) }
+            collect_deleted_hits(del_idx, full_cand_dir, data, lang)
+        } else {
+            []
         }
 
         // 2. Removed/renamed Definition references (code lines only, skipping comments/strings).
@@ -475,22 +1350,62 @@ pub fn find_dangling(
             }
         }
 
-        // 3. The same for what spoor saw go away, where the name can still mean it.
-        if gone_names.len() > 0u64 && lang != .None {
-            let names: Vec<str> = spoor.symbols.named_in(data, gone_names)
-            if names.len() == 0u64 { continue }
-            let (_, tags) = spoor.symbols.lex_of(data, lang)
+        // 3. Verify deleted-file hits and resolve gone Definitions, lexing/scanning the file at most once.
+        let hit_gone: Vec<spoor.graph.GoneDef> = if lang != .None && (gone_filter.plain_defs.len() > 0u64 || gone_filter.other_defs.len() > 0u64) {
+            matched_gone(gone_filter, data)
+        } else {
+            []
+        }
+        let prep_opt: Option<spoor.symbols.PreparedFile> = if lang != .None && hit_gone.len() > 0u64 {
+            .Some(spoor.symbols.prepare_file(data, lang))
+        } else {
+            .None
+        }
+        let tags_only: Vec<u8> = if lang != .None && prep_opt is .None && raw_del_hits.len() > 0u64 {
+            let (_, t) = spoor.symbols.lex_of(data, lang)
+            move t
+        } else {
+            []
+        }
+        let tag_view: [u8] = if prep_opt is .Some(p) { p.tags.view_of() } else { tags_only.view_of() }
+        let has_tags: bool = tag_view.len == data.len
+
+        for rh in raw_del_hits {
+            if has_tags {
+                if line_is_only_comment(tag_view, rh.line_start, rh.code_end, data) { continue }
+                let abs_pos: u64 = rh.line_start + rh.match_pos
+                if abs_pos < data.len && tag_view[abs_pos] == spoor.symbols.LEX_COMMENT { continue }
+                if rh.from_import {
+                    let fws: u64 = skip_ws(data, rh.line_start, rh.code_end)
+                    if fws < data.len && tag_view[fws] != spoor.symbols.LEX_CODE { continue }
+                }
+            }
+            let dedup: str = "$cand\x00${rh.lineno}\x00deleted_file\x00${rh.target_rel}"
+            if seen.insert(dedup) {
+                found.push(DanglingRef {
+                    file: cand.clone(),
+                    line: rh.lineno,
+                    target: rh.target_rel.clone(),
+                    target_kind: "deleted_file",
+                    snippet: clip_snippet(data, rh.line_start, rh.code_end),
+                    confidence: rh.confidence.clone(),
+                })
+            }
+        }
+
+        if prep_opt is .Some(prep) {
             // An import of a deleted file says it all; the names on that line add nothing.
             let told: Set<u64> = Set.new()
-            for i in found_before..found.len() { if found[i].target_kind == "deleted_file" { let _ = told.insert(found[i].line) } }
-            for name in names {
-                let .Some(g) = gone_by.lookup(name) else { continue }
-                for hit in uses_of_gone(data, tags.view_of(), lang, g, g.homes.contains(cand)) {
+            for i in found_before..found.len() {
+                if found[i].target_kind == "deleted_file" { let _ = told.insert(found[i].line) }
+            }
+            for g in hit_gone {
+                for hit in uses_of_gone(data, prep, lang, g, g.homes.contains(cand)) {
                     if told.contains(hit.line) { continue }
                     found.push(DanglingRef {
                         file: cand.clone(),
                         line: hit.line,
-                        target: name.clone(),
+                        target: g.name.clone(),
                         target_kind: "removed_definition",
                         snippet: clip_snippet(line_around(data, hit.from), 0u64, line_around(data, hit.from).len),
                         confidence: "name_match",
@@ -706,3 +1621,59 @@ test "find_dangling_refs honors budget_tokens and reports omitted count" {
     assert res.dangling.len() + res.omitted == 4
     assert res.note.contains("omitted")
 }
+
+test "find_dangling deduplicates shared deleted names and ignores unrelated qualified imports" {
+    let cands: Vec<(str, Vec<u8>)> = [
+        ("c.py", std.bytes.of_str("from django.db import models\nimport models\nfrom a import models\nopen(\"models.py\")\nopen(\"django/db/models.py\")\n")),
+        ("b/views.py", std.bytes.of_str("from . import models\n")),
+    ]
+    let res: ChangesResult = find_dangling_refs("/repo", ["a/models.py", "b/models.py"], [], cands, 0)
+    assert res.dangling.len() == 4
+    assert res.dangling[0].file == "b/views.py" && res.dangling[0].line == 1 && res.dangling[0].target == "b/models.py" && res.dangling[0].confidence == "import_resolved"
+    assert res.dangling[1].file == "c.py" && res.dangling[1].line == 2 && res.dangling[1].target == "a/models.py"
+    assert res.dangling[2].file == "c.py" && res.dangling[2].line == 3 && res.dangling[2].target == "a/models.py" && res.dangling[2].confidence == "import_resolved"
+    assert res.dangling[3].file == "c.py" && res.dangling[3].line == 4 && res.dangling[3].target == "a/models.py"
+}
+
+test "find_dangling ignores non-code bare stems and deduplicates duplicate non-code basenames" {
+    let cands: Vec<(str, Vec<u8>)> = [
+        ("app.py", std.bytes.of_str("from django.db import models\nimport django\nopen(\"django.po\")\n")),
+    ]
+    let res: ChangesResult = find_dangling_refs(
+        "/repo",
+        ["locale/fr/LC_MESSAGES/django.po", "locale/de/LC_MESSAGES/django.po", "locale/fr/LC_MESSAGES/django.mo"],
+        [],
+        cands,
+        0,
+    )
+    assert res.dangling.len() == 1
+    assert res.dangling[0].file == "app.py" && res.dangling[0].line == 3 && res.dangling[0].target == "locale/de/LC_MESSAGES/django.po"
+}
+
+test "find_dangling handles multiline Python imports, other languages, and nested package deletion" {
+    let cands: Vec<(str, Vec<u8>)> = [
+        ("m1.py", std.bytes.of_str("from django.db import (\n    models,\n)\n")),
+        ("m2.py", std.bytes.of_str("from a import (\n    models,\n)\n")),
+        ("web/app.ts", std.bytes.of_str("import { x } from './other/models';\n")),
+        ("native/main.c", std.bytes.of_str("#include \"other/codec.h\"\n")),
+        ("rust/lib.rs", std.bytes.of_str("use other::models;\n")),
+        ("geo.py", std.bytes.of_str("from django.contrib.gis.db.models.fields import PointField\nfrom django.db import models\n")),
+    ]
+    let res: ChangesResult = find_dangling_refs(
+        "/repo",
+        [
+            "a/models.py",
+            "util/codec.h",
+            "django/contrib/gis/db/__init__.py",
+            "django/contrib/gis/db/models/__init__.py",
+            "django/contrib/gis/db/models/fields.py",
+        ],
+        [],
+        cands,
+        0,
+    )
+    assert res.dangling.len() == 2
+    assert res.dangling[0].file == "geo.py" && res.dangling[0].line == 1 && res.dangling[0].target == "django/contrib/gis/db/models/fields.py"
+    assert res.dangling[1].file == "m2.py" && res.dangling[1].line == 2 && res.dangling[1].target == "a/models.py"
+}
+

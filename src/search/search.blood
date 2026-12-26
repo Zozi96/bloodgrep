@@ -818,6 +818,7 @@ pub fn apply_mtime(move res: (Seen, Option<FileRec>), path: str, known_mtime_ns:
 pub fn with_mtime(move res: (Seen, Option<FileRec>), path: str) -> (Seen, Option<FileRec>) needs { std.sys.Fs } {
     let (seen, maybe_rec) = move res
     let .Some(rec) = move maybe_rec else { return (seen, .None) }
+    if rec.total == 0u64 { return (seen, .Some(move rec)) }
     rec.mtime_ns = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
     (seen, .Some(move rec))
 }

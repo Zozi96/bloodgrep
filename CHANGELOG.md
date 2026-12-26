@@ -11,14 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Slimmed MCP `tools/list` schemas, `initialize.instructions`, and `RULE_MD`, removing rarely used internal/debug flags from the advertised tool schemas while keeping full runtime compatibility in `spoor mcp`: `tools/list` dropped from 10,433 B (~2,608 tok) to 6,819 B (~1,704 tok; compact envelope 6,345 B), `initialize.instructions` from 637 B (~159 tok) to 324 B (~81 tok), and `RULE_MD` from 2,173 B (~543 tok) to 584 B (~146 tok) — total always-loaded overhead dropped from 13,243 B (~3,310 tok) to 7,727 B (~1,931 tok, −41.7%).
 - Updated `initialize.instructions`, `RULE_MD`, and `skills/spoor/SKILL.md` so agents keep the default **Index** and **Budget** active on their first search instead of passing `no_ignore` / `include_noise` preemptively (both force a full **Scan**).
+- Updated `initialize.instructions`, `SessionStart`, `RULE_MD`, and MCP `graph`/`read_code` descriptions to guide agents to start symbol/caller/callee/call-path/impact questions with `graph`, batch independent calls in parallel, use `Read` for full files/large sections, and reserve `read_code` for surgical reads in very large files.
 
 ### Added
 
 - Windows x64 (**beta**) support on Blood `0.0.23`: restored blocking CI (`.github/workflows/windows.yml`), added `windows-x86_64-beta` zip packaging and checksum verification to `.github/workflows/release.yml`, and documented PowerShell installation and beta limits ([#39](https://github.com/Zozi96/spoor/issues/39)).
+- Qualified symbol lookup (`Type.method` and `mod::fn`) in `def`, `refs`, `callers`, and `callees` (matching `graph`'s `explore`, `impact`, and `call_path` modes) without changing the daemon RPC protocol.
 
 ### Fixed
 
 - Fixed Windows path-separator and root handling across parent-index discovery (`find_index_root`), parallel directory walking (`ancestor_rel_base`, `join_fs_path`, `trim_root_slash`, `parent_dir_str`), daemon `OP_READ_FILE` containment checks (`is_inside_root`), `apply_refresh` / `event_rel`, hook/edit/search path helpers, and `spoor uninstall` (`\` separators, `spoor.exe` discovery, and resolved separator matching), plus Windows test-suite compatibility (JSON-escaped paths, symlink capability probe, POSIX-only guards).
+- Excluded dotfiles and agent configuration paths (such as `.mcp.json` and `.claude/...`) from the `recent:` list in the `SessionStart` hot map.
 - `spoor setup --agent claude --scope project --allow-tools` and `spoor doctor --agent claude --scope project` now remind users that project-scoped `permissions.allow` applies only after Claude Code trusts the workspace, and that headless `claude -p` needs `--allowedTools` or user scope.
 
 ## [0.3.2] - 2026-12-26

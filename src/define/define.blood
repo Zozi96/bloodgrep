@@ -36,14 +36,21 @@ pub struct Refused { pub why: str }
 pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
     let started_ms: u64 = spoor.index.now_ms()
     let outline: bool = w.name.len() == 0
-    if !outline && !spoor.symbols.is_symbol(w.name) { fail Refused { why: "a definition is found by its plain name, such as save, not by a pattern or a path: ${w.name}" } }
+    let (enc, sym) = if outline {
+        ("", "")
+    } else {
+        match spoor.symbols.parse_qualified_symbol(w.name) {
+            .Some((e, s)) => (e, s),
+            .None => fail Refused { why: "a definition is found by its name (such as save or Type.save), not by a pattern or a path: ${w.name}" },
+        }
+    }
     let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(w.root)?.kind) } catch { std.sys.IoError { .. } => .None }
     let is_dir: bool = kind is .Some(k) && k == std.sys.FileKind.Dir
     let is_file: bool = kind is .Some(k) && k == std.sys.FileKind.File
     if outline && !is_file { fail Refused { why: "no file at ${w.root}; an outline is of one file" } }
     if !is_dir && !is_file { fail Refused { why: "no folder at ${w.root}" } }
     let options: spoor.search.Options = w.options.clone()
-    options.definitions = .Some(w.name.clone())
+    options.definitions = .Some(sym.clone())
     if outline {
         // Asked for by its path, so no filter applies to it.
         options.filters.include_noise = true
@@ -52,7 +59,7 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
     }
     // It picks the files that have the name anywhere.
     let rules: spoor.query.Rules = spoor.query.Rules { fixed: true }
-    let pattern: str = if outline { "." } else { w.name.clone() }
+    let pattern: str = if outline { "." } else { sym.clone() }
     let q: spoor.query.Query = try { spoor.query.compile(pattern, rules)? } catch { spoor.query.Refused { why, .. } => fail Refused { why: why } }
     let page: spoor.budget.Request = try {
         spoor.budget.request(pattern, rules, q, w.root, options, w.shape, if outline { .Walk } else { .Ranked }, "", w.overview, w.cursor.clone())?
@@ -62,6 +69,30 @@ pub fn run(w: Wanted) -> Answer needs { std.sys.Host, std.os.Libc, spoor.daemon.
         version: w.version.clone(), pattern: pattern.clone(), rules: rules, root: w.root.clone(), root_is_dir: is_dir,
         options: options.clone(), no_daemon: w.no_daemon, killable: w.mcp, session: w.session.clone(),
     }, q)
+    if enc.len() > 0u64 {
+        let kept_files: Vec<spoor.search.FileRec> = []
+        let kept_total: u64 = 0u64
+        for rec in move found.files {
+            let kept_shown: Vec<spoor.search.MatchRec> = []
+            for m in move rec.shown {
+                let matches_enc: bool = match m.symbol {
+                    .Some(s) => spoor.symbols.enclosing_matches(s.within, enc),
+                    .None => false,
+                }
+                if matches_enc {
+                    kept_shown.push(move m)
+                }
+            }
+            if kept_shown.len() > 0u64 {
+                rec.total = kept_shown.len()
+                kept_total += rec.total
+                rec.shown = move kept_shown
+                kept_files.push(move rec)
+            }
+        }
+        found.files = move kept_files
+        found.total = kept_total
+    }
     if w.session.len() > 0u64 && found.listing == .Daemon && found.memory is .None {
         if spoor.index.find_index_root(w.root) is .Some((repo_root, _prefix)) {
             spoor.daemon.recall(repo_root, w.session, mut found, options)

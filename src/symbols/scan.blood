@@ -259,6 +259,69 @@ pub fn is_symbol(name: str) -> bool {
     true
 }
 
+/// Split a plain or qualified symbol name (`save`, `Type.save`, `mod::Type::save`)
+/// into `(enclosing, symbol)`. Rejects empty segments, wildcards, paths, and bare colons.
+pub fn parse_qualified_symbol(name: str) -> Option<(str, str)> {
+    if is_symbol(name) { return .Some(("", name.clone())) }
+    let d: [u8] = std.bytes.of_str(name)
+    let len: u64 = d.len
+    if len == 0u64 { return .None }
+    let split_at: u64 = len
+    let sep_len: u64 = 0u64
+    let i: u64 = len
+    while i > 0u64 {
+        let ch: u8 = d[i - 1u64]
+        if ch == '.' {
+            split_at = i - 1u64
+            sep_len = 1u64
+            break
+        }
+        if ch == ':' && i >= 2u64 && d[i - 2u64] == ':' {
+            split_at = i - 2u64
+            sep_len = 2u64
+            break
+        }
+        i -= 1u64
+    }
+    if sep_len == 0u64 || split_at == 0u64 || split_at + sep_len >= len { return .None }
+    let enc: str = std.text.from_utf8_slice(d[0u64..split_at]) ?? return .None
+    let sym: str = std.text.from_utf8_slice(d[split_at + sep_len..len]) ?? return .None
+    if !is_symbol(sym) { return .None }
+    let eb: [u8] = std.bytes.of_str(enc)
+    let seg_start: u64 = 0u64
+    let j: u64 = 0u64
+    while j < eb.len {
+        if eb[j] == '.' {
+            if j == seg_start { return .None }
+            let seg: str = std.text.from_utf8_slice(eb[seg_start..j]) ?? return .None
+            if !is_symbol(seg) { return .None }
+            seg_start = j + 1u64
+            j += 1u64
+            continue
+        }
+        if eb[j] == ':' {
+            if j == seg_start || j + 1u64 >= eb.len || eb[j + 1u64] != ':' { return .None }
+            if j + 2u64 < eb.len && eb[j + 2u64] == ':' { return .None }
+            let seg: str = std.text.from_utf8_slice(eb[seg_start..j]) ?? return .None
+            if !is_symbol(seg) { return .None }
+            seg_start = j + 2u64
+            j += 2u64
+            continue
+        }
+        j += 1u64
+    }
+    if seg_start >= eb.len { return .None }
+    let last_seg: str = std.text.from_utf8_slice(eb[seg_start..eb.len]) ?? return .None
+    if !is_symbol(last_seg) { return .None }
+    .Some((enc, sym))
+}
+
+/// True when `enc` is empty or `within` equals `enc` or ends with `.enc` / `::enc`.
+pub fn enclosing_matches(within: str, enc: str) -> bool {
+    if enc.len() == 0u64 { return true }
+    within == enc || within.ends_with(".$enc") || within.ends_with("::$enc")
+}
+
 @derive(Copy, Eq)
 pub enum Holds {
     /// Members: a class, a trait, an `impl`.

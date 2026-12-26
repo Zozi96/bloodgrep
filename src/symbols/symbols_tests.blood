@@ -726,3 +726,20 @@ test "names that can be asked for" {
     for name in ["pay", "_x", "$$el", "valid?", "total=", "año", "Append-Path", "a-b-c"] { assert is_symbol(name) }
     for name in ["", "a.b", "A::b", "a b", "def pay", "3d", "?", "a|b", "pay(", "-", "-pay", "pay-", "pay-?"] { assert !is_symbol(name) }
 }
+
+test "qualified symbol parsing and enclosing matching" {
+    assert parse_qualified_symbol("save") is .Some(("", "save"))
+    assert parse_qualified_symbol("HugoSites.Build") is .Some(("HugoSites", "Build"))
+    assert parse_qualified_symbol("a.b.c") is .Some(("a.b", "c"))
+    assert parse_qualified_symbol("ruff::resolve") is .Some(("ruff", "resolve"))
+    assert parse_qualified_symbol("crate::Mod::fn") is .Some(("crate::Mod", "fn"))
+    for bad in ["", "a.*b", "a/b", ".b", "a.", "a..b", "a:::b", "a:b", "::b", "a::", "a.b."] {
+        assert parse_qualified_symbol(bad) is .None
+    }
+    assert enclosing_matches("Anything", "")
+    assert enclosing_matches("HugoSites", "HugoSites")
+    assert enclosing_matches("pkg.HugoSites", "HugoSites")
+    assert enclosing_matches("crate::Mod", "Mod")
+    assert !enclosing_matches("OtherSites", "HugoSites")
+    assert !enclosing_matches("MyMod", "Mod")
+}

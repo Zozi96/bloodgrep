@@ -295,13 +295,15 @@ test "C6 hot map gates below 20 files and stays under 250 tokens above 20 files"
             for i in 0u64..10u64 {
                 std.sys.write_text("$broot/api/r$i.ts", "export function api_$i() { return $i; }\n")?
             }
-            let _ = spoor.index.refresh(broot, spoor.files.walked(broot, spoor.files.Filters {}), true)?
+            std.sys.write_text("$broot/.mcp.json", "{\"mcpServers\":{}}\n")?
+            let _ = spoor.index.refresh(broot, spoor.files.walked(broot, spoor.files.Filters { hidden: true }), true)?
             let (blive, bmap) = build_hot_map(broot, 700u64)
-            assert blive == 25u64
+            assert blive == 26u64
             assert bmap.starts_with("hot map:")
             assert bmap.contains("areas:") && bmap.contains("core (15)")
             assert bmap.contains("types:") && bmap.contains(".py (15)")
             assert bmap.contains("recent:")
+            assert !bmap.contains(".mcp.json")
             assert bmap.len() <= 700u64
             assert bmap.len() <= HOTMAP_MAX_BYTES
         }

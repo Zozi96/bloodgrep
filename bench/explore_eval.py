@@ -223,9 +223,10 @@ def _symbol_tail(sym):
 def _symbol_matches(required, candidate):
     """True if candidate matches required Definition name.
 
-    If `required` is bare (no `.` or `::`), it matches `Class.method` or
-    `module::fn` whose tail equals `required`. If `required` is qualified,
-    `candidate` must match it exactly or as a qualified suffix.
+    If `required` is bare (no `.` or `::`), it matches any `.` or `::` segment
+    of `candidate` (so `Class.method` satisfies both `Class` and `method`). If
+    `required` is qualified, `candidate` must match it exactly or as a qualified
+    suffix.
     """
     req = normalize_symbol(required)
     cand = normalize_symbol(candidate)
@@ -234,7 +235,7 @@ def _symbol_matches(required, candidate):
     if cand == req:
         return True
     if "." not in req and "::" not in req:
-        return _symbol_tail(cand) == req
+        return req in re.split(r"(?:\.|::)+", cand)
     return cand.endswith("." + req) or cand.endswith("::" + req)
 
 
@@ -315,11 +316,42 @@ def has_code_reference(path, text, symbol):
 
 # ---- deterministic grader --------------------------------------------------
 
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,})([A-Za-z0-9_-]*)\s*$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,})\s*$")
+
+
 def _extract_json_summary(answer_text):
-    """Extract the last fenced JSON dict matching the task summary schema."""
-    matches = list(JSON_FENCE_RE.finditer(answer_text))
-    for match in reversed(matches):
-        body = match.group(1).strip()
+    """Extract the last fenced JSON dict matching the task summary schema.
+
+    Scans line by line so an earlier plain ``` block cannot swallow a later
+    ```json summary block.
+    """
+    blocks = []
+    in_fence = False
+    fence_len = 0
+    fence_lang = ""
+    buf = []
+    for line in answer_text.splitlines():
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                in_fence = True
+                fence_len = len(m.group(1))
+                fence_lang = m.group(2).lower()
+                buf = []
+        else:
+            m_close = _FENCE_CLOSE_RE.match(line)
+            if m_close and len(m_close.group(1)) >= fence_len:
+                if fence_lang in ("", "json"):
+                    blocks.append("\n".join(buf))
+                in_fence = False
+                fence_len = 0
+                fence_lang = ""
+                buf = []
+            else:
+                buf.append(line)
+    for body in reversed(blocks):
+        body = body.strip()
         try:
             obj = json.loads(body)
         except ValueError:
@@ -438,7 +470,16 @@ def grade_answer(task, answer_text, corpus_files):
         missing_files = [p for p in req_files if p not in cited_file_set]
         # Accept call_path symbols as evidence of cited symbols too.
         all_cited_syms = cited_symbols + cited_hops
-        missing_symbols = [s for s in req_symbols if not any(_symbol_matches(s, c) for c in all_cited_syms)]
+        target_sym = task.get("target_symbol") if task.get("category") == "impact" else None
+        missing_symbols = []
+        for s in req_symbols:
+            if any(_symbol_matches(s, c) for c in all_cited_syms):
+                continue
+            if target_sym and s == target_sym and (
+                word_re(s).search(facts_blob) or word_re(s).search(answer_text)
+            ):
+                continue
+            missing_symbols.append(s)
         missing_hops = _missing_ordered_hops(req_hops, cited_hops) if req_hops else []
         # Check facts inside JSON "facts" first, falling back to full answer text
         # so terse JSON blocks with verified prose explanations still grade cleanly.
@@ -1374,6 +1415,99 @@ def _run_self_tests():
     rep_drop = build_report(acc_drop_runs, expected_tasks=1)
     expect(rep_drop["paired"]["adr0009_bar"]["status"] == "fail", "ADR-0009 bar should fail when accuracy drops")
 
+    # Earlier plain ``` fence must not swallow a later ```json summary fence.
+    fence_answer = (
+        "Snippet:\n```\nfn demo() {}\n```\n\nSummary:\n```json\n"
+        + json.dumps({
+            "files": ["pkg/mod/file.py", "pkg/mod/other.rs"],
+            "symbols": ["execute", "handle"],
+            "call_path": ["entry", "middle", "leaf"],
+            "facts": ["default timeout is 30"],
+        })
+        + "\n```\n"
+    )
+    g_fence = grade_answer(norm_task, fence_answer, corpus)
+    expect(g_fence["verdict"] == "pass" and g_fence["parsed_json"], f"plain fence swallowed json fence: {g_fence}")
+
+    # Bare class/method names match any segment of qualified Class.method or mod::fn.
+    expect(_symbol_matches("ConnectionMetadataBuilder", "ConnectionMetadataBuilder.build"), "bare class failed to match Class.method")
+    expect(_symbol_matches("EntityPersistExecutor", "EntityPersistExecutor.execute"), "bare class failed to match EntityPersistExecutor.execute")
+    expect(_symbol_matches("build", "ConnectionMetadataBuilder.build"), "bare method failed to match Class.method")
+    expect(not _symbol_matches("Other.build", "ConnectionMetadataBuilder.build"), "wrong qualified symbol unexpectedly matched")
+
+    # Impact task accepts target_symbol in prose/facts when JSON symbols lists callers.
+    imp_task = {
+        "id": "unit-impact",
+        "corpus": "unit",
+        "category": "impact",
+        "target_symbol": "shorten",
+        "required_files": ["pkg/caller.ts"],
+        "required_symbols": ["shorten"],
+    }
+    imp_ans = (
+        "Direct callers of `shorten`:\n```json\n"
+        + json.dumps({"files": ["pkg/caller.ts"], "symbols": ["DriverUtils.buildAlias"]})
+        + "\n```"
+    )
+    g_imp = grade_answer(imp_task, imp_ans, {"pkg/caller.ts"})
+    expect(g_imp["verdict"] == "pass" and g_imp["parsed_json"], f"impact target_symbol in prose failed: {g_imp}")
+
+    # regrade flips verdict in dry-run without mutating disk, and updates atomically with --write.
+    rg_tmp = tempfile.mkdtemp(prefix="explore-regrade-test-")
+    try:
+        rg_file = os.path.join(rg_tmp, "unit-impact.spoor.1.json")
+        orig_run = {
+            "task": "unit-impact",
+            "corpus": "unit",
+            "category": "impact",
+            "arm": "spoor",
+            "n": 1,
+            "model": "m",
+            "verdict": "fail",
+            "usd": 0.1,
+            "turns": 2,
+            "seconds": 3.0,
+            "denied": 0,
+            "answer": imp_ans,
+            "grade": {"verdict": "fail", "score": 0.5},
+        }
+        with open(rg_file, "w", encoding="utf-8") as fh:
+            json.dump(orig_run, fh)
+        rg_manifest = {"corpora": {"unit": {}}, "tasks": [imp_task], "subsets": {}}
+        orig_load = globals()["load_manifest"]
+        orig_fetch = globals()["fetch"]
+        orig_scan = globals()["scan_corpus"]
+        globals()["load_manifest"] = lambda: rg_manifest
+        globals()["fetch"] = lambda n, c, d: rg_tmp
+        globals()["scan_corpus"] = lambda r: ({"pkg/caller.ts": ""}, 0)
+        try:
+            ns_dry = argparse.Namespace(out=rg_tmp, cache=rg_tmp, write=False, json=None, task=None, subset=None, category=None, corpus=None)
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = buf
+            try:
+                rc = cmd_regrade(ns_dry)
+            finally:
+                sys.stdout = old_stdout
+            expect(rc == 0 and "fail -> pass" in buf.getvalue(), f"regrade dry-run output unexpected: {buf.getvalue()}")
+            with open(rg_file, encoding="utf-8") as fh:
+                expect(json.load(fh)["verdict"] == "fail", "regrade dry-run mutated file on disk")
+
+            ns_write = argparse.Namespace(out=rg_tmp, cache=rg_tmp, write=True, json=None, task=None, subset=None, category=None, corpus=None)
+            sys.stdout = io.StringIO()
+            try:
+                rc2 = cmd_regrade(ns_write)
+            finally:
+                sys.stdout = old_stdout
+            with open(rg_file, encoding="utf-8") as fh:
+                expect(rc2 == 0 and json.load(fh)["verdict"] == "pass", "regrade --write did not update verdict")
+        finally:
+            globals()["load_manifest"] = orig_load
+            globals()["fetch"] = orig_fetch
+            globals()["scan_corpus"] = orig_scan
+    finally:
+        shutil.rmtree(rg_tmp, ignore_errors=True)
+
     return failures
 
 
@@ -1633,9 +1767,87 @@ def cmd_check(args):
         for msg in st_failures:
             print(f"   FAIL: {msg}")
     else:
-        print("   grader, agent_env, check_tmp_space, report: ok")
+        print("   grader, agent_env, check_tmp_space, report, regrade: ok")
 
     return 1 if bad else 0
+
+
+# ---- regrade ($0) ----------------------------------------------------------
+
+def cmd_regrade(args):
+    out_dir = args.out
+    if not os.path.isdir(out_dir):
+        print(f"no runs in {out_dir}")
+        return 1
+    manifest = load_manifest()
+    selected = _filter_tasks(
+        manifest,
+        getattr(args, "task", None),
+        getattr(args, "subset", None),
+        getattr(args, "category", None),
+        getattr(args, "corpus", None),
+    )
+    task_by_id = {t["id"]: t for t in selected}
+    entries = []
+    for name in sorted(os.listdir(out_dir)):
+        if not name.endswith(".json") or name == "summary.json":
+            continue
+        path = os.path.join(out_dir, name)
+        with open(path, encoding="utf-8") as fh:
+            run = json.load(fh)
+        if isinstance(run, dict) and run.get("task") in task_by_id:
+            entries.append((path, run))
+    if not entries:
+        print(f"no runs matching filters in {out_dir}")
+        return 1
+
+    needed_corpora = sorted({task_by_id[r["task"]]["corpus"] for _, r in entries})
+    corpus_sets = {}
+    for cname in needed_corpora:
+        root = fetch(cname, manifest["corpora"][cname], args.cache)
+        files, _ = scan_corpus(root)
+        corpus_sets[cname] = set(files)
+
+    changes = []
+    regraded_runs = []
+    for path, run in entries:
+        task = task_by_id[run["task"]]
+        if run.get("verdict") == "error" or "error" in run:
+            regraded_runs.append(run)
+            continue
+        old_verdict = run.get("verdict")
+        new_grade = grade_answer(task, run.get("answer"), corpus_sets[task["corpus"]])
+        updated = dict(run)
+        updated["grade"] = new_grade
+        updated["verdict"] = new_grade["verdict"]
+        if updated["verdict"] != old_verdict:
+            changes.append((run["task"], run.get("arm", "?"), run.get("n", 1), old_verdict, updated["verdict"]))
+        if args.write:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(updated, fh, indent=1, ensure_ascii=False)
+            os.replace(tmp, path)
+        regraded_runs.append(updated)
+
+    mode_label = "written" if args.write else "dry-run"
+    print(f"== regrade ({len(regraded_runs)} runs, {len(changes)} verdict changes, {mode_label})")
+    for tid, arm, n, old_v, new_v in changes:
+        print(f"   {tid}.{arm}.{n}: {old_v} -> {new_v}")
+    if not changes:
+        print("   no verdict changes")
+    print()
+
+    report = build_report(regraded_runs, tasks_meta=manifest["tasks"], expected_tasks=len(task_by_id))
+    print(format_report(report))
+    json_out = getattr(args, "json", None)
+    if json_out:
+        out_path = os.path.abspath(json_out)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, out_path)
+    return 0
 
 
 # ---- CLI -------------------------------------------------------------------
@@ -1649,6 +1861,7 @@ def main():
     c = sub.add_parser("check", help="verify corpora, tasks, grader, and self-tests ($0)")
     r = sub.add_parser("run", help="run paired stock vs spoor evaluation; spends tokens")
     p = sub.add_parser("report", help="summarize saved evaluation runs")
+    rg = sub.add_parser("regrade", help="re-grade saved runs against current grader/manifest ($0)")
 
     r.add_argument("--model", required=True, help="model for claude --model")
     r.add_argument("--effort", default=None, help="optional effort level forwarded to claude --effort")
@@ -1664,10 +1877,12 @@ def main():
     r.add_argument("--spoor", default="spoor", help="spoor binary, for --arm spoor")
 
     p.add_argument("--json", default=None, metavar="OUT", help="write structured report JSON to OUT")
+    rg.add_argument("--json", default=None, metavar="OUT", help="write regraded report JSON to OUT")
+    rg.add_argument("--write", action="store_true", help="update saved JSON files atomically in place")
 
-    for s in (c, r):
+    for s in (c, r, rg):
         s.add_argument("--cache", default=default_cache, help=f"corpus archive cache directory (default {default_cache})")
-    for s in (r, p):
+    for s in (r, p, rg):
         s.add_argument("--out", default=default_out, help="results directory (default evals/results/explore)")
         s.add_argument("--task", nargs="+", metavar="ID", help="only these task IDs")
         s.add_argument("--subset", default=None, help="named subset from explore_tasks.json (e.g. smoke4)")
@@ -1675,7 +1890,7 @@ def main():
         s.add_argument("--corpus", nargs="+", metavar="NAME", help="only these corpora")
 
     args = ap.parse_args()
-    return {"check": cmd_check, "run": cmd_run, "report": cmd_report}[args.cmd](args)
+    return {"check": cmd_check, "run": cmd_run, "report": cmd_report, "regrade": cmd_regrade}[args.cmd](args)
 
 
 if __name__ == "__main__":

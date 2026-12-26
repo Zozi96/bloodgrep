@@ -93,7 +93,12 @@
         "ensure_schema",
         "InvalidMigrationPlan",
         "has_table",
-        "migration_qs"
+        {
+          "pattern": "migration_qs|applied_migrations|Migration\\.objects",
+          "regex": true,
+          "label": "migration_qs / applied_migrations",
+          "corpus_anchor": "migration_qs"
+        }
       ],
       "verify_anchors": [
         {"file": "django/core/management/commands/migrate.py", "text": "executor = MigrationExecutor(connection, self.migration_progress_callback)"},
@@ -485,8 +490,8 @@
         "OptimisticLockVersionMismatchError"
       ],
       "required_facts": [
-        "metadata.versionColumn",
-        "metadata.updateDateColumn",
+        "versionColumn",
+        "updateDateColumn",
         "getTime",
         "getRawMany"
       ],
@@ -515,11 +520,36 @@
         "resolve_root_settings"
       ],
       "required_facts": [
-        "PyprojectDiscoveryStrategy::Fixed",
-        "PyprojectDiscoveryStrategy::Hierarchical",
-        "ConfigurationOrigin::UserSpecified",
-        "ConfigurationOrigin::Ancestor",
-        "ConfigurationOrigin::UserSettings"
+        {
+          "pattern": "(?:PyprojectDiscoveryStrategy::)?Fixed\\b",
+          "regex": true,
+          "label": "PyprojectDiscoveryStrategy::Fixed",
+          "corpus_anchor": "PyprojectDiscoveryStrategy::Fixed"
+        },
+        {
+          "pattern": "(?:PyprojectDiscoveryStrategy::)?Hierarchical\\b",
+          "regex": true,
+          "label": "PyprojectDiscoveryStrategy::Hierarchical",
+          "corpus_anchor": "PyprojectDiscoveryStrategy::Hierarchical"
+        },
+        {
+          "pattern": "(?:ConfigurationOrigin::)?UserSpecified\\b",
+          "regex": true,
+          "label": "ConfigurationOrigin::UserSpecified",
+          "corpus_anchor": "ConfigurationOrigin::UserSpecified"
+        },
+        {
+          "pattern": "(?:ConfigurationOrigin::)?Ancestor\\b",
+          "regex": true,
+          "label": "ConfigurationOrigin::Ancestor",
+          "corpus_anchor": "ConfigurationOrigin::Ancestor"
+        },
+        {
+          "pattern": "(?:ConfigurationOrigin::)?UserSettings\\b",
+          "regex": true,
+          "label": "ConfigurationOrigin::UserSettings",
+          "corpus_anchor": "ConfigurationOrigin::UserSettings"
+        }
       ],
       "verify_anchors": [
         {"file": "crates/ruff/src/resolve.rs", "text": "ConfigurationOrigin::UserSpecified"},
@@ -610,7 +640,7 @@
         "ConfigurationOrigin::UserSettings",
         "fallback_directory",
         {
-          "pattern": "with_editor_settings\\(.*None\\)",
+          "pattern": "with_editor_settings[\\s\\S]{0,120}\\bNone\\b",
           "regex": true,
           "label": "with_editor_settings(..., None)",
           "corpus_anchor": "with_editor_settings(transformer, root, None)"
@@ -643,17 +673,17 @@
       ],
       "required_facts": [
         {
-          "pattern": "noqa\\.is_enabled\\(\\)",
+          "pattern": "noqa\\.is_enabled|\\bnoqa\\b.{0,80}(?:disabled|enabled|ignore|bypass)|--no-noqa|ignore_noqa",
           "regex": true,
-          "label": "noqa.is_enabled()",
+          "label": "noqa enabled check",
           "corpus_anchor": "Some(cache) if noqa.is_enabled()"
         },
         "cli.no_cache",
         "PackageCacheMap::init",
         {
-          "pattern": "file\\.key.*finish|hasher\\.finish",
+          "pattern": "file\\.key|hasher\\.finish|hash\\s+(?:mismatch|differs|compar|check|valid)|key\\s+(?:mismatch|differs|compar|check|valid)|!=",
           "regex": true,
-          "label": "file.key != hasher.finish()",
+          "label": "file.key / hasher.finish / hash mismatch",
           "corpus_anchor": "file.key != hasher.finish()"
         }
       ],

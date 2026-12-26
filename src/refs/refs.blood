@@ -108,8 +108,9 @@ pub fn ambiguity_note(g: Gathered) -> str {
 /// Nominate and analyze all files matching `w.name` once. Reusable by N4 (`explore`).
 pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } fails { Refused } {
     let started_ms: u64 = spoor.index.now_ms()
-    if !spoor.symbols.is_symbol(w.name) {
-        fail Refused { why: "references are found by plain name, such as save, not by a pattern or a path: ${w.name}" }
+    let (enc, sym) = match spoor.symbols.parse_qualified_symbol(w.name) {
+        .Some((e, s)) => (e, s),
+        .None => fail Refused { why: "references are found by name (such as save or Type.save), not by a pattern or a path: ${w.name}" },
     }
     let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(w.root)?.kind) } catch { std.sys.IoError { .. } => .None }
     let is_dir: bool = kind is .Some(k) && k == std.sys.FileKind.Dir
@@ -118,10 +119,10 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
         fail Refused { why: "no folder at ${w.root}" }
     }
     let rules: spoor.query.Rules = spoor.query.Rules { fixed: true }
-    let q: spoor.query.Query = try { spoor.query.compile(w.name, rules)? } catch { spoor.query.Refused { why, .. } => fail Refused { why: why } }
+    let q: spoor.query.Query = try { spoor.query.compile(sym, rules)? } catch { spoor.query.Refused { why, .. } => fail Refused { why: why } }
     let ask_w: spoor.ask.Wanted = spoor.ask.Wanted {
         version: w.version.clone(),
-        pattern: w.name.clone(),
+        pattern: sym.clone(),
         rules: rules,
         root: w.root.clone(),
         root_is_dir: is_dir,
@@ -131,11 +132,12 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     }
     if spoor.ask.daemon_can(ask_w) {
         if spoor.index.find_index_root(w.root) is .Some((repo, prefix)) {
-            if move spoor.daemon.try_refs(w.version, repo, prefix, w.root, w.name, want_callees, w.options, w.limit_ms) is .Ok(resp) {
+            if move spoor.daemon.try_refs(w.version, repo, prefix, w.root, sym, want_callees, w.options, w.limit_ms) is .Ok(resp) {
                 let files: Vec<FileEntry> = Vec.with_capacity(resp.files.len())
                 for df in move resp.files {
                     let defs: Vec<DefEntry> = Vec.with_capacity(df.defs.len())
                     for d in move df.defs {
+                        if enc.len() > 0u64 && !spoor.symbols.enclosing_matches(d.within, enc) { continue }
                         defs.push(DefEntry {
                             line: d.line,
                             name: d.name,
@@ -147,6 +149,7 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
                             callees: move d.callees,
                         })
                     }
+                    if enc.len() > 0u64 && want_callees && defs.len() == 0u64 { continue }
                     let refs: Vec<RefLine> = Vec.with_capacity(df.refs.len())
                     for r in move df.refs {
                         refs.push(RefLine {
@@ -218,7 +221,7 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
     if n < 32 {
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         for (abspath, display) in nom.targets {
-            let (st, entry) = analyze_path(abspath, display, w.root, w.name, w.options.max_line_chars, want_callees, mut buf)
+            let (st, entry) = analyze_path(abspath, display, w.root, sym, w.options.max_line_chars, want_callees, mut buf)
             if st == 1 { examined += 1 }
             if st == 2 { binary += 1 }
             if st == 3 { unreadable += 1 }
@@ -230,7 +233,7 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
         let cur: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
         let res: std.sync.Shared<std.sync.Mutex<(u64, u64, u64, Vec<FileEntry>)>> = std.sync.Shared.new_mutex((0u64, 0u64, 0u64, []))
         scope {
-            spawn_workers(width, shared_t, cur, res, n, w.root.clone(), w.name.clone(), w.options.max_line_chars, want_callees)
+            spawn_workers(width, shared_t, cur, res, n, w.root.clone(), sym.clone(), w.options.max_line_chars, want_callees)
         }
         res.with_mutex({ mut acc: (u64, u64, u64, Vec<FileEntry>) =>
             examined = acc.0
@@ -241,6 +244,22 @@ pub fn gather(w: Wanted, want_callees: bool) -> Gathered needs { std.sys.Host, s
         std.sync.Shared.release_mutex(move res)
         std.sync.Shared.release_atomic(move cur)
         std.sync.Shared.release(move shared_t)
+    }
+
+    if enc.len() > 0u64 {
+        let filtered_files: Vec<FileEntry> = []
+        for fe in move files {
+            let kept_defs: Vec<DefEntry> = []
+            for d in move fe.defs {
+                if spoor.symbols.enclosing_matches(d.within, enc) {
+                    kept_defs.push(move d)
+                }
+            }
+            if want_callees && kept_defs.len() == 0u64 { continue }
+            fe.defs = move kept_defs
+            filtered_files.push(move fe)
+        }
+        files = move filtered_files
     }
 
     let defs_total: u64 = 0

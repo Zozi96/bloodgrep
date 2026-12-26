@@ -72,7 +72,7 @@ priv fn initialized(id: std.json.Value, protocol: str, version: str) -> str {
     w.field_str("name", "spoor")
     w.field_str("version", version)
     w.end_object()
-    w.field_str("instructions", "Prefer search_code, find_files, read_code, and graph over grep/glob in indexed or 500+ file repos. Always pass absolute path. Keep default Index and Budget; use hidden=true only for dotfiles and no_ignore/include_noise only when diagnostics report skipped files you need. In subagents pass a distinct session or seen='full'.")
+    w.field_str("instructions", "In indexed or 500+ file repos: start symbol, definition, caller, callee, call-path, and blast-radius/impact questions with graph (1 call, <5ms; accepts Name or Type.method). Prefer search_code (batch related queries via also) and find_files over grep/glob. Batch independent calls in parallel; use Read for full files/large ranges and read_code only for surgical symbol/outline/window slices in very large files (avoid sequential tiny slices). Always pass absolute path; keep default Index and Budget (use hidden=true only for dotfiles, no_ignore/include_noise only when diagnostics report skipped files you need). In subagents pass a distinct session or seen='full'.")
     w.end_object()
     sent(move w)
 }
@@ -200,7 +200,7 @@ priv fn tools(id: std.json.Value) -> str {
     // 3. read_code
     w.begin_object()
     w.field_str("name", "read_code")
-    w.field_str("description", "Surgical Read with content hashes and Session memory.")
+    w.field_str("description", "Surgical symbol, outline, or window read in a large file (with hash).")
     write_annotations(mut w, true, false, true)
     let read_props: Vec<(str, str, str)> = [
         ("path", "string", "<file>[#L10[-L25]|:10-25]"),
@@ -219,12 +219,12 @@ priv fn tools(id: std.json.Value) -> str {
     // 4. graph
     w.begin_object()
     w.field_str("name", "graph")
-    w.field_str("description", "Code Graph and symbol queries with Edge Confidence.")
+    w.field_str("description", "Fast (<5ms) def, callers, callees, call_path, impact, explore; 1 call vs grep+read loops.")
     write_annotations(mut w, true, false, true)
     let graph_props: Vec<(str, str, str)> = [
         ("mode", "string", "explore|def|refs|callers|callees|impact|call_path|file_deps|dead_code|arch_map"),
         ("path", "string", "Absolute dir or file"),
-        ("target", "string", "Symbol, file, or prefix"),
+        ("target", "string", "Symbol (Name/Type.method), file, or prefix"),
         ("to", "string", "Target for call_path"),
         ("deps_mode", "string", "importers|dependencies|cycles|all"),
         ("hops", "integer", "Hops/depth/top_k"),

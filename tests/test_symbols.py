@@ -253,6 +253,12 @@ def main():
         assert rw.returncode == 0, (rw.returncode, rw.stdout, rw.stderr)
         wdoc = json.loads(rw.stdout)
         assert wdoc["total_definitions"] == 2 and all("confidence" not in d for d in wdoc["files"][0]["definitions"]), wdoc
+        rq = run_cli(["def", "Worker.pay", repo, "--json"], env)
+        assert rq.returncode == 0, (rq.returncode, rq.stdout, rq.stderr)
+        qdoc = json.loads(rq.stdout)
+        assert qdoc["total_definitions"] == 1 and os.path.basename(qdoc["files"][0]["path"]) == "Worker.java", qdoc
+        assert qdoc["files"][0]["definitions"][0].get("in") == "Worker", qdoc
+        print("ok   qualified Type.method lookup narrows def to enclosing type")
         worker_java = os.path.join(repo, "Worker.java")
         rjo = run_cli(["def", "--outline", worker_java, "--json"], env)
         assert rjo.returncode == 0, (rjo.returncode, rjo.stdout, rjo.stderr)

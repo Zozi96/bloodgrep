@@ -805,11 +805,11 @@ pub fn eval_session_start(requested: Agent, stdin_json: str, version: str) -> st
     if repo_opt is .Some((repo_root, _)) {
         let _ = spoor.daemon.ensure_running(version, .None)
         let clean: str = spoor.budget.one_line(repo_root)
-        let base_head: str = "spoor index is active for $clean. Prefer search_code, find_files, read_code, or graph over grep/find."
+        let base_head: str = "spoor index is active for $clean. Use graph (explore/callers/callees/impact/call_path/def) for symbol/flow questions and search_code/find_files over grep/find; batch calls in parallel and use Read for full files."
         let room: u64 = if HOTMAP_MAX_BYTES > base_head.len() + 25u64 { HOTMAP_MAX_BYTES - base_head.len() - 25u64 } else { 0u64 }
         let (live_files, hot) = build_hot_map(repo_root, room)
         let head: str = if live_files > 0u64 {
-            "spoor index is active for $clean ($live_files files). Prefer search_code, find_files, read_code, or graph over grep/find."
+            "spoor index is active for $clean ($live_files files). Use graph (explore/callers/callees/impact/call_path/def) for symbol/flow questions and search_code/find_files over grep/find; batch calls in parallel and use Read for full files."
         } else {
             base_head
         }

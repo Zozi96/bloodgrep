@@ -242,6 +242,15 @@ def main():
             assert m2["isError"] is False and "3 definitions across 3 files" in m2["content"][0]["text"], m2
             m3 = mcp.find_references(name="save", path=repo, mode="callees", json=True)
             assert m3["isError"] is False and json.loads(m3["content"][0]["text"])["mode"] == "callees", m3
+            m4 = mcp.find_references(name="ApiHandler.handle", path=repo, mode="callees", json=True)
+            assert m4["isError"] is False, m4
+            m4doc = json.loads(m4["content"][0]["text"])
+            assert m4doc["total_definitions"] == 1 and m4doc["files"][0]["definitions"][0]["in"] == "ApiHandler", m4doc
+            assert [c["name"] for c in m4doc["files"][0]["definitions"][0]["callees"]] == ["parse_datetime"], m4doc
+            m5 = mcp.find_references(name="ApiHandler.handle", path=repo, mode="refs", json=True)
+            assert m5["isError"] is False and json.loads(m5["content"][0]["text"])["ambiguity"]["definitions"] == 1, m5
+            m6 = mcp.find_references(name="NoSuch.handle", path=repo, mode="callees", json=True)
+            assert m6["isError"] is False and json.loads(m6["content"][0]["text"])["total_definitions"] == 0, m6
             # Session memory: edit live.py and verify refs reports changed since it was sent.
             time.sleep(0.05)
             ms1 = mcp.find_references(name="parse_datetime", path=repo, session="refs-sess", json=True)

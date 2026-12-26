@@ -130,18 +130,30 @@ def bench_recall_synth_rust(spoor, synth_src):
 def bench_tasks(spoor, django, synth, env):
     print("\n=== Axis 2: Tokens per agent task (10 tasks) ===", flush=True)
     have_rg = shutil.which("rg") is not None
+    # rg arms are (label, argv, cwd) triples built by rg_arm(): ripgrep
+    # repeats the search path on every output line, so the path it is given
+    # is part of the measured output. An absolute path pads the byte/token
+    # counts with the measuring machine's directory prefix, and "." would
+    # prefix every line with "./" — either way the numbers could not be
+    # reproduced anywhere else.
     gt_qs = grep_files(django, "QuerySet")
 
-    def measure(label, argv, check_fn, calls=1):
-        rc, out, err, ms = timed(argv, env=env)
+    def rg_arm(query, root):
+        # Run rg from inside the corpus over its top-level entries, so the
+        # paths printed are the plain relative ones (django/..., tests/...).
+        entries = sorted(e for e in os.listdir(root) if not e.startswith("."))
+        return (["rg", "-n", query] + entries, root)
+
+    def measure(label, argv, check_fn, calls=1, cwd=None):
+        rc, out, err, ms = timed(argv, env=env, cwd=cwd)
         nb = len(out.encode())
         ok = bool(check_fn(out))
         return {"label": label, "rc": rc, "calls": calls, "bytes": nb, "tokens": toks(nb), "ms": round(ms, 1), "pass": ok}
 
-    def measure_multi(label, argvs, check_fn):
+    def measure_multi(label, argvs, check_fn, cwd=None):
         buf, total_b, total_ms = [], 0, 0.0
         for a in argvs:
-            rc, out, _, ms = timed(a, env=env)
+            rc, out, _, ms = timed(a, env=env, cwd=cwd)
             buf.append(out)
             total_b += len(out.encode())
             total_ms += ms
@@ -180,44 +192,44 @@ def bench_tasks(spoor, django, synth, env):
 
     tasks = [
         ("1. Django def QuerySet",
-         [("rg", ["rg", "-n", "QuerySet", django]) if have_rg else None,
+         [("rg", *rg_arm("QuerySet", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "QuerySet", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-ranked", [spoor, "search", "QuerySet", django, "--json"]),
           ("spoor-def", [spoor, "def", "QuerySet", django])],
          chk_qs_def),
         ("2. Django def get_wsgi_application",
-         [("rg", ["rg", "-n", "get_wsgi_application", django]) if have_rg else None,
+         [("rg", *rg_arm("get_wsgi_application", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "get_wsgi_application", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-def", [spoor, "def", "get_wsgi_application", django])],
          chk_wsgi),
         ("3. Django def parse_datetime",
-         [("rg", ["rg", "-n", "parse_datetime", django]) if have_rg else None,
+         [("rg", *rg_arm("parse_datetime", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "parse_datetime", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-ranked", [spoor, "search", "parse_datetime", django, "--json"]),
           ("spoor-def", [spoor, "def", "parse_datetime", django])],
          chk_pdt),
         ("4. Django explore QuerySet",
-         [("rg", ["rg", "-n", "QuerySet", django]) if have_rg else None,
+         [("rg", *rg_arm("QuerySet", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "QuerySet", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-explore", [spoor, "explore", "QuerySet", django])],
          chk_explore_qs),
         ("5. Django callers get_response",
-         [("rg", ["rg", "-n", "get_response", django]) if have_rg else None,
+         [("rg", *rg_arm("get_response", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "get_response", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-callers", [spoor, "callers", "get_response", django])],
          chk_callers_gr),
         ("6. Django near-miss getResponce",
-         [("rg", ["rg", "-n", "getResponce", django]) if have_rg else None,
+         [("rg", *rg_arm("getResponce", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "getResponce", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-json", [spoor, "search", "getResponce", django, "--json"])],
          lambda t: "get_response" in t),
         ("7. Django text SILENCED_SYSTEM_CHECKS",
-         [("rg", ["rg", "-n", "SILENCED_SYSTEM_CHECKS", django]) if have_rg else None,
+         [("rg", *rg_arm("SILENCED_SYSTEM_CHECKS", django)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "SILENCED_SYSTEM_CHECKS", django, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-ranked", [spoor, "search", "SILENCED_SYSTEM_CHECKS", django, "--json"])],
          lambda t: "conf/global_settings.py" in t),
         ("10. synth51k survey fn *_handler",
-         [("rg", ["rg", "-n", "fn [a-z_]+_handler", synth]) if have_rg else None,
+         [("rg", *rg_arm("fn [a-z_]+_handler", synth)) if have_rg else None,
           ("walk-unlim", [spoor, "search", "fn [a-z_]+_handler", synth, "--order", "walk", "--budget", "0", "--max-files", "0", "--max-per-file", "0"]),
           ("spoor-ranked", [spoor, "search", "fn [a-z_]+_handler", synth, "--json"])],
          lambda t: "special_handler" in t),
@@ -229,7 +241,7 @@ def bench_tasks(spoor, django, synth, env):
         for v in variants:
             if v is None:
                 continue
-            r = measure(v[0], v[1], chk)
+            r = measure(v[0], v[1], chk, cwd=v[2] if len(v) > 2 else None)
             row["arms"].append(r)
         out_rows.append(row)
         print(f"{name:38} " + " | ".join(f"{a['label']}={a['tokens']}t ({'P' if a['pass'] else 'F'}, {a['ms']}ms)" for a in row["arms"]), flush=True)
@@ -238,10 +250,10 @@ def bench_tasks(spoor, django, synth, env):
     t8 = {"task": "8. Django 3-query batch", "arms": []}
     if have_rg:
         t8["arms"].append(measure_multi("rg-x3", [
-            ["rg", "-n", "QuerySet", django],
-            ["rg", "-n", "get_wsgi_application", django],
-            ["rg", "-n", "parse_datetime", django],
-        ], chk_batch))
+            rg_arm("QuerySet", django)[0],
+            rg_arm("get_wsgi_application", django)[0],
+            rg_arm("parse_datetime", django)[0],
+        ], chk_batch, cwd=django))
     t8["arms"].append(measure("spoor-also", [
         spoor, "search", "QuerySet", django, "--also", "get_wsgi_application", "--also", "parse_datetime", "--json"
     ], chk_batch))
@@ -251,7 +263,7 @@ def bench_tasks(spoor, django, synth, env):
     # Task 9: Session repeat.
     t9 = {"task": "9. Django session repeat (QuerySet)", "arms": []}
     if have_rg:
-        t9["arms"].append(measure("rg", ["rg", "-n", "QuerySet", django], chk_qs_def))
+        t9["arms"].append(measure("rg", rg_arm("QuerySet", django)[0], chk_qs_def, cwd=django))
     t9["arms"].append({"label": "mcp-turn1", "calls": 1, "bytes": t1_b, "tokens": toks(t1_b), "ms": round(t1_ms, 1), "pass": chk_qs_def(t1_txt)})
     t9["arms"].append({"label": "mcp-turn2-refs", "calls": 1, "bytes": t2_b, "tokens": toks(t2_b), "ms": round(t2_ms, 1), "pass": t2_ok})
     out_rows.append(t9)

@@ -52,15 +52,15 @@
         {"id": "tool", "label": "spoor dedicated tool", "tool": "spoor"}
       ],
       "rows": [
-        {"label": "Django `def QuerySet`", "note": "Dedicated tool: `spoor def`", "values": {"rg": 67748, "walk": 43372, "search": 1968, "tool": 69}},
-        {"label": "Django `def get_wsgi_application`", "note": "Dedicated tool: `spoor def`", "values": {"rg": 593, "walk": 492, "search": null, "tool": 72}},
-        {"label": "Django `def parse_datetime`", "note": "Dedicated tool: `spoor def`", "values": {"rg": 570, "walk": 498, "search": 1074, "tool": 72}},
-        {"label": "Django `explore QuerySet`", "note": "Dedicated tool: `spoor explore`", "values": {"rg": 67748, "walk": 43372, "search": null, "tool": 503}},
-        {"label": "Django `callers get_response`", "note": "Dedicated tool: `spoor callers`", "values": {"rg": 8944, "walk": 5645, "search": null, "tool": 1040}},
+        {"label": "Django `def QuerySet`", "note": "Dedicated tool: `spoor def`", "values": {"rg": 52668, "walk": 43372, "search": 1968, "tool": 69}},
+        {"label": "Django `def get_wsgi_application`", "note": "Dedicated tool: `spoor def`", "values": {"rg": 450, "walk": 492, "search": null, "tool": 72}},
+        {"label": "Django `def parse_datetime`", "note": "Dedicated tool: `spoor def`", "values": {"rg": 440, "walk": 498, "search": 1074, "tool": 72}},
+        {"label": "Django `explore QuerySet`", "note": "Dedicated tool: `spoor explore`", "values": {"rg": 52668, "walk": 43372, "search": null, "tool": 503}},
+        {"label": "Django `callers get_response`", "note": "Dedicated tool: `spoor callers`", "values": {"rg": 6935, "walk": 5645, "search": null, "tool": 1040}},
         {"label": "Django near-miss `getResponce`", "values": {"rg": "missed (0 t)", "walk": "missed (30 t)", "search": 209, "tool": null}},
-        {"label": "Django text `SILENCED_SYSTEM_CHECKS`", "values": {"rg": 366, "walk": 400, "search": 809, "tool": null}},
-        {"label": "Django 3-query batch (`QuerySet`, `get_wsgi_application`, `parse_datetime`)", "note": "Dedicated tool: `spoor search --also`, 1 call instead of 3", "values": {"rg": 68910, "walk": null, "search": null, "tool": 1941}},
-        {"label": "Django session repeat (`QuerySet`)", "note": "First and second turn of one session; the second replaces repeated lines with references.", "values": {"rg": 67748, "walk": null, "search": 1968, "tool": 1976}},
+        {"label": "Django text `SILENCED_SYSTEM_CHECKS`", "values": {"rg": 282, "walk": 400, "search": 809, "tool": null}},
+        {"label": "Django 3-query batch (`QuerySet`, `get_wsgi_application`, `parse_datetime`)", "note": "Dedicated tool: `spoor search --also`, 1 call instead of 3", "values": {"rg": 53557, "walk": null, "search": null, "tool": 1941}},
+        {"label": "Django session repeat (`QuerySet`)", "note": "First and second turn of one session; the second replaces repeated lines with references.", "values": {"rg": 52668, "walk": null, "search": 1968, "tool": 1976}},
         {"label": "`synth51k` survey `fn [a-z_]+_handler`", "values": {"rg": 23228, "walk": 27343, "search": 1980, "tool": null}}
       ]
     },

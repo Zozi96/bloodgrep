@@ -56,6 +56,17 @@ The gate was run as [#26](https://github.com/Zozi96/spoor/issues/26) prescribes:
 
 **The gate is not decided.** The point estimate is under 10%, but 10% lies inside the interval, so this run cannot tell a rare problem from one at the threshold. As §1 says, a result near 10% needs more tasks, not more runs of the same ones. Until a larger task set narrows the interval, sections 2 to 4 are neither dropped nor confirmed, and §5 is not decided again. The "before the gate" items of v0.4 go on as planned.
 
+#### Gate run, 2026-12-26: 60 tasks, still no decision
+
+The task set grew to 60 (45 direct, 15 compound) and the gate ran again under the same configuration. `move-django-lorem` also ran again: its definition had been corrected to look for the module path (`utils.lorem_ipsum`, `utils/lorem_ipsum`, `import lorem_ipsum`) instead of the bare name, so its first-run result was discarded and the task was re-graded.
+
+- **2 of the 60 tasks ended with a leftover: 3.3% of tasks, 95% interval 1% to 11%.** Both leftovers are renames in the new tasks: `rename-sphinx-max-sig-len` (2 lines in `docs`) and `rename-sphinx-rst-prolog` (12 lines in `string`). Renames: 2 of 28. Moves: 0 of 16. Removals: 0 of 16. Direct tasks: 1 of 45. Compound tasks: 1 of 15.
+- `move-django-lorem` ends **clean** under its corrected definition: the 10 lines graded as a leftover in the first run were local variables named `lorem_ipsum`, which the corrected patterns no longer count. No module-path reference to the old location survives.
+- Cost of this run $4.98 for 31 runs; the gate has cost $8.57 over the 60 graded runs.
+- The full report is in [#26](https://github.com/Zozi96/spoor/issues/26).
+
+**The gate is still not decided.** The point estimate did not move and the interval narrowed, from 1% to 17% down to 1% to 11%, but 10% still lies inside it, so the combined run still cannot tell a rare problem from one at the threshold. Narrowing it further needs a still larger task set, not more runs of these 60. Until then, sections 2 to 4 are neither dropped nor confirmed, and §5 is not decided again. The "before the gate" items of v0.4 go on as planned.
+
 ### 2. Two kinds of finding
 
 A **Dangling Reference** is certain or it is a mention:

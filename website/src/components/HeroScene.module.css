@@ -13,9 +13,8 @@
 
 .terminal {
   min-width: 0;
-  background: var(--sp-code-bg);
-  border: 1px solid var(--sp-border-strong);
-  border-radius: 6px;
+  background: var(--sp-surface-2);
+  border-radius: 2px;
   overflow: hidden;
 }
 
@@ -28,7 +27,6 @@
   padding: 0 0.5rem 0 1.1rem;
   border-bottom: 1px solid var(--sp-border);
   font-size: 0.875rem;
-  font-weight: 600;
   color: var(--sp-ink-2);
 }
 
@@ -45,9 +43,9 @@
   height: 30px;
   padding: 0 0.65rem;
   border: 0;
-  border-radius: 3px;
+  border-radius: 2px;
   background: transparent;
-  color: var(--sp-ink-3);
+  color: var(--sp-red-ink);
   font: inherit;
   cursor: pointer;
   transition: color 0.15s ease, background-color 0.15s ease;

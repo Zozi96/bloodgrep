@@ -1,0 +1,74 @@
+.toggle {
+  appearance: none;
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  margin-inline-start: 0.6rem;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--sp-ink-1);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.16s ease, background-color 0.16s ease;
+}
+
+/* 44px touch target without a 44px box */
+.toggle::after {
+  content: '';
+  position: absolute;
+  inset: -5px;
+}
+
+.toggle:hover {
+  background: var(--sp-hover-bg);
+}
+
+.toggle[aria-pressed='false'] {
+  color: var(--sp-ink-3);
+}
+
+.toggle svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.near,
+.far,
+.mute {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  transition: opacity 0.16s ease, transform 0.3s cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+
+.far {
+  transition-delay: 0.05s;
+}
+
+.toggle[aria-pressed='false'] :is(.near, .far),
+.toggle[aria-pressed='true'] .mute {
+  opacity: 0;
+  transform: translateX(-2px) scale(0.8);
+}
+
+:global(.navbar-sidebar__brand) .toggle {
+  margin-inline-start: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toggle,
+  .near,
+  .far,
+  .mute {
+    transition: none;
+  }
+}

@@ -6,6 +6,7 @@ import {
   type ReactNode,
 } from 'react';
 import clsx from 'clsx';
+import {panOf, play} from '@site/src/lib/sound';
 import styles from './InkTabs.module.css';
 
 const useIsoLayoutEffect =
@@ -43,7 +44,7 @@ export function InkTabs<T extends string>({
       const tab = refs.current[activeIndex];
       if (!tab) return;
       list.style.setProperty('--ink-x', `${tab.offsetLeft}px`);
-      list.style.setProperty('--ink-w', String(tab.offsetWidth));
+      list.style.setProperty('--ink-w', `${tab.offsetWidth}px`);
     };
     place();
     if (typeof ResizeObserver === 'undefined') return undefined;
@@ -53,6 +54,18 @@ export function InkTabs<T extends string>({
     return () => observer.disconnect();
   }, [activeIndex]);
 
+  const choose = (idx: number) => {
+    const tab = tabs[idx]!;
+    const button = refs.current[idx];
+    if (tab.id !== active) {
+      play('twig', {
+        level: idx / Math.max(1, tabs.length - 1),
+        pan: button ? panOf(button.getBoundingClientRect().left) : 0,
+      });
+    }
+    onChange(tab.id);
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     const count = tabs.length;
     let next = -1;
@@ -60,10 +73,9 @@ export function InkTabs<T extends string>({
     else if (e.key === 'ArrowLeft') next = (idx - 1 + count) % count;
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = count - 1;
-    const target = tabs[next];
-    if (!target) return;
+    if (!tabs[next]) return;
     e.preventDefault();
-    onChange(target.id);
+    choose(next);
     refs.current[next]?.focus();
   };
 
@@ -88,7 +100,7 @@ export function InkTabs<T extends string>({
             aria-selected={selected}
             tabIndex={selected ? 0 : -1}
             className={styles.tab}
-            onClick={() => onChange(tab.id)}
+            onClick={() => choose(idx)}
             onKeyDown={(e) => handleKeyDown(e, idx)}>
             {tab.label}
           </button>

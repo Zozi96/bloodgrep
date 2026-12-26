@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import clsx from 'clsx';
+import {panOf, play} from '@site/src/lib/sound';
 import styles from './CopyControl.module.css';
 
 const RESET_MS = 1900;
@@ -68,8 +69,9 @@ export function CopyControl({
     setState('idle');
   }, [text]);
 
-  const handleClick = useCallback(async () => {
+  const handleClick = useCallback(async (x: number) => {
     const ok = await writeClipboard(text);
+    if (ok) play('stamp', {pan: panOf(x)});
     setState(ok ? 'copied' : 'failed');
     setRun((n) => n + 1);
     if (ok) onCopied?.();
@@ -83,7 +85,7 @@ export function CopyControl({
       className={clsx('clean-btn', styles.button, compact && styles.compact)}
       data-state={state}
       aria-label={label}
-      onClick={() => void handleClick()}>
+      onClick={(e) => void handleClick(e.currentTarget.getBoundingClientRect().left)}>
       <span className={styles.plate} aria-hidden="true" />
       <svg className={styles.icon} viewBox="0 0 16 16" aria-hidden="true">
         <path className={styles.sheetBack} d="M10.5 2.5h-7a1 1 0 0 0-1 1v7" />

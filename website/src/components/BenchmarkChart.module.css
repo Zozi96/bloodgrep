@@ -1,5 +1,4 @@
 .card {
-  --race: 1.9s;
   container-type: inline-size;
   margin: 0;
   font-variant-numeric: tabular-nums lining-nums;
@@ -78,7 +77,7 @@
   border: 1px solid var(--sp-border);
   border-radius: 5px;
   background: transparent;
-  font-family: var(--sp-font-sans);
+  font-family: inherit;
   font-size: 0.875rem;
   font-weight: 600;
   text-align: start;
@@ -126,7 +125,7 @@
   padding: 0 0.75rem;
   border-radius: 4px;
   background: transparent;
-  font-family: var(--sp-font-sans);
+  font-family: inherit;
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--sp-ink-3);
@@ -187,7 +186,7 @@
 
 .row {
   display: grid;
-  grid-template-columns: 11.5rem minmax(0, 1fr) 4.6rem 11.5rem;
+  grid-template-columns: 11.5rem minmax(0, 1fr) 4.6rem 12.75rem;
   gap: 0 1.25rem;
   align-items: center;
   margin: 0;
@@ -260,6 +259,7 @@
 .fill {
   width: calc(var(--share) * 100%);
   background: var(--sp-red);
+  mask: var(--sp-dither);
 }
 
 .runner {
@@ -292,7 +292,6 @@
 
 .gain small {
   display: block;
-  font-family: var(--sp-font-sans);
   font-size: 0.75rem;
   color: var(--sp-ink-3);
 }
@@ -312,10 +311,16 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem 0.5rem;
+  gap: 0.25rem 1.5rem;
   margin: 0.6rem 0 0;
   font-size: 0.875rem;
   color: var(--sp-ink-3);
+}
+
+.key > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 .keyFill,
@@ -324,10 +329,11 @@
   height: 11px;
   border-radius: 1px;
   background: var(--sp-red);
+  mask: var(--sp-dither);
 }
 
 .keyWait {
-  margin-inline-start: 1rem;
+  mask: none;
   background: repeating-linear-gradient(-45deg, var(--sp-wait) 0 2px, transparent 2px 6px) var(--sp-surface-2);
 }
 
@@ -370,8 +376,7 @@
 /* The race. Both bars leave the line together at one constant speed: spoor
    stops at its real share of the rival's time, the rival runs on to 100%. */
 .fill {
-  transform-origin: 0 50%;
-  animation: run calc(var(--race) * var(--share)) linear backwards;
+  animation: uncover calc(var(--race) * var(--share)) linear backwards;
 }
 
 .wait {
@@ -381,10 +386,6 @@
 .runner {
   animation: pounce 0.4s calc(var(--race) * var(--share) - 0.1s)
     cubic-bezier(0.2, 1.4, 0.4, 1) backwards;
-}
-
-.gain {
-  animation: rise 0.35s calc(var(--race) * var(--share)) ease-out backwards;
 }
 
 .big {
@@ -399,23 +400,17 @@
   animation-delay: 0.24s;
 }
 
-.card:not([data-seen]) :is(.fill, .wait, .runner, .gain, .big) {
+.card:not([data-seen]) :is(.fill, .wait, .runner, .big) {
   animation-play-state: paused;
 }
 
 @media (scripting: none), (prefers-reduced-motion: reduce) {
-  .card :is(.fill, .wait, .runner, .gain, .big) {
+  .card :is(.fill, .wait, .runner, .big) {
     animation: none;
   }
 
   .again {
     display: none;
-  }
-}
-
-@keyframes run {
-  from {
-    transform: scaleX(0);
   }
 }
 
@@ -432,13 +427,6 @@
   from {
     opacity: 0;
     transform: scale(2.2);
-  }
-}
-
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
   }
 }
 
@@ -485,6 +473,14 @@
 
   .figure:first-child .big {
     font-size: 6.5rem;
+  }
+
+  .figure:last-child:nth-child(2) {
+    grid-column: 1 / -1;
+  }
+
+  .foot {
+    flex-direction: column;
   }
 }
 

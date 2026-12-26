@@ -8,6 +8,7 @@ import {
 import clsx from 'clsx';
 import {useColorMode} from '@docusaurus/theme-common';
 import {prefersReducedMotion} from '@site/src/lib/motion';
+import {panOf, play as playSound, playAll, type Cue} from '@site/src/lib/sound';
 import {createTrackField, type TrackField} from './trackField';
 import styles from './HeroScene.module.css';
 
@@ -34,6 +35,15 @@ function Typed({text, count}: {text: string; count: number}): ReactNode {
   );
 }
 
+/** The walk to the two files, as steps from left to right and a knock at each. */
+function walkCues({steps, hits}: ReturnType<TrackField['pace']>): Cue[] {
+  const end = hits[hits.length - 1]!;
+  return [
+    ...steps.map((ms): Cue => ({sound: 'step', at: ms / 1000, pan: (ms / end) * 0.6, gain: 0.55})),
+    ...hits.map((ms, i): Cue => ({sound: 'found', at: ms / 1000, pan: 0.2 + i * 0.4})),
+  ];
+}
+
 /**
  * The hero picture and its caption, driven by one script:
  * 2,502 strokes, one per file in the recorded session. Indexing combs them
@@ -49,6 +59,7 @@ export function HeroScene({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fieldRef = useRef<TrackField | null>(null);
   const timers = useRef<number[]>([]);
+  const hush = useRef<() => void>(() => undefined);
   const {colorMode} = useColorMode();
 
   const [step, setStep] = useState<number>(STEP.done);
@@ -56,11 +67,16 @@ export function HeroScene({
   const [typedSearch, setTypedSearch] = useState(SEARCH_CMD.length);
   const [ready, setReady] = useState(false);
 
-  const play = useCallback(() => {
+  /** `aloud` only when the visitor asked for it: the first run is silent. */
+  const play = useCallback((aloud: boolean) => {
     const field = fieldRef.current;
     if (!field) return;
     timers.current.forEach((id) => window.clearTimeout(id));
     timers.current = [];
+    hush.current();
+    const sound = (cues: Cue[]) => {
+      if (aloud) hush.current = playAll(cues);
+    };
     const at = (ms: number, fn: () => void) => {
       timers.current.push(window.setTimeout(fn, ms));
     };
@@ -71,6 +87,12 @@ export function HeroScene({
       }
       return start + text.length * 17;
     };
+    const pencil = (start: number, text: string): Cue[] =>
+      Array.from({length: Math.ceil(text.length / 4)}, (_, i) => ({
+        sound: 'scratch',
+        at: (start + i * 68) / 1000,
+        gain: 0.7,
+      }));
 
     field.scatter();
     setStep(STEP.blank);
@@ -78,15 +100,23 @@ export function HeroScene({
     setTypedSearch(0);
 
     const run = type(500, INDEX_CMD, setTypedIndex) + 160;
+    const ask = run + 1300;
+    sound([
+      ...pencil(500, INDEX_CMD),
+      {sound: 'rustle', at: run / 1000, pan: 0.3},
+      {sound: 'stamp', at: (run + 900) / 1000, pan: 0.3, gain: 0.6},
+      ...pencil(ask, SEARCH_CMD),
+    ]);
     at(run, () => {
       setStep(STEP.indexing);
       field.comb();
     });
     at(run + 900, () => setStep(STEP.indexed));
 
-    const query = type(run + 1300, SEARCH_CMD, setTypedSearch) + 160;
+    const query = type(ask, SEARCH_CMD, setTypedSearch) + 160;
     at(query, () => {
       setStep(STEP.searching);
+      sound(walkCues(field.pace()));
       field.track((hit) => {
         setStep(hit === 0 ? STEP.firstHit : STEP.secondHit);
         if (hit === 1) at(420, () => setStep(STEP.done));
@@ -97,17 +127,20 @@ export function HeroScene({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
-    const field = createTrackField(canvas);
+    const field = createTrackField(canvas, (x) =>
+      playSound('step', {pan: panOf(x), gain: 1.25}),
+    );
     fieldRef.current = field;
     if (prefersReducedMotion()) {
       field.settle();
     } else {
-      play();
+      play(false);
     }
     setReady(true);
     return () => {
       timers.current.forEach((id) => window.clearTimeout(id));
       timers.current = [];
+      hush.current();
       field.destroy();
       fieldRef.current = null;
     };
@@ -130,8 +163,8 @@ export function HeroScene({
         className={clsx(styles.terminal, terminalClassName)}
         data-ready={ready ? '' : undefined}>
         <div className={styles.bar}>
-          <span className={styles.title}>2,502 files, two hold the answer</span>
-          <button type="button" className={styles.replay} onClick={play}>
+          <span className={styles.title}>2,502 files, two matched</span>
+          <button type="button" className={styles.replay} onClick={() => play(true)}>
             Replay
           </button>
         </div>

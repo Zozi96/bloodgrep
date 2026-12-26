@@ -1,6 +1,6 @@
 .card {
   container-type: inline-size;
-  border-radius: 6px;
+  border-radius: 2px;
   background: var(--sp-code-bg);
   color: var(--sp-ink-2);
   overflow: hidden;
@@ -31,7 +31,6 @@
 
 .caption {
   margin: 0 0 0.9rem;
-  font-family: var(--sp-font-sans);
   font-size: 1rem;
   line-height: 1.5;
   color: var(--sp-ink-3);
@@ -180,7 +179,6 @@
   gap: 0.5rem 1.25rem;
   padding: 0.8rem 1.25rem;
   border-top: 1px solid var(--sp-border);
-  font-family: var(--sp-font-sans);
   font-size: 0.875rem;
   color: var(--sp-ink-3);
   line-height: 1.45;

@@ -12,6 +12,7 @@ import {translate} from '@docusaurus/Translate';
 import type {ColorMode} from '@docusaurus/theme-common';
 import type {Props} from '@theme/ColorModeToggle';
 import {prefersReducedMotion} from '@site/src/lib/motion';
+import {play} from '@site/src/lib/sound';
 import styles from './styles.module.css';
 
 type ThemeChoice = ColorMode | null;
@@ -235,7 +236,9 @@ function ColorModeToggle({
 
   const choose = (next: ThemeChoice, origin: HTMLElement) => {
     const shown = document.documentElement.getAttribute('data-theme');
-    spreadInk(origin, () => onChange(next), (next ?? systemScheme) !== shown);
+    const changes = (next ?? systemScheme) !== shown;
+    play(changes ? 'soak' : 'twig', {pan: 0.4});
+    spreadInk(origin, () => onChange(next), changes);
   };
 
   const handleKeyDown = (

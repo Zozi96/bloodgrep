@@ -4,6 +4,7 @@ import Link from '@docusaurus/Link';
 import Layout from '@theme/Layout';
 import {
   BloodDrips,
+  BloodStamp,
   OutArrow,
   SpoorPaw,
   TrackLine,
@@ -14,7 +15,11 @@ import {InstallStrip} from '@site/src/components/InstallStrip';
 import headline from '@generated/benchmarks/default/headline.json';
 import {BenchmarkChart} from '@site/src/components/BenchmarkChart';
 import {BloodAnatomy} from '@site/src/components/BloodAnatomy';
-import {Mechanisms} from '@site/src/components/Mechanisms';
+import {BudgetLab} from '@site/src/components/BudgetLab';
+import {DaemonLab} from '@site/src/components/DaemonLab';
+import {GroundPrint} from '@site/src/components/GroundPrint';
+import {QueryLab} from '@site/src/components/QueryLab';
+import {ToolsLab} from '@site/src/components/ToolsLab';
 
 import styles from './index.module.css';
 
@@ -35,17 +40,18 @@ function Hero() {
 
       <div className={styles.heroCopy}>
         <p className={styles.heroLead}>
-          spoor indexes your repo once, answers from a resident daemon in{' '}
-          <a href="#benchmarks">milliseconds</a>, and cuts every reply to a hard{' '}
-          <a href="#architecture">token budget</a> before it reaches the context
-          window.
+          spoor <BloodStamp href="#architecture">indexes your repo once</BloodStamp>, answers
+          from a <BloodStamp href="#daemon">resident daemon</BloodStamp> in{' '}
+          <BloodStamp href="#benchmarks">milliseconds</BloodStamp>, and cuts every
+          reply to a <BloodStamp href="#budget">hard token budget</BloodStamp> before
+          it reaches the context window.
+        </p>
+        <p className={styles.heroWarning}>
+          <b>early pre-alpha.</b> pinned to <a href="#forged-in-blood">Blood</a>{' '}
+          0.0.23. reads code as text, no AST or PCRE.{' '}
+          <Link to="/docs/limits">status and limits</Link>
         </p>
         <InstallStrip />
-        <p className={styles.heroWarning}>
-          Pre-alpha foundations, stated upfront: pinned to{' '}
-          <a href="#forged-in-blood">Blood</a> 0.0.23, reads code as text, no AST or
-          PCRE. <Link to="/docs/limits">Status and limits</Link>
-        </p>
       </div>
 
       <HeroScene
@@ -73,18 +79,31 @@ const manualLinks = [
   {title: 'Glossary', sub: 'What each term means here', to: '/docs/glossary'},
 ];
 
-function BandHead({
+/** A section: its name and a few words in the rail, what it shows beside them. */
+function Band({
+  id,
   title,
+  about,
+  className,
   children,
 }: {
+  id: string;
   title: string;
+  about?: ReactNode;
+  className?: string;
   children: ReactNode;
 }): ReactNode {
   return (
-    <div className={styles.bandHead}>
-      <h2>{title}</h2>
-      <div className={styles.bandCopy}>{children}</div>
-    </div>
+    <section
+      id={id}
+      className={clsx(styles.band, className)}
+      aria-labelledby={`${id}-title`}>
+      <div className={styles.rail}>
+        <h2 id={`${id}-title`}>{title}</h2>
+        {about}
+      </div>
+      <div className={styles.stage}>{children}</div>
+    </section>
   );
 }
 
@@ -95,66 +114,117 @@ export default function Home(): ReactNode {
       description="spoor is indexed code search built for coding agents, written in Blood. Mmap trigram index, global daemon, token-budgeted output, 7-tool MCP server.">
       <Hero />
       <main>
-        <section id="benchmarks" className={styles.band}>
-          <BandHead title="Measured, not promised">
+        <Band
+          id="benchmarks"
+          title="Measured, not promised"
+          about={
             <p>
-              Both bars leave the line together. The red one stops when spoor has
-              its answer; the hatching is how long you would still be waiting.
+              both bars leave the line together. the red one stops when spoor has its
+              answer; the hatching is how long you would still be waiting.
             </p>
-          </BandHead>
+          }>
           <BenchmarkChart runs={headline} showDetailsLink />
-        </section>
+        </Band>
 
-        <TrackLine />
+        <Band
+          id="architecture"
+          title="Facts, never verdicts"
+          about={
+            <>
+              <p>
+                a query is cut into three-byte pieces that look up files in a
+                memory-mapped index.
+              </p>
+              <p>
+                the index only nominates. every match is verified in the live file, so a
+                stale index can over-include but never hides a hit.
+              </p>
+              <p>
+                <Link to="/docs/how-it-works">how it works</Link>
+              </p>
+            </>
+          }>
+          <QueryLab />
+        </Band>
 
-        <section id="architecture" className={styles.band}>
-          <BandHead title="Facts, never verdicts">
+        <Band
+          id="daemon"
+          title="One resident daemon"
+          about={
             <p>
-              Agents search constantly and pay twice: in wall-clock time when
-              every query re-scans the tree, and in context when output arrives
-              unbounded. spoor attacks both.{' '}
-              <Link to="/docs/how-it-works">How it works</Link>
+              it serves every repo you have over authenticated loopback TCP. watch
+              events drain at query time, for 0&nbsp;ms of freshness lag.
             </p>
-          </BandHead>
-          <Mechanisms />
-        </section>
+          }>
+          <DaemonLab />
+        </Band>
 
-        <section
+        <Band
+          id="budget"
+          title="Output that fits"
+          about={
+            <p>
+              a hard token budget, measured on the rendered output at 4 bytes per token.
+              what does not fit is counted, never dropped in silence.
+            </p>
+          }>
+          <BudgetLab />
+        </Band>
+
+        <Band
+          id="tools"
+          title="Seven MCP tools"
+          about={
+            <p>
+              one command wires the server and the native integrations for six agents,
+              offline: <code>spoor setup</code>.
+            </p>
+          }>
+          <ToolsLab />
+        </Band>
+
+        <Band
           id="forged-in-blood"
-          className={clsx(styles.band, styles.bloodBand)}>
-          <BandHead title="Forged in Blood">
-            <p>
-              Written entirely in Anomaly&apos;s{' '}
-              <a
-                href="https://github.com/anomalyco/blood"
-                target="_blank"
-                rel="noopener noreferrer">
-                Blood
-              </a>{' '}
-              language, pinned at 0.0.23: typed effects, compile-time ownership
-              with no garbage collector, and native binaries.{' '}
-              <a
-                href="https://blood-lang.org/"
-                target="_blank"
-                rel="noopener noreferrer">
-                blood-lang.org <OutArrow />
-              </a>
-            </p>
-          </BandHead>
+          title="Forged in Blood"
+          className={styles.bloodBand}
+          about={
+            <>
+              <p>
+                written entirely in Anomaly&apos;s{' '}
+                <a
+                  href="https://github.com/anomalyco/blood"
+                  target="_blank"
+                  rel="noopener noreferrer">
+                  Blood
+                </a>
+                , pinned at 0.0.23: typed effects, compile-time ownership with no garbage
+                collector, and native binaries.
+              </p>
+              <p>
+                <a
+                  href="https://blood-lang.org/"
+                  target="_blank"
+                  rel="noopener noreferrer">
+                  blood-lang.org<OutArrow />
+                </a>
+              </p>
+            </>
+          }>
           <BloodAnatomy />
           <BloodDrips />
-        </section>
+        </Band>
 
-        <section
+        <Band
           id="integrations"
-          className={clsx(styles.band, styles.afterDrips)}>
-          <BandHead title="Native in your agent">
+          title="Native in your agent"
+          className={styles.afterDrips}
+          about={
             <p>
-              Hooks send compatible grep calls to the index, session start warms
-              the daemon, and <code>spoor doctor</code> checks the binary, daemon
-              and configs. Reversible at any time.
+              hooks send compatible grep calls to the index, session start warms the
+              daemon, and <code>spoor doctor</code> checks the binary, daemon and
+              configs. reversible at any time.
             </p>
-          </BandHead>
+          }>
           <ul className={styles.agentGrid}>
             {agents.map((a) => (
               <li key={a.name}>
@@ -166,14 +236,23 @@ export default function Home(): ReactNode {
               </li>
             ))}
           </ul>
-        </section>
+        </Band>
 
-        <TrackLine reverse />
+        <Band
+          id="the-name"
+          title="The name"
+          about={
+            <p>
+              a tracker reads the ground instead of walking the whole forest. so does an
+              index.
+            </p>
+          }>
+          <GroundPrint />
+        </Band>
 
-        <section
-          className={clsx(styles.band, styles.manualBand)}
-          aria-labelledby="field-manual">
-          <h2 id="field-manual">Field manual</h2>
+        <TrackLine />
+
+        <Band id="field-manual" title="Field manual">
           <ul className={styles.manualList}>
             {manualLinks.map((entry) => (
               <li key={entry.to}>
@@ -184,7 +263,7 @@ export default function Home(): ReactNode {
               </li>
             ))}
           </ul>
-        </section>
+        </Band>
       </main>
     </Layout>
   );

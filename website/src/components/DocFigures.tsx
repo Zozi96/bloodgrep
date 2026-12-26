@@ -1,79 +1,75 @@
 import {
   useRef,
+  useState,
   type CSSProperties,
   type ReactNode,
 } from 'react';
 import clsx from 'clsx';
 import {useSeen} from '@site/src/lib/motion';
+import {playAll, type Cue} from '@site/src/lib/sound';
 import {PawShapes, SpoorPaw} from './BloodPrimitives';
 import {InkLink} from './InkLink';
 import styles from './DocFigures.module.css';
 
 const index = (i: number) => ({'--i': i}) as CSSProperties;
 
-/** A drawing that holds its first frame until it is in view, then plays once. */
+/**
+ * A drawing that holds its first frame until it is in view, then plays once.
+ * Played again on request, it is also heard.
+ */
 function Plate({
   caption,
+  cues,
   children,
 }: {
   caption: ReactNode;
+  cues: readonly Cue[];
   children: ReactNode;
 }): ReactNode {
   const ref = useRef<HTMLElement>(null);
   const seen = useSeen(ref);
+  const hush = useRef<() => void>(() => undefined);
+  const [run, setRun] = useState(0);
   return (
     <figure ref={ref} className={styles.plate} data-seen={seen ? '' : undefined}>
-      <div aria-hidden="true">{children}</div>
+      <button
+        type="button"
+        className={styles.replay}
+        onClick={() => {
+          hush.current();
+          hush.current = playAll(cues);
+          setRun((n) => n + 1);
+        }}>
+        replay
+      </button>
+      <div key={run} aria-hidden="true">
+        {children}
+      </div>
       <figcaption>{caption}</figcaption>
     </figure>
-  );
-}
-
-const COLS = 34;
-const ROWS = 7;
-const NOMINATED = new Set([19, 44, 63, 92, 110, 131, 150, 178, 203, 221]);
-const MATCHED = new Set([63, 178]);
-
-/** One path per group of strokes, so the whole field is three elements. */
-const strokes = (wanted: (i: number) => boolean) =>
-  Array.from({length: COLS * ROWS}, (_, i) => i)
-    .filter(wanted)
-    .map((i) => {
-      const x = (i % COLS) * 20 + 14 + ((i * 7) % 5);
-      const y = Math.floor(i / COLS) * 24 + 8;
-      return `M${x} ${y + 15}l${((i * 13) % 7) - 3}-15`;
-    })
-    .join('');
-
-const REST = strokes((i) => !NOMINATED.has(i));
-const CANDIDATES = strokes((i) => NOMINATED.has(i) && !MATCHED.has(i));
-const HITS = strokes((i) => MATCHED.has(i));
-
-/** Every file, the few the index nominates, the ones that really match. */
-export function NominationFigure(): ReactNode {
-  return (
-    <Plate caption="The index rules files out. Only reading a file can call it a match.">
-      <svg className={styles.field} viewBox="0 0 700 180">
-        <path className={styles.rest} d={REST} />
-        <path className={styles.candidates} d={CANDIDATES} />
-        <path className={styles.hits} d={HITS} />
-      </svg>
-      <ol className={styles.key}>
-        <li style={index(0)}>Every file</li>
-        <li style={index(1)}>Nominated by the index</li>
-        <li style={index(2)}>Verified in the file</li>
-      </ol>
-    </Plate>
   );
 }
 
 const SENT = [88, 64, 76] as const;
 const FRESH = [82, 58, 70] as const;
 
+/** On the beat of the stylesheet's own delays. */
+const SESSION_CUES: readonly Cue[] = [
+  {sound: 'scratch', at: 0, pan: -0.4},
+  {sound: 'scratch', at: 0.14, pan: -0.4},
+  {sound: 'scratch', at: 0.28, pan: -0.4},
+  {sound: 'stamp', at: 0.9, pan: 0.3, gain: 0.7},
+  {sound: 'scratch', at: 1.5, pan: 0.4},
+  {sound: 'scratch', at: 1.64, pan: 0.4},
+  {sound: 'scratch', at: 1.78, pan: 0.4},
+];
+
 /** The same session searches twice; lines it already has come back as one. */
 export function SessionMemoryFigure(): ReactNode {
   return (
-    <Plate caption="Lines the agent already has shrink to one reference. The room goes to new ones.">
+    <Plate
+      cues={SESSION_CUES}
+      caption="Lines the agent already has shrink to one reference. The room goes to new ones.">
       <div className={styles.replies}>
         <div className={styles.reply}>
           <b>First search</b>
@@ -105,10 +101,20 @@ const CALLS = [
   {command: 'grep retry src/api.py', redirected: false},
 ] as const;
 
+const CALL_CUES = CALLS.map(
+  ({redirected}, i): Cue => ({
+    sound: redirected ? 'found' : 'twig',
+    at: 0.8 + i * 0.45,
+    pan: 0.4,
+  }),
+);
+
 /** What the hook does with three searches an agent might run. */
 export function HookFigure(): ReactNode {
   return (
-    <Plate caption="In an indexed repo: a plain search goes to spoor; a pipeline or a single-file search runs as it is.">
+    <Plate
+      cues={CALL_CUES}
+      caption="In an indexed repo: a plain search goes to spoor; a pipeline or a single-file search runs as it is.">
       <ul className={styles.calls}>
         {CALLS.map(({command, redirected}, i) => (
           <li

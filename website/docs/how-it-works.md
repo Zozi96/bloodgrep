@@ -64,20 +64,16 @@ The same pass writes the **code graph**, `graph.bgi` and its overlay
 a model, a parser or an LSP. Each edge says how sure it is:
 `import_resolved`, `scope_resolved` or `name_match`.
 
-<MechanismFigure
-  name="trigrams"
-  caption="A query is cut into three-byte pieces, and each one is looked up in the index."
-/>
+For a query, spoor extracts the pattern's *required text*: literal runs of
+3+ bytes that must appear in every match. Each run is cut into three-byte
+pieces (trigrams), and their file lists intersect in the index to
+**nominate** a small candidate set. Every candidate is then verified
+exactly, in parallel (with SIMD fast paths), against current file content
+using a linear-time regex engine. Because verification is exact and the
+index can only over-include, indexed, daemon, and `--scan` results are
+identical; the parity suite proves this on every release.
 
-For a query, spoor extracts the pattern's *required text*: literal runs
-of 3+ bytes that must appear in every match. Their trigrams intersect in
-the index to **nominate** a small candidate set. Every candidate is then
-verified exactly, in parallel (with SIMD fast paths), against current file
-content using a linear-time regex engine. Because verification is exact
-and the index can only over-include, indexed, daemon, and `--scan` results
-are identical; the parity suite proves this on every release.
-
-<NominationFigure />
+<QueryLab />
 
 An index only serves the folder and format version it was built for. With an
 index from spoor 0.2 or older, or in a tree that was moved or copied, search
@@ -87,10 +83,7 @@ falls back to a declared scan until the next `spoor index` rebuilds it.
 
 One daemon per user serves all attached repos:
 
-<MechanismFigure
-  name="daemon"
-  caption="Events from every repo flow in; each search drains them before it answers."
-/>
+<DaemonLab />
 
 - **Discovery & auth**: the runtime directory (from `SPOOR_RUNTIME_DIR`
   or the OS user cache/runtime dir) is `0700`; `daemon.info` is `0600` and
@@ -130,10 +123,7 @@ Results are shaped before they reach an agent: per-file match caps, a file
 cap, line truncation, and a token budget measured over the rendered output
 at 4 bytes per token. Anything omitted is counted in the final line.
 
-<MechanismFigure
-  name="budget"
-  caption="Lines print until the budget is spent. The rest is counted, not sent."
-/>
+<BudgetLab />
 
 ## Built in Blood
 

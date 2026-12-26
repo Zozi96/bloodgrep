@@ -1,4 +1,5 @@
 import {useEffect, type ReactNode} from 'react';
+import {panOf, play} from '@site/src/lib/sound';
 
 const LIGHT_THEME_COLOR = '#f5f2ec';
 const DARK_THEME_COLOR = '#0a0a0a';
@@ -58,6 +59,13 @@ function syncHeadThemeMeta(): void {
   }
 }
 
+/** Following a link inside the site is a step along the trail. */
+function stepOnLink(e: MouseEvent): void {
+  const link = (e.target as Element | null)?.closest?.('a[href]');
+  if (!link || (link as HTMLAnchorElement).origin !== window.location.origin) return;
+  play('step', {pan: panOf(e.clientX)});
+}
+
 export default function Root({children}: {children: ReactNode}): ReactNode {
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
@@ -75,6 +83,11 @@ export default function Root({children}: {children: ReactNode}): ReactNode {
     return () => {
       observer.disconnect();
     };
+  }, []);
+
+  useEffect(() => {
+    document.addEventListener('click', stepOnLink);
+    return () => document.removeEventListener('click', stepOnLink);
   }, []);
 
   return (

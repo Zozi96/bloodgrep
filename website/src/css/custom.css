@@ -9,12 +9,11 @@
   /* Typography & layout geometry (scheme-invariant) */
   --sp-font-display: 'Anton', Impact, 'Arial Narrow Bold', sans-serif;
   --sp-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  --sp-font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
 
-  --ifm-font-family-base: var(--sp-font-sans);
+  --ifm-font-family-base: var(--sp-font-mono);
   --ifm-font-family-monospace: var(--sp-font-mono);
-  --ifm-heading-font-family: var(--sp-font-sans);
-  --ifm-code-font-size: 90%;
+  --ifm-heading-font-family: var(--sp-font-mono);
+  --ifm-code-font-size: 0.9375em;
 
   --ifm-navbar-shadow: none;
   --ifm-navbar-height: 3.75rem;
@@ -25,6 +24,15 @@
 
   /* The brand paw as a mask */
   --sp-paw: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='8 10 84 80'%3E%3Cellipse cx='17.5' cy='43' rx='8.2' ry='12.2' transform='rotate(-26 17.5 43)'/%3E%3Cellipse cx='38' cy='25.5' rx='8.6' ry='13.2' transform='rotate(-10 38 25.5)'/%3E%3Cellipse cx='62' cy='25.5' rx='8.6' ry='13.2' transform='rotate(10 62 25.5)'/%3E%3Cellipse cx='82.5' cy='43' rx='8.2' ry='12.2' transform='rotate(26 82.5 43)'/%3E%3Cpath d='M50 45C62 45 71 57 75 71C78 81.5 71 89 61 87C56 86 54 83 50 83C46 83 44 86 39 87C29 89 22 81.5 25 71C29 57 38 45 50 45Z'/%3E%3C/svg%3E");
+
+  /* The paw of a slider's thumb, printed in the shade of the page */
+  --sp-paw-thumb: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='8 10 84 80' fill='%23dc1f3a'%3E%3Cellipse cx='17.5' cy='43' rx='8.2' ry='12.2' transform='rotate(-26 17.5 43)'/%3E%3Cellipse cx='38' cy='25.5' rx='8.6' ry='13.2' transform='rotate(-10 38 25.5)'/%3E%3Cellipse cx='62' cy='25.5' rx='8.6' ry='13.2' transform='rotate(10 62 25.5)'/%3E%3Cellipse cx='82.5' cy='43' rx='8.2' ry='12.2' transform='rotate(26 82.5 43)'/%3E%3Cpath d='M50 45C62 45 71 57 75 71C78 81.5 71 89 61 87C56 86 54 83 50 83C46 83 44 86 39 87C29 89 22 81.5 25 71C29 57 38 45 50 45Z'/%3E%3C/svg%3E");
+
+  /* Printer's grain for large areas of red, as a mask (scripts/make-dither.mjs) */
+  --sp-dither: url('./dither.png') 0 0 / 512px 24px repeat;
+
+  /* A line drawn with a loaded brush, 6px high */
+  --sp-torn: polygon(0.0% 1.7px, 4.5% 2.2px, 9.1% 2.2px, 13.6% 1.9px, 18.2% 2.1px, 22.7% 1.7px, 27.3% 1.8px, 31.8% 1.9px, 36.4% 1.9px, 40.9% 2.0px, 45.5% 1.9px, 50.0% 1.1px, 54.5% 0.3px, 59.1% 0.5px, 63.6% 1.1px, 68.2% 1.8px, 72.7% 1.8px, 77.3% 1.6px, 81.8% 2.2px, 86.4% 1.8px, 90.9% 1.6px, 95.5% 1.8px, 100.0% 2.2px, 100.0% 4.5px, 95.5% 4.2px, 90.9% 4.6px, 86.4% 4.5px, 81.8% 4.4px, 77.3% 4.3px, 72.7% 4.7px, 68.2% 4.8px, 63.6% 5.1px, 59.1% 4.7px, 54.5% 4.7px, 50.0% 5.1px, 45.5% 5.1px, 40.9% 4.7px, 36.4% 5.4px, 31.8% 5.6px, 27.3% 5.5px, 22.7% 5.0px, 18.2% 5.7px, 13.6% 5.5px, 9.1% 5.6px, 4.5% 5.2px, 0.0% 5.4px);
 
   /* Worn rubber-stamp edges, one per cut. Depth is in em, so it follows the type.
      Clip paths, not SVG turbulence filters: WebKit runs those on the CPU, again
@@ -102,7 +110,6 @@ html[data-theme='light'] {
   --sp-alert-warn-border: #c9b485;
 
   --sp-inline-code-bg: #eae4d9;
-  --sp-inline-code-border: #cfc7b9;
   --sp-inline-code-fg: #24211f;
   --sp-code-header-bg: #e5e0d6;
 
@@ -231,7 +238,6 @@ html[data-theme='light'] {
     --sp-alert-warn-border: #362e1f;
 
     --sp-inline-code-bg: #151313;
-    --sp-inline-code-border: #2b2626;
     --sp-inline-code-fg: #e8e3dc;
     --sp-code-header-bg: #131111;
 
@@ -362,7 +368,6 @@ html[data-theme='dark'] {
   --sp-alert-warn-border: #362e1f;
 
   --sp-inline-code-bg: #151313;
-  --sp-inline-code-border: #2b2626;
   --sp-inline-code-fg: #e8e3dc;
   --sp-code-header-bg: #131111;
 
@@ -587,7 +592,7 @@ h3 {
   top: 0.1em;
   width: 0.72em;
   height: 0.72em;
-  margin: 0 -0.04em 0 0.16em;
+  margin: 0 -0.04em 0 0.4em;
   overflow: visible;
 }
 
@@ -668,10 +673,6 @@ a.sp-stamp:active::before {
   color: var(--sp-red);
 }
 
-.sp-trackline--reverse {
-  flex-direction: row-reverse;
-}
-
 .sp-trackline svg {
   --turn: 82deg;
   width: 1.7rem;
@@ -680,17 +681,9 @@ a.sp-stamp:active::before {
   transform: translateY(-0.95rem) rotate(var(--turn));
 }
 
-.sp-trackline--reverse svg {
-  --turn: -98deg;
-}
-
 .sp-trackline svg:nth-child(2n) {
   --turn: 98deg;
   transform: translateY(0.95rem) rotate(var(--turn));
-}
-
-.sp-trackline--reverse svg:nth-child(2n) {
-  --turn: -82deg;
 }
 
 @media screen and (max-width: 640px) {
@@ -913,9 +906,9 @@ a.sp-stamp:active::before {
 }
 
 .navbar__title {
-  font-size: 1.25rem;
+  font-size: 1.125rem;
   font-weight: 700;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.02em;
   color: var(--sp-ink-1);
 }
 
@@ -939,7 +932,7 @@ a.sp-stamp:active::before {
 
 .navbar__link {
   font-size: 0.9375rem;
-  font-weight: 600;
+  font-weight: 400;
 }
 
 @media screen and (min-width: 997px) {
@@ -950,9 +943,10 @@ a.sp-stamp:active::before {
   .navbar__items:not(.navbar__items--right) .navbar__link::after {
     content: '';
     position: absolute;
-    inset: auto var(--ifm-navbar-item-padding-horizontal) 0;
-    height: 3px;
+    inset: auto var(--ifm-navbar-item-padding-horizontal) -2px;
+    height: 6px;
     background: var(--sp-red);
+    clip-path: var(--sp-torn);
     transform: scaleX(0);
     transform-origin: 100% 50%;
     transition: transform 0.3s cubic-bezier(0.4, 0, 0.1, 1);
@@ -981,12 +975,12 @@ a.sp-stamp:active::before {
 
 .navbar__items--right .navbarVersionBadge {
   font-size: 0.875rem;
-  font-weight: 600;
+  font-weight: 400;
   padding: 0.2rem 0.6rem;
   margin-inline-start: 0.5rem;
   border: 1px solid var(--sp-border-strong);
   background: transparent;
-  border-radius: 4px;
+  border-radius: 2px;
   color: var(--sp-ink-1) !important;
   line-height: 1.35;
 }
@@ -995,10 +989,6 @@ a.sp-stamp:active::before {
   border-color: var(--sp-red);
   background: var(--sp-badge-hover-bg);
   color: var(--sp-badge-hover-fg) !important;
-}
-
-.navbar-sidebar .navbarVersionBadge {
-  font-family: var(--sp-font-mono);
 }
 
 .navbar-sidebar__backdrop {
@@ -1112,8 +1102,9 @@ a.sp-stamp:active::before {
 .menu__link {
   position: relative;
   font-size: 0.9375rem;
-  font-weight: 500;
-  border-radius: 4px;
+  font-weight: 400;
+  line-height: 1.4;
+  border-radius: 2px;
   transition: background-color 0.15s ease, color 0.15s ease, padding 0.28s cubic-bezier(0.3, 0, 0.1, 1);
 }
 
@@ -1142,9 +1133,11 @@ a.sp-stamp:active::before {
   transform: rotate(90deg);
 }
 
-.menu__link--active {
+.menu__link--active,
+.menu__link--active:not(.menu__link--sublist) {
+  background: none;
   color: var(--sp-ink-1);
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .table-of-contents__link {
@@ -1159,7 +1152,7 @@ a.sp-stamp:active::before {
 
 .table-of-contents__link--active {
   color: var(--sp-ink-1);
-  font-weight: 600;
+  font-weight: 500;
   box-shadow: calc(var(--ifm-toc-padding-horizontal) * -1 - 2px) 0 0 0 var(--sp-ground),
     calc(var(--ifm-toc-padding-horizontal) * -1 - 4px) 0 0 0 var(--sp-red);
 }
@@ -1179,16 +1172,14 @@ a.sp-stamp:active::before {
 
 .theme-doc-markdown {
   --ifm-h1-font-size: clamp(2.75rem, 2rem + 3.2vw, 4.5rem);
-  --ifm-h2-font-size: 1.75rem;
-  --ifm-h3-font-size: 1.3rem;
   --ifm-leading: 1.35rem;
-  font-size: 1.0625rem;
-  line-height: 1.7;
+  font-size: 1rem;
+  line-height: 1.75;
 }
 
 /* Prose keeps a readable measure; code, tables and charts use the column */
 .theme-doc-markdown > :is(p, ul, ol:not(.archFlow)) {
-  max-width: 72ch;
+  max-width: 76ch;
 }
 
 .theme-doc-markdown h1 {
@@ -1200,9 +1191,30 @@ a.sp-stamp:active::before {
 
 .theme-doc-markdown h2 {
   position: relative;
-  margin-top: 3.25rem;
-  padding-top: 1.35rem;
-  letter-spacing: -0.02em;
+  margin-top: 3.5rem;
+  padding-top: 1.5rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Infima sets the sizes on the headings themselves, so they are set there */
+.theme-doc-markdown > h2 {
+  --ifm-h2-font-size: 1.375rem;
+}
+
+.theme-doc-markdown > h3 {
+  --ifm-h3-font-size: 1.0625rem;
+}
+
+/* Names in a heading keep their own case */
+.theme-doc-markdown h2 code {
+  text-transform: none;
+}
+
+.theme-doc-markdown strong {
+  font-weight: 600;
+  color: var(--sp-ink-1);
 }
 
 .theme-doc-markdown > header + h2 {
@@ -1214,8 +1226,19 @@ a.sp-stamp:active::before {
   content: '';
   position: absolute;
   inset: 0 0 auto;
-  height: 2px;
-  background: linear-gradient(90deg, var(--sp-red) 3.5rem, var(--sp-border) 3.5rem);
+  height: 1px;
+  background: var(--sp-border);
+  transform-origin: 0 50%;
+}
+
+.theme-doc-markdown h2::after {
+  content: '';
+  position: absolute;
+  inset: -3px auto auto 0;
+  width: 4rem;
+  height: 6px;
+  background: var(--sp-red);
+  clip-path: var(--sp-torn);
   transform-origin: 0 50%;
 }
 
@@ -1272,6 +1295,7 @@ a.sp-stamp:active::before {
   }
 
   [data-ink='wait']:is(h2)::before,
+  [data-ink='wait']:is(h2)::after,
   [data-ink='wait'].rtTable tbody tr:nth-child(-n + 11),
   [data-ink='wait'].alert [class*='admonitionIcon'],
   [data-ink='wait'].archStep::before,
@@ -1282,6 +1306,10 @@ a.sp-stamp:active::before {
 
   [data-ink='in']:is(h2)::before {
     animation: sp-rule 0.7s cubic-bezier(0.3, 0, 0.1, 1) backwards;
+  }
+
+  [data-ink='in']:is(h2)::after {
+    animation: sp-rule 0.4s 0.12s cubic-bezier(0.3, 0, 0.1, 1) backwards;
   }
 
   /* The rows further down are below the fold when the table arrives */
@@ -1398,7 +1426,7 @@ a.sp-stamp:active::before {
   padding: 1.1rem 1.35rem;
   background: var(--sp-surface);
   border: 0;
-  border-radius: 6px;
+  border-radius: 2px;
 }
 
 /* Ink floods in from the side you are heading to */
@@ -1472,8 +1500,8 @@ a.sp-stamp:active::before {
 }
 
 .pagination-nav__label {
-  font-size: 1.25rem;
-  font-weight: 700;
+  font-size: 1.125rem;
+  font-weight: 600;
   color: var(--sp-ink-1);
 }
 
@@ -1525,7 +1553,7 @@ a.sp-stamp:active::before {
    ========================================================================== */
 
 .alert {
-  border-radius: 6px;
+  border-radius: 2px;
   box-shadow: none;
   border: 1px solid var(--sp-border-strong);
   background: var(--sp-surface);
@@ -1577,10 +1605,12 @@ a.sp-stamp:active::before {
 
 code {
   background: var(--sp-inline-code-bg);
-  border: 1px solid var(--sp-inline-code-border);
+  border: 0;
   color: var(--sp-inline-code-fg);
-  border-radius: 3px;
-  padding: 0.08em 0.34em;
+  border-radius: 2px;
+  /* All text is monospaced: the tint sets code apart, and must not push words */
+  padding: 0.1em 0.28em;
+  margin-inline: -0.06em;
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -1588,6 +1618,7 @@ code {
 /* The frame, header and buttons live in src/theme/CodeBlock/Layout. Padding is
    deliberately not reset here: that is what glued code to the frame edge. */
 pre code {
+  margin: 0;
   background: transparent;
   border: none;
   color: inherit;
@@ -1909,9 +1940,9 @@ pre code {
 
 .archStepTitle {
   margin: 0 0 0.15rem;
-  font-size: 1.25rem;
-  font-weight: 700;
-  line-height: 1.4;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.6;
   color: var(--sp-ink-1);
 }
 
@@ -1981,8 +2012,10 @@ pre code {
 }
 
 .footer__title {
-  font-size: 1rem;
-  font-weight: 700;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--sp-ink-1);
 }
 

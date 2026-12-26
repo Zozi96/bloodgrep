@@ -1,0 +1,78 @@
+.lab {
+  container-type: inline-size;
+  min-width: 0;
+}
+
+:global(.theme-doc-markdown) .lab {
+  margin: 2rem 0 2.75rem;
+}
+
+.controls,
+.lead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+}
+
+.controls {
+  margin-bottom: 1.35rem;
+}
+
+.lead {
+  margin-bottom: 1.6rem;
+}
+
+/* On the baseline of the section's name, across from it on the home page */
+.lead:first-child {
+  padding-top: 0.45rem;
+}
+
+.lead p {
+  margin: 0;
+  max-width: 72ch;
+  line-height: 1.6;
+  color: var(--sp-ink-3);
+}
+
+/* What there is to do, pointed at with a fleck of ink. The fleck sits in the
+   padding, so a line can never break between it and the first word. */
+.prompt {
+  position: relative;
+  padding-inline-start: 1.05em;
+  color: var(--sp-ink-1);
+}
+
+.prompt::before {
+  content: '';
+  position: absolute;
+  top: 0.38em;
+  left: 0.18em;
+  width: 0.42em;
+  height: 0.62em;
+  background: var(--sp-red);
+  clip-path: polygon(0 0, 100% 46%, 100% 55%, 8% 100%);
+}
+
+.action {
+  appearance: none;
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--sp-red-ink);
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.action::after {
+  content: '';
+  position: absolute;
+  inset: -10px -8px;
+}
+
+.action:hover {
+  color: var(--sp-ink-1);
+}

@@ -1,0 +1,24 @@
+.plate {
+  appearance: none;
+  display: block;
+  position: relative;
+  width: 100%;
+  height: clamp(220px, 40cqi, 380px);
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ground {
+  position: absolute;
+  inset: 0 auto auto 0;
+  image-rendering: pixelated;
+}
+
+@media (scripting: none) {
+  .plate {
+    display: none;
+  }
+}

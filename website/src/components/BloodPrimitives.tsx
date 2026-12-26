@@ -125,13 +125,13 @@ const DRIPS = [0, 1, 2, 3, 4, 5, 6] as const;
 const index = (i: number) => ({'--i': i}) as CSSProperties;
 
 /** A line of tracks between sections that walks across once it is in view. */
-export function TrackLine({reverse = false}: {reverse?: boolean}) {
+export function TrackLine() {
   const ref = useRef<HTMLDivElement>(null);
   const seen = useSeen(ref);
   return (
     <div
       ref={ref}
-      className={clsx('sp-trackline', reverse && 'sp-trackline--reverse')}
+      className="sp-trackline"
       data-seen={seen ? '' : undefined}
       aria-hidden="true">
       {PRINTS.map((i) => (

@@ -331,7 +331,7 @@ export function BloodAnatomy({className}: {className?: string}) {
           href={currentTab.githubUrl}
           target="_blank"
           rel="noopener noreferrer">
-          View file <OutArrow />
+          View file<OutArrow />
         </a>
       </div>
     </div>

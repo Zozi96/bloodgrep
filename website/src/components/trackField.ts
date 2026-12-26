@@ -14,6 +14,12 @@ const FILE_COUNT = 2502;
 const STEP_PX = 30;
 const WALK_MS = 1050;
 const FADE_MS = 1500;
+/** A print the visitor pressed on purpose stays longer. */
+const PRESSED_MS = 9000;
+/** The ring that a press sends through the grass. */
+const RING_MS = 1100;
+const RING_REACH = 330;
+const RING_BAND = 52;
 /** Frames closer together than this are skipped (120 Hz screens). */
 const MIN_FRAME_MS = 12;
 
@@ -27,8 +33,10 @@ type Print = Point & {
   angle: number;
   /** Timestamp the paw lands. */
   born: number;
-  /** Trail prints stay; the pointer's own prints fade. */
-  fades: boolean;
+  /** Ms it stays before it is gone. Trail prints stay for good. */
+  life: number;
+  /** How dark it is while it stays. */
+  weight: number;
 };
 
 type Inks = {dim: string; mid: string; ink: string; red: string; ground: string};
@@ -40,6 +48,8 @@ export type TrackField = {
   comb: () => void;
   /** Paw prints walk to each match in turn. */
   track: (onHit: (index: number) => void) => void;
+  /** Ms after `track` that each paw lands, and that each match is reached. */
+  pace: () => {steps: number[]; hits: number[]};
   /** Jump to the finished picture, without motion. */
   settle: () => void;
   repaint: () => void;
@@ -79,7 +89,11 @@ function buildPaw(): Path2D {
   return unit;
 }
 
-export function createTrackField(canvas: HTMLCanvasElement): TrackField {
+export function createTrackField(
+  canvas: HTMLCanvasElement,
+  /** The visitor pressed the field, at `clientX`. */
+  onPress: (clientX: number) => void,
+): TrackField {
   const ctx = canvas.getContext('2d');
   const sheet = document.createElement('canvas');
   const grass = sheet.getContext('2d');
@@ -109,6 +123,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
   const pointer = {x: -999, y: -999, on: false};
   let lastPrint: Point | null = null;
   let left = true;
+  let rings: (Point & {born: number})[] = [];
 
   let frame = 0;
   let visible = true;
@@ -194,7 +209,8 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
             y: p.y + Math.cos(dir) * off,
             angle: dir + Math.PI / 2,
             born: 0,
-            fades: false,
+            life: Infinity,
+            weight: 1,
           });
         }
         prev = p;
@@ -219,6 +235,9 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
     const swing = ease(0.2, dt);
     grass.clearRect(0, 0, width, height);
     grass.lineWidth = Math.max(1.1, Math.min(1.7, width / 460));
+
+    rings = rings.filter((r) => now - r.born < RING_MS);
+    if (rings.length > 0) busy = true;
 
     const dim = new Path2D();
     const mid = new Path2D();
@@ -253,6 +272,18 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
           target += turn * near;
         }
       }
+      for (const ring of rings) {
+        const t = (now - ring.born) / RING_MS;
+        const dx = xi - ring.x;
+        const dy = yi - ring.y;
+        const off = Math.abs(Math.hypot(dx, dy) - RING_REACH * (1 - (1 - t) ** 2));
+        if (off > RING_BAND) continue;
+        const push = (1 - off / RING_BAND) * (1 - t);
+        let turn = Math.atan2(dy, dx) - target;
+        turn -= Math.PI * 2 * Math.round(turn / (Math.PI * 2));
+        target += turn * push;
+        near = Math.max(near, push * 0.9);
+      }
       const delta = target - angle[i]!;
       if (Math.abs(delta) > 0.003) {
         angle[i] = angle[i]! + delta * swing;
@@ -284,7 +315,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
     ctx.clearRect(0, 0, width, height);
     ctx.drawImage(sheet, 0, 0, width, height);
 
-    prints = prints.filter((p) => !p.fades || now - p.born < FADE_MS);
+    prints = prints.filter((p) => now - p.born < p.life);
     for (const p of prints) {
       const age = now - p.born;
       if (age < 0) {
@@ -292,19 +323,20 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
         continue;
       }
       const land = Math.min(1, age / 170);
-      if (land < 1 || p.fades) busy = true;
+      if (land < 1 || p.life < Infinity) busy = true;
       const size = pawSize * (1.7 - 0.7 * (1 - (1 - land) ** 3));
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(p.angle);
       ctx.scale(size, size);
+      const left = p.weight * land * (1 - (age / p.life) ** 3);
       // A worn patch of bare ground keeps each print legible over the grass.
-      ctx.globalAlpha = p.fades ? 0 : land * 0.85;
+      ctx.globalAlpha = p.weight < 1 ? 0 : left * 0.85;
       ctx.fillStyle = inks.ground;
       ctx.beginPath();
       ctx.arc(0, 0, 0.62, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = p.fades ? land * 0.5 * (1 - age / FADE_MS) : land;
+      ctx.globalAlpha = left;
       ctx.fillStyle = inks.red;
       ctx.fill(paw);
       ctx.restore();
@@ -413,7 +445,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
     },
     track(onHit) {
       const now = performance.now();
-      const arrivals = [WALK_MS + 60, WALK_MS * 2 + 320];
+      const arrivals = field.pace().hits;
       prints = strides.map((p) => ({...p, born: now + p.born}));
       hitAt = arrivals.map((ms) => now + ms);
       // Timers, not frames: the terminal must finish even while the canvas is
@@ -425,6 +457,12 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
         }, ms),
       );
       wake();
+    },
+    pace() {
+      return {
+        steps: strides.map((p) => p.born),
+        hits: [WALK_MS + 60, WALK_MS * 2 + 320],
+      };
     },
     settle() {
       finish();
@@ -441,6 +479,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
       sight.disconnect();
       host.removeEventListener('pointermove', move);
       host.removeEventListener('pointerleave', leave);
+      host.removeEventListener('click', press);
     },
   };
 
@@ -468,7 +507,8 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
           y: pointer.y + Math.cos(dir) * off,
           angle: dir + Math.PI / 2,
           born: performance.now(),
-          fades: true,
+          life: FADE_MS,
+          weight: 0.5,
         });
         lastPrint = {x: pointer.x, y: pointer.y};
       }
@@ -478,6 +518,24 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
   const leave = () => {
     pointer.on = false;
     lastPrint = null;
+    stir();
+  };
+
+  // A press is a paw put down: the grass around it gives way.
+  const press = (e: MouseEvent) => {
+    const box = canvas.getBoundingClientRect();
+    const at = {x: e.clientX - box.left, y: e.clientY - box.top};
+    const born = performance.now();
+    left = !left;
+    prints.push({
+      ...at,
+      angle: 0.75 + (left ? 0.3 : -0.3),
+      born,
+      life: PRESSED_MS,
+      weight: 1,
+    });
+    if (!still.matches) rings = [...rings.slice(-3), {...at, born}];
+    onPress(e.clientX);
     stir();
   };
 
@@ -502,6 +560,7 @@ export function createTrackField(canvas: HTMLCanvasElement): TrackField {
   sight.observe(canvas);
   host.addEventListener('pointermove', move);
   host.addEventListener('pointerleave', leave);
+  host.addEventListener('click', press);
   document.fonts?.ready.then(() => wake()).catch(() => undefined);
 
   return field;

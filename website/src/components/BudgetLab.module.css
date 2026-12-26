@@ -1,0 +1,163 @@
+.dial {
+  margin-bottom: 1.5rem;
+}
+
+.dial input {
+  --thumb: 34px;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  background: none;
+  cursor: grab;
+  touch-action: pan-y;
+}
+
+.dial input:active {
+  cursor: grabbing;
+}
+
+/* The budget that is spent is printed; the rest is a pencil line */
+.dial input::-webkit-slider-runnable-track {
+  height: 12px;
+  background:
+    linear-gradient(var(--sp-red), var(--sp-red)) 0 0 / calc(var(--thumb) / 2 + var(--at) * (100% - var(--thumb))) 100% no-repeat,
+    repeating-linear-gradient(-45deg, var(--sp-wait) 0 1.5px, transparent 1.5px 6px);
+}
+
+.dial input::-moz-range-track {
+  height: 12px;
+  background: repeating-linear-gradient(-45deg, var(--sp-wait) 0 1.5px, transparent 1.5px 6px);
+}
+
+.dial input::-moz-range-progress {
+  height: 12px;
+  background: var(--sp-red);
+}
+
+.dial input::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--thumb);
+  height: var(--thumb);
+  margin-top: -11px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--sp-paw-thumb) center / 62% no-repeat var(--sp-ink-1);
+  box-shadow: 0 0 0 4px var(--sp-ground);
+}
+
+.dial input::-moz-range-thumb {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--sp-paw-thumb) center / 62% no-repeat var(--sp-ink-1);
+  box-shadow: 0 0 0 4px var(--sp-ground);
+}
+
+.dial input:focus-visible {
+  outline-offset: 2px;
+}
+
+.read {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 1.5rem;
+  margin: 0.5rem 0 0;
+  color: var(--sp-ink-3);
+}
+
+.read b {
+  color: var(--sp-ink-1);
+  font-weight: 500;
+}
+
+.page {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  font-family: var(--sp-font-mono);
+  font-size: 0.875rem;
+  line-height: 1.75;
+  color: var(--sp-ink-2);
+  overflow: hidden;
+}
+
+.line,
+.scope,
+.notice {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  position: relative;
+}
+
+.line > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.path {
+  color: var(--sp-brass);
+}
+
+/* What did not fit keeps its place here, so that it can be seen to be missing */
+.line::after {
+  content: '';
+  position: absolute;
+  inset: 0.45em 0;
+  background: repeating-linear-gradient(-45deg, var(--sp-wait) 0 1.5px, transparent 1.5px 6px);
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+}
+
+.line[data-cut] > span {
+  opacity: 0;
+}
+
+.line[data-cut]::after {
+  transform: none;
+}
+
+.scope {
+  margin-top: 0.6rem;
+  color: var(--sp-ink-3);
+  white-space: pre-wrap;
+}
+
+.notice {
+  color: var(--sp-red-ink);
+  white-space: pre-wrap;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .line > span {
+    transition: opacity 0.14s ease;
+  }
+
+  .line::after {
+    transition: transform 0.28s cubic-bezier(0.3, 0, 0.1, 1);
+  }
+}
+
+@container (max-width: 640px) {
+  .page {
+    font-size: 0.75rem;
+  }
+
+  .scope,
+  .notice {
+    min-height: 3.5em;
+  }
+}
+
+@media (forced-colors: active) {
+  .line::after {
+    background: GrayText;
+    forced-color-adjust: none;
+  }
+}

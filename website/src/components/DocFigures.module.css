@@ -1,11 +1,37 @@
 /* Drawings for the docs pages. They play once, on transform and opacity only. */
 
 .plate {
+  position: relative;
   container-type: inline-size;
   margin: 1.5rem 0 2rem;
   padding: 1.5rem 1.5rem 1.25rem;
-  border-radius: 6px;
+  border-radius: 2px;
   background: var(--sp-surface);
+}
+
+.replay {
+  appearance: none;
+  position: absolute;
+  top: 1.1rem;
+  right: 1.25rem;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--sp-red-ink);
+  font: inherit;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.replay::after {
+  content: '';
+  position: absolute;
+  inset: -12px -10px;
+}
+
+.replay:hover {
+  color: var(--sp-ink-1);
 }
 
 .plate figcaption {
@@ -14,85 +40,6 @@
   font-size: 0.9375rem;
   line-height: 1.5;
   color: var(--sp-ink-3);
-}
-
-/* --- Nomination --- */
-.field {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-.field path {
-  fill: none;
-  stroke-width: 2.5;
-}
-
-.rest {
-  stroke: var(--sp-field);
-  opacity: 0.45;
-  animation: recede 0.8s 0.7s ease-out backwards;
-}
-
-.field .candidates {
-  stroke: var(--sp-ink-1);
-  stroke-width: 4;
-  animation: show 0.5s 0.9s ease-out backwards;
-}
-
-.field .hits {
-  stroke: var(--sp-red);
-  stroke-width: 7;
-  animation: show 0.35s 1.8s ease-out backwards;
-}
-
-.plate .key {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 1.75rem;
-  margin: 1rem 0 0;
-  padding: 0;
-  list-style: none;
-  font-weight: 600;
-  color: var(--sp-ink-1);
-}
-
-.key li {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  margin: 0;
-  animation: show 0.4s calc(var(--i) * 0.9s) ease-out backwards;
-}
-
-.key li::before {
-  content: '';
-  width: 3px;
-  height: 1.05rem;
-  background: var(--sp-field);
-  transform: rotate(9deg);
-}
-
-.key li:nth-child(2)::before {
-  width: 4px;
-  background: var(--sp-ink-1);
-}
-
-.key li:nth-child(3)::before {
-  width: 6px;
-  background: var(--sp-red);
-}
-
-@keyframes recede {
-  from {
-    opacity: 1;
-  }
-}
-
-@keyframes show {
-  from {
-    opacity: 0;
-  }
 }
 
 /* --- Session memory --- */
@@ -288,7 +235,7 @@
   margin: 1.5rem 0 2rem;
   padding: 0;
   list-style: none;
-  border-radius: 6px;
+  border-radius: 2px;
   overflow: hidden;
 }
 
@@ -407,6 +354,10 @@
   .plate *::after,
   .numbers dd {
     animation: none !important;
+  }
+
+  .replay {
+    display: none;
   }
 
   .nextPaw {

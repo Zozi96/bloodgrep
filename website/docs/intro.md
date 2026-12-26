@@ -57,6 +57,13 @@ uses it regardless of repo size. When no index exists and the repo is small,
 or when broadened filters exceed the index scope, spoor degrades to a
 scan and says so on stderr. Degradation is always declared, never silent.
 
+## The name
+
+A tracker reads the ground instead of walking the whole forest. An index
+does the same for a repository.
+
+<GroundPrint />
+
 <NextPages
   pages={[
     {title: 'Install', sub: 'Prebuilt binary or source build', to: '/docs/install'},

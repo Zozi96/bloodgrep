@@ -1,0 +1,37 @@
+.rolling {
+  position: relative;
+  display: inline-block;
+  white-space: pre;
+}
+
+.reel {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+  /* Digits fade at the slot, as if they turned away */
+  mask-image: linear-gradient(transparent, #000 14%, #000 86%, transparent);
+}
+
+/* The digit itself holds the place; the strip shows it */
+.width {
+  visibility: hidden;
+}
+
+.strip {
+  position: absolute;
+  inset: 0 0 auto;
+  text-align: center;
+  transform: translateY(calc(var(--digit) * -10%));
+}
+
+.strip::before {
+  content: '0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9';
+  white-space: pre;
+}
+
+@media screen and (prefers-reduced-motion: no-preference) {
+  .strip {
+    transition: transform 0.6s calc(var(--i) * 0.025s) cubic-bezier(0.2, 1.08, 0.3, 1);
+  }
+}

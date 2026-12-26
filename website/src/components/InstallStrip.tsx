@@ -30,7 +30,8 @@ const INSTALL_TABS: readonly InstallTab[] = [
         <span className={styles.cmdTool}>curl</span>{' '}
         <span className={styles.cmdFlag}>--proto</span>{' '}
         <span className={styles.cmdStr}>&apos;=https&apos;</span>{' '}
-        <span className={styles.cmdFlag}>--tlsv1.2 -fsSL</span>{' '}
+        <span className={styles.cmdFlag}>--tlsv1.2</span>{' '}
+        <span className={styles.cmdFlag}>-fsSL</span>{' '}
         <span className={styles.cmdUrl}>
           https://raw.githubusercontent.com/<wbr />
           Zozi96/<wbr />
@@ -147,7 +148,7 @@ export function InstallStrip({className}: {className?: string}) {
             href="https://github.com/Zozi96/spoor"
             target="_blank"
             rel="noopener noreferrer">
-            GitHub <OutArrow />
+            GitHub<OutArrow />
           </a>
         </span>
       </div>

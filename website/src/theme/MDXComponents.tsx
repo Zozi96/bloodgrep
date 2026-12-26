@@ -5,18 +5,24 @@ import {
   BenchmarkResults,
 } from '@site/src/components/BenchmarkResults';
 import {BloodStamp, OutArrow} from '@site/src/components/BloodPrimitives';
+import {BudgetLab} from '@site/src/components/BudgetLab';
+import {DaemonLab} from '@site/src/components/DaemonLab';
 import * as DocFigures from '@site/src/components/DocFigures';
 import {DocTitle} from '@site/src/components/DocTitle';
-import {MechanismFigure} from '@site/src/components/Mechanisms';
+import {GroundPrint} from '@site/src/components/GroundPrint';
+import {QueryLab} from '@site/src/components/QueryLab';
 
 export default {
   ...MDXComponents,
   ...DocFigures,
-  MechanismFigure,
   h1: DocTitle,
   table: ResponsiveTable,
   BenchmarkRace,
   BenchmarkResults,
   BloodStamp,
+  BudgetLab,
+  DaemonLab,
+  GroundPrint,
   OutArrow,
+  QueryLab,
 };

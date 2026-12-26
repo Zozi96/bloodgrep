@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useRef,
   useState,
@@ -8,6 +9,7 @@ import {
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {useSeen} from '@site/src/lib/motion';
+import {play, playAll, type Cue} from '@site/src/lib/sound';
 import {
   OURS,
   decimals,
@@ -21,7 +23,11 @@ import {
 } from '@site/src/lib/benchmarks';
 import {OutArrow, SpoorPaw} from './BloodPrimitives';
 import {InkTabs} from './InkTabs';
+import {Rolling} from './Rolling';
 import styles from './BenchmarkChart.module.css';
+
+/** Seconds the longest bar takes. The stylesheet runs the race at this pace. */
+const RACE_S = 1.9;
 
 type Lap = {
   label: string;
@@ -40,6 +46,19 @@ function lapsOf(table: Table, ours: Column, rival: Column): Lap[] {
       : [];
   });
 }
+
+/** Share of the longer of the two times that spoor took. */
+const shareOf = ({ours, theirs}: Lap) => Math.max(0.004, ours / Math.max(ours, theirs));
+
+/** A paw comes down as each red bar stops, quickest first. */
+const finishCues = (laps: Lap[]): Cue[] =>
+  laps.map((lap, i) => ({
+    sound: 'step',
+    at: shareOf(lap) * RACE_S,
+    pan: shareOf(lap) - 0.5,
+    // Bars that stop together would only be louder, not more.
+    gain: laps.slice(0, i).some((l) => Math.abs(shareOf(l) - shareOf(lap)) < 0.02) ? 0.3 : 0.9,
+  }));
 
 const digitsOf = (laps: Lap[]): number =>
   decimals(laps.flatMap((lap) => [lap.ours, lap.theirs]));
@@ -74,7 +93,7 @@ function Figure({big, label, note}: {big: string; label: string; note: ReactNode
   return (
     <div className={styles.figure}>
       <span className={styles.big}>
-        {value}
+        <Rolling text={value!} />
         {unit && <small> {unit}</small>}
       </span>
       <span className={styles.bigLabel}>{label}</span>
@@ -193,6 +212,8 @@ export function BenchmarkChart({
   const [lap, setLap] = useState(0);
   const cardRef = useRef<HTMLElement>(null);
   const seen = useSeen(cardRef, 0.15);
+  const hush = useRef<() => void>(() => undefined);
+  useEffect(() => () => hush.current(), []);
 
   const run = runs.find((r) => r.id === runId) ?? runs[0];
   if (!run) return null;
@@ -206,11 +227,21 @@ export function BenchmarkChart({
   const digits = digitsOf(laps);
   const scene = `${run.id}/${table.id}/${rival.id}`;
 
+  const race = (next: Lap[]) => {
+    hush.current();
+    hush.current = playAll(finishCues(next));
+  };
+  const raceIn = (t: Table, rivalOf: (t: Table) => Column) =>
+    race(lapsOf(t, oursOf(t), rivalOf(t)));
+  const keepRival = (t: Table) =>
+    rivalsOf(t, oursOf(t)).find((r) => r.id === rivalId) ?? fastestRival(t);
+
   return (
     <figure
       ref={cardRef}
       className={clsx(styles.card, className)}
       data-seen={seen ? '' : undefined}
+      style={{'--race': `${RACE_S}s`} as CSSProperties}
       aria-label={`Search latency on ${corpus.label}, spoor versus ${rival.label}`}>
       {runs.length > 1 && (
         <div className={styles.runs} role="group" aria-label="Benchmark run">
@@ -220,7 +251,10 @@ export function BenchmarkChart({
               type="button"
               aria-pressed={r.id === run.id}
               className={styles.runBtn}
-              onClick={() => setRunId(r.id)}>
+              onClick={() => {
+                play('twig');
+                setRunId(r.id);
+              }}>
               <span>{r.title}</span>
               {r.upcoming && <span className={styles.next}>next release</span>}
             </button>
@@ -228,7 +262,7 @@ export function BenchmarkChart({
         </div>
       )}
 
-      <Figures key={scene} run={run} table={table} rival={rival} laps={laps} />
+      <Figures run={run} table={table} rival={rival} laps={laps} />
 
       <div className={styles.head}>
         <InkTabs
@@ -237,14 +271,21 @@ export function BenchmarkChart({
             label: run.corpora[t.corpus!]!.label,
           }))}
           active={table.corpus!}
-          onChange={setCorpusId}
+          onChange={(id) => {
+            const next = tables.find((t) => t.corpus === id);
+            if (next) raceIn(next, keepRival);
+            setCorpusId(id);
+          }}
           label="Benchmark corpus"
           idBase={baseId}
         />
         <button
           type="button"
           className={styles.again}
-          onClick={() => setLap((n) => n + 1)}>
+          onClick={() => {
+            race(laps);
+            setLap((n) => n + 1);
+          }}>
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.2 8.2a5.2 5.2 0 1 1-1.6-3.9M11.9 1.6v3h-3" />
           </svg>
@@ -267,21 +308,24 @@ export function BenchmarkChart({
               type="button"
               aria-pressed={r.id === rival.id}
               className={styles.rivalBtn}
-              onClick={() => setRivalId(r.id)}>
+              onClick={() => {
+                play('twig', {level: rivals.indexOf(r) / rivals.length});
+                raceIn(table, () => r);
+                setRivalId(r.id);
+              }}>
               {r.label}
             </button>
           ))}
         </div>
 
-        {/* Remounting restarts the race for a new corpus, rival or lap. */}
-        <ul key={`${scene}/${lap}`} className={styles.rows}>
-          {laps.map((row) => {
+        <ul className={styles.rows}>
+          {laps.map((row, i) => {
             const longest = Math.max(row.ours, row.theirs);
-            const share = Math.max(0.004, row.ours / longest);
+            const share = shareOf(row);
             const {big, word} = versus(row.ours, row.theirs, 'faster', 'slower');
             return (
               <li
-                key={row.label}
+                key={i}
                 className={styles.row}
                 style={
                   {
@@ -293,7 +337,9 @@ export function BenchmarkChart({
                   <span className={styles.labelName}>{row.label}</span>
                   {row.query && <code className={styles.query}>{row.query}</code>}
                 </span>
+                {/* A new lane starts the race over; the numbers roll on. */}
                 <span
+                  key={`${scene}/${lap}`}
                   className={styles.lane}
                   role="img"
                   aria-label={`spoor takes ${formatWithUnit(row.ours, 'ms')}, ${rival.label} ${formatWithUnit(row.theirs, 'ms')}: ${big} ${word}`}>
@@ -306,21 +352,27 @@ export function BenchmarkChart({
                   </span>
                 </span>
                 <span className={styles.gain}>
-                  {big}
+                  <Rolling text={big} />
                   {word === 'slower' && <small>slower</small>}
                 </span>
                 <span className={styles.times}>
-                  <b>{formatWithUnit(row.ours, 'ms', digits)}</b> vs{' '}
-                  {formatWithUnit(row.theirs, 'ms', digits)}
+                  <b>
+                    <Rolling text={formatWithUnit(row.ours, 'ms', digits)} />
+                  </b>{' '}
+                  vs <Rolling text={formatWithUnit(row.theirs, 'ms', digits)} />
                 </span>
               </li>
             );
           })}
         </ul>
         <p className={styles.key}>
-          <span className={styles.keyFill} aria-hidden="true" /> spoor, done
-          <span className={styles.keyWait} aria-hidden="true" /> {rival.label},
-          still searching
+          <span>
+            <i className={styles.keyFill} aria-hidden="true" /> spoor, done
+          </span>{' '}
+          <span>
+            <i className={styles.keyWait} aria-hidden="true" /> {rival.label}, still
+            searching
+          </span>
         </p>
         {rival.note && (
           <p className={styles.caveat}>
@@ -344,7 +396,7 @@ export function BenchmarkChart({
             href={`https://github.com/Zozi96/spoor/blob/main/BENCHMARKS.md#${run.source}`}
             target="_blank"
             rel="noopener noreferrer">
-            Method <OutArrow />
+            Method<OutArrow />
           </a>
         )}
       </figcaption>

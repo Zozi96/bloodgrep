@@ -1,7 +1,7 @@
 .tabs {
   position: relative;
   display: flex;
-  gap: 1.5rem;
+  gap: 1.35rem;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -15,17 +15,28 @@
 .tab {
   flex: none;
   appearance: none;
+  position: relative;
   border: 0;
   background: transparent;
   padding: 0;
-  height: 44px;
-  font-family: var(--sp-font-sans);
+  height: 42px;
+  font: inherit;
   font-size: 0.9375rem;
-  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--sp-ink-3);
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.15s ease;
+}
+
+/* A pencil line under every tab; the ink goes over the chosen one */
+.tab::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 3px;
+  height: 1px;
+  background: var(--sp-sep);
 }
 
 .tab:hover,
@@ -41,12 +52,13 @@
   position: absolute;
   left: 0;
   bottom: 0;
-  width: 1px;
-  height: 3px;
+  width: var(--ink-w, 0);
+  height: 6px;
   background: var(--sp-red);
-  transform-origin: 0 50%;
-  transform: translateX(var(--ink-x, 0)) scaleX(var(--ink-w, 0));
-  transition: transform 0.38s cubic-bezier(0.5, 0, 0.1, 1);
+  clip-path: var(--sp-torn);
+  transform: translateX(var(--ink-x, 0));
+  transition: transform 0.36s cubic-bezier(0.3, 0, 0.1, 1),
+    width 0.36s cubic-bezier(0.3, 0, 0.1, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {

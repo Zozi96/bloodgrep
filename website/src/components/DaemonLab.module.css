@@ -1,0 +1,205 @@
+.stage {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(2rem, 1fr) 5.5rem minmax(1.5rem, 0.6fr) 7.5rem;
+  /* A set row: the wires would otherwise size it by their own proportions */
+  grid-template-rows: 180px;
+  align-items: center;
+}
+
+.repos {
+  display: grid;
+  height: 180px;
+  align-content: space-between;
+}
+
+.repos button,
+.search {
+  appearance: none;
+  height: 48px;
+  padding: 0 1rem;
+  border: 1px solid var(--sp-border-strong);
+  border-radius: 2px;
+  background: var(--sp-surface);
+  color: var(--sp-ink-1);
+  font: 500 1rem / 1 var(--sp-font-mono);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+}
+
+.repos button:hover {
+  border-color: var(--sp-ink-3);
+}
+
+.repos button:active,
+.search:active {
+  transform: translateY(1px) scale(0.98);
+}
+
+.search {
+  border-color: var(--sp-red);
+  background: var(--sp-stamp-bg);
+  color: var(--sp-stamp-fg);
+  font-weight: 700;
+}
+
+.search:hover {
+  background: var(--sp-stamp-bg-hover);
+}
+
+.wires {
+  display: block;
+  width: 100%;
+  height: 180px;
+  overflow: visible;
+}
+
+.wire,
+.pulse {
+  fill: none;
+  stroke: var(--sp-border-strong);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+/* A length of red seen through a slot that runs along the wire. Dashes would
+   not do: a stroke that keeps its width measures them in screen pixels. */
+.pulse {
+  stroke: var(--sp-red);
+  stroke-width: 5;
+  clip-path: inset(-20px 100% -20px -12%);
+}
+
+.core {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 5.5rem;
+  height: 5.5rem;
+  border-radius: 50%;
+}
+
+/* The paw is cut out of the red */
+.core::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--sp-red);
+}
+
+.core svg {
+  position: relative;
+  width: 2.9rem;
+  height: 2.75rem;
+  fill: var(--sp-ground);
+}
+
+.badge {
+  position: absolute;
+  top: -0.35rem;
+  right: -0.35rem;
+  min-width: 1.75rem;
+  padding: 0 0.45rem;
+  border-radius: 1rem;
+  background: var(--sp-ink-1);
+  color: var(--sp-ground);
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1.75rem;
+  text-align: center;
+  opacity: 0;
+  scale: 0.4;
+}
+
+.core[data-waiting] .badge {
+  opacity: 1;
+  scale: 1;
+}
+
+.said {
+  margin: 1.5rem 0 0;
+  min-height: 1.6em;
+  line-height: 1.6;
+  color: var(--sp-ink-3);
+}
+
+.said b {
+  font-weight: 500;
+  color: var(--sp-ink-1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pulse {
+    animation: flow 0.6s cubic-bezier(0.5, 0, 0.5, 1) forwards;
+  }
+
+  .answer {
+    animation: flow 0.45s 0.22s cubic-bezier(0.4, 0, 0.4, 1) forwards;
+  }
+
+  .beats::before {
+    animation: beat 0.6s ease-out;
+  }
+
+  .badge {
+    transition: opacity 0.15s ease, scale 0.35s cubic-bezier(0.2, 1.7, 0.4, 1);
+  }
+
+  .core[data-waiting] .badge {
+    transition-delay: 0.42s;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse {
+    display: none;
+  }
+}
+
+@keyframes flow {
+  to {
+    clip-path: inset(-20px -12% -20px 100%);
+  }
+}
+
+@keyframes beat {
+  25% {
+    transform: scale(1.13);
+  }
+  55% {
+    transform: scale(0.98);
+  }
+}
+
+@container (max-width: 520px) {
+  .stage {
+    grid-template-columns: 4.6rem minmax(1rem, 1fr) 4rem minmax(0.75rem, 0.5fr) 5rem;
+  }
+
+  .repos button,
+  .search {
+    padding: 0 0.4rem;
+    font-size: 0.875rem;
+  }
+
+  .core {
+    width: 4rem;
+    height: 4rem;
+  }
+
+  .core svg {
+    width: 2.1rem;
+    height: 2rem;
+  }
+
+  .said {
+    min-height: 3.2em;
+  }
+}
+
+@media (forced-colors: active) {
+  .core::before {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+}

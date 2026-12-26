@@ -7,11 +7,9 @@
   gap: 0.45rem;
   height: 30px;
   padding: 0 0.6rem;
-  border-radius: 3px;
+  border-radius: 2px;
   color: var(--sp-ink-3);
-  font-family: var(--sp-font-sans);
   font-size: 0.8125rem;
-  font-weight: 600;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;

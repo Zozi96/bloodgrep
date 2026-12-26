@@ -19,13 +19,13 @@ export default function FooterCopyright({copyright}: Props): ReactNode {
             href="https://blood-lang.org/"
             target="_blank"
             rel="noopener noreferrer">
-            blood-lang.org <OutArrow />
+            blood-lang.org<OutArrow />
           </a>
           <a
             href="https://github.com/Zozi96/spoor"
             target="_blank"
             rel="noopener noreferrer">
-            Zozi96/spoor <OutArrow />
+            Zozi96/spoor<OutArrow />
           </a>
         </span>
       </div>

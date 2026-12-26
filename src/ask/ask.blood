@@ -27,7 +27,10 @@ pub fn find(w: Wanted, q: spoor.query.Query) -> spoor.search.Found needs { std.s
 }
 
 pub fn find_expr(w: Wanted, q: spoor.query.Query, maybe_expr: Option<spoor.query.QueryExpr>) -> spoor.search.Found needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
-    let found: spoor.search.Found = by_daemon(w, q, maybe_expr.clone()) ?? if late(w.options) {
+    if move by_daemon(w, q, maybe_expr.clone()) is .Some(found) {
+        return move found
+    }
+    let found: spoor.search.Found = if late(w.options) {
         spoor.search.Found { root: w.root.clone(), filters: w.options.filters.clone(), files: [], total: 0, examined: 0, route: .Scan, cut_short: true }
     } else {
         spoor.search.run_expr(w.root, q, maybe_expr, w.options)
@@ -52,6 +55,7 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query, maybe_expr: Option<spoor.quer
     if w.options.definitions is .None && !(w.killable && spoor.query.uses_pike(q)) && maybe_expr is .None {
         return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
             .Ok(f) => {
+                spoor.search.keep_changed(mut f, w.options.window)
                 spoor.daemon.recall(repo, w.session, mut f, w.options)
                 .Some(move f)
             },
@@ -61,6 +65,17 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query, maybe_expr: Option<spoor.quer
     if w.options.definitions is .None && !w.killable {
         return match spoor.daemon.try_search(w.version, repo, prefix, w.root, w.pattern, w.rules, w.options) {
             .Ok(f) => {
+                spoor.search.keep_changed(mut f, w.options.window)
+                spoor.daemon.recall(repo, w.session, mut f, w.options)
+                .Some(move f)
+            },
+            .Err(_) => .None,
+        }
+    }
+    if w.options.definitions is .Some(name) && name.len() > 0u64 && maybe_expr is .None {
+        return match spoor.daemon.try_define(w.version, repo, prefix, w.root, name, w.options) {
+            .Ok(f) => {
+                spoor.search.keep_changed(mut f, w.options.window)
                 spoor.daemon.recall(repo, w.session, mut f, w.options)
                 .Some(move f)
             },
@@ -80,6 +95,8 @@ priv fn by_daemon(w: Wanted, q: spoor.query.Query, maybe_expr: Option<spoor.quer
                 f.version = versions.lookup(f.path) ?? 0
             }
             found.watched = n.watched
+            spoor.search.keep_changed(mut found, w.options.window)
+            if w.options.definitions is .Some(_) { spoor.search.keep_defined(mut found) }
             spoor.daemon.recall(repo, w.session, mut found, w.options)
             .Some(move found)
         },

@@ -877,3 +877,171 @@ test "a capped daemon plan stops reading soon after it is full" {
         }
     }
 }
+
+test "OP_DEFINE and OP_REFS codecs round trip" {
+    let tok: Vec<u8> = []
+    for i in 0u64..32u64 { tok.push((i + 7u64).to_u8()) }
+
+    let dreq: DefineRequest = DefineRequest {
+        repo_root: "/tmp/repo",
+        rel_prefix: "pkg",
+        display_root: "/tmp/repo/pkg",
+        name: "QuerySet",
+        fresh: true,
+        hidden: true,
+        for_ranking: true,
+        max_per_file: 12u64,
+        max_line_chars: 160u64,
+        limit_ms: 900u64,
+        globs: ["*.py"],
+        types: ["py"],
+        types_not: ["md"],
+    }
+    let draw: Vec<u8> = encode_define_req(tok.clone(), dreq)
+    assert draw[32u64] == OP_DEFINE
+    let ddec: DefineRequest = decode_define_req(mut Cursor.new(move draw, 33u64))?
+    assert ddec.repo_root == "/tmp/repo" && ddec.rel_prefix == "pkg" && ddec.name == "QuerySet"
+    assert ddec.fresh && ddec.hidden && ddec.for_ranking
+    assert ddec.max_per_file == 12u64 && ddec.max_line_chars == 160u64 && ddec.limit_ms == 900u64
+    assert ddec.globs.len() == 1u64 && ddec.types.len() == 1u64 && ddec.types_not.len() == 1u64
+
+    let dfound: spoor.search.Found = spoor.search.Found {
+        root: "/tmp/repo/pkg",
+        filters: spoor.files.Filters {},
+        files: [spoor.search.FileRec {
+            path: "models.py",
+            language: "python",
+            total: 1u64,
+            mtime_ns: 999i64,
+            changed_ms: 1234u64,
+            version: 77u64,
+            shown: [spoor.search.MatchRec {
+                line: 10u64,
+                text: "class QuerySet:",
+                clipped: false,
+                defines: spoor.search.DEFINES_NAME,
+                symbol: .Some(spoor.search.Symbol { name: "QuerySet", kind: "class", within: "Outer", sure: true }),
+            }],
+        }],
+        total: 1u64,
+        examined: 100u64,
+        binary: 2u64,
+        unreadable: 1u64,
+        route: .Index,
+        listing: .Daemon,
+        ruled_out: 90u64,
+        watched: spoor.search.Watched { began_ms: 10u64, since_ms: 20u64, updated_ms: 30u64, generation: 0xabcdu64, watch: 5u64, asked_ms: 40u64 },
+        mentions: spoor.search.Mentions { files: 14u64, unsure: 3u64 },
+    }
+    let dresp_raw: Vec<u8> = encode_define_resp(dfound)
+    assert dresp_raw[0u64] == STATUS_OK
+    let dresp: spoor.search.Found = decode_define_resp(mut Cursor.new(move dresp_raw, 1u64), "/tmp/repo/pkg", spoor.files.Filters {})?
+    assert dresp.listing == .Daemon && dresp.total == 1u64 && dresp.examined == 100u64
+    assert dresp.binary == 2u64 && dresp.unreadable == 1u64 && dresp.ruled_out == 90u64
+    assert dresp.mentions.files == 14u64 && dresp.mentions.unsure == 3u64
+    assert dresp.watched.watch == 5u64 && dresp.watched.generation == 0xabcdu64
+    assert dresp.files.len() == 1u64 && dresp.files[0u64].language == "python" && dresp.files[0u64].version == 77u64
+    assert dresp.files[0u64].shown[0u64].symbol is .Some(s) && s.name == "QuerySet" && s.kind == "class" && s.within == "Outer" && s.sure
+
+    let rreq: RefsRequest = RefsRequest {
+        repo_root: "/tmp/repo",
+        rel_prefix: "",
+        display_root: ".",
+        name: "save",
+        want_callees: true,
+        max_line_chars: 180u64,
+        fresh: false,
+        hidden: true,
+        limit_ms: 500u64,
+        globs: ["*.rs"],
+        types: ["rust"],
+        types_not: [],
+    }
+    let rraw: Vec<u8> = encode_refs_req(tok, rreq)
+    assert rraw[32u64] == OP_REFS
+    let rdec: RefsRequest = decode_refs_req(mut Cursor.new(move rraw, 33u64))?
+    assert rdec.name == "save" && rdec.want_callees && !rdec.fresh && rdec.hidden
+    assert rdec.max_line_chars == 180u64 && rdec.limit_ms == 500u64 && rdec.globs[0u64] == "*.rs"
+
+    let rresp_in: RefsResponse = RefsResponse {
+        route: .Index,
+        watched: spoor.search.Watched { began_ms: 1u64, since_ms: 2u64, updated_ms: 3u64, generation: 4u64, watch: 9u64, asked_ms: 5u64 },
+        examined: 12u64,
+        ruled_out: 88u64,
+        binary: 3u64,
+        unreadable: 1u64,
+        files: [DaemonRefFile {
+            path: "a.py",
+            language: "python",
+            prose_lang: false,
+            version: 55u64,
+            defs: [DaemonDefEntry {
+                line: 4u64,
+                name: "save",
+                kind: "method",
+                within: "Model",
+                sure: true,
+                text: "def save(self):",
+                clipped: true,
+                callees: [spoor.symbols.Callee { name: "validate", line: 5u64, count: 2u64 }],
+            }],
+            refs: [DaemonRefLine {
+                line: 20u64,
+                kind: .Call,
+                enclosing: "run",
+                enclosing_line: 18u64,
+                text: "m.save()",
+                clipped: false,
+            }, DaemonRefLine {
+                line: 30u64,
+                kind: .Import,
+                enclosing: "",
+                enclosing_line: 0u64,
+                text: "from x import save",
+                clipped: true,
+            }],
+        }],
+    }
+    let rresp_raw: Vec<u8> = encode_refs_resp(rresp_in)
+    assert rresp_raw[0u64] == STATUS_OK
+    let rresp: RefsResponse = decode_refs_resp(mut Cursor.new(move rresp_raw, 1u64))?
+    assert rresp.examined == 12u64 && rresp.ruled_out == 88u64 && rresp.binary == 3u64 && rresp.unreadable == 1u64
+    assert rresp.watched.watch == 9u64 && rresp.files.len() == 1u64
+    let rf: DaemonRefFile = rresp.files[0u64].clone()
+    assert rf.path == "a.py" && rf.language == "python" && !rf.prose_lang && rf.version == 55u64
+    assert rf.defs.len() == 1u64 && rf.defs[0u64].clipped && rf.defs[0u64].sure
+    assert rf.defs[0u64].callees.len() == 1u64 && rf.defs[0u64].callees[0u64].name == "validate" && rf.defs[0u64].callees[0u64].count == 2u64
+    assert rf.refs.len() == 2u64 && rf.refs[0u64].kind == .Call && rf.refs[0u64].enclosing == "run" && rf.refs[1u64].kind == .Import && rf.refs[1u64].clipped
+}
+
+test "GlobalCache.lookup_mentioning distinguishes miss, binary, absent, and present" {
+    let cache: GlobalCache = GlobalCache.new_bytes(64u64 * 1024u64)
+    defer GlobalCache.release(move cache)
+
+    assert cache.lookup_mentioning(1u64, 1u32, "QuerySet") is .None
+
+    let bin_data: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+    let bin_flags: u8 = spoor.search.compute_buf_flags(bin_data.view_of())
+    cache.put(1u64, 2u32, bin_data, bin_flags)
+    match move cache.lookup_mentioning(1u64, 2u32, "QuerySet") {
+        .Some((2u8, b)) => assert b.len() == 0u64,
+        _ => assert false,
+    }
+
+    let txt_no: Vec<u8> = std.bytes.of_str("class QuerySetManager: pass\n")
+    let f_no: u8 = spoor.search.compute_buf_flags(txt_no.view_of())
+    cache.put(1u64, 3u32, txt_no, f_no)
+    match move cache.lookup_mentioning(1u64, 3u32, "QuerySet") {
+        .Some((1u8, b)) => assert b.len() == 0u64,
+        _ => assert false,
+    }
+
+    let txt_yes: Vec<u8> = std.bytes.of_str("class QuerySet: pass\n")
+    let f_yes: u8 = spoor.search.compute_buf_flags(txt_yes.view_of())
+    cache.put(1u64, 4u32, txt_yes, f_yes)
+    match move cache.lookup_mentioning(1u64, 4u32, "QuerySet") {
+        .Some((0u8, b)) => assert b.len() > 0u64,
+        _ => assert false,
+    }
+}
+

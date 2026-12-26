@@ -342,7 +342,7 @@ priv fn handle_connection(
         let _ = try write_frame_deadline(fd, encode_err(STATUS_REFUSED, "bad request").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
-    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET && op != OP_READ_FILE && op != OP_FIND_FILES && op != OP_CHANGES && op != OP_GRAPH && op != OP_APPLY_REFRESH {
+    if op != OP_PING && op != OP_SHUTDOWN && op != OP_ATTACH && op != OP_RELOAD && op != OP_DETACH && op != OP_SEARCH && op != OP_RECALL && op != OP_REMEMBER && op != OP_FORGET && op != OP_READ_FILE && op != OP_FIND_FILES && op != OP_CHANGES && op != OP_GRAPH && op != OP_APPLY_REFRESH && op != OP_DEFINE && op != OP_REFS {
         let _ = try write_frame_deadline(fd, encode_err(STATUS_ERR, "unknown op").view_of(), spoor.index.now_ms() + SERVER_REFUSE_SEND_TIMEOUT_MS)
         return
     }
@@ -487,6 +487,92 @@ priv fn dispatch_op(
         }
         let found: spoor.search.Found = execute_plan_expr(move plan, req, q, maybe_expr, cache)
         return encode_found(found)
+    }
+    if op == OP_DEFINE {
+        let req: DefineRequest = match (try decode_define_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rules: spoor.query.Rules = spoor.query.Rules { fixed: true }
+        let q: spoor.query.Query = match (try spoor.query.compile(req.name, rules)) {
+            .Ok(compiled) => compiled,
+            .Err(refused) => return encode_err(STATUS_ERR, refused.why),
+        }
+        let sreq: SearchRequest = SearchRequest {
+            repo_root: req.repo_root.clone(),
+            rel_prefix: req.rel_prefix.clone(),
+            display_root: req.display_root.clone(),
+            pattern: req.name.clone(),
+            rules: rules,
+            files_with_matches: false,
+            fresh: req.fresh,
+            for_ranking: req.for_ranking,
+            max_per_file: req.max_per_file,
+            max_line_chars: req.max_line_chars,
+            nominate_only: false,
+            mtime: req.for_ranking,
+            limit_ms: req.limit_ms,
+            hidden: req.hidden,
+            globs: req.globs.clone(),
+            types: req.types.clone(),
+            types_not: req.types_not.clone(),
+        }
+        let rch: std.sync.Channel<std.Result<PlanResult, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: sreq, q: q, expr: .None, reply: rch.sink() })
+        let plan_res: std.Result<PlanResult, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        let plan: PlanResult = match move plan_res {
+            .Ok(p) => move p,
+            .Err(w) => return encode_err(STATUS_ERR, w),
+        }
+        let found: spoor.search.Found = execute_define_plan(move plan, req, cache)
+        return encode_define_resp(found)
+    }
+    if op == OP_REFS {
+        let req: RefsRequest = match (try decode_refs_req(mut cur)) {
+            .Ok(v) => v,
+            .Err(e) => return encode_err(STATUS_ERR, e.why),
+        }
+        let rules: spoor.query.Rules = spoor.query.Rules { fixed: true }
+        let q: spoor.query.Query = match (try spoor.query.compile(req.name, rules)) {
+            .Ok(compiled) => compiled,
+            .Err(refused) => return encode_err(STATUS_ERR, refused.why),
+        }
+        let sreq: SearchRequest = SearchRequest {
+            repo_root: req.repo_root.clone(),
+            rel_prefix: req.rel_prefix.clone(),
+            display_root: req.display_root.clone(),
+            pattern: req.name.clone(),
+            rules: rules,
+            files_with_matches: false,
+            fresh: req.fresh,
+            for_ranking: false,
+            max_per_file: 0u64,
+            max_line_chars: req.max_line_chars,
+            nominate_only: false,
+            mtime: false,
+            limit_ms: req.limit_ms,
+            hidden: req.hidden,
+            globs: req.globs.clone(),
+            types: req.types.clone(),
+            types_not: req.types_not.clone(),
+        }
+        let rch: std.sync.Channel<std.Result<PlanResult, str>> = std.sync.Channel.new(1u64)
+        let _ = send_cmd(cmd_sink, RepoCmd.PlanSearch { req: sreq, q: q, expr: .None, reply: rch.sink() })
+        let plan_res: std.Result<PlanResult, str> = match (try rch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => .Err("daemon shutting down"),
+        }
+        std.sync.Channel.release(move rch)
+        let plan: PlanResult = match move plan_res {
+            .Ok(p) => move p,
+            .Err(w) => return encode_err(STATUS_ERR, w),
+        }
+        let resp: RefsResponse = execute_refs_plan(move plan, req, cache)
+        return encode_refs_resp(resp)
     }
     if op == OP_READ_FILE {
         let req: ReadFileRequest = match (try decode_read_file_req(mut cur)) {

@@ -171,6 +171,8 @@ def main():
         nd_doc = json.loads(run_cli(["explore", "QuerySet", repo, "--no-daemon", "--json"], env).stdout)
         sc_doc = json.loads(run_cli(["explore", "QuerySet", repo, "--scan", "--json"], env).stdout)
         assert d_doc["summary"] == nd_doc["summary"] == sc_doc["summary"]
+        assert d_doc["freshness"]["index"] == "live", d_doc["freshness"]
+        assert nd_doc["freshness"]["index"] != "live", nd_doc["freshness"]
         assert dir_size(spoor_dir) == before_bytes and dir_entries(spoor_dir) == before_entries
 
         write(repo, "db/live_qs.py", "def live_user():\n    return QuerySet()\n")

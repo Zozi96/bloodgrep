@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `spoor changes --mode dangling` reads the files itself instead of asking the daemon for them one at a time. On Django, looking for `mark_safe` (263 results) took 74 ms instead of 2.0 s.
+- `spoor def`, `refs`, `callers`, `callees`, and `explore` execute in parallel inside the daemon against cached file bytes (`OP_DEFINE` / `OP_REFS`) instead of fetching candidate files one RPC at a time, keeping **Session** memory and live freshness intact ([#30](https://github.com/Zozi96/spoor/issues/30)). On Django 6.0 (warm median of 15 runs), `def QuerySet .` dropped from 315.4 ms (v0.3.1) to 16.0 ms (23.3 ms `--no-daemon`), `def mark_safe .` from 81.0 ms to 12.2 ms (13.7 ms `--no-daemon`), `refs QuerySet .` from 134.6 ms to 28.3 ms (31.6 ms `--no-daemon`), and `explore QuerySet .` from 126.9 ms to 25.4 ms (27.9 ms `--no-daemon`), with identical output.
 
 ### Fixed
 

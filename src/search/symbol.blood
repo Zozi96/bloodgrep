@@ -28,6 +28,11 @@ pub struct Mentions {
 /// back without any; `keep_defined` counts it.
 priv fn define_bytes(d: [u8], display: str, options: Options, name: str) -> (Seen, Option<FileRec>) {
     if spoor.files.is_binary(d) { return (.Binary, .None) }
+    define_from_bytes_text(d, display, options, name)
+}
+
+/// Extract definitions from bytes already proven non-binary (e.g. from `GlobalCache`).
+pub fn define_from_bytes_text(d: [u8], display: str, options: Options, name: str) -> (Seen, Option<FileRec>) {
     if !spoor.symbols.mentions(d, name) { return (.Text, .None) }
     let (lang, language) = spoor.symbols.language_of(display, d)
     let rec: FileRec = FileRec { path: display.clone(), total: 0, shown: [], language: language }

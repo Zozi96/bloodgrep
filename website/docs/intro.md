@@ -6,7 +6,7 @@ description: "spoor is indexed code search built for coding agents, written in B
 # Introduction
 
 :::warning[Pre-alpha foundations, stated upfront]
-spoor is written in Blood 0.0.22 (pre-alpha) and reads code as text, without
+spoor is written in Blood 0.0.23 (pre-alpha) and reads code as text, without
 a parser or LSP. It is not a full ripgrep replacement: no PCRE lookaround,
 no inverted matches, no replacement output. The complete list is on the
 [Status and limits](./limits.md) page.

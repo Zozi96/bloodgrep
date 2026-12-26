@@ -12,7 +12,7 @@ export default function FooterCopyright({copyright}: Props): ReactNode {
           <BloodDrop className="sp-colophon-drop" />
         </span>
         <span className="sp-colophon-spec">
-          Forged in Blood 0.0.22 · spoor v0.3.0 · MIT
+          Forged in Blood 0.0.23 · spoor v0.3.0 · MIT
         </span>
         <span className="sp-colophon-links">
           <a

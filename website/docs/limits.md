@@ -8,16 +8,16 @@ description: "spoor's current limits, stated upfront: Blood pre-alpha pin, platf
 Read this before adopting. These limits are also stated in the repo
 README, upfront, on purpose.
 
-- **Blood 0.0.22 is pre-alpha.** spoor is written 100% in
+- **Blood 0.0.23 is pre-alpha.** spoor is written 100% in
   [Blood](https://github.com/anomalyco/blood), a young pre-alpha language
   whose compiler and standard library evolve rapidly. spoor pins
-  Blood **0.0.22** strictly; newer Blood releases may break source builds
+  Blood **0.0.23** strictly; newer Blood releases may break source builds
   until updated. Use the prebuilt binary installer if you do not plan to
   build from source.
 - **Platform and CI coverage.** Prebuilt binaries and CI cover Linux
   x86-64 / arm64 and macOS arm64. There is no Intel macOS release.
-  Windows uses portable Blood APIs but has no prebuilt binary and is
-  untested in CI.
+  Windows uses portable Blood APIs but has no prebuilt binary: a CI trial
+  builds it and most of it works, but some tests still fail.
 - **Lexical, not AST, and not a full `rg` replacement.** Definitions and
   the code graph are read from the text, without a parser or LSP, and
   every graph edge states its confidence. In searches there is no

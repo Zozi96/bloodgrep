@@ -1,0 +1,97 @@
+# Builds and tests spoor on Windows x64 to learn what does not work there
+# yet. It publishes nothing. The job fails only if spoor does not build
+# or start; everything else is listed in the job summary.
+name: Windows trial
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - package.lock
+      - .github/workflows/windows-trial.yml
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: '0.0.23'
+  BLOOD_SHA256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+
+jobs:
+  trial:
+    name: Build and test (windows-x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Load the MSVC environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio C++ tools on this runner' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir|VCINSTALLDIR|UniversalCRTSdkDir|UCRTVersion)=' } | Add-Content $env:GITHUB_ENV
+          'C:\Program Files\LLVM\bin' | Add-Content $env:GITHUB_PATH
+
+      - name: Install pinned Blood toolchain
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-windows-x86_64.zip"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$archive"
+          echo "${BLOOD_SHA256}  ${archive}" | sha256sum -c -
+          python -m zipfile -e "$archive" blood-toolchain
+          exe=$(find blood-toolchain -name blood.exe | head -n 1)
+          cygpath -w "$(cd "$(dirname "$exe")" && pwd)" >> "$GITHUB_PATH"
+          "$exe" --version
+          "/c/Program Files/LLVM/bin/clang.exe" --version
+
+      - name: Build
+        run: |
+          set -eu
+          blood pkg fetch
+          blood check
+          blood build spoor.main --release -o ./spoor.exe
+          ./spoor.exe --version
+
+      - name: Test what works
+        run: |
+          set +e -u
+          logs="$RUNNER_TEMP/logs"; mkdir -p "$logs"
+          tmp=$(cygpath -m "$RUNNER_TEMP"); repo="$tmp/small"
+          { echo "| Check | Result | Last line |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          n=0
+          check() {
+            name=$1; shift; n=$((n + 1)); log="$logs/$n.log"
+            timeout 300 "$@" > "$log" 2>&1; rc=$?
+            if [ $rc = 0 ]; then result=ok; else result="**failed ($rc)**"; fi
+            last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 | tr '|`' '/ ' | cut -c1-200)
+            echo "| $name | $result | $last |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::group::$name: $result"; grep "fail cases=" "$log" | cut -c1-300; tail -n 60 "$log"; echo "::endgroup::"
+          }
+          check "Unit tests" blood test
+          check "Test project" python tests/gen_fixture.py "$repo"
+          check "Search without index" ./spoor.exe search --scan --no-daemon SPOOR_NEEDLE "$repo"
+          check "Build the index" ./spoor.exe index "$repo"
+          check "Search with index, no daemon" ./spoor.exe search --no-daemon SPOOR_NEEDLE "$repo"
+          check "Search through the daemon" ./spoor.exe search SPOOR_NEEDLE "$repo"
+          check "Daemon status" ./spoor.exe status "$repo"
+          check "Workspace changes" ./spoor.exe changes "$repo"
+          check "Stop the daemon" ./spoor.exe daemon stop
+          check "MCP server" python tests/mcp_client.py ./spoor.exe "$repo"
+          check "Symbols" python tests/test_symbols.py ./spoor.exe
+          check "References" python tests/test_refs.py ./spoor.exe
+          check "Explore" python tests/test_explore.py ./spoor.exe
+          check "Session memory" python tests/test_session.py ./spoor.exe
+          check "Integrations" python tests/test_integrations.py ./spoor.exe
+          check "Command line" sh tests/test_cli.sh ./spoor.exe
+          ./spoor.exe daemon stop > /dev/null 2>&1 || true
+          cat "$GITHUB_STEP_SUMMARY"

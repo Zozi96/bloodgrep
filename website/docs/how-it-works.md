@@ -136,7 +136,7 @@ at 4 bytes per token. Anything omitted is counted in the final line.
 ## Built in Blood
 
 spoor is written 100% in [Blood](https://github.com/anomalyco/blood)
-(pinned `0.0.22`), with zero custom C or Rust source files. Value structs,
+(pinned `0.0.23`), with zero custom C or Rust source files. Value structs,
 compile-time derives, typed effects (`needs` / `provide`), and pinned Blood
 packages (`regex`, `walk`, `watch`) keep the binary small and explicit.
 

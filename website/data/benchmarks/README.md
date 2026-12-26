@@ -37,7 +37,7 @@ the file by hand: start from the smallest table below and add what you have.
   "title": "spoor 0.4.0 on a laptop",
   "date": "2027-01-15",
   "release": "0.4.0",
-  "build": "spoor 0.4.0, Blood 0.0.22",
+  "build": "spoor 0.4.0, Blood 0.0.23",
   "machine": "AMD EPYC, 4 vCPUs, 7.8 GiB RAM, Linux x86-64",
   "method": "Median of 7 runs, warm cache. ripgrep 14.1.0.",
   "corpora": {

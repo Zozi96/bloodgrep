@@ -8,6 +8,30 @@
     "pytest": {"url": "https://files.pythonhosted.org/packages/source/p/pytest/pytest-9.2.0.tar.gz", "sha256": "97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", "root": "pytest-9.2.0"},
     "alertmanager": {"url": "https://proxy.golang.org/github.com/prometheus/alertmanager/@v/v0.35.1.zip", "sha256": "27a3a760c48ca1189e69b735eea1501b18abf527be9b6772e3a41fb90a099a9a", "root": "github.com/prometheus/alertmanager@v0.35.1"}
   },
+  "subsets": {
+    "compare20": [
+      "rename-django-silenced-checks",
+      "move-django-ipv6",
+      "rename-django-message-middleware",
+      "remove-django-prepend-www",
+      "rename-scrapy-referer-middleware",
+      "move-scrapy-dupefilters",
+      "rename-scrapy-redirect-middleware",
+      "remove-celery-lost-wait",
+      "rename-celery-django-task",
+      "move-celery-autoscale",
+      "remove-sphinx-smartquotes",
+      "rename-sphinx-max-sig-len",
+      "rename-sphinx-rst-prolog",
+      "remove-mkdocs-remote-name",
+      "rename-mkdocs-edit-uri-template",
+      "rename-pytest-syspath",
+      "move-pytest-cacheprovider",
+      "remove-pytest-junit-log-passing",
+      "rename-alertmanager-slack-api-url",
+      "move-alertmanager-simple-example"
+    ]
+  },
   "tasks": [
     {"id": "rename-django-frame-options", "corpus": "django", "kind": "rename", "old": ["XFrameOptionsMiddleware"], "new": "FrameOptionsMiddleware", "defined": ["django/middleware/clickjacking.py", "class {}("], "prompt": "Rename the `XFrameOptionsMiddleware` class to `FrameOptionsMiddleware` in this project. Don't keep the old name as an alias."},
     {"id": "rename-django-wsgi-factory", "corpus": "django", "kind": "rename", "old": ["get_wsgi_application"], "new": "build_wsgi_application", "defined": ["django/core/wsgi.py", "def {}("], "prompt": "Rename the function `get_wsgi_application` to `build_wsgi_application` in this project. Don't keep the old name as an alias."},

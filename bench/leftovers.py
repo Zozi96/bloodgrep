@@ -42,6 +42,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -177,6 +178,12 @@ def load_tasks():
     return data["corpora"], data["tasks"]
 
 
+def load_subsets():
+    with open(os.path.join(HERE, "leftovers_tasks.json"), encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data.get("subsets", {})
+
+
 def fetch(name, corpus, cache):
     """Folder with the pristine project, downloaded and unpacked once"""
     folder = os.path.join(cache, f"{name}-{corpus['sha256'][:12]}")
@@ -277,6 +284,19 @@ def cmd_check(args):
         print(f"{task['id']:38}{style:9}" + "".join(f"{count[t] or '.':>9}" for t in TIERS) + "  " + ("; ".join(problems) or "ok"))
     style_summary = ", ".join(f"{styles[s]} {s}" for s in STYLES if styles[s])
     print(f"\n{len(tasks) - bad} of {len(tasks)} tasks ok ({style_summary})")
+    for sname, sids in load_subsets().items():
+        unknown = [i for i in sids if i not in seen_ids]
+        dups = [i for i, c in collections.Counter(sids).items() if c > 1]
+        sprob = []
+        if unknown:
+            sprob.append(f"unknown tasks: {', '.join(unknown)}")
+        if dups:
+            sprob.append(f"duplicate tasks: {', '.join(dups)}")
+        if sprob:
+            bad += 1
+            print(f"subset {sname}: {'; '.join(sprob)}")
+        else:
+            print(f"subset {sname}: {len(sids)} tasks ok")
     return 1 if bad else 0
 
 
@@ -297,7 +317,10 @@ def agent_env(run_dir):
 
 
 def one_run(task, arm, n, args, pristine):
-    run_dir = tempfile.mkdtemp(prefix="leftovers-")
+    tmp_root = getattr(args, "tmp", None)
+    if tmp_root:
+        os.makedirs(tmp_root, exist_ok=True)
+    run_dir = tempfile.mkdtemp(prefix="leftovers-", dir=tmp_root)
     repo, env = os.path.join(run_dir, "repo"), agent_env(run_dir)
     base = os.path.join(args.out, f"{task['id']}.{arm}.{n}")
     result = {"task": task["id"], "kind": task["kind"], "style": task.get("style", "direct"), "arm": arm, "n": n, "model": args.model}
@@ -340,6 +363,8 @@ def one_run(task, arm, n, args, pristine):
         result["turns"] = answer.get("num_turns")
         result["denied"] = len(answer.get("permission_denials") or [])
         result["answer"] = answer.get("result")
+        if isinstance(answer.get("usage"), dict):
+            result["usage"] = answer["usage"]
 
         verdict, left, new = grade(task, read_tree(repo), before)
         result["verdict"] = "error" if "error" in result else verdict
@@ -360,13 +385,32 @@ def one_run(task, arm, n, args, pristine):
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
+def check_tmp_space(tmp_dir, jobs):
+    if tmp_dir:
+        os.makedirs(tmp_dir, exist_ok=True)
+    target = tmp_dir or tempfile.gettempdir()
+    free = shutil.disk_usage(target).free
+    need = max(512 * 1024 * 1024, 256 * 1024 * 1024 * jobs)
+    if free < need:
+        print(f"warning: {target} has only {free // (1024 * 1024)} MB free (need ~{need // (1024 * 1024)} MB for {jobs} jobs); pass --tmp DIR or set TMPDIR=...", file=sys.stderr)
+
+
 def cmd_run(args):
     corpora, tasks = load_tasks()
-    if args.task:
+    if args.task and args.subset:
+        raise SystemExit("cannot pass both --task and --subset")
+    if args.subset:
+        subsets = load_subsets()
+        if args.subset not in subsets:
+            raise SystemExit(f"no such subset: {args.subset} (available: {', '.join(sorted(subsets)) or 'none'})")
+        wanted = set(subsets[args.subset])
+        tasks = [t for t in tasks if t["id"] in wanted]
+    elif args.task:
         unknown = set(args.task) - {t["id"] for t in tasks}
         if unknown:
             raise SystemExit(f"no such task: {', '.join(sorted(unknown))}")
         tasks = [t for t in tasks if t["id"] in args.task]
+    check_tmp_space(args.tmp, args.jobs)
     args.claude = shutil.which(args.claude) or sys.exit(f"{args.claude}: not found")
     if "spoor" in args.arm:
         args.spoor = os.path.abspath(shutil.which(args.spoor) or sys.exit(f"{args.spoor}: not found"))
@@ -447,13 +491,105 @@ def share(runs, wanted):
     return p, *wilson(p, len(by_task)), len(by_task)
 
 
+def _per_task_mean(runs, key):
+    by_task = collections.defaultdict(list)
+    for r in runs:
+        val = r.get(key)
+        if val is not None:
+            by_task[r["task"]].append(float(val))
+    return {t: sum(v) / len(v) for t, v in by_task.items()}
+
+
+def _usage_tokens(u):
+    if not isinstance(u, dict):
+        return None
+    inp = int(u.get("input_tokens") or 0)
+    out = int(u.get("output_tokens") or 0)
+    cache_read = int(u.get("cache_read_input_tokens") or 0)
+    cache_create = int(u.get("cache_creation_input_tokens") or 0)
+    return inp, out, cache_read, cache_create
+
+
+def print_paired_report(runs):
+    done_by_arm = {}
+    for arm in ("stock", "spoor"):
+        done_by_arm[arm] = [r for r in runs if r["arm"] == arm and r["verdict"] in ("clean", "leftover")]
+    if not done_by_arm["stock"] or not done_by_arm["spoor"]:
+        return
+    common = sorted({r["task"] for r in done_by_arm["stock"]} & {r["task"] for r in done_by_arm["spoor"]})
+    if not common:
+        return
+    common_set = set(common)
+    s_runs = [r for r in done_by_arm["stock"] if r["task"] in common_set]
+    p_runs = [r for r in done_by_arm["spoor"] if r["task"] in common_set]
+    print(f"== paired: stock vs spoor ({len(common)} tasks)")
+
+    def task_left(arm_runs):
+        by_t = collections.defaultdict(list)
+        for r in arm_runs:
+            by_t[r["task"]].append(bool(r["left"]))
+        return {t: sum(v) / len(v) for t, v in by_t.items()}
+
+    sl, pl = task_left(s_runs), task_left(p_runs)
+    s_left_n = sum(sl[t] > 0 for t in common)
+    p_left_n = sum(pl[t] > 0 for t in common)
+    diff = [t for t in common if (sl[t] > 0) != (pl[t] > 0)]
+    diff_note = f"  (differ: {', '.join(diff)})" if diff else ""
+    print(f"   {'leftovers':18} stock {s_left_n}/{len(common)}  spoor {p_left_n}/{len(common)}{diff_note}")
+
+    for label, key, fmt in (("cost (usd)", "usd", "${:.2f}"), ("turns", "turns", "{:.1f}"), ("time (s)", "seconds", "{:.1f}")):
+        sm, pm = _per_task_mean(s_runs, key), _per_task_mean(p_runs, key)
+        both = [t for t in common if t in sm and t in pm]
+        if not both:
+            continue
+        sv = [sm[t] for t in both]
+        pv = [pm[t] for t in both]
+        s_tot, p_tot = sum(sv), sum(pv)
+        s_med, p_med = statistics.median(sv), statistics.median(pv)
+        delta = p_tot - s_tot
+        pct = f"{(delta / s_tot) * 100:+.1f}%" if s_tot else "n/a"
+        print(f"   {label:18} total {fmt.format(s_tot)} -> {fmt.format(p_tot)} ({pct})  median {fmt.format(s_med)} -> {fmt.format(p_med)}")
+
+    s_den = sum(int(r.get("denied") or 0) for r in s_runs)
+    p_den = sum(int(r.get("denied") or 0) for r in p_runs)
+    den_note = "  WARNING: spoor had permission denials!" if p_den > 0 else ""
+    print(f"   {'permission denials':18} stock {s_den}  spoor {p_den}{den_note}")
+
+    def arm_usage(arm_runs):
+        by_t = collections.defaultdict(list)
+        for r in arm_runs:
+            tok = _usage_tokens(r.get("usage"))
+            if tok is not None:
+                by_t[r["task"]].append(tok)
+        return {t: tuple(sum(x[i] for x in v) / len(v) for i in range(4)) for t, v in by_t.items()}
+
+    su, pu = arm_usage(s_runs), arm_usage(p_runs)
+    uboth = [t for t in common if t in su and t in pu]
+    if uboth:
+        st = [sum(su[t][i] for t in uboth) for i in range(4)]
+        pt = [sum(pu[t][i] for t in uboth) for i in range(4)]
+        print(f"   {'tokens (' + str(len(uboth)) + ' tasks)':18} in {st[0]:,.0f}->{pt[0]:,.0f}  out {st[1]:,.0f}->{pt[1]:,.0f}  cache_read {st[2]:,.0f}->{pt[2]:,.0f}  cache_create {st[3]:,.0f}->{pt[3]:,.0f}")
+
+
 def cmd_report(args):
     runs = saved(args.out)
     if not runs:
         print(f"no runs in {args.out}")
         return 1
     tasks = load_tasks()[1]
-    total = len(tasks)
+    subset = getattr(args, "subset", None)
+    if subset:
+        subsets = load_subsets()
+        if subset not in subsets:
+            raise SystemExit(f"no such subset: {subset} (available: {', '.join(sorted(subsets)) or 'none'})")
+        wanted_ids = set(subsets[subset])
+        runs = [r for r in runs if r["task"] in wanted_ids]
+        if not runs:
+            print(f"no runs for subset {subset} in {args.out}")
+            return 1
+        total = len(wanted_ids)
+    else:
+        total = len(tasks)
     style_by_task = {t["id"]: t.get("style", "direct") for t in tasks}
 
     def task_style(r):
@@ -500,6 +636,7 @@ def cmd_report(args):
             print(f"at or above {THRESHOLD:.0%}: the problem is real, go on")
         if low < THRESHOLD < high:
             print(f"   {THRESHOLD:.0%} is inside the interval, so this may be chance. More tasks would narrow it; more runs only help a little.")
+    print_paired_report(runs)
     return 0
 
 
@@ -521,11 +658,13 @@ def main():
     r.add_argument("--timeout", type=int, default=1200, help="seconds per run (default 1200)")
     r.add_argument("--claude", default="claude", help="Claude Code binary")
     r.add_argument("--spoor", default="spoor", help="spoor binary, for --arm spoor")
+    r.add_argument("--tmp", default=None, help="directory for temporary run copies (defaults to system temp dir)")
     r.add_argument("--keep", action="store_true", help="keep the edited copies")
     for s in (c, r):
         s.add_argument("--cache", default=cache, help=f"where the projects are kept (default {cache})")
     for s in (r, p):
         s.add_argument("--out", default=out, help="folder of the results (default evals/results/leftovers, ignored by git)")
+        s.add_argument("--subset", default=None, help="named task subset from leftovers_tasks.json (e.g. compare20)")
     args = ap.parse_args()
     return {"check": cmd_check, "run": cmd_run, "report": cmd_report}[args.cmd](args)
 

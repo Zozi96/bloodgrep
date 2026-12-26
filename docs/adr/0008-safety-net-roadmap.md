@@ -46,6 +46,16 @@ Thirty tasks give a wide interval: 3 of 30 is compatible with anything from 3% t
 
 Only the v0.4 items marked "before the gate" are built until then. The gate looks at one repository at a time, so it says nothing about leftovers in a linked one.
 
+#### Gate run, 2026-12-25: no decision yet
+
+The gate was run as [#26](https://github.com/Zozi96/spoor/issues/26) prescribes: Claude Code without spoor (the `stock` arm of `bench/leftovers.py`), model Sonnet at medium effort, one run per task, a $2 cap per run.
+
+- **1 of the 30 tasks ended with a leftover: 3.3% of tasks, 95% interval 1% to 17%.** The one leftover was `move-django-lorem`, with 10 lines in `code`. Renames: 0 of 14. Moves: 1 of 8. Removals: 0 of 8. No leftover sat outside `code`, so none was of the kind a language server cannot see.
+- Cost $3.67 in total, $0.12 per run. Two runs hit the 1,200 second limit on the first pass and were run again; both finished clean, so all 30 tasks are graded.
+- The full report is in [#26](https://github.com/Zozi96/spoor/issues/26).
+
+**The gate is not decided.** The point estimate is under 10%, but 10% lies inside the interval, so this run cannot tell a rare problem from one at the threshold. As §1 says, a result near 10% needs more tasks, not more runs of the same ones. Until a larger task set narrows the interval, sections 2 to 4 are neither dropped nor confirmed, and §5 is not decided again. The "before the gate" items of v0.4 go on as planned.
+
 ### 2. Two kinds of finding
 
 A **Dangling Reference** is certain or it is a mention:

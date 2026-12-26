@@ -7,7 +7,7 @@
 > **Reopened / superseded prior decisions**
 >
 > - _Reopens [ADR-0007](0007-hooks-that-do-not-decide.md) §1:_ a new check at the end of a turn may send the agent back to work, once, for a reference that is certainly broken. Notes before a call still decide nothing.
-> - _Replaces [ADR-0006](0006-v03-architecture-and-roadmap.md) §9_ as the current roadmap, and drops multi-repo federation (C8), which §8 had deferred to v0.4.
+> - _Replaces [ADR-0006](0006-v03-architecture-and-roadmap.md) §9_ as the current roadmap, and narrows multi-repo federation (C8), which §8 had deferred to v0.4, to linked repositories (§5): no shared **Index** and no **Code Graph** across repositories.
 
 ## Context
 
@@ -39,12 +39,12 @@ Whether agents leave leftovers often enough to matter. The published benchmarks 
 
 `bench/leftovers.py` gives Claude Code, without spoor, 30 renames, moves and removals in seven pinned open source projects, and looks for the old name afterwards.
 
-- **Under 10% of the tasks with a leftover:** the problem is too rare. Sections 2 to 4 are dropped and the bet changes.
+- **Under 10% of the tasks with a leftover:** the problem is too rare. Sections 2 to 4 are dropped and the bet changes. Linked repositories (§5) are then decided again, because they report through what §2 builds.
 - **10% or more:** go on.
 
 Thirty tasks give a wide interval: 3 of 30 is compatible with anything from 3% to 26%. A result near 10% needs more tasks, not more runs of the same ones. The report prints the interval and says so.
 
-Only the v0.4 items marked "before the gate" are built until then.
+Only the v0.4 items marked "before the gate" are built until then. The gate looks at one repository at a time, so it says nothing about leftovers in a linked one.
 
 ### 2. Two kinds of finding
 
@@ -81,7 +81,21 @@ Every agent gets the same note, the same findings and the same wording. How the 
 
 This comes from documentation and sources, not from running agents. Open points: whether OpenCode V1 and the Grok desktop app have an equivalent, and whether Grok's released version does what its guide says, which one outside test could not confirm. An agent that cannot be sent back gets the list only, and the capability matrix says so.
 
-### 5. What stays, what waits
+### 5. Linked repositories
+
+A name that goes away in `api` can stay in the `fetch` of `web` or in a job of `infra`. `spoor link ../web ../infra`, run in `api`, says that those are to be checked too. `spoor unlink` undoes it, and `spoor status` lists them.
+
+- **Only after a change.** When a **Definition** or a file of `api` is renamed, moved or removed, `changes --mode dangling` and `workspace_changes` also look for the old name in the linked repositories. Every other command stays in its own repository; searching another one by its path already works.
+- **Always a mention, never certain.** What is found there is listed by repository, with its own **Budget**, and never holds the agent. Without a graph across repositories spoor cannot prove that a line in `web` means the function in `api`.
+- **Read only.** spoor never edits a linked repository, `rename_symbol` included.
+- **One way.** The link goes from the repository that changes to the one to be checked.
+- **Kept with the user, not in the repository.** Links live next to `integrations.json` in the user's state folder. If a repository could carry them, cloning one would be enough to make spoor read other folders.
+- **Each repository keeps its own Index**, which the daemon can already hold side by side. One that is missing or has no **Index** is named in the answer, not skipped in silence.
+- **Names that the linked repository defines itself are left out**, because its own lines most likely mean its own definition. The answer counts them.
+
+Left out: knowing that an HTTP route, a queue or a package ties two repositories together. That needs a reader for each framework.
+
+### 6. What stays, what waits
 
 - **No AST, no language server, no embeddings.** The maintainer is open to breaking these rules, but this bet does not need to. Reopen AST or a language server if wrong holds stay above the limit in v0.5 because of name matching. Reopen embeddings if a benchmark with agents shows that spoor loses tasks for lack of search by meaning.
 - **No more languages until v0.5.** The formats that matter now are YAML, TOML, JSON, Markdown and CI files.
@@ -101,8 +115,9 @@ After the gate:
 
 4. Mentions in strings, configuration, documentation and other languages, as a separate group with its own **Budget**.
 5. A moved file is one change with an old and a new path, not a deletion.
+6. Linked repositories (§5). They come last because they need items 1, 4 and 5: today `dangling` skips strings and configuration, which is where a name from another repository usually is.
 
-**Done when** the three rows of the table above are caught, and spoor finds at least 95% of the places that `leftovers.py` finds, on the same 30 tasks.
+**Done when** the three rows of the table above are caught, and spoor finds at least 95% of the places that `leftovers.py` finds, on the same 30 tasks. For linked repositories: with `api`, `web` (TypeScript) and `infra` (YAML), renaming a function in `api` lists the line in each of the other two, writes nothing in them, and lists neither after `spoor unlink`.
 
 ### v0.5: hold it
 
@@ -125,6 +140,7 @@ After the gate:
 
 - The gate can cancel most of this plan. That is its purpose: a round of agent runs costs less than two releases.
 - Holding an agent for a false reason costs more trust than a missed mention. Hence one hold per turn, and only for what is certain.
+- v0.4 grows by one feature that the gate does not measure. It is kept small: two commands, no new MCP tool and nothing that holds the agent.
 - Six agents multiply the work of every change to the hooks. Sharing the engine keeps only the last step different.
 - Others are close. A search turned up a Java tool, Lathe, with a rename that lists textual leftovers and a check at the end of the turn. What spoor adds is every language and format, and six agents.
 
@@ -132,3 +148,4 @@ After the gate:
 
 - Which number says that people use it? Stars, downloads per release, or issues opened by others. spoor sends no telemetry, and this plan does not add any.
 - The limits of 95%, 2% and half are proposals, to be adjusted once the gate gives real numbers.
+- A git worktree has another root, so it starts without the links of the main checkout. Should it take them over?

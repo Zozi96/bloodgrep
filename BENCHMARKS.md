@@ -1,4 +1,4 @@
-# Benchmarks: bloodgrep vs the popular search tools
+# Benchmarks: spoor vs the popular search tools
 
 > **Rename note (2026-12-24):** this tool is now called **spoor** (see
 > [docs/adr/0004-rename-to-spoor.md](docs/adr/0004-rename-to-spoor.md)).

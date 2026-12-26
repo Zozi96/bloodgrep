@@ -155,12 +155,12 @@ def main():
                 r = run(["search", "WAVE1_ALPHA", repo, "--json", "--order", "walk", "--max-tokens", "0", *extra, *mode], env=env)
                 assert r.returncode == 0, (extra, mode, r.stderr)
                 d = json.loads(r.stdout)
-                paths = sorted(os.path.relpath(f["path"], repo) for f in d["files"])
+                paths = sorted(os.path.relpath(f["path"], repo).replace("\\", "/") for f in d["files"])
                 outs.append((paths, d["total_matches"]))
             assert outs[0] == outs[1] == outs[2], (extra, outs)
         # Verify exact filtering
         r = run(["search", "WAVE1_ALPHA", repo, "--json", "-g", "*.rs", "-g", "!*_test.rs"], env=env)
-        paths = sorted(os.path.relpath(f["path"], repo) for f in json.loads(r.stdout)["files"])
+        paths = sorted(os.path.relpath(f["path"], repo).replace("\\", "/") for f in json.loads(r.stdout)["files"])
         assert paths == ["lib/far.rs", "src/alpha.rs"], paths
         print("ok   path filters (-g/-t/-T) 3-way parity")
 

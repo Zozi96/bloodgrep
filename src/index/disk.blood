@@ -265,7 +265,9 @@ pub fn release(move fd: std.os.Fd) needs { std.sys.Fs } {
 /// letters are matched that way; other names cost a rebuild.
 priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
     if a == b { return true }
-    if std.text.ascii_lower_str(a) != std.text.ascii_lower_str(b) { return false }
+    if !(std.os.target() is .Windows) && std.text.ascii_lower_str(a) != std.text.ascii_lower_str(b) {
+        return false
+    }
     let .Some(id) = file_id(a) else { return false }
     file_id(b) == .Some(id)
 }

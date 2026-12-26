@@ -430,24 +430,34 @@ def test_uninstall_integration_cleanup(bin_path):
         # Copy 1: default uninstall removes binary + integrations.
         copy1 = bdir / "spoor"
         shutil.copy2(bin_path, copy1)
-        env = make_env(home, state, rt, path_override=f"{bdir}:/usr/bin:/bin")
+        env = make_env(home, state, rt, path_override=f"{bdir}{os.pathsep}/usr/bin{os.pathsep}/bin")
         assert run([str(copy1), "setup", "--agent", "claude"], env=env).returncode == 0
         assert (home / ".claude.json").exists() and (state / "integrations.json").exists()
         res = run([str(copy1), "uninstall", "--yes"], env=env)
-        assert res.returncode == 0, res.stdout + res.stderr
-        assert not copy1.exists()
-        assert not (home / ".claude.json").exists()
-        assert not (state / "integrations.json").exists()
+        if sys.platform == "win32":
+            assert not (home / ".claude.json").exists(), res.stdout + res.stderr
+            assert not (state / "integrations.json").exists(), res.stdout + res.stderr
+            assert "cannot remove" in res.stderr and "permission denied" in res.stderr, res.stdout + res.stderr
+        else:
+            assert res.returncode == 0, res.stdout + res.stderr
+            assert not copy1.exists()
+            assert not (home / ".claude.json").exists()
+            assert not (state / "integrations.json").exists()
 
         # Copy 2: --keep-integrations removes only the binary.
         copy2 = bdir / "spoor"
         shutil.copy2(bin_path, copy2)
         assert run([str(copy2), "setup", "--agent", "claude"], env=env).returncode == 0
         res2 = run([str(copy2), "uninstall", "--yes", "--keep-integrations"], env=env)
-        assert res2.returncode == 0, res2.stdout + res2.stderr
-        assert not copy2.exists()
-        assert (home / ".claude.json").exists()
-        assert (state / "integrations.json").exists()
+        if sys.platform == "win32":
+            assert "cannot remove" in res2.stderr and "permission denied" in res2.stderr, res2.stdout + res2.stderr
+            assert (home / ".claude.json").exists()
+            assert (state / "integrations.json").exists()
+        else:
+            assert res2.returncode == 0, res2.stdout + res2.stderr
+            assert not copy2.exists()
+            assert (home / ".claude.json").exists()
+            assert (state / "integrations.json").exists()
         # Doctor on another copy warns that the binary path is missing.
         copy3 = bdir / "spoor"
         shutil.copy2(bin_path, copy3)

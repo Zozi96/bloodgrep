@@ -198,7 +198,8 @@ def main():
         assert out_idx and out_idx["hookSpecificOutput"]["permissionDecision"] == "deny", out_idx
 
         # Shell find & fd redirect
-        out_find = hook_call({"tool_name": "Bash", "tool_input": {"command": f"find {repo} -name '*.py'"}, "cwd": repo}, env)
+        repo_sh = repo.replace("\\", "/")
+        out_find = hook_call({"tool_name": "Bash", "tool_input": {"command": f"find {repo_sh} -name '*.py'"}, "cwd": repo}, env)
         assert out_find and out_find["hookSpecificOutput"]["permissionDecision"] == "deny", out_find
         out_fd = hook_call({"tool_name": "Bash", "tool_input": {"command": "fd -t f keep", "cwd": repo}, "cwd": repo}, env)
         assert out_fd and out_fd["hookSpecificOutput"]["permissionDecision"] == "deny", out_fd
@@ -206,13 +207,13 @@ def main():
         out_dirs = hook_call({"tool_name": "Bash", "tool_input": {"command": "fd keep", "cwd": repo}, "cwd": repo}, env)
         assert out_dirs is None, out_dirs
         # Side-effectful find -delete passes through
-        out_del = hook_call({"tool_name": "Bash", "tool_input": {"command": f"find {repo} -name '*.tmp' -delete"}, "cwd": repo}, env)
+        out_del = hook_call({"tool_name": "Bash", "tool_input": {"command": f"find {repo_sh} -name '*.tmp' -delete"}, "cwd": repo}, env)
         assert out_del is None or out_del.get("hookSpecificOutput", {}).get("permissionDecision") != "deny", out_del
 
         # Grep / rg with -g, -t, -A/-B/-C, -U intercepted
         for cmd in (
-            f"rg -g '*.py' -t py -C 2 -U 'foo' {repo}",
-            f"rg -A 1 -B 1 --hidden 'foo' {repo}",
+            f"rg -g '*.py' -t py -C 2 -U 'foo' {repo_sh}",
+            f"rg -A 1 -B 1 --hidden 'foo' {repo_sh}",
         ):
             og = hook_call({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": repo}, env)
             assert og and og["hookSpecificOutput"]["permissionDecision"] == "deny", (cmd, og)

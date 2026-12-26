@@ -293,15 +293,8 @@ priv fn join_fs_path(dir_path: str, name: str) -> str {
     if b.len == 0u64 { return name.clone() }
     let last: u8 = b[b.len - 1u64]
     if last == '/' || last == '\\' { return "$dir_path$name" }
-    if std.os.target() is .Windows {
-        if b.len == 2u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
-            return "$dir_path$name"
-        }
-        let has_fwd: bool = std.bytes.find_byte(b, 0u64, b.len, '/') < b.len
-        let has_back: bool = std.bytes.find_byte(b, 0u64, b.len, '\\') < b.len
-        if has_back && !has_fwd {
-            return "$dir_path\\$name"
-        }
+    if std.os.target() is .Windows && b.len == 2u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+        return "$dir_path$name"
     }
     "$dir_path/$name"
 }

@@ -246,7 +246,7 @@ Times come with the number of files that match. The patterns are in [BENCHMARKS.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-tokens-dark.svg">
-  <img src="docs/assets/bench-tokens-light.svg" alt="Tokens an agent reads per question, spoor against rg -n. Find a definition: 74 against 67,748. Explain a symbol: 533 against 67,748. Three searches at once: 1,928 against 68,910. Find the callers: 1,078 against 8,944. A rare name: 202 against 110. spoor puts 98 to 100% of definitions in the first page, against 21 to 60% in plain file order." width="100%">
+  <img src="docs/assets/bench-tokens-light.svg" alt="Tokens an agent reads per question, spoor against rg -n. Find a definition: 74 against 52,668. Explain a symbol: 533 against 52,668. Three searches at once: 1,928 against 53,557. Find the callers: 1,078 against 6,935. A rare name: 202 against 110. spoor puts 98 to 100% of definitions in the first page, against 21 to 60% in plain file order." width="100%">
 </picture>
 
 spoor answers with the definition, `rg` with every line that has the word. In a suite of 15 tasks over MCP (search, read, graph, changes and edits), spoor passes **15 of 15** with 1,938 tokens of answers, plus 2,605 for the tool list.

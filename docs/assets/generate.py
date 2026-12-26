@@ -446,7 +446,7 @@ def tokens(t, c):
             body.append(t("spoor, ranked", x + w * 0.98 - 20, cy + 7, 20, c["ink"], "bold", "end"))
     y = bottom + 74
     body.append(t("Linear scale. Tokens are bytes divided by 4. For a rare name rg -n is the shorter answer. First-page test: spoor 0.2.0.", 56, y, 19, c["soft"]))
-    label = ("Tokens an agent reads per question: 74 with spoor against 67,748 with rg -n to find a definition, 533 against 67,748 to "
+    label = ("Tokens an agent reads per question: 74 with spoor against 52,668 with rg -n to find a definition, 533 against 52,668 to "
              "explain a symbol. spoor puts 98 to 100% of definitions in the first page, against 21 to 60% in plain file order")
     return svg(1200, y + 34, label, CHART_STYLE, body, c["ground"])
 

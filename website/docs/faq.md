@@ -34,8 +34,8 @@ changes before exiting.
 
 ## Which platforms are supported?
 <BloodStamp cut={1}>macOS and Linux</BloodStamp> Prebuilt binaries: macOS arm64, Linux x86-64, Linux arm64. Windows uses
-the same portable Blood APIs but has no prebuilt binary yet: a CI trial
-builds it and most of it works, but some tests still fail.
+the same portable Blood APIs but has no prebuilt binary yet and is not
+covered by CI: it builds and most of it works, but some tests still fail.
 
 ## Blood is pre-alpha. Does that make spoor risky?
 <BloodStamp cut={2}>The version is pinned</BloodStamp> spoor pins Blood 0.0.23 exactly, ships as a single prebuilt binary

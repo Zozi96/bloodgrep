@@ -13,7 +13,7 @@ One binary, written in [Blood](https://github.com/anomalyco/blood).
 <p>
   <a href="#mcp"><img src="https://img.shields.io/badge/MCP-7%20tools-dc1f3a?style=flat-square&labelColor=1a1717" alt="7 MCP tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/agents-6%20native-dc1f3a?style=flat-square&labelColor=1a1717" alt="6 native coding agents"></a>
-  <a href="#status--current-limits"><img src="https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x64%2Farm64-dc1f3a?style=flat-square&labelColor=1a1717" alt="macOS arm64, Linux x64 and arm64"></a>
+  <a href="#status--current-limits"><img src="https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x64%2Farm64%20%7C%20Windows%20x64%20(beta)-dc1f3a?style=flat-square&labelColor=1a1717" alt="macOS arm64, Linux x64 and arm64, Windows x64 (beta)"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=1a1717" alt="MIT License"></a>
 </p>
 
@@ -40,7 +40,38 @@ spoor doctor      # checks the binary, the daemon and your agents
 The installer downloads the latest release for **macOS arm64**, **Linux x86-64** or **Linux arm64**, verifies its SHA-256 checksum against `SHA256SUMS.txt`, installs to `~/.local/bin/spoor`, and runs `spoor setup` for any agent it detects.
 
 > [!WARNING]
-> **Pre-alpha foundations, stated upfront.** spoor is pinned to Blood `0.0.23`, a young language that changes fast. The engine is lexical (no AST or LSP), Windows has no prebuilt binary, and there is no PCRE lookaround. Read [status and current limits](#status--current-limits) before adopting it.
+> **Pre-alpha foundations, stated upfront.** spoor is pinned to Blood `0.0.23`, a young language that changes fast. The engine is lexical (no AST or LSP), Windows x64 is **beta** (built on Blood's experimental Windows target), and there is no PCRE lookaround. Read [status and current limits](#status--current-limits) before adopting it.
+
+<details>
+<summary><strong>Windows x64 (beta) — PowerShell install</strong></summary>
+
+<br>
+
+Download the beta archive (`spoor-X.Y.Z-windows-x86_64-beta.zip`) and `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/Zozi96/spoor/releases) page, verify the checksum, unpack `spoor.exe`, and add its folder to `PATH`:
+
+```powershell
+$ver = "X.Y.Z"
+$archive = "spoor-$ver-windows-x86_64-beta.zip"
+$base = "https://github.com/Zozi96/spoor/releases/download/v$ver"
+$dir = "$env:LOCALAPPDATA\Programs\spoor"
+
+Invoke-WebRequest "$base/$archive" -OutFile $archive
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+$expected = ((Select-String -Path SHA256SUMS.txt -Pattern "\s$([regex]::Escape($archive))$").Line -split '\s+')[0].ToLowerInvariant()
+$actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+Expand-Archive -Path $archive -DestinationPath $dir -Force
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$dir*") {
+  [Environment]::SetEnvironmentVariable("Path", "$userPath;$dir", "User")
+}
+& "$dir\spoor.exe" --version
+```
+
+</details>
 
 <details>
 <summary><strong>Choose a version, a folder, or skip agent setup</strong></summary>
@@ -567,7 +598,7 @@ Text output that leaves something out says how much in its last line (also with 
 ## Status and current limits
 
 - **Blood is pre-alpha:** its compiler and standard library change fast, so spoor pins Blood **0.0.23** and a newer one may not build it. This only matters if you build from source; the [installer](#install) brings a ready binary.
-- **Platform & CI coverage:** Prebuilt binaries and the release CI cover **Linux x86-64 / arm64** and **macOS arm64** (no Intel macOS release). **Windows** uses portable Blood `0.0.23` APIs (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn) but has **no prebuilt binary and is not covered by CI**: it builds and most of it works, but some tests still fail.
+- **Platform & CI coverage:** Prebuilt binaries and CI cover **Linux x86-64 / arm64**, **macOS arm64**, and **Windows x64 (beta)** (no Intel macOS release). Windows x64 ships as `spoor-X.Y.Z-windows-x86_64-beta.zip` built on Blood `0.0.23`'s experimental Windows target (`mmap_ro_fd`, loopback TCP, `pkg/watch`, detached spawn): `install.sh` and `tests/test_install.sh` are POSIX-only, symlink creation requires Developer Mode / elevated privilege (symlink-dependent unit checks are probed and skipped when denied), and POSIX `chmod` / newline-in-filename checks do not apply to NTFS.
 - **Pure-Blood lexical engine (no AST or LSP dependency):** Definitions, the **Code Graph** (`BGGPH001`), and **Structured Edits** run deterministically in pure Blood with **0 LLM tokens** and no external `tree-sitter`/LSP processes. **15 Tier-1 languages** (Python, Go, Rust, Ruby, PHP, JS/TS, Kotlin, Swift, Blood, PowerShell, Shell, C#, Java, C, C++) plus Tier 2 generic coverage. Every **Code Graph** edge declares its **Edge Confidence** (`import_resolved`, `scope_resolved`, `name_match`). No PCRE lookaround/backreferences or `-z` compressed-archive search, inverted matches (`-v`) or replacement output (regex cap `4,096 B`, `-F` literal cap `1 MiB`).
 - **Index, freshness & cache boundaries:** **Index** and **Code Graph** segments live in the platform user cache by default (`~/.cache/spoor/indexes/<hash>/` on Linux, opt-in `--local` for `<repo>/.spoor/`, auto-detecting any existing `<repo>/.spoor/`). Unindexed repos below **500 examinable files** keep hooks inactive (indexed repos stay active at any size). Freshness relies on `mtime + size` — an edit that preserves both needs `spoor index --rebuild`. Broadened filters (`--no-ignore`, `--include-noise`) and queries without **Required Text** degrade explicitly on `stderr`; `--hidden` is covered directly in `BGIDX002`. The daemon's LRU RAM cache skips individual files larger than **4 MiB**.
 - **Fast-moving agent schemas:** External coding-agent hook and plugin formats change quickly; run `spoor doctor` anytime to verify installed integrations.

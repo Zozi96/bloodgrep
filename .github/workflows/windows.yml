@@ -1,0 +1,161 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'skills/**'
+      - 'integrations/**'
+      - package.blood
+      - package.lock
+      - .github/workflows/windows.yml
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'skills/**'
+      - 'integrations/**'
+      - package.blood
+      - package.lock
+      - .github/workflows/windows.yml
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: '0.0.23'
+  BLOOD_SHA256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+
+jobs:
+  windows:
+    name: Build and test (windows-x86_64-beta)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Load the MSVC environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio C++ tools on this runner' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir|VCINSTALLDIR|UniversalCRTSdkDir|UCRTVersion)=' } | Add-Content $env:GITHUB_ENV
+          'C:\Program Files\LLVM\bin' | Add-Content $env:GITHUB_PATH
+
+      - name: Install pinned Blood toolchain
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-windows-x86_64.zip"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$archive"
+          echo "${BLOOD_SHA256}  ${archive}" | sha256sum -c -
+          python -m zipfile -e "$archive" blood-toolchain
+          exe=$(find blood-toolchain -name blood.exe | head -n 1)
+          cygpath -w "$(cd "$(dirname "$exe")" && pwd)" >> "$GITHUB_PATH"
+          "$exe" --version
+          "/c/Program Files/LLVM/bin/clang.exe" --version
+
+      - name: Fetch Blood packages and check
+        run: |
+          set -eu
+          blood pkg fetch
+          blood check
+
+      - name: Run unit tests
+        run: |
+          set -eu
+          blood test
+
+      - name: Build release binary
+        run: |
+          set -eu
+          blood build spoor.main --release -o ./spoor.exe
+          ./spoor.exe --version
+
+      - name: Smoke checks and E2E suites
+        run: |
+          set -eu
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          smoke_repo="$tmp/smoke"
+          mcp_repo="$tmp/mcp-small"
+          rm -rf "$smoke_repo" "$mcp_repo"
+          cleanup() {
+            ./spoor.exe daemon stop > /dev/null 2>&1 || true
+            rm -rf "$smoke_repo" "$mcp_repo"
+          }
+          trap cleanup EXIT
+
+          echo "::group::Smoke checks"
+          python tests/gen_fixture.py "$smoke_repo"
+          ./spoor.exe search --scan --no-daemon SPOOR_NEEDLE "$smoke_repo"
+          ./spoor.exe index "$smoke_repo"
+          ./spoor.exe search --no-daemon SPOOR_NEEDLE "$smoke_repo"
+          ./spoor.exe search SPOOR_NEEDLE "$smoke_repo"
+          ./spoor.exe status "$smoke_repo"
+          ./spoor.exe changes "$smoke_repo"
+          ./spoor.exe daemon stop
+          echo "::endgroup::"
+
+          echo "::group::MCP server (fresh unindexed fixture)"
+          python tests/gen_fixture.py "$mcp_repo" > /dev/null
+          python tests/mcp_client.py ./spoor.exe "$mcp_repo"
+          echo "::endgroup::"
+
+          for suite in \
+            tests/test_symbols.py \
+            tests/test_refs.py \
+            tests/test_explore.py \
+            tests/test_session.py \
+            tests/test_integrations.py \
+            tests/test_dangling.py \
+            tests/test_wave1_v030.py \
+            tests/test_wave2_v030.py \
+            tests/test_wave3_v030.py \
+            tests/test_wave4_v030.py
+          do
+            echo "::group::$suite"
+            timeout 300 python "$suite" ./spoor.exe
+            echo "::endgroup::"
+          done
+
+          echo "::group::tests/test_cli.sh"
+          timeout 300 sh tests/test_cli.sh ./spoor.exe
+          echo "::endgroup::"
+
+          # tests/test_install.sh is POSIX-only (tests install.sh with POSIX sh, tar, and chmod).
+          echo "Note: tests/test_install.sh is POSIX-only and skipped on Windows."
+
+      - name: Smoke-test PowerShell zip packaging and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Get-Content -Raw package.blood
+          if ($pkg -notmatch 'version:\s*"([^"]+)"') { throw 'Could not read version from package.blood' }
+          $ver = $Matches[1]
+          $archive = "spoor-$ver-windows-x86_64-beta.zip"
+          $dist = Join-Path $PWD 'dist'
+          $stage = Join-Path $env:RUNNER_TEMP 'spoor-win-stage'
+          $unpack = Join-Path $env:RUNNER_TEMP 'spoor-win-unpack'
+          Remove-Item -Recurse -Force $dist, $stage, $unpack -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dist, $stage, $unpack | Out-Null
+          Copy-Item .\spoor.exe (Join-Path $stage 'spoor.exe')
+          $zipPath = Join-Path $dist $archive
+          Compress-Archive -Path (Join-Path $stage 'spoor.exe') -DestinationPath $zipPath -Force
+          $expected = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+          Expand-Archive -Path $zipPath -DestinationPath $unpack -Force
+          & (Join-Path $unpack 'spoor.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "spoor.exe --version failed with exit code $LASTEXITCODE" }
+          Remove-Item -Recurse -Force $stage, $unpack
+          Get-ChildItem $dist | Format-Table Name, Length

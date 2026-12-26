@@ -249,7 +249,8 @@ def test_setup_doctor_remove_all_agents(bin_path):
         assert oc["mcp"]["servers"]["spoor"]["codemode"] is False
         # OpenCode loads plugins/*.js by itself: one file, no entry, and nothing left of the old folder.
         assert oc["plugins"] == ["mine"], oc["plugins"]
-        assert bin_path in (home / ".config/opencode/plugins/spoor.js").read_text()
+        esc_bin = bin_path.replace("\\", "\\\\")
+        assert esc_bin in (home / ".config/opencode/plugins/spoor.js").read_text()
         assert not old_oc.exists()
 
         # Verify Grok TUI + Desktop (~/.cursor).
@@ -271,7 +272,7 @@ def test_setup_doctor_remove_all_agents(bin_path):
         assert "# hermes yaml" in hy and "other:" in hy and "- existing" in hy
         assert "spoor:" in hy and "- spoor" in hy
         assert (home / ".hermes/plugins/spoor/__init__.py").exists()
-        assert bin_path in (home / ".hermes/plugins/spoor/__init__.py").read_text()
+        assert esc_bin in (home / ".hermes/plugins/spoor/__init__.py").read_text()
 
         # Idempotent re-run must not duplicate entries.
         res2 = run([bin_path, "setup"], env=env)

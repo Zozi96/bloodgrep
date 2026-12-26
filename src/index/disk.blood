@@ -7,7 +7,7 @@ priv const WRITE_TRIES: u64 = 200u64
 priv const RETRY_MS: i64 = 10i64
 
 pub fn local_dir_of(root: str) -> str {
-    if root == "/" { "/.spoor" } else { "$root/.spoor" }
+    if root == "/" || root.ends_with("/") || root.ends_with("\\") { "${root}.spoor" } else { "$root/.spoor" }
 }
 
 /// Base directory for user-cached indexes (`SPOOR_CACHE_DIR` or platform cache dir).
@@ -109,7 +109,7 @@ pub fn dir_of_mode(root: str, local: bool) -> str needs { std.sys.Fs, std.sys.En
 
 /// Pre-rename index directory (the tool was called "bloodgrep" before the rename to spoor).
 priv fn legacy_dir_of(root: str) -> str {
-    if root == "/" { "/.bloodgrep" } else { "$root/.bloodgrep" }
+    if root == "/" || root.ends_with("/") || root.ends_with("\\") { "${root}.bloodgrep" } else { "$root/.bloodgrep" }
 }
 
 /// One-time migration: if a repo still has a legacy `.bloodgrep/` index and

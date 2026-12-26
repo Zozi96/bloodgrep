@@ -127,9 +127,11 @@ priv fn extract_cwd(payload: std.json.Value) -> str {
 
 priv fn join_if_relative(base: str, path: str) -> str {
     if path.len() == 0u64 || path == "." { return if base.len() > 0u64 { base.clone() } else { "." } }
-    if path.starts_with("/") { return path.clone() }
+    if path.starts_with("/") || (std.os.target() is .Windows && (path.starts_with("\\") || (path.len() >= 2u64 && std.text.is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == ':'))) {
+        return path.clone()
+    }
     if base.len() == 0u64 || base == "." { return path.clone() }
-    if base.ends_with("/") { "$base$path" } else { "$base/$path" }
+    if base.ends_with("/") || base.ends_with("\\") { "$base$path" } else { "$base/$path" }
 }
 
 priv fn read_str_or_list(v: std.json.Value, keys: Vec<str>) -> Vec<str> {

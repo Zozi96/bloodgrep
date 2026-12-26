@@ -6,8 +6,12 @@ namespace spoor.search
 /// that is not under it comes back as it is.
 pub fn relative_path(root: str, path: str) -> str {
     let end: u64 = root.len()
-    while end > 0 && root.byte(end - 1) == '/' { end -= 1 }
-    if path.len() > end + 1 && path.byte(end) == '/' && path.starts_with(root[0..end]) { path[end + 1..path.len()].clone() } else { path.clone() }
+    while end > 0 && (root.byte(end - 1) == '/' || root.byte(end - 1) == '\\') { end -= 1 }
+    if path.len() > end + 1 && (path.byte(end) == '/' || path.byte(end) == '\\') && path.starts_with(root[0..end]) {
+        path[end + 1..path.len()].clone()
+    } else {
+        path.clone()
+    }
 }
 
 /// The extension of the file name in `path` with its dot (`.rs`). Empty
@@ -17,8 +21,8 @@ pub fn extension(path: str) -> str {
     while i > 1 {
         i -= 1
         let c: u8 = path.byte(i)
-        if c == '/' { return "" }
-        if c == '.' { return if path.byte(i - 1) == '/' { "" } else { path[i..path.len()].clone() } }
+        if c == '/' || c == '\\' { return "" }
+        if c == '.' { return if path.byte(i - 1) == '/' || path.byte(i - 1) == '\\' { "" } else { path[i..path.len()].clone() } }
     }
     ""
 }

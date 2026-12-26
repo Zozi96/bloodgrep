@@ -677,7 +677,7 @@ want={"ignored":0,"hidden":0,"noise":0,"binary":0}; text=0
 for base,dirs,names in os.walk(repo):
     if ".git" in dirs: dirs.remove(".git")
     for n in names:
-        rel=os.path.relpath(os.path.join(base,n),repo); why=set()
+        rel=os.path.relpath(os.path.join(base,n),repo).replace("\\","/"); why=set()
         if rel.startswith("gen/") or rel.endswith(".log"): why.add("ignored")
         if rel.startswith("."): why.add("hidden")
         if rel.startswith("node_modules/") or n=="Cargo.lock": why.add("noise")
@@ -911,7 +911,7 @@ assert p_vis.returncode==1 and "3 hidden (--hidden)" in p_vis.stderr and "scanni
 pl=run("index","--local",repo); assert pl.returncode==0,(pl.returncode,pl.stdout,pl.stderr)
 assert os.path.isfile(os.path.join(repo,".spoor","base.bgi"))
 st_local=run("status",repo); assert st_local.returncode==0,st_local.stderr
-assert os.path.join(repo,".spoor","base.bgi") in st_local.stdout,st_local.stdout
+assert os.path.join(repo,".spoor","base.bgi").replace("\\","/") in st_local.stdout.replace("\\","/"),st_local.stdout
 assert "pending: +0 new, ~0 changed, -0 gone" in st_local.stdout,st_local.stdout
 write(".config/added.toml","extra = \"DOT_ADDED_TOK\"\n")
 assert run("index",repo).returncode==0
@@ -923,7 +923,7 @@ assert run("drop",repo).returncode==0
 assert not os.path.exists(os.path.join(repo,".spoor"))
 # after dropping local .spoor/, cached index is visible again
 assert run("status",repo).returncode==0
-assert cache_dir in run("status",repo).stdout
+assert cache_dir.replace("\\","/") in run("status",repo).stdout.replace("\\","/")
 PYEOF
 
 # C-family files where a type is not followed by `<` index without a trap (issue 12)

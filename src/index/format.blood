@@ -488,7 +488,10 @@ pub fn format_display(rel_prefix: str, display_root: str, rel: str) -> str {
     }
     let db: [u8] = std.bytes.of_str(display_root)
     let end: u64 = db.len
-    while end > 1u64 && db[end - 1u64] == '/' { end -= 1u64 }
+    while end > 1u64 && (db[end - 1u64] == '/' || db[end - 1u64] == '\\') { end -= 1u64 }
+    if std.os.target() is .Windows && end == 2u64 && db.len >= 3u64 && std.text.is_ascii_alpha(db[0u64]) && db[1u64] == ':' {
+        end = 3u64
+    }
     let clean_root: str = if end == db.len {
         display_root.clone()
     } else {
@@ -496,16 +499,55 @@ pub fn format_display(rel_prefix: str, display_root: str, rel: str) -> str {
     }
     if clean_root == "." {
         sub_rel
-    } else if clean_root == "/" {
-        "/$sub_rel"
+    } else if clean_root == "/" || clean_root == "\\" {
+        "$clean_root$sub_rel"
     } else if sub_rel.len() == 0u64 {
         clean_root
+    } else if clean_root.ends_with("/") || clean_root.ends_with("\\") {
+        "$clean_root$sub_rel"
     } else {
         "$clean_root/$sub_rel"
     }
 }
 
 // ---------------- parent-index discovery ----------------
+
+priv fn is_sep(b: u8) -> bool { b == '/' || b == '\\' }
+
+priv fn rfind_sep(b: [u8]) -> Option<u64> {
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if is_sep(b[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_windows_root(cb: [u8]) -> bool {
+    // Drive root: `C:\`, `C:/`, or bare `C:`.
+    if cb.len >= 2u64 && std.text.is_ascii_alpha(cb[0u64]) && cb[1u64] == ':' {
+        return cb.len == 2u64 || (cb.len == 3u64 && is_sep(cb[2u64]))
+    }
+    // Extended-length drive root: `\\?\C:\`.
+    if cb.len >= 6u64 && cb[0u64] == '\\' && cb[1u64] == '\\' && cb[2u64] == '?' && cb[3u64] == '\\'
+        && std.text.is_ascii_alpha(cb[4u64]) && cb[5u64] == ':'
+    {
+        return cb.len == 6u64 || (cb.len == 7u64 && is_sep(cb[6u64]))
+    }
+    // UNC root: `\\server`, `\\server\share`, or `\\server\share\`.
+    if cb.len >= 2u64 && is_sep(cb[0u64]) && is_sep(cb[1u64]) {
+        let segs: u64 = 0u64
+        let i: u64 = 2u64
+        while i < cb.len {
+            while i < cb.len && is_sep(cb[i]) { i += 1u64 }
+            if i >= cb.len { break }
+            segs += 1u64
+            while i < cb.len && !is_sep(cb[i]) { i += 1u64 }
+        }
+        return segs <= 2u64
+    }
+    false
+}
 
 /// Walk upward from `path` (resolved) looking for either a local `.spoor/` directory
 /// or a user-cached index (`~/.cache/spoor/indexes/<hash>/`) containing `base.bgi` or
@@ -528,16 +570,28 @@ pub fn find_index_root(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.
             }
             return .Some((cur, prefix))
         }
-        let slash: Option<u64> = std.bytes.rfind_byte(std.bytes.of_str(cur), '/')
+        let cb: [u8] = std.bytes.of_str(cur)
+        if std.os.target() is .Windows && is_windows_root(cb) { return .None }
+        let slash: Option<u64> = if std.os.target() is .Windows { rfind_sep(cb) } else { std.bytes.rfind_byte(cb, '/') }
         match slash {
             .None => return .None,
             .Some(pos) => {
-                let cb: [u8] = std.bytes.of_str(cur)
                 if pos == 0u64 {
-                    if cur == "/" { return .None }
+                    if cur == "/" || (std.os.target() is .Windows && cur == "\\") { return .None }
                     let leaf: str = std.text.from_utf8_slice(cb[1u64..cb.len]) ?? ""
                     if leaf.len() > 0u64 { rel_parts.push(leaf) }
-                    cur = "/"
+                    cur = std.text.from_utf8_slice(cb[0u64..1u64]) ?? "/"
+                } else if std.os.target() is .Windows && pos == 2u64 && std.text.is_ascii_alpha(cb[0u64]) && cb[1u64] == ':' {
+                    let leaf: str = std.text.from_utf8_slice(cb[3u64..cb.len]) ?? ""
+                    if leaf.len() > 0u64 { rel_parts.push(leaf) }
+                    cur = std.text.from_utf8_slice(cb[0u64..3u64]) ?? "/"
+                } else if std.os.target() is .Windows && pos == 6u64
+                    && cb[0u64] == '\\' && cb[1u64] == '\\' && cb[2u64] == '?' && cb[3u64] == '\\'
+                    && std.text.is_ascii_alpha(cb[4u64]) && cb[5u64] == ':'
+                {
+                    let leaf: str = std.text.from_utf8_slice(cb[7u64..cb.len]) ?? ""
+                    if leaf.len() > 0u64 { rel_parts.push(leaf) }
+                    cur = std.text.from_utf8_slice(cb[0u64..7u64]) ?? "/"
                 } else {
                     let leaf: str = std.text.from_utf8_slice(cb[pos + 1u64..cb.len]) ?? ""
                     if leaf.len() > 0u64 { rel_parts.push(leaf) }

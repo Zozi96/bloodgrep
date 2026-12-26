@@ -896,7 +896,8 @@ pub fn RepoState.apply_refresh(
     for raw in touched_rels {
         let norm: str = spoor.files.normalize_sep(raw)
         while norm.starts_with("./") { norm = norm[2u64..norm.len()].clone() }
-        let rel: str = if norm.starts_with("/") {
+        let is_win_abs: bool = std.os.target() is .Windows && norm.len() >= 2u64 && std.text.is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':'
+        let rel: str = if norm.starts_with("/") || is_win_abs {
             event_rel(r.root, norm) ?? continue
         } else {
             norm
@@ -1080,13 +1081,25 @@ priv fn join_repo_path(repo_root: str, rel: str) -> str {
 priv fn event_rel(repo_root: str, ev_path: str) -> Option<str> {
     let norm: str = spoor.files.normalize_sep(ev_path)
     let root_norm: str = spoor.files.normalize_sep(repo_root)
+    while root_norm.len() > 1u64 && root_norm.ends_with("/") {
+        if std.os.target() is .Windows && root_norm.len() == 3u64 && std.text.is_ascii_alpha(root_norm.byte(0u64)) && root_norm.byte(1u64) == ':' {
+            break
+        }
+        root_norm = root_norm[0u64..root_norm.len() - 1u64].clone()
+    }
     if norm == root_norm { return .None }
-    let prefix: str = if root_norm == "/" { "/" } else { "$root_norm/" }
-    if norm.starts_with(prefix) {
+    let prefix: str = if root_norm.ends_with("/") { root_norm.clone() } else { "$root_norm/" }
+    let under_root: bool = if std.os.target() is .Windows {
+        std.text.ascii_lower_str(norm).starts_with(std.text.ascii_lower_str(prefix))
+    } else {
+        norm.starts_with(prefix)
+    }
+    let is_win_abs: bool = std.os.target() is .Windows && norm.len() >= 2u64 && std.text.is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':'
+    if under_root {
         let nb: [u8] = std.bytes.of_str(norm)
         let s: str = std.text.from_utf8_slice(nb[prefix.len()..nb.len]) ?? ""
         if s.len() == 0u64 { .None } else { .Some(s) }
-    } else if norm.starts_with("/") {
+    } else if norm.starts_with("/") || is_win_abs {
         .None
     } else if norm.len() == 0u64 {
         .None
@@ -1932,8 +1945,20 @@ priv fn validate_rel_path(rel_raw: str) -> std.Result<str, str> {
 }
 
 priv fn is_inside_root(root: str, resolved_path: str) -> bool {
-    let prefix: str = if root == "/" { "/" } else { "$root/" }
-    resolved_path.starts_with(prefix)
+    let r: str = spoor.files.normalize_sep(root)
+    let p: str = spoor.files.normalize_sep(resolved_path)
+    while r.len() > 1u64 && r.ends_with("/") {
+        if std.os.target() is .Windows && r.len() == 3u64 && std.text.is_ascii_alpha(r.byte(0u64)) && r.byte(1u64) == ':' {
+            break
+        }
+        r = r[0u64..r.len() - 1u64].clone()
+    }
+    if std.os.target() is .Windows {
+        r = std.text.ascii_lower_str(r)
+        p = std.text.ascii_lower_str(p)
+    }
+    let prefix: str = if r.ends_with("/") { r } else { "$r/" }
+    p.starts_with(prefix)
 }
 
 /// Validate `rel_path`, drain watcher synchronously, and resolve file identity

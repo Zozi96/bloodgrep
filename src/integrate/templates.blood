@@ -163,6 +163,8 @@ spoor doctor
 
 Pass `sh -s -- --no-setup` to install only the binary without configuring agents. Pass `--version X.Y.Z --dir DIR` to pick a specific version and directory.
 
+On **Windows x64 (beta)** (`install.sh` is POSIX-only), download `spoor-X.Y.Z-windows-x86_64-beta.zip` and `SHA256SUMS.txt` from the GitHub Releases page, verify with `Get-FileHash -Algorithm SHA256`, unpack `spoor.exe` with `Expand-Archive`, add the folder to `PATH`, and run `spoor.exe --version`. Windows x64 is built on Blood `0.0.23`'s experimental Windows target (no `install.sh`, symlink creation requires Developer Mode / elevation, and POSIX `chmod` / newline-in-filename checks do not apply to NTFS).
+
 If no release is published yet, build from source. That needs Clang 16+ and [Blood](https://github.com/anomalyco/blood) **0.0.23 exactly**: Blood is pre-alpha and another version may not build spoor. If `blood --version` reports another version, tell the user instead of changing it.
 
 ```sh

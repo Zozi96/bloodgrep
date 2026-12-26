@@ -81,7 +81,7 @@ priv fn read_text_strict(path: str) -> str needs { std.sys.Fs } fails { std.sys.
 
 priv fn write_file(path: str, content: str, dry_run: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     if dry_run { return }
-    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    let parent: str = path_parent(path)
     if parent.len() > 0u64 {
         std.sys.Fs.make_dir_all(parent)?
     }

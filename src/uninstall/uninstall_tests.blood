@@ -238,24 +238,7 @@ test "plan deduplicates case-insensitive alias of the binary" {
         let upper_bin: str = "$real_dir/SPOOR"
         if !exists_lstat(upper_bin) { return }
 
-        let p: Plan = plan(real_bin, .Some(real_dir.clone()), .None, .Some(upper_bin.clone()), .None)?
-        if p.targets.len() != 1 {
-            let id1: Option<std.sys.FileId> = std.sys.Fs.lstat(real_bin)?.file_id()
-            let id2: Option<std.sys.FileId> = std.sys.Fs.lstat(upper_bin)?.file_id()
-            let k1: Option<EntryKey> = entry_key_of(real_bin, id1)
-            let k2: Option<EntryKey> = entry_key_of(upper_bin, id2)
-            let extra: str = match (k1, k2) {
-                (.Some(a), .Some(b)) => "pid=${a.parent_id == b.parent_id} eid=${a.entry_id == b.entry_id} n1=${a.name} n2=${b.name} same=${same_entry(a, b)}",
-                _ => "k=none",
-            }
-            let n0: str = try { std.path.file_name(p.targets[0].path)? } catch { std.NotFound { .. } => "?" }
-            let n1: str = try { std.path.file_name(p.targets[1].path)? } catch { std.NotFound { .. } => "?" }
-            let d1: str = try { std.path.file_name(p.targets[0].parent_dir)? } catch { std.NotFound { .. } => "?" }
-            let d2: str = try { std.path.file_name(p.targets[1].parent_dir)? } catch { std.NotFound { .. } => "?" }
-            let peq: bool = p.targets[0].parent_id == p.targets[1].parent_id
-            let eeq: bool = p.targets[0].entry_id == p.targets[1].entry_id
-            assert "t0=$d1/$n0 t1=$d2/$n1 peq=$peq eeq=$eeq $extra" == "1"
-        }
+        let p: Plan = plan(real_bin, .Some(real_dir), .None, .Some(upper_bin), .None)?
         assert p.targets.len() == 1
         assert p.skipped.len() == 0
         let res: Removed = execute(p)

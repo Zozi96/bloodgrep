@@ -95,6 +95,35 @@ priv fn join_native(dir: str, name: str) -> str {
     "$dir/$name"
 }
 
+priv fn path_file_name(path: str) -> str {
+    let b: [u8] = std.bytes.of_str(path)
+    if b.len == 0u64 { return "" }
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' || b[i] == '\\' {
+            return std.text.from_utf8_slice(b[i + 1u64..b.len]) ?? ""
+        }
+    }
+    path.clone()
+}
+
+priv fn path_parent(path: str) -> str {
+    let b: [u8] = std.bytes.of_str(path)
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' || b[i] == '\\' {
+            if i == 0u64 { return std.text.from_utf8_slice(b[0u64..1u64]) ?? "/" }
+            if std.os.target() is .Windows && i == 2u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+                return std.text.from_utf8_slice(b[0u64..3u64]) ?? path.clone()
+            }
+            return std.text.from_utf8_slice(b[0u64..i]) ?? ""
+        }
+    }
+    ""
+}
+
 priv fn inspect_dir(dir: str, mut state: Discovery) needs { std.sys.Fs } {
     if std.os.target() is .Windows {
         inspect(join_native(dir, "spoor.exe"), mut state)
@@ -139,8 +168,8 @@ pub fn plan(self_path: str, path_env: Option<str>, home_dir: Option<str>, invoke
         self_entry: self_entry,
     }
     if invoked_as is .Some(arg0) && (arg0.contains("/") || arg0.contains("\\")) {
-        let arg0_opt: Option<str> = try { .Some(std.path.file_name(arg0)?) } catch { std.NotFound { .. } => .None }
-        if arg0_opt is .Some(arg0_name) && is_binary_name(arg0_name) {
+        let arg0_name: str = path_file_name(arg0)
+        if arg0_name.len() > 0u64 && is_binary_name(arg0_name) {
             inspect(arg0, mut state)
         }
     }
@@ -307,8 +336,9 @@ priv fn inspect(raw_path: str, mut state: Discovery) needs { std.sys.Fs } {
 }
 
 priv fn entry_key_of(raw_path: str, entry_id: Option<std.sys.FileId>) -> Option<EntryKey> needs { std.sys.Fs } {
-    let name: str = try { std.path.file_name(raw_path)? } catch { std.NotFound { .. } => return .None }
-    let raw_parent: str = try { std.path.parent(raw_path)? } catch { std.NotFound { .. } => return .None }
+    let name: str = path_file_name(raw_path)
+    if name.len() == 0u64 { return .None }
+    let raw_parent: str = path_parent(raw_path)
     let parent: str = if raw_parent.len() == 0 { "." } else { raw_parent }
     let resolved_parent: str = try { std.sys.Fs.resolve(parent)? } catch { std.sys.IoError { .. } => return .None }
     let parent_st: std.sys.Stat = try {

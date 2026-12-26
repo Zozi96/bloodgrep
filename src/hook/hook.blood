@@ -584,8 +584,22 @@ priv fn target_dir_of(path: str) -> str needs { std.sys.Fs } {
             spoor.index.resolved(path) ?? path.clone()
         },
         .Some(_) => {
-            let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
-            let p: str = if parent.len() == 0u64 { "." } else { parent }
+            let b: [u8] = std.bytes.of_str(path)
+            let p: str = "."
+            let i: u64 = b.len
+            while i > 0u64 {
+                i -= 1u64
+                if b[i] == '/' || b[i] == '\\' {
+                    p = if i == 0u64 {
+                        std.text.from_utf8_slice(b[0u64..1u64]) ?? "/"
+                    } else if std.os.target() is .Windows && i == 2u64 && std.text.is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+                        std.text.from_utf8_slice(b[0u64..3u64]) ?? "."
+                    } else {
+                        std.text.from_utf8_slice(b[0u64..i]) ?? "."
+                    }
+                    break
+                }
+            }
             spoor.index.resolved(p) ?? p
         },
         .None => path.clone(),

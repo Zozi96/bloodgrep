@@ -1,7 +1,7 @@
 # 0008: The safety net: roadmap for v0.4 to v0.6
 
-- **Status:** Proposed
-- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Date:** 2026-12-25, accepted 2026-12-26
 - **Extends:** [0006-v03-architecture-and-roadmap.md](0006-v03-architecture-and-roadmap.md), [0007-hooks-that-do-not-decide.md](0007-hooks-that-do-not-decide.md)
 
 > **Reopened / superseded prior decisions**
@@ -25,7 +25,7 @@ One small Python repository, where the same function is also named in a dotted-p
 | Imported file deleted | The import | The dotted paths in a string, a mock and the YAML |
 | Script deleted | Nothing found | The CI job that runs it |
 
-- The first row contradicts the README. Both the CLI (`src/cli/changes.blood`) and MCP (`src/mcp/worker.blood`) take only deleted files from the **Journal**. `--mode symbols` does report the function as deleted, but that never reaches `dangling`. With `--removed-def charge_card` the import and the call are found.
+- The first row contradicts the README. Both the CLI (`src/cli/changes.blood`) and MCP (`src/mcp/worker.blood`) take only deleted files from the **Journal**. `--mode symbols` does report the function as deleted, but that never reaches `dangling`. With `--removed-def charge_card` the import and the call are found. Fixed after v0.3.1 ([#25](https://github.com/Zozi96/spoor/issues/25)).
 - Strings and comments are skipped by design, which also hides the TypeScript file. The YAML and the Markdown page are not reported even with `--removed-def`.
 - The note before an edit does better: it named 6 other files, the YAML and the page included. But it comes before the change, and `sed -i` and `git mv` get no note.
 
@@ -105,17 +105,19 @@ Left out: knowing that an HTTP route, a queue or a package ties two repositories
 
 ### v0.4: see it
 
+Tracked in [#24](https://github.com/Zozi96/spoor/issues/24).
+
 Before the gate, because they are worth it either way:
 
-1. Feed removed and renamed **Definitions** from the **Journal** into `dangling`, in CLI and MCP, with a test that renames without `--removed-def`.
-2. Run the gate.
+1. Feed removed and renamed **Definitions** from the **Journal** into `dangling`, in CLI and MCP, with a test that renames without `--removed-def` ([#25](https://github.com/Zozi96/spoor/issues/25)): **done**.
+2. Run the gate ([#26](https://github.com/Zozi96/spoor/issues/26)).
 3. Windows trial on Blood 0.0.23, whose Windows x64 build is experimental: **done, nothing published**. spoor builds and runs; search, index, daemon, symbols, references and `explore` work. Still failing on 2026-12-25: 29 of 272 unit tests (`uninstall` 12, `cli` 5, `hook` 4, `index` 3, `search` 2, and one each in `daemon`, `explain` and `files`) and four suites (MCP server, session memory, integrations, command line). The workflow was removed afterwards; commit `6c530ae` has it.
 
 After the gate:
 
-4. Mentions in strings, configuration, documentation and other languages, as a separate group with its own **Budget**.
-5. A moved file is one change with an old and a new path, not a deletion.
-6. Linked repositories (§5). They come last because they need items 1, 4 and 5: today `dangling` skips strings and configuration, which is where a name from another repository usually is.
+4. Mentions in strings, configuration, documentation and other languages, as a separate group with its own **Budget** ([#27](https://github.com/Zozi96/spoor/issues/27)).
+5. A moved file is one change with an old and a new path, not a deletion ([#28](https://github.com/Zozi96/spoor/issues/28)).
+6. Linked repositories (§5, [#29](https://github.com/Zozi96/spoor/issues/29)). They come last because they need items 1, 4 and 5: today `dangling` skips strings and configuration, which is where a name from another repository usually is.
 
 **Done when** the three rows of the table above are caught, and spoor finds at least 95% of the places that `leftovers.py` finds, on the same 30 tasks. For linked repositories: with `api`, `web` (TypeScript) and `infra` (YAML), renaming a function in `api` lists the line in each of the other two, writes nothing in them, and lists neither after `spoor unlink`.
 

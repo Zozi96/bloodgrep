@@ -95,7 +95,7 @@ Before the gate, because they are worth it either way:
 
 1. Feed removed and renamed **Definitions** from the **Journal** into `dangling`, in CLI and MCP, with a test that renames without `--removed-def`.
 2. Run the gate.
-3. Windows trial on Blood 0.0.23, whose Windows x64 build is experimental: `.github/workflows/windows-trial.yml` builds and tests on a Windows runner. Nothing is published. It ends in a list of what fails.
+3. Windows trial on Blood 0.0.23, whose Windows x64 build is experimental: **done, nothing published**. spoor builds and runs; search, index, daemon, symbols, references and `explore` work. Still failing on 2026-12-25: 29 of 272 unit tests (`uninstall` 12, `cli` 5, `hook` 4, `index` 3, `search` 2, and one each in `daemon`, `explain` and `files`) and four suites (MCP server, session memory, integrations, command line). The workflow was removed afterwards; commit `6c530ae` has it.
 
 After the gate:
 
@@ -116,7 +116,7 @@ After the gate:
 
 1. `leftovers.py` with and without spoor, published with cost and time, whatever it says. The aim is half the leftovers or fewer.
 2. The comparisons still missing: Claude Code with its language server plugin, Serena, `codebase-memory-mcp` and Semble.
-3. Windows as a beta, if the trial left nothing serious open.
+3. Windows as a beta, once what the trial found is fixed and CI covers it.
 4. A first page that shows one leftover being caught, and an install that ends with a finding in the user's own repository.
 
 **Done when** someone who does not know the project can see it catch something within five minutes of installing.

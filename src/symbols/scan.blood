@@ -198,6 +198,40 @@ priv fn past_group_in(c: [u8], from: u64) -> u64 {
     from
 }
 
+/// Which of `names` are in `d` as whole words, in one pass however many there are.
+pub fn named_in(d: [u8], names: Set<str>) -> Vec<str> {
+    // By first byte, a bit for each length that a name has.
+    let lengths: Vec<u64> = []
+    for _i in 0..256 { lengths.push(0) }
+    let out: Vec<str> = []
+    for name in names.items_view() {
+        let b: [u8] = std.bytes.of_str(name)
+        if b.len == 0 { continue }
+        let plain: bool = true
+        for c in b { if !is_name(c) { plain = false } }
+        if plain {
+            lengths[b[0].to_u64()] |= 1 << std.num.min(b.len, 63)
+        } else if mentions(d, name) {
+            out.push(name.clone())
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < d.len {
+        if !is_name(d[i]) { i += 1; continue }
+        let from: u64 = i
+        while i < d.len && is_name(d[i]) { i += 1 }
+        if lengths[d[from].to_u64()] & 1 << std.num.min(i - from, 63) == 0 { continue }
+        let word: str = std.text.from_utf8_slice(d[from..i]) ?? continue
+        if names.contains(word) && seen.insert(word.clone()) { out.push(word) }
+    }
+    out.sort()
+    out
+}
+
+/// Is `d[from..to]` a whole word?
+pub fn whole_word(d: [u8], from: u64, to: u64) -> bool { is_whole(d, from, to, false) }
+
 /// Whether `name` is in `d` as a whole word.
 pub fn mentions(d: [u8], name: str) -> bool {
     let needle: Vec<u8> = std.bytes.of_str(name)

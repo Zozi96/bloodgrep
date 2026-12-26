@@ -170,3 +170,11 @@ class Worker {
     assert cals.len() == 1 && cals[0] == "send:1"
 }
 
+
+test "named_in finds whole words of many names in one pass" {
+    let names: Set<str> = Set.new()
+    for n in ["pay", "valid?", "total", "año", "x"] { let _ = names.insert(n.clone()) }
+    assert named_in(std.bytes.of_str("pay_now(total) + repay; año"), names) == ["año", "total"]
+    assert named_in(std.bytes.of_str("a.valid? && x"), names) == ["valid?", "x"]
+    assert named_in(std.bytes.of_str(""), names).len() == 0
+}

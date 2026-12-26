@@ -1011,7 +1011,7 @@ priv fn actor_set_aside(
     let .Some(idx) = find_repo_idx(repos, canon) else { return }
     let .Some(r) = take_repo_at(mut repos, idx) else { return }
     r.drain_watcher(cache)
-    kept.insert(canon.clone(), r.journal.set_aside(spoor.index.wall_ms()))
+    kept.insert(canon.clone(), r.set_aside(spoor.index.wall_ms()))
     cache.invalidate_repo(r.repo_id)
     RepoState.close(move r)
 }
@@ -1051,7 +1051,7 @@ priv fn actor_maintain(
             .Ok(r) => {
                 if !r.base_still_valid() {
                     r.drain_watcher(cache)
-                    kept.insert(r.root.clone(), r.journal.set_aside(wall))
+                    kept.insert(r.root.clone(), r.set_aside(wall))
                     cache.invalidate_repo(r.repo_id)
                     RepoState.close(move r)
                     continue

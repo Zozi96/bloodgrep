@@ -40,6 +40,8 @@ pub struct Journal {
     pub changes: Map<str, u64>,
     /// Path in the repo and its full change entry (added, modified, or deleted).
     pub entries: Map<str, ChangeEntry> = Map.new(),
+    /// While it is set aside, the **Definitions** that these files had before they changed.
+    pub defs: Vec<spoor.graph.DiffDefSnap> = [],
 }
 
 /// Begin to note changes at `now`, going on from the journal of `before` the
@@ -60,6 +62,14 @@ pub fn Journal.start(before: Option<Journal>, now: u64) -> Journal {
 pub fn Journal.set_aside(j: Journal, now: u64) -> Journal {
     let out: Journal = j.clone()
     out.closed_ms = now
+    out
+}
+
+/// `now`, the **Definitions** of a repo as they are, with those of the files in
+/// this journal put back to what they were before they changed.
+pub fn Journal.defs_before(j: Journal, now: Vec<spoor.graph.DiffDefSnap>) -> Vec<spoor.graph.DiffDefSnap> {
+    let out: Vec<spoor.graph.DiffDefSnap> = j.defs.clone()
+    for d in now { if j.entries.lookup(d.file) is .None { out.push(d.clone()) } }
     out
 }
 

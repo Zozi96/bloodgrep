@@ -1,0 +1,124 @@
+namespace spoor.changes
+
+// One runner for `changes --mode dangling` and `workspace_changes(mode="dangling")`,
+// so that the CLI and MCP cannot drift apart.
+
+pub struct DanglingRequest {
+    pub version: str,
+    pub root: str = ".",
+    /// Epoch milliseconds, 0 for all that the daemon saw.
+    pub since_ms: u64 = 0,
+    pub deleted: Vec<str> = [],
+    pub removed_defs: Vec<str> = [],
+    pub budget: u64 = 2000,
+    pub no_daemon: bool = false,
+}
+
+priv const NOTHING_GONE: str = "no deleted files or removed definitions supplied or recorded"
+
+/// Dangling References to what `req` names, or, if it names nothing, to the
+/// files and **Definitions** that the daemon saw go away.
+pub fn dangling(req: DanglingRequest) -> ChangesResult needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
+    let deleted: Vec<str> = req.deleted.clone()
+    let gone: spoor.graph.GoneDefs = spoor.graph.GoneDefs {}
+    let source: str = "scan"
+    let complete: bool = true
+    let notes: Vec<str> = []
+    let repo: Option<(str, str)> = if req.no_daemon { .None } else { spoor.index.find_index_root(req.root) }
+    if repo is .Some((repo_root, rel_prefix)) {
+        let _ = spoor.daemon.ensure_running(req.version, .None)
+        if req.deleted.len() == 0u64 {
+            if move spoor.daemon.try_changes(req.version, repo_root, req.since_ms) is .Ok(resp) {
+                source = "daemon"
+                for e in resp.entries {
+                    if e.kind == .Deleted && in_scope(e.rel, rel_prefix) { deleted.push(spoor.index.strip_rel_prefix(e.rel, rel_prefix)) }
+                }
+                if req.removed_defs.len() == 0u64 {
+                    complete = !resp.truncated && resp.watched.watch != 0u64
+                    if !complete { notes.push("history before ${resp.since_ms} ms may be incomplete") }
+                    match gone_in(req.version, repo_root, rel_prefix, req.since_ms) {
+                        .Ok(g) => { gone = g },
+                        .Err(why) => {
+                            complete = false
+                            notes.push("removed definitions are not known: $why")
+                        },
+                    }
+                }
+            }
+        }
+    }
+    if left_out(gone).len() > 0u64 { notes.push(left_out(gone)) }
+    if deleted.len() == 0u64 && req.removed_defs.len() == 0u64 && gone.defs.len() == 0u64 {
+        return ChangesResult {
+            mode: "dangling",
+            source: source.clone(),
+            began_ms: 0u64,
+            since_ms: req.since_ms,
+            complete: complete && source == "daemon",
+            note: std.text.join(led_by(NOTHING_GONE, notes), "; "),
+        }
+    }
+    if gone.defs.len() > 0u64 {
+        let names: Vec<str> = []
+        for g in gone.defs { names.push(g.name.clone()) }
+        notes = led_by("removed definitions: ${some_names(names)}", notes)
+    }
+    let candidates: Vec<(str, Vec<u8>)> = []
+    let listed: bool = false
+    if repo is .Some((repo_root, rel_prefix)) {
+        if move spoor.daemon.try_list_files(req.version, repo_root, false) is .Ok(resp) {
+            listed = true
+            source = "daemon"
+            // Read here: the daemon would send the files one by one, which took most of the time.
+            for f in resp.files {
+                if in_scope(f.rel, rel_prefix) {
+                    add_text(mut candidates, spoor.index.strip_rel_prefix(f.rel, rel_prefix), if repo_root == "/" { "/${f.rel}" } else { "$repo_root/${f.rel}" })
+                }
+            }
+        }
+    }
+    if !listed {
+        for w in spoor.files.walked_parallel(req.root, spoor.files.Filters {}) { add_text(mut candidates, w.rel.clone(), w.abspath.clone()) }
+    }
+    let res: ChangesResult = find_dangling(req.root, deleted, req.removed_defs, gone.defs, candidates, req.budget)
+    res.source = source
+    res.since_ms = req.since_ms
+    res.complete = complete
+    if res.note.len() > 0u64 { notes.push(res.note.clone()) }
+    res.note = std.text.join(notes, "; ")
+    res
+}
+
+priv fn led_by(first: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [first.clone()]
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+priv fn in_scope(rel: str, rel_prefix: str) -> bool { rel_prefix.len() == 0u64 || rel.starts_with("$rel_prefix/") }
+
+priv fn add_text(mut out: Vec<(str, Vec<u8>)>, rel: str, path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+        if !spoor.files.is_binary(bytes.view_of()) { out.push((rel.clone(), move bytes)) }
+    }
+}
+
+/// The **Definitions** that went away anywhere in the repo, with homes as seen from `rel_prefix`:
+/// a folder can still use what another one lost.
+priv fn gone_in(version: str, repo_root: str, rel_prefix: str, since_ms: u64) -> std.Result<spoor.graph.GoneDefs, str> needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys } {
+    let req: spoor.daemon.GraphRequest = spoor.daemon.GraphRequest { repo_root: repo_root.clone(), mode: "gone_defs", param_u64: since_ms }
+    let resp: spoor.daemon.GraphResponse = match spoor.daemon.try_graph(version, req) {
+        .Ok(r) => r,
+        .Err(why) => return .Err(why),
+    }
+    if !resp.ok { return .Err(resp.body) }
+    let .Some(all) = spoor.graph.gone_from_json(resp.body) else { return .Err("the daemon sent something else") }
+    for i in 0u64..all.defs.len() {
+        let g: spoor.graph.GoneDef = all.defs[i].clone()
+        let homes: Vec<str> = []
+        for h in g.homes { homes.push(if in_scope(h, rel_prefix) { spoor.index.strip_rel_prefix(h, rel_prefix) } else { "../$h" }) }
+        g.homes = homes
+        all.defs[i] = move g
+    }
+    .Ok(all)
+}

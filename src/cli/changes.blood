@@ -80,7 +80,9 @@ pub fn changes(args: Vec<str>, version: str) -> u8 needs { std.sys.Host, std.os.
             .Err(why) => { complain("spoor changes: $why"); 1u8 },
         }
     }
-    let res: spoor.changes.ChangesResult = run_dangling_mode(root, since_ms, deleted, removed_defs, budget, no_daemon, version)
+    let res: spoor.changes.ChangesResult = spoor.changes.dangling(spoor.changes.DanglingRequest {
+        version: version.clone(), root: root, since_ms: since_ms, deleted: deleted, removed_defs: removed_defs, budget: budget, no_daemon: no_daemon,
+    })
     put_out(spoor.changes.render_changes(res, json), [])
     if res.dangling.len() > 0u64 { 0u8 } else { 1u8 }
 }
@@ -114,88 +116,4 @@ priv fn run_files_mode(root: str, since_ms: u64, budget: u64, no_daemon: bool, v
         complete: false,
         note: "no running daemon/index for $root; run `spoor index` to track workspace changes",
     }
-}
-
-priv fn run_dangling_mode(
-    root: str,
-    since_ms: u64,
-    explicit_deleted: Vec<str>,
-    removed_defs: Vec<str>,
-    budget: u64,
-    no_daemon: bool,
-    version: str,
-) -> spoor.changes.ChangesResult needs { std.sys.Host, std.os.Libc, spoor.daemon.SockTimeoutSys, std.tasks.Tasks } {
-    let deleted_rels: Vec<str> = explicit_deleted.clone()
-    let source: str = "scan"
-    let daemon_info: Option<(spoor.daemon.DaemonInfo, str, str)> = .None
-    if !no_daemon {
-        if spoor.index.find_index_root(root) is .Some((repo_root, rel_prefix)) {
-            let _ = spoor.daemon.ensure_running(version, .None)
-            if deleted_rels.len() == 0u64 {
-                if move spoor.daemon.try_changes(version, repo_root, since_ms) is .Ok(resp) {
-                    let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
-                    for e in resp.entries {
-                        if e.kind != .Deleted { continue }
-                        let rel: str = if prefix_slash.len() > 0u64 {
-                            if !e.rel.starts_with(prefix_slash) { continue }
-                            spoor.index.strip_rel_prefix(e.rel, rel_prefix)
-                        } else {
-                            e.rel.clone()
-                        }
-                        deleted_rels.push(rel)
-                    }
-                    source = "daemon"
-                }
-            }
-            if spoor.daemon.read_info(spoor.daemon.runtime_dir()) is .Some(info) && info.version == version {
-                daemon_info = .Some((info, repo_root, rel_prefix))
-            }
-        }
-    }
-    if deleted_rels.len() == 0u64 && removed_defs.len() == 0u64 {
-        return spoor.changes.ChangesResult {
-            mode: "dangling",
-            source: source.clone(),
-            began_ms: 0u64,
-            since_ms: since_ms,
-            complete: source == "daemon",
-            note: "no deleted files or removed definitions supplied or recorded",
-        }
-    }
-    let candidates: Vec<(str, Vec<u8>)> = []
-    let loaded_via_daemon: bool = false
-    if daemon_info is .Some((info, repo_root, rel_prefix)) {
-        if move spoor.daemon.try_list_files(version, repo_root, false) is .Ok(resp) {
-            let prefix_slash: str = if rel_prefix.len() > 0u64 { "$rel_prefix/" } else { "" }
-            for lf in resp.files {
-                let rel: str = if prefix_slash.len() > 0u64 {
-                    if !lf.rel.starts_with(prefix_slash) { continue }
-                    spoor.index.strip_rel_prefix(lf.rel, rel_prefix)
-                } else {
-                    lf.rel.clone()
-                }
-                if move spoor.daemon.try_read_file_with(info, repo_root, lf.rel) is .Ok(rf) {
-                    if rf.exists && !spoor.files.is_binary(rf.bytes.view_of()) {
-                        candidates.push((rel, move rf.bytes))
-                    }
-                }
-            }
-            loaded_via_daemon = true
-            source = "daemon"
-        }
-    }
-    if !loaded_via_daemon {
-        let walked: Vec<spoor.files.WalkRow> = spoor.files.walked_parallel(root, spoor.files.Filters {})
-        for w in walked {
-            if (try std.sys.Fs.read(w.abspath)) is .Ok(bytes) {
-                if !spoor.files.is_binary(bytes.view_of()) {
-                    candidates.push((w.rel.clone(), move bytes))
-                }
-            }
-        }
-    }
-    let res: spoor.changes.ChangesResult = spoor.changes.find_dangling_refs(root, deleted_rels, removed_defs, candidates, budget)
-    res.source = source
-    res.since_ms = since_ms
-    res
 }

@@ -343,6 +343,19 @@ pub fn find_dangling_refs(
     candidate_files: Vec<(str, Vec<u8>)>,
     budget_tokens: u64,
 ) -> ChangesResult {
+    find_dangling(repo_root, deleted_rels, removed_defs, [], candidate_files, budget_tokens)
+}
+
+/// `find_dangling_refs`, and the **Definitions** that spoor itself saw go away. Whoever names one in
+/// `removed_defs` gets every use of that name in code; for those in `gone`, only what can mean them.
+pub fn find_dangling(
+    repo_root: str,
+    deleted_rels: Vec<str>,
+    removed_defs: Vec<str>,
+    gone: Vec<spoor.graph.GoneDef>,
+    candidate_files: Vec<(str, Vec<u8>)>,
+    budget_tokens: u64,
+) -> ChangesResult {
     let deleted_set: Set<str> = Set.new()
     let targets: Vec<DeletedTarget> = []
     for d in deleted_rels {
@@ -360,6 +373,11 @@ pub fn find_dangling_refs(
             defs.push(name.clone())
         }
     }
+    let gone_by: Map<str, spoor.graph.GoneDef> = Map.new()
+    let gone_names: Set<str> = Set.new()
+    for g in gone {
+        if g.name.len() > 0u64 && !def_set.contains(g.name) && gone_names.insert(g.name.clone()) { gone_by.insert(g.name.clone(), g.clone()) }
+    }
     let found: Vec<DanglingRef> = []
     let seen: Set<str> = Set.new()
     for (cand_raw, bytes) in candidate_files {
@@ -369,6 +387,7 @@ pub fn find_dangling_refs(
         let data: [u8] = bytes.view_of()
         if data.len == 0u64 || spoor.files.is_binary(data) { continue }
         let (lang, _) = spoor.symbols.language_of(cand, data)
+        let found_before: u64 = found.len()
 
         // 1. Deleted file references (imports, includes, requires, path strings).
         if targets.len() > 0u64 {
@@ -452,6 +471,30 @@ pub fn find_dangling_refs(
                             confidence: "name_match",
                         })
                     }
+                }
+            }
+        }
+
+        // 3. The same for what spoor saw go away, where the name can still mean it.
+        if gone_names.len() > 0u64 && lang != .None {
+            let names: Vec<str> = spoor.symbols.named_in(data, gone_names)
+            if names.len() == 0u64 { continue }
+            let (_, tags) = spoor.symbols.lex_of(data, lang)
+            // An import of a deleted file says it all; the names on that line add nothing.
+            let told: Set<u64> = Set.new()
+            for i in found_before..found.len() { if found[i].target_kind == "deleted_file" { let _ = told.insert(found[i].line) } }
+            for name in names {
+                let .Some(g) = gone_by.lookup(name) else { continue }
+                for hit in uses_of_gone(data, tags.view_of(), lang, g, g.homes.contains(cand)) {
+                    if told.contains(hit.line) { continue }
+                    found.push(DanglingRef {
+                        file: cand.clone(),
+                        line: hit.line,
+                        target: name.clone(),
+                        target_kind: "removed_definition",
+                        snippet: clip_snippet(line_around(data, hit.from), 0u64, line_around(data, hit.from).len),
+                        confidence: "name_match",
+                    })
                 }
             }
         }

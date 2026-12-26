@@ -1,0 +1,129 @@
+namespace spoor.changes
+
+// Which uses of a name can mean a **Definition** that went away. It is a guess
+// from the text: better to miss an odd one than to list every variable that
+// happens to have the name of a removed method.
+
+/// The uses in `d`, one for each line, that can mean `g`. `home` is whether this file defined it.
+priv fn uses_of_gone(d: [u8], tags: [u8], lang: spoor.symbols.Language, g: spoor.graph.GoneDef, home: bool) -> Vec<spoor.symbols.RefHit> {
+    if !speaks(lang, g) { return [] }
+    let refs: spoor.symbols.FileRefs = spoor.symbols.analyze_file(d, lang, g.name, false)
+    // A file that imports the name from somewhere else means that one, and
+    // one that imports or calls it does not use it for a variable.
+    let ours: bool = home || g.telling
+    let foreign: bool = false
+    for hit in refs.hits {
+        if hit.kind == .Import {
+            let line: [u8] = line_around(d, hit.from)
+            if !home && imports_from_elsewhere(line, g) { foreign = true } else { ours = true }
+        } else if hit.kind == .Call {
+            if !after_access(d, hit.from) { ours = true }
+        }
+    }
+    let out: Vec<spoor.symbols.RefHit> = []
+    for hit in refs.hits {
+        let counts: bool = match hit.kind {
+            .Import => g.bare && !foreign,
+            // `total = cart.total()` defines a variable and uses the member.
+            .Definition => g.dotted && uses_in_line(d, tags, hit, g.name).1,
+            .Call | .Reference => {
+                let (bare, dotted) = uses_in_line(d, tags, hit, g.name)
+                dotted && g.dotted
+                    || bare && g.bare && !foreign && (hit.kind == .Call || ours)
+                    // `f()` for `this.f()`
+                    || bare && !g.bare && home && hit.kind == .Call
+            },
+            _ => false,
+        }
+        if counts { out.push(hit.clone()) }
+    }
+    out
+}
+
+/// Can code in `lang` call what the homes of `g` defined? If not, the name is a mention at most.
+/// Tier 2 gets the benefit of the doubt: Vue and Svelte are in it, and call TypeScript.
+priv fn speaks(lang: spoor.symbols.Language, g: spoor.graph.GoneDef) -> bool {
+    if !lang.solid() { return true }
+    for home in g.homes {
+        let (from, _) = spoor.symbols.language_of(home, [])
+        if !from.solid() || from == lang || family_of(from) > 0u8 && family_of(from) == family_of(lang) { return true }
+    }
+    false
+}
+
+/// Languages that call each other directly, by number, or 0.
+priv fn family_of(lang: spoor.symbols.Language) -> u8 {
+    match lang {
+        .C | .Cpp | .Swift => 1u8,
+        .Java | .Kotlin => 2u8,
+        _ => 0u8,
+    }
+}
+
+priv fn line_around(d: [u8], pos: u64) -> [u8] {
+    let from: u64 = pos
+    while from > 0u64 && d[from - 1u64] != '\n' { from -= 1u64 }
+    d[from..std.bytes.find_byte(d, pos, d.len, '\n')]
+}
+
+/// Is the name at `pos` that of a member: `x.name`, `x?.name`, `x->name` or `x::name`?
+priv fn after_access(d: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return false }
+    if d[pos - 1u64] == '.' { return !(pos >= 2u64 && d[pos - 2u64] == '.') }
+    pos >= 2u64 && (d[pos - 2u64] == '-' && d[pos - 1u64] == '>' || d[pos - 2u64] == ':' && d[pos - 1u64] == ':')
+}
+
+/// Whether the code in the line of `hit` has `name` by itself, and as a member.
+priv fn uses_in_line(d: [u8], tags: [u8], hit: spoor.symbols.RefHit, name: str) -> (bool, bool) {
+    let needle: Vec<u8> = std.bytes.of_str(name)
+    let from: u64 = hit.from
+    while from > 0u64 && d[from - 1u64] != '\n' { from -= 1u64 }
+    let to: u64 = std.bytes.find_byte(d, hit.from, d.len, '\n')
+    let bare: bool = false
+    let dotted: bool = false
+    let at: u64 = from
+    while at < to {
+        let pos: u64 = std.bytes.find(d, at, to, needle.view_of())
+        if pos >= to { break }
+        at = pos + 1u64
+        if tags[pos] != spoor.symbols.LEX_CODE || !spoor.symbols.whole_word(d, pos, pos + needle.len()) { continue }
+        if after_access(d, pos) { dotted = true } else if pos == 0u64 || d[pos - 1u64] != '$' { bare = true }
+    }
+    (bare, dotted)
+}
+
+/// Does this one-line import name another module than the homes of `g`? One
+/// that spans lines, or has only a relative dot, gets the benefit of the doubt.
+priv fn imports_from_elsewhere(line: [u8], g: spoor.graph.GoneDef) -> bool {
+    let has_module: bool = false
+    for word in ["from", "import", "use", "require", "using"] { if holds_word(line, word) { has_module = true } }
+    if !has_module { return false }
+    for near in ["from . ", "from .. ", "from ... ", "'.'", "\".\"", "'./'", "\"./\"", "'..'", "\"..\"", "'./index", "\"./index"] {
+        if std.bytes.find(line, 0u64, line.len, std.bytes.of_str(near)) < line.len { return false }
+    }
+    for home in g.homes {
+        for part in strip_ext(home).split("/") {
+            // `use crate::` and `from app import` both reach the file through a folder.
+            if part.len() > 0u64 && part != g.name && holds_word(line, part) { return false }
+        }
+    }
+    !holds_word(line, "crate") && !holds_word(line, "super") && !holds_word(line, "self")
+}
+
+priv fn holds_word(line: [u8], word: str) -> bool { spoor.symbols.mentions(line, word) }
+
+/// What was left out of `gone`, in words, or "".
+priv fn left_out(gone: spoor.graph.GoneDefs) -> str {
+    let said: Vec<str> = []
+    if gone.elsewhere.len() > 0u64 { said.push("still defined elsewhere: ${some_names(gone.elsewhere)}") }
+    if gone.common.len() > 0u64 { said.push("too common a name: ${some_names(gone.common)}") }
+    if said.len() == 0u64 { return "" }
+    "not looked for unless named as a removed definition: ${std.text.join(said, "; ")}"
+}
+
+priv fn some_names(names: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    for n in names { if shown.len() < 5u64 { shown.push(n.clone()) } }
+    let more: u64 = names.len() - shown.len()
+    if more > 0u64 { "${std.text.join(shown, ", ")} (+$more)" } else { std.text.join(shown, ", ") }
+}

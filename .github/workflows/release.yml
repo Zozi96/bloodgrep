@@ -150,6 +150,7 @@ jobs:
           python3 tests/test_symbols.py ./spoor
           python3 tests/test_refs.py ./spoor
           python3 tests/test_explore.py ./spoor
+          python3 tests/test_dangling.py ./spoor
           # Not tried on macOS yet, where file events arrive in another way.
           if [ "$(uname)" = Linux ]; then python3 tests/test_session.py ./spoor; fi
           sh tests/test_install.sh ./spoor

@@ -14,7 +14,7 @@ annotated tools:
 | `find_files` | read-only, idempotent | File names, paths, globs and types, straight from daemon memory (`spoor.files/v1` with `json: true`) |
 | `read_code` | read-only, idempotent | One definition, a line window or an outline of a file, with content hashes (`spoor.read/v1`) |
 | `graph` | read-only, idempotent | Symbols and the code graph, by `mode`: `explore`, `def`, `refs`, `callers`, `callees`, `impact`, `call_path`, `file_deps`, `dead_code`, `arch_map` |
-| `workspace_changes` | read-only, idempotent | What changed, by `mode`: `files`, `symbols`, or `dangling` references (`spoor.changes/v1`) |
+| `workspace_changes` | read-only, idempotent | What changed, by `mode`: `files`, `symbols`, or `dangling` references to what was deleted, renamed or removed (`spoor.changes/v1`) |
 | `edit_code` | destructive | Rename, replace, edit or insert (`op`); edits of several files are a dry-run diff first |
 | `index_manage` | destructive, idempotent | The index, by `action`: `status`, `build` or `drop` (60 s minimum timeout) |
 

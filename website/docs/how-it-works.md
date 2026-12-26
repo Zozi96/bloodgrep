@@ -96,11 +96,13 @@ One daemon per user serves all attached repos:
   or the OS user cache/runtime dir) is `0700`; `daemon.info` is `0600` and
   holds the loopback TCP port (`127.0.0.1`, ephemeral) and a 256-bit random
   token. Every RPC validates the token in constant time.
-- **Freshness with 0 ms lag**: each attached repo has a filesystem watcher.
-  Every search first drains queued watch events synchronously, so an edit
-  made a millisecond ago is already reflected. Directory renames and moves
-  trigger a reconcile. Dirty overlays auto-persist to `delta.bgi` after
-  2 s or 100 edits, and on detach/shutdown.
+- **Live freshness**: each attached repo has a filesystem watcher.
+  Every search first drains queued watch events synchronously without
+  waiting: on Linux (`inotify`) an edit is visible on the next query,
+  while on macOS (`FSEvents`) the OS can deliver events shortly after
+  the write. Directory renames and moves trigger a reconcile. Dirty
+  overlays auto-persist to `delta.bgi` after 2 s or 100 edits, and on
+  detach/shutdown.
 - **Shared cache**: a 16-shard LRU cache of file contents (default
   256 MiB, `--cache-mb` / `SPOOR_CACHE_MB`) is shared across repos, so
   repeat searches often never touch disk.

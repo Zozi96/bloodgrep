@@ -593,7 +593,7 @@ def test_hooks_all_agents_and_threshold(bin_path):
             if node_bin:
                 oc_js = ROOT / "integrations/opencode/index.js"
                 script = f"""
-import plugin from {json.dumps(str(oc_js.resolve()))};
+import plugin from {json.dumps(oc_js.resolve().as_uri())};
 const dir = {json.dumps(str(small))};
 const noted = {json.dumps(str(noted))};
 const must = (ok, what) => {{ if (!ok) {{ console.error("FAILED", what); process.exit(2); }} }};

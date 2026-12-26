@@ -764,16 +764,24 @@ represent raw scanner output:
 
 | # | Task | `rg -n` | `walk-unlim` | `spoor 0.2.0` agent tool(s) |
 |---|---|---|---|---|
-| 1 | Django `def QuerySet` | 67,748 t (P, 116.6 ms) | 43,372 t (P, 14.7 ms) | `spoor search --json`: 1,968 t (P, 14.9 ms) · `spoor def`: **69 t** (P, 21.1 ms) |
-| 2 | Django `def get_wsgi_application` | 593 t (P, 101.6 ms) | 492 t (P, 5.7 ms) | `spoor def`: **72 t** (P, 6.6 ms) |
-| 3 | Django `def parse_datetime` | 570 t (P, 88.6 ms) | 498 t (P, 10.7 ms) | `spoor search --json`: 1,074 t (P, 6.3 ms) · `spoor def`: **72 t** (P, 11.8 ms) |
-| 4 | Django `explore QuerySet` | 67,748 t (P, 104.9 ms) | 43,372 t (P, 19.0 ms) | `spoor explore`: **503 t** (P, 38.9 ms) |
-| 5 | Django `callers get_response` | 8,944 t (P, 78.8 ms) | 5,645 t (P, 9.0 ms) | `spoor callers`: **1,040 t** (P, 15.6 ms) |
+| 1 | Django `def QuerySet` | 52,668 t (P, 116.6 ms) | 43,372 t (P, 14.7 ms) | `spoor search --json`: 1,968 t (P, 14.9 ms) · `spoor def`: **69 t** (P, 21.1 ms) |
+| 2 | Django `def get_wsgi_application` | 450 t (P, 101.6 ms) | 492 t (P, 5.7 ms) | `spoor def`: **72 t** (P, 6.6 ms) |
+| 3 | Django `def parse_datetime` | 440 t (P, 88.6 ms) | 498 t (P, 10.7 ms) | `spoor search --json`: 1,074 t (P, 6.3 ms) · `spoor def`: **72 t** (P, 11.8 ms) |
+| 4 | Django `explore QuerySet` | 52,668 t (P, 104.9 ms) | 43,372 t (P, 19.0 ms) | `spoor explore`: **503 t** (P, 38.9 ms) |
+| 5 | Django `callers get_response` | 6,935 t (P, 78.8 ms) | 5,645 t (P, 9.0 ms) | `spoor callers`: **1,040 t** (P, 15.6 ms) |
 | 6 | Django near-miss `getResponce` | 0 t (**F**, 74.2 ms) | 30 t (**F**, 377.7 ms) | `spoor search --json`: **209 t** (**P**, 383.1 ms) |
-| 7 | Django text `SILENCED_SYSTEM_CHECKS` | 366 t (P, 91.4 ms) | 400 t (P, 5.3 ms) | `spoor search --json`: 809 t (P, 5.0 ms) |
-| 8 | Django 3-query batch (`QuerySet`, `get_wsgi_application`, `parse_datetime`) | 68,910 t / 3 calls (P, 228.8 ms) | — | `spoor search --also`: **1,941 t / 1 call** (P, 17.2 ms) |
-| 9 | Django session repeat (`QuerySet`) | 67,748 t (P, 79.3 ms) | — | MCP turn 1: 1,968 t (P, 21.9 ms) · turn 2 (`seen=refs`): 1,976 t (P, 11.3 ms; `in_context_matches > 0`, refilled budget with new files) |
+| 7 | Django text `SILENCED_SYSTEM_CHECKS` | 282 t (P, 91.4 ms) | 400 t (P, 5.3 ms) | `spoor search --json`: 809 t (P, 5.0 ms) |
+| 8 | Django 3-query batch (`QuerySet`, `get_wsgi_application`, `parse_datetime`) | 53,557 t / 3 calls (P, 228.8 ms) | — | `spoor search --also`: **1,941 t / 1 call** (P, 17.2 ms) |
+| 9 | Django session repeat (`QuerySet`) | 52,668 t (P, 79.3 ms) | — | MCP turn 1: 1,968 t (P, 21.9 ms) · turn 2 (`seen=refs`): 1,976 t (P, 11.3 ms; `in_context_matches > 0`, refilled budget with new files) |
 | 10 | `synth51k` survey `fn [a-z_]+_handler` | 23,228 t (P, 228.7 ms) | 27,343 t (P, 15.4 ms) | `spoor search --json`: **1,980 t** (P, 12.7 ms, ranked + rollup) |
+
+Correction (2026-12-25): the `rg -n` figures in this table were first
+published from a run that passed the corpus to ripgrep as an absolute
+path. ripgrep repeats that path on every output line, so the counts
+included the measuring machine's directory prefix and ran ~22–28% high.
+The figures above are the reproducible ones, from running `rg` inside
+the corpus over relative paths, which is how `bench/bench_v020.py` now
+invokes it. No other column changed.
 
 Note on tasks 3 & 7: for small needles whose raw `rg` output is under ~600
 tokens, JSON contract metadata (`schema`, match `id`s, `freshness`,

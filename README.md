@@ -11,7 +11,6 @@
 One binary, written in [Blood](https://github.com/anomalyco/blood).
 
 <p>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.1-dc1f3a?style=flat-square&labelColor=1a1717" alt="version 0.3.1"></a>
   <a href="#mcp"><img src="https://img.shields.io/badge/MCP-7%20tools-dc1f3a?style=flat-square&labelColor=1a1717" alt="7 MCP tools"></a>
   <a href="#agent-integrations"><img src="https://img.shields.io/badge/agents-6%20native-dc1f3a?style=flat-square&labelColor=1a1717" alt="6 native coding agents"></a>
   <a href="#status--current-limits"><img src="https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x64%2Farm64-dc1f3a?style=flat-square&labelColor=1a1717" alt="macOS arm64, Linux x64 and arm64"></a>
@@ -49,8 +48,8 @@ The installer downloads the latest release for **macOS arm64**, **Linux x86-64**
 <br>
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh -s -- --version 0.3.1 --dir /usr/local/bin --no-setup
-# or: SPOOR_VERSION=0.3.1 SPOOR_INSTALL_DIR=/usr/local/bin SPOOR_NO_SETUP=1
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Zozi96/spoor/main/install.sh | sh -s -- --version X.Y.Z --dir /usr/local/bin --no-setup
+# or: SPOOR_VERSION=X.Y.Z SPOOR_INSTALL_DIR=/usr/local/bin SPOOR_NO_SETUP=1
 ```
 
 </details>
@@ -90,7 +89,7 @@ Agents search, navigate and edit code constantly, and pay twice: in wall-clock t
 - **User-Cache `BGIDX002` + Zero-Token `BGGPH001`.** Stores `base.bgi` + `delta.bgi` (with indexed `--hidden` coverage and daemon-served `mtime_ns`) alongside a single-pass **Code Graph** (`graph.bgi` + `graph_delta.bgi`) in `~/.cache/spoor/indexes/<hash>/` (zero git pollution; `--local` opts into `<repo>/.spoor/`). **0 LLM tokens**, 0 external deps.
 - **Fast Parallel Scan & Global Daemon.** True parallel walk+search pipeline with hoisted AVX2/Teddy multi-literal SIMD prefiltering (`std.simd.u8x32`), zero-extra-`stat` ranking, and a resident per-user daemon draining `pkg/watch` synchronously over a shared `256 MiB` LRU RAM cache.
 - **Compact JSON `v2`, Surgical Read & Live Journal.** MCP defaults to compact `spoor.search/v2` (`--schema v1` preserved), pairs with **Surgical Read** (`read_code`), zero-walk `find_files`, unified **Session** memory across read tools, and `workspace_changes` tracking added, modified, deleted files, symbol diffs, and **Dangling References**.
-- **Tiered Structured Edits & 7-Tool MCP.** All v0.3 capabilities fit in **7 polymorphic MCP tools** (zero schema bloat) with granular CLI subcommands. `edit_code` enforces dry-run **Edit Plans** + optimistic `Ident` + atomic rollback on multi-file edits and `expected_hash` on single-file edits, with post-edit **Dangling Reference** checks.
+- **Tiered Structured Edits & 7-Tool MCP.** All capabilities fit in **7 polymorphic MCP tools** (zero schema bloat) with granular CLI subcommands. `edit_code` enforces dry-run **Edit Plans** + optimistic `Ident` + atomic rollback on multi-file edits and `expected_hash` on single-file edits, with post-edit **Dangling Reference** checks.
 
 </details>
 
@@ -144,7 +143,7 @@ Guides: [capability matrix](docs/integrations/README.md) · [let your agent do t
 
 ## Benchmarks
 
-spoor 0.3.0 against seven search tools and two code graphs, on **14 open-source projects in 13 languages**, from 503 files to 196,154, and on generated repositories of up to 51,008. All 0.3.0 figures come from one Linux x86-64 machine with 4 shared vCPUs; the few from 0.2.0 say so. Explore the numbers on the [benchmarks page](https://zozi96.github.io/spoor/docs/benchmarks/), or read the method and raw results in [BENCHMARKS.md](BENCHMARKS.md).
+spoor against seven search tools and two code graphs, on **14 open-source projects in 13 languages**, from 503 files to 196,154, and on generated repositories of up to 51,008. All current figures come from one Linux x86-64 machine with 4 shared vCPUs. Explore the numbers on the [benchmarks page](https://zozi96.github.io/spoor/docs/benchmarks/), or read the method and raw results in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Search
 
@@ -240,7 +239,7 @@ Times come with the number of files that match. The patterns are in [BENCHMARKS.
   <img src="docs/assets/bench-graph-light.svg" alt="Code graphs of Django. spoor builds in 622 ms, CodeGraph in 134 s and Graphify in 174 s. On disk they take 12.4, 185.9 and 176.5 MB. The impact of QuerySet costs 1,445 tokens to read with spoor, 417,711 with CodeGraph and 16,645 with Graphify. spoor is also the fastest on impact, explore and callers." width="100%">
 </picture>
 
-[CodeGraph](https://www.npmjs.com/package/@colbymchenry/codegraph) and [Graphify](https://github.com/Graphify-Labs/graphify) answer the same questions about callers and impact. Graphify can also read documents and images, which spoor does not. On six agent tasks over MCP, spoor 0.2.0 solved 6 of 6 and CodeGraph 5 of 6.
+[CodeGraph](https://www.npmjs.com/package/@colbymchenry/codegraph) and [Graphify](https://github.com/Graphify-Labs/graphify) answer the same questions about callers and impact. Graphify can also read documents and images, which spoor does not. On six agent tasks over MCP, spoor solved 6 of 6 and CodeGraph 5 of 6.
 
 ### Tokens
 
@@ -265,12 +264,12 @@ spoor answers with the definition, `rg` with every line that has the word. In a 
 
 | Suite | What it measures |
 |---|---|
-| [0.3.0, all rivals and projects](BENCHMARKS.md#v030-post-fix-completion-2026-12-24) | The figures above: search, index and code graph |
-| [0.3.0, four axes](BENCHMARKS.md#spoor-v030-4-axis-benchmark-results) | Search, code graph, edits and deletion safety, and the 15 tasks over MCP |
-| [0.2.0, agents](BENCHMARKS.md#v020-agent-benchmarks-6) | Definitions in the first page, tokens per task and limits between versions |
+| [All rivals and projects](BENCHMARKS.md#v030-post-fix-completion-2026-12-24) | The figures above: search, index and code graph |
+| [Four-axis suite](BENCHMARKS.md#spoor-v030-4-axis-benchmark-results) | Search, code graph, edits and deletion safety, and the 15 tasks over MCP |
+| [Agent recall and tokens](BENCHMARKS.md#v020-agent-benchmarks-6) | Definitions in the first page and tokens per task |
 | [Languages](BENCHMARKS.md#language-compatibility-tier-1-expansion-2026-12-24) | Projects, patterns and definitions checked against `grep` |
 | [Result parity](BENCHMARKS.md#result-parity) | The index finds what a full scan finds |
-| [0.1](BENCHMARKS.md#results--synthetic-51k-corpus-ms-median-of-7--l-mode) | The first comparison, kept as history |
+| [Historical baseline](BENCHMARKS.md#results--synthetic-51k-corpus-ms-median-of-7--l-mode) | The first comparison, kept as history |
 
 ```sh
 python3 bench/gen_corpus.py /tmp/corpus                                      # the 51,008 generated files
@@ -594,7 +593,7 @@ spoor is a personal project by [Zozi](https://github.com/Zozi96), designed and w
 | **[ADR-0003](docs/adr/0003-agent-integrations.md)** | Multi-agent integration architecture, offline templates, and reversible state |
 | **[ADR-0004](docs/adr/0004-rename-to-spoor.md)** | Why bloodgrep became spoor |
 | **[ADR-0005](docs/adr/0005-agent-output-contract-and-ranking.md)** | Agent output contract, ranking, **Session** memory, and query-time symbols |
-| **[ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md)** | v0.3 architecture: `BGIDX002`, **Code Graph** (`BGGPH001`), **Surgical Read**, **Structured Edits**, and 7-tool MCP consolidation |
+| **[ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md)** | `BGIDX002`, **Code Graph** (`BGGPH001`), **Surgical Read**, **Structured Edits**, and 7-tool MCP consolidation |
 | **[ADR-0007](docs/adr/0007-hooks-that-do-not-decide.md)** | Hooks redirect only to an equivalent search the agent may run, and notes never decide |
 | **[evals/README.md](evals/README.md)** | Claude Code skill evaluation suite |
 

@@ -21,8 +21,8 @@ content, and in daemon mode watch events drain before every query. The
 one honest exception class is an edit that preserves both mtime and size;
 `spoor index --rebuild` covers it.
 
-## What happens to an index from an older version?
-<BloodStamp cut={3}>It is rebuilt</BloodStamp> 0.3.0 changed the format, as 0.2.0 did. spoor notices the old index, scans
+## What happens to an index in an older format?
+<BloodStamp cut={3}>It is rebuilt</BloodStamp> When the index format changes, spoor notices the older index, scans
 instead and says so, and the next `spoor index` rebuilds it.
 
 ## Is the daemon safe to leave running?

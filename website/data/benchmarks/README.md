@@ -76,7 +76,7 @@ the file by hand: start from the smallest table below and add what you have.
 
 | Field | Meaning |
 |---|---|
-| `topic` | Section of the page: `search`, `index`, `languages`, `graph`, `agents` or `versions` |
+| `topic` | Section of the page: `search`, `index`, `languages`, `graph` or `agents` |
 | `scale` | What the bars compare: `row` for tools side by side, `column` for one tool across projects. Leave it out for no bars |
 | `better` | `lower` (default) or `higher` |
 | `race` | Offer the table in the race. It needs a `corpus`, the unit `ms`, a spoor column and a rival |

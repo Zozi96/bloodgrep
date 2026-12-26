@@ -49,22 +49,7 @@ TARGETS = {
         r"VERSION == {v} ",
         r'VERSION == "{v}"',
     ],
-    # Documentation
-    "README.md": [
-        r"badge/version-{v}-",
-        r'alt="version {v}"',
-        r"--version {v} ",
-        r"SPOOR_VERSION={v} ",
-    ],
-    "website/docs/install.md": [
-        r"--version {v} ",
-        r"SPOOR_VERSION={v} ",
-        r"# spoor {v}",
-    ],
-    "website/docusaurus.config.ts": [r"releases/tag/v{v}'", r"label: 'v{v}'"],
-    "website/src/components/BloodAnatomy.tsx": [r'version: "{v}"'],
-    "website/src/components/InstallStrip.tsx": [r"<span>v{v}, MIT"],
-    "website/src/theme/Footer/Copyright/index.tsx": [r"spoor v{v} "],
+    # Website package metadata (docs intentionally do not state spoor versions)
     "website/package.json": [JSON],
     "website/package-lock.json": [r'"name": "spoor-website",\s+"version": "{v}"'],
 }

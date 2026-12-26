@@ -12,6 +12,7 @@ const sidebars: SidebarsConfig = {
     'benchmarks',
     'glossary',
     'faq',
+    'changelog',
   ],
 };
 

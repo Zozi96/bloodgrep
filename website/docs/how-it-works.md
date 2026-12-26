@@ -75,8 +75,8 @@ identical; the parity suite proves this on every release.
 
 <QueryLab />
 
-An index only serves the folder and format version it was built for. With an
-index from spoor 0.2 or older, or in a tree that was moved or copied, search
+An index only serves the folder and format it was built for. With an
+index in an older format, or in a tree that was moved or copied, search
 falls back to a declared scan until the next `spoor index` rebuilds it.
 
 ## The global daemon
@@ -127,8 +127,8 @@ at 4 bytes per token. Anything omitted is counted in the final line.
 
 ## Built in Blood
 
-spoor is written 100% in [Blood](https://github.com/anomalyco/blood)
-(pinned `0.0.23`), with zero custom C or Rust source files. Value structs,
+spoor is written 100% in [Blood](https://github.com/anomalyco/blood),
+with zero custom C or Rust source files. Value structs,
 compile-time derives, typed effects (`needs` / `provide`), and pinned Blood
 packages (`regex`, `walk`, `watch`) keep the binary small and explicit.
 

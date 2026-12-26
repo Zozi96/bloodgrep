@@ -55,7 +55,10 @@ class Type:
     """Sets text as outlines. Each glyph is defined once and reused."""
 
     def __init__(self, root: Path):
-        self.fonts = {k: TTFont(root / f) for k, f in FONT_FILES.items()}
+        def pick(rel: str) -> Path:
+            p = root / rel
+            return p if p.exists() else p.with_suffix(".woff2")
+        self.fonts = {k: TTFont(pick(f)) for k, f in FONT_FILES.items()}
         self.used = {}
 
     def take_defs(self):
@@ -209,15 +212,12 @@ def hero(t, c):
     return svg(W, H, "spoor: code search your agent can afford", style, body, c["ground"])
 
 
-def table(run, table_id):
-    """Rows of one published table, as {row label: values}."""
-    path = next(RUNS.glob(f"*-{run}.json"))
+def table(table_id):
+    """Rows of one published table from the latest benchmark run, as {row label: values}."""
+    path = sorted(RUNS.glob("*.json"))[-1]
     tables = {x["id"]: x for x in json.loads(path.read_text())["tables"]}
     return {r["label"]: r["values"] for r in tables[table_id]["rows"]}
 
-
-# Measured, but stated only in BENCHMARKS.md ("Rivals post-fix" and "Graphify").
-GRAPHIFY_IMPACT_BYTES = 66583
 
 TOOLS = [("spoor", "spoor"), ("tgrep", "tgrep"), ("bgrep", "bgrep"), ("git-grep", "git grep"),
          ("ugrep", "ugrep"), ("rg", "ripgrep"), ("grep", "grep -r"), ("ag", "ag")]
@@ -255,22 +255,21 @@ def paw(c, x, y, scale, turn=0):
 
 def bench(t, c):
     """Every search tool on two corpora. One dot per query."""
-    released = {"django": table("v0.3.0", "search-django"), "synthetic": table("v0.3.0", "search-synthetic")}
-    latest = {k: table("v0.3.0-postfix", f"search-{k}") for k in released}
+    latest = {k: table(f"search-{k}") for k in ("django", "synthetic")}
     times = {
-        corpus: {tool: [row[tool] for row in (released if tool == "bgrep" else latest)[corpus].values() if tool in row]
+        corpus: {tool: [row[tool] for row in latest[corpus].values() if tool in row and row[tool] is not None]
                  for tool, _ in TOOLS}
         for corpus in latest
     }
     worst = min(rg / own for runs in times.values() for own, rg in zip(runs["spoor"], runs["rg"]))
     best = max(rg / own for runs in times.values() for own, rg in zip(runs["spoor"], runs["rg"]))
-    size = table("v0.3.0", "index-synthetic")["Index size"]
-    build = table("v0.3.0-postfix", "guardrails")["Cold build \u2014 Django"]["b"]
-    rival_build = table("v0.3.0", "codegraph")["Cold index build"]["codegraph"]
+    size = table("index-synthetic")["Index size"]
+    build_ms = table("index-django")["Cold build"]["spoor"]
+    rival_build = table("code-graphs-django")["Cold build"]["codegraph"]
     figures = [
         (f"{worst:.1f}\u00d7", "faster than ripgrep, at worst", f"and {best:.0f}\u00d7 at best, once indexed", 56),
         (f"{size['tgrep'] / size['spoor']:.1f}\u00d7", "smaller index than tgrep", f"{size['spoor'] / 1e6:.1f} vs {size['tgrep'] / 1e6:.1f} MB, graph included", 446),
-        (f"{rival_build / float(build.split()[0]):.0f}\u00d7", "faster to build than CodeGraph", f"{build} vs {rival_build / 1000:.0f} s on Django", 820),
+        (f"{rival_build / build_ms:.0f}\u00d7", "faster to build than CodeGraph", f"{build_ms:.1f} ms vs {rival_build / 1000:.0f} s on Django", 820),
     ]
     body = []
     for i, (big, label, note, x) in enumerate(figures):
@@ -304,7 +303,7 @@ def bench(t, c):
         y = bottom + 84
     y -= 14
     body.append(t("One dot per query, five queries, from a rare name to a pattern in every file. Log scale: each line is 10\u00d7 slower.", 56, y, 19, c["soft"]))
-    body.append(t("spoor 0.3.0, warm daemon, file names only. tgrep prints whole lines. bgrep is from the previous build's run.", 56, y + 28, 19, c["soft"]))
+    body.append(t("spoor, warm daemon, file names only. tgrep prints whole lines. bgrep was measured in an earlier pass on the same machine.", 56, y + 28, 19, c["soft"]))
     label = (f"Search times of eight tools on two repositories. spoor answers in 3 to 10 ms on Django and 2 to 79 ms on "
              f"51,008 files, {worst:.1f} to {best:.0f} times faster than ripgrep")
     return svg(1200, round(y + 60), label, CHART_STYLE, body, c["ground"])
@@ -312,11 +311,8 @@ def bench(t, c):
 
 def projects(t, c):
     """Real repositories by size: search stays put while the build grows."""
-    search, index = table("v0.3.0-postfix", "languages-search"), table("v0.3.0-postfix", "languages-index")
+    search, index = table("languages-search"), table("languages-index")
     rows = [(name, index[name]["files"], search[name]["n"], index[name]["noop"], index[name]["build"]) for name in index]
-    limits = table("v0.3.0-postfix", "guardrails")
-    rows.append(("Django (Python)", 7109, table("v0.3.0-postfix", "search-django")["Q1 needle"]["spoor"],
-                 *(float(limits[f"{k} \u2014 Django"]["b"].split()[0]) for k in ("No-op re-index", "Cold build"))))
     rows.sort(key=lambda r: r[1])
     x, w, top, step = 452, 480, 196, 42
     bottom = top + step * len(rows)
@@ -345,7 +341,7 @@ def projects(t, c):
         body.append(t(duration(needle), 1040, cy + 7, 20, c["ink"], "bold", "end"))
         body.append(t(duration(build), 1144, cy + 7, 20, c["soft"], "sans", "end"))
     y = bottom + 66
-    body.append(t("Log scale: each line is 10\u00d7 slower. spoor 0.3.0, warm daemon, on 4 shared vCPUs.", 56, y, 19, c["soft"]))
+    body.append(t("Log scale: each line is 10\u00d7 slower. spoor, warm daemon, on 4 shared vCPUs.", 56, y, 19, c["soft"]))
     slow, big = max(r[2] for r in rows), rows[-1]
     label = (f"spoor on {len(rows)} open-source projects, from {rows[0][1]} to {big[1]:,} files. A search for a rare name takes "
              f"{min(r[2] for r in rows):.0f} to {slow:.0f} ms at every size; the first index takes {duration(rows[0][4])} to {duration(big[4])}")
@@ -354,8 +350,7 @@ def projects(t, c):
 
 def graph(t, c):
     """Three code graphs on Django: six measures, each with its own scale."""
-    rival, other = table("v0.3.0", "codegraph"), table("v0.3.0-postfix", "graphify")
-    gy, own = other["Graphify 0.9.133"], other["spoor 0.3.0 post-fix"]
+    cg = table("code-graphs-django")
 
     def size(b):
         return f"{b / 1e6:,.1f} MB"
@@ -363,16 +358,16 @@ def graph(t, c):
     def tokens(b):
         return f"{b // 4:,} tokens"
 
-    def pair(row):
-        return rival[row]["spoor"], rival[row]["codegraph"]
+    def trio(row):
+        return cg[row]["spoor"], cg[row]["codegraph"], cg[row]["graphify"]
 
     panels = [
-        ("Build the graph", "from nothing", (own["build"], rival["Cold index build"]["codegraph"], gy["build"]), duration),
-        ("Size on disk", "index and graph", (own["size"], rival["Index size"]["codegraph"], gy["size"]), size),
-        ("Read the answer", "impact of QuerySet", (*pair("impact QuerySet, output"), GRAPHIFY_IMPACT_BYTES), tokens),
-        ("What would break?", "impact of QuerySet", (*pair("impact QuerySet"), gy["impact"]), duration),
-        ("Explain a symbol", "explore QuerySet", (*pair("explore QuerySet"), gy["explore"]), duration),
-        ("Who calls this?", "callers of get_response", (*pair("callers get_response"), gy["callers"]), duration),
+        ("Build the graph", "from nothing", trio("Cold build"), duration),
+        ("Size on disk", "index and graph", trio("Index / graph on disk"), size),
+        ("Read the answer", "impact of QuerySet", trio("impact QuerySet, output"), tokens),
+        ("What would break?", "impact of QuerySet", trio("impact QuerySet"), duration),
+        ("Explain a symbol", "explore QuerySet", trio("explore QuerySet"), duration),
+        ("Who calls this?", "callers of get_response", trio("callers get_response"), duration),
     ]
     body = []
     for i, (title, sub, values, fmt) in enumerate(panels):
@@ -388,22 +383,22 @@ def graph(t, c):
             body.append(f'<rect class="r" style="animation-delay:{i * 0.08 + n * 0.1:.2f}s" x="{x}" y="{ry + 10}" width="{width:.1f}" height="12" rx="3" fill="{c["red"] if mine else c["mark"]}"/>')
     y = 658
     body.append(t("Django, 7,109 files. Shorter is better; each panel has its own linear scale. Tokens are bytes divided by 4.", 56, y, 19, c["soft"]))
-    body.append(t("spoor 0.3.0, CodeGraph 1.6.7, Graphify 0.9.133 without its LLM step.", 56, y + 28, 19, c["soft"]))
-    label = (f"Code graphs on Django. spoor builds in {duration(own['build'])}, CodeGraph in {duration(rival['Cold index build']['codegraph'])} "
-             f"and Graphify in {duration(gy['build'])}; spoor also has the smallest index and the fastest answers")
+    body.append(t("spoor, CodeGraph 1.6.7, Graphify 0.9.133 without its LLM step.", 56, y + 28, 19, c["soft"]))
+    build_own, build_cg, build_gy = trio("Cold build")
+    label = (f"Code graphs on Django. spoor builds in {duration(build_own)}, CodeGraph in {duration(build_cg)} "
+             f"and Graphify in {duration(build_gy)}; spoor also has the smallest index and the fastest answers")
     return svg(1200, y + 62, label, CHART_STYLE, body, c["ground"])
 
 
 def tokens(t, c):
     """What a model has to read, spoor next to rg -n, and whether the answer is there."""
-    django, sizes = table("v0.2.0-agents", "tokens"), table("v0.3.0", "json-size")
+    django, sizes = table("tokens"), table("json-size")
     batch = next(v for k, v in django.items() if k.startswith("Django 3-query batch"))
-    # spoor's Django figures were taken again on 0.3.0 (BENCHMARKS.md, "Guardrails post-fix").
     rows = [
-        ("Find a definition", "spoor def QuerySet", django["Django `def QuerySet`"]["rg"], 74),
-        ("Explain a symbol", "spoor explore QuerySet", django["Django `explore QuerySet`"]["rg"], 533),
-        ("Three searches at once", "spoor search --also", batch["rg"], 1928),
-        ("Find the callers", "spoor callers get_response", django["Django `callers get_response`"]["rg"], 1078),
+        ("Find a definition", "spoor def QuerySet", django["Django `def QuerySet`"]["rg"], django["Django `def QuerySet`"]["tool"]),
+        ("Explain a symbol", "spoor explore QuerySet", django["Django `explore QuerySet`"]["rg"], django["Django `explore QuerySet`"]["tool"]),
+        ("Three searches at once", "spoor search --also", batch["rg"], batch["tool"]),
+        ("Find the callers", "spoor callers get_response", django["Django `callers get_response`"]["rg"], django["Django `callers get_response`"]["tool"]),
         ("A name used everywhere", "spoor search, Polyglot 7k", sizes["broad_helper_10"]["rg"], sizes["broad_helper_10"]["v2"]),
         ("A regular expression", "spoor search, Polyglot 7k", sizes["regex_handler"]["rg"], sizes["regex_handler"]["v2"]),
         ("A rare name", "spoor search, Polyglot 7k", sizes["needle_ZQX"]["rg"], sizes["needle_ZQX"]["v2"]),
@@ -425,7 +420,7 @@ def tokens(t, c):
     y += 52
     body.append(t("Is the definition in the first page?", 56, y, 30, c["ink"], "bold"))
     body.append(t("Share of 60 Django names found within a token budget, three samples.", 56, y + 32, 20, c["soft"]))
-    recall = table("v0.2.0-agents", "recall")
+    recall = table("recall")
     top = y + 62
     bottom = top + 3 * 44
     for v in (0, 25, 50, 75, 100):
@@ -445,7 +440,7 @@ def tokens(t, c):
             body.append(t(note, x + w * 0.30 + 20, cy + 7, 20, c["soft"]))
             body.append(t("spoor, ranked", x + w * 0.98 - 20, cy + 7, 20, c["ink"], "bold", "end"))
     y = bottom + 74
-    body.append(t("Linear scale. Tokens are bytes divided by 4. For a rare name rg -n is the shorter answer. First-page test: spoor 0.2.0.", 56, y, 19, c["soft"]))
+    body.append(t("Linear scale. Tokens are bytes divided by 4. For a rare name rg -n is the shorter answer.", 56, y, 19, c["soft"]))
     label = ("Tokens an agent reads per question: 74 with spoor against 52,668 with rg -n to find a definition, 533 against 52,668 to "
              "explain a symbol. spoor puts 98 to 100% of definitions in the first page, against 21 to 60% in plain file order")
     return svg(1200, y + 34, label, CHART_STYLE, body, c["ground"])
@@ -457,7 +452,7 @@ def architecture(t, c):
     stops = [
         ("Your agent", ["Claude Code, Codex,", "OpenCode, Grok Build,", "Antigravity, Hermes"]),
         ("CLI or MCP", ["7 tools on stdio,", "or the spoor command.", "Hooks redirect grep"]),
-        ("Global daemon", ["Loopback TCP, token auth.", "Drains file events at", "query time: 0 ms lag"]),
+        ("Global daemon", ["Loopback TCP, token auth.", "Drains queued watch", "events at query time"]),
         ("mmap index", ["Trigrams nominate files,", "the Code Graph holds", "definitions and calls"]),
         ("Verify and trim", ["Each match checked on", "live files, then cut to", "the token budget"]),
     ]

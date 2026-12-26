@@ -47,8 +47,8 @@ function Hero() {
           it reaches the context window.
         </p>
         <p className={styles.heroWarning}>
-          <b>early pre-alpha.</b> pinned to <a href="#forged-in-blood">Blood</a>{' '}
-          0.0.23. reads code as text, no AST or PCRE.{' '}
+          <b>early pre-alpha.</b> built with <a href="#forged-in-blood">Blood</a>{' '}
+          (pre-alpha). reads code as text, no AST or PCRE.{' '}
           <Link to="/docs/limits">status and limits</Link>
         </p>
         <InstallStrip />
@@ -77,6 +77,7 @@ const manualLinks = [
   {title: 'MCP server', sub: 'Seven tools, session memory, timeouts', to: '/docs/mcp'},
   {title: 'How it works', sub: 'Index segments, daemon and budget', to: '/docs/how-it-works'},
   {title: 'Glossary', sub: 'What each term means here', to: '/docs/glossary'},
+  {title: 'Changelog', sub: 'What changed in each release', to: '/docs/changelog'},
 ];
 
 /** A section: its name and a few words in the rail, what it shows beside them. */
@@ -153,7 +154,7 @@ export default function Home(): ReactNode {
           about={
             <p>
               it serves every repo you have over authenticated loopback TCP. watch
-              events drain at query time, for 0&nbsp;ms of freshness lag.
+              events drain synchronously at query time, keeping results fresh.
             </p>
           }>
           <DaemonLab />
@@ -197,7 +198,7 @@ export default function Home(): ReactNode {
                   rel="noopener noreferrer">
                   Blood
                 </a>
-                , pinned at 0.0.23: typed effects, compile-time ownership with no garbage
+                : typed effects, compile-time ownership with no garbage
                 collector, and native binaries.
               </p>
               <p>

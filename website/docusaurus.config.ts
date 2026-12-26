@@ -62,7 +62,7 @@ const config: Config = {
     locales: ['en'],
   },
 
-  plugins: ['./plugins/benchmarks.ts'],
+  plugins: ['./plugins/benchmarks.ts', './plugins/changelog.ts'],
 
   presets: [
     [
@@ -97,16 +97,11 @@ const config: Config = {
         {type: 'docSidebar', sidebarId: 'docs', position: 'left', label: 'Docs'},
         {to: '/docs/benchmarks', label: 'Benchmarks', position: 'left'},
         {to: '/docs/integrations', label: 'Integrations', position: 'left'},
+        {to: '/docs/changelog', label: 'Changelog', position: 'left'},
         {
           href: 'https://github.com/Zozi96/spoor',
           label: 'GitHub',
           position: 'right',
-        },
-        {
-          href: 'https://github.com/Zozi96/spoor/releases/tag/v0.3.1',
-          label: 'v0.3.1',
-          position: 'right',
-          className: 'navbarVersionBadge',
         },
       ],
     },
@@ -126,6 +121,7 @@ const config: Config = {
           items: [
             {label: 'GitHub', href: 'https://github.com/Zozi96/spoor'},
             {label: 'Releases', href: 'https://github.com/Zozi96/spoor/releases'},
+            {label: 'Changelog', to: '/docs/changelog'},
             {label: 'Benchmarks', to: '/docs/benchmarks'},
           ],
         },

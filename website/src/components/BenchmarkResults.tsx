@@ -221,6 +221,7 @@ function RunTables({run, topic}: {run: LoadedRun; topic: Topic}): ReactNode {
 /** Every table about one topic, newest run first. Older runs start folded. */
 export function BenchmarkResults({topic}: {topic: Topic}): ReactNode {
   const about = runs.filter((run) => run.tables.some((t) => t.topic === topic));
+  if (about.length === 1) return <RunTables run={about[0]!} topic={topic} />;
   return about.map((run, i) => (
     <details key={run.id} className={styles.run} open={i === 0}>
       <summary className={styles.summary}>

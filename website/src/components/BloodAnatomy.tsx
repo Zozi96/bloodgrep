@@ -100,7 +100,6 @@ const ANATOMY_TABS: readonly AnatomyTab[] = [
     lines: [
       {code: 'Package {'},
       {code: '    name: "spoor"'},
-      {code: '    version: "0.3.1"'},
       {code: '    entry: "spoor.main"'},
       {code: '    ffi: Ffi { symbols: ["mallopt", "setsockopt"] }'},
       {code: '    deps: ['},
@@ -324,7 +323,7 @@ export function BloodAnatomy({className}: {className?: string}) {
 
       <div className={styles.foot}>
         <span>
-          Blood 0.0.23 (pre-alpha), no garbage collector, no custom C or Rust files
+          Blood (pre-alpha), no garbage collector, no custom C or Rust files
         </span>
         <a
           className={styles.sourceLink}

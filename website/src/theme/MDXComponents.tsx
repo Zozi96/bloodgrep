@@ -6,6 +6,7 @@ import {
 } from '@site/src/components/BenchmarkResults';
 import {BloodStamp, OutArrow} from '@site/src/components/BloodPrimitives';
 import {BudgetLab} from '@site/src/components/BudgetLab';
+import {Changelog} from '@site/src/components/Changelog';
 import {DaemonLab} from '@site/src/components/DaemonLab';
 import * as DocFigures from '@site/src/components/DocFigures';
 import {DocTitle} from '@site/src/components/DocTitle';
@@ -21,6 +22,7 @@ export default {
   BenchmarkResults,
   BloodStamp,
   BudgetLab,
+  Changelog,
   DaemonLab,
   GroundPrint,
   OutArrow,

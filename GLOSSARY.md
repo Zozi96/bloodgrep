@@ -64,8 +64,6 @@ _Avoid_: Symbol table, AST node
 A whole-word occurrence of a plain symbol name classified at query time (`definition`, `call`, `reference`, `import`, `comment`, `string`, or `text`) and grouped by enclosing scope, always matched by name without type resolution.
 _Avoid_: Call graph edge, semantic usage
 
-### v0.3 terms (planned, [ADR-0006](docs/adr/0006-v03-architecture-and-roadmap.md))
-
 **Code Graph**:
 The persistent, zero-LLM-token sidecar (`graph.bgi` + `graph_delta.bgi`) built in a single pass with `base.bgi` and updated live by the daemon watcher. It stores **Definitions**, resolved imports, inheritance edges, and call edges for `<5 ms` structural queries without embeddings or external AST dependencies.
 _Avoid_: Knowledge graph, AST database, GraphRAG

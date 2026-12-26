@@ -149,7 +149,7 @@ def from_axes(raw):
                             for name, q in a2["warm_mcp_queries"].items()]})
     outcome = [column("ok", "Result"), column("ms", "Time", unit="ms"), column("tokens", "Tokens", unit="tokens")]
     if a3.get("status") == "measured":
-        tables.append({"id": "edits", "topic": "versions", "title": "Structured edits and deletions",
+        tables.append({"id": "edits", "topic": "agents", "title": "Structured edits and deletions",
                        "columns": outcome,
                        "rows": [row(name, {"ok": "PASS" if e["ok"] else "FAIL", "ms": e["ms"],
                                            "tokens": e.get("tokens")})

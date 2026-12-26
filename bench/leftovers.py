@@ -329,12 +329,26 @@ def one_run(task, arm, n, args, pristine):
         cmd = [args.claude, "-p", "--model", args.model, "--output-format", "json", "--no-session-persistence",
                "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "acceptEdits",
                "--max-budget-usd", str(args.run_usd)]
+        allowed = ["Bash"]
         if arm == "spoor":
             setup_env = {**env, "XDG_STATE_HOME": os.path.join(run_dir, "state")}
             for step in (["setup", "--agent", "claude", "--scope", "project", "--dir", repo, "--allow-tools"], ["index", repo]):
                 subprocess.run([args.spoor, *step], env=setup_env, check=True, capture_output=True)
             cmd += ["--mcp-config", os.path.join(repo, ".mcp.json")]
-        cmd += ["--allowedTools", "Bash"]
+            # Headless Claude Code grants MCP tools from --allowedTools, not from
+            # the permissions.allow list that `spoor setup --allow-tools` writes
+            # into the project settings: without these names every spoor MCP call
+            # is denied (verified 2026-12-26, issue #29 smoke run). All 7 tools
+            # are allowed here, not just the 5 read-only ones --allow-tools adds:
+            # the task repo is a disposable copy and its patch is what is graded,
+            # so Structured Edits (edit_code) are part of what this arm tests.
+            allowed += ["mcp__spoor__search_code", "mcp__spoor__find_files", "mcp__spoor__read_code",
+                        "mcp__spoor__graph", "mcp__spoor__workspace_changes", "mcp__spoor__edit_code",
+                        "mcp__spoor__index_manage"]
+            # The agent's shell has no `spoor` on PATH (the binary lives outside
+            # the task repo); put its directory on PATH so `spoor` CLI calls work.
+            env = {**env, "PATH": os.path.dirname(args.spoor) + os.pathsep + env.get("PATH", "")}
+        cmd += ["--allowedTools", *allowed]
         git(repo, "init", "-q")
         git(repo, "add", "-A", "-f")
         git(repo, "commit", "-q", "-m", "baseline")

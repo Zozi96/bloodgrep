@@ -160,8 +160,40 @@ def languages(r):
     print("ok   TypeScript, Go and a deleted file with its Definitions")
 
 
+def many_deleted(r):
+    r.write("a/models.py", "x = 1\n")
+    r.write("b/models.py", "y = 1\n")
+    r.write("b/views.py", "from . import models\n")
+    r.write("c.py", "from django.db import models\nimport models\nfrom a import models\nimport django\nopen('django.po')\n")
+    r.write("locale/fr/LC_MESSAGES/django.po", "msgid \"a\"\nmsgstr \"b\"\n")
+    r.write("locale/de/LC_MESSAGES/django.po", "msgid \"a\"\nmsgstr \"b\"\n")
+    r.write("locale/fr/LC_MESSAGES/django.mo", "msgid \"a\"\nmsgstr \"b\"\n")
+    assert r.run("index", ".").returncode == 0
+    assert r.symbols() == []
+    for rel in ("a/models.py", "b/models.py", "locale/fr/LC_MESSAGES/django.po", "locale/de/LC_MESSAGES/django.po", "locale/fr/LC_MESSAGES/django.mo"):
+        os.remove(os.path.join(r.dir, rel))
+    # Wait for watcher to notice deletions on macOS.
+    end = time.monotonic() + (2.0 if sys.platform == "darwin" else 0.0)
+    while True:
+        ch = json.loads(r.run("changes", ".", "--mode", "files", "--json").stdout)
+        dels = {e["rel"] for e in ch["files"] if e["kind"] == "deleted"}
+        if len(dels) >= 5 or time.monotonic() >= end:
+            break
+        time.sleep(0.05)
+    assert len(dels) >= 5, dels
+    d = r.dangling("--budget", "0")
+    got = lines(d)
+    assert got == [
+        ("b/views.py", 1, "b/models.py"),
+        ("c.py", 2, "a/models.py"),
+        ("c.py", 3, "a/models.py"),
+        ("c.py", 5, "locale/de/LC_MESSAGES/django.po"),
+    ], got
+    print("ok   duplicate deleted files are reported once and unrelated qualified imports are ignored")
+
+
 def main():
-    for case in (renamed, noise, languages):
+    for case in (renamed, noise, languages, many_deleted):
         base = tempfile.mkdtemp(prefix="spoor-dangling-")
         r = None
         try:

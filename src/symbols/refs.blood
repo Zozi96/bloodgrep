@@ -168,6 +168,108 @@ pub fn analyze_file(d: [u8], lang: Language, name: str, want_callees: bool) -> F
     FileRefs { defs: move lay.defs, hits: move hits, def_callees: move def_callees }
 }
 
+/// Pre-lexed file contents and Definitions reusable across multiple symbol
+/// lookups in the same file (used by `spoor.changes.find_dangling`).
+pub struct PreparedFile {
+    pub code: Vec<u8>,
+    pub tags: Vec<u8>,
+    pub defs: Vec<Definition>,
+}
+
+/// Lex `d` and collect all Definitions once without recording scope spans.
+pub fn prepare_file(d: [u8], lang: Language) -> PreparedFile {
+    if lang == .None {
+        return PreparedFile { code: [], tags: [], defs: [] }
+    }
+    let (c, tags) = lex_of(d, lang)
+    let s: Scan = Scan { c: c.clone(), lang: lang, want: [] }
+    s.run(d)
+    if lang is .C | .Cpp { s.found.sort_by_key({ (def: Definition) -> u64 => def.from }) }
+    fill_def_lines(d, mut s.found)
+    PreparedFile { code: move c, tags: move tags, defs: move s.found }
+}
+
+/// Classify occurrences of `name` using a `PreparedFile` built by `prepare_file`.
+/// Omits enclosing scope attribution (unused by `find_dangling`).
+pub fn analyze_prepared(d: [u8], prep: PreparedFile, lang: Language, name: str) -> Vec<RefHit> {
+    if lang == .None || !mentions(d, name) {
+        return []
+    }
+    let needle: Vec<u8> = std.bytes.of_str(name)
+    let dashes: bool = dashed(lang) || has_dash(needle)
+    let c: [u8] = prep.code.view_of()
+    let tags: [u8] = prep.tags.view_of()
+    let def_lines: Set<u64> = Set.new()
+    for def in prep.defs {
+        let len: u64 = def.to - def.from
+        let end: u64 = if len > 0u64 && len == needle.len() + 1u64 && !is_name(c[def.to - 1u64]) && c[def.to - 1u64] != '$' { def.to - 1u64 } else { def.to }
+        if end - def.from == needle.len() && std.bytes.eq(c[def.from..end], needle.view_of()) {
+            let _ = def_lines.insert(def.line)
+        }
+    }
+    let hits: Vec<RefHit> = []
+    let n: u64 = d.len
+    let lineno: u64 = 1u64
+    let line_start: u64 = 0u64
+    let import_parens: u64 = 0u64
+    while line_start < n {
+        let line_end: u64 = std.bytes.find_byte(d, line_start, n, '\n')
+        let code_end: u64 = if line_end > line_start && d[line_end - 1u64] == '\r' { line_end - 1u64 } else { line_end }
+        let line_is_import: bool = import_parens > 0u64 || is_import_line(c, line_start, code_end, lang)
+        if line_is_import {
+            import_parens = update_import_parens(c, line_start, code_end, import_parens)
+        }
+        let best_pos: u64 = 0u64
+        let best_end: u64 = 0u64
+        let best_kind: RefKind = .Text
+        let have_best: bool = false
+        let search_at: u64 = line_start
+        while search_at < code_end {
+            let pos: u64 = std.bytes.find(d, search_at, code_end, needle)
+            if pos >= code_end { break }
+            let end: u64 = pos + needle.len()
+            if is_whole(d, pos, end, dashes) {
+                let tag: u8 = tags[pos]
+                let kind: RefKind = if tag == LEX_CODE {
+                    if def_lines.contains(lineno) {
+                        .Definition
+                    } else if line_is_import {
+                        .Import
+                    } else if is_call_at(c, pos, end, line_start, lang) {
+                        .Call
+                    } else {
+                        .Reference
+                    }
+                } else if tag == LEX_COMMENT {
+                    .Comment
+                } else {
+                    .StringLit
+                }
+                if !have_best || kind.rank() < best_kind.rank() {
+                    best_pos = pos
+                    best_end = end
+                    best_kind = kind
+                    have_best = true
+                }
+            }
+            search_at = pos + 1u64
+        }
+        if have_best {
+            hits.push(RefHit {
+                line: lineno,
+                from: best_pos,
+                to: best_end,
+                kind: best_kind,
+                enclosing: "",
+                enclosing_line: 0u64,
+            })
+        }
+        line_start = if line_end < n { line_end + 1u64 } else { n }
+        lineno += 1u64
+    }
+    hits
+}
+
 priv fn text_hits(d: [u8], needle: Vec<u8>) -> Vec<RefHit> {
     let out: Vec<RefHit> = []
     let dashes: bool = has_dash(needle)

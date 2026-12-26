@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `spoor changes --mode dangling` and `workspace_changes` find what still uses a renamed or removed **Definition** without being given its name ([#25](https://github.com/Zozi96/spoor/issues/25)). Before, they only knew of deleted files. Names that are still defined somewhere else, or as common as `get`, are left out, and the note says so. `--deleted` and `--removed-def` still answer only what they are asked.
 - What a file defined before it changed is kept when the **Index** is built again, so `--mode symbols` and `--mode dangling` no longer forget earlier changes.
+- `spoor changes --mode dangling` indexes deleted filenames and removed **Definitions** instead of checking every line against every deleted file name, parses imports structurally to skip qualified imports naming another module (such as `from django.db import models`), and reports each matching line once even when multiple deleted files share a basename ([#31](https://github.com/Zozi96/spoor/issues/31)). On Django 6.0, deleting `django/contrib/gis/geos` + `django/contrib/gis/db` dropped from 38.73 s / 4,190 lines (v0.3.1) to 1.30 s / 1,047 lines, and deleting all of `django/contrib/gis` dropped from 158.25 s / 1,587,284 lines to 1.86 s / 3,385 lines.
 
 ## [0.3.1] - 2026-12-26
 

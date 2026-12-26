@@ -80,7 +80,11 @@ pub fn dangling(req: DanglingRequest) -> ChangesResult needs { std.sys.Host, std
     if !listed {
         for w in spoor.files.walked_parallel(req.root, spoor.files.Filters {}) { add_text(mut candidates, w.rel.clone(), w.abspath.clone()) }
     }
-    let res: ChangesResult = find_dangling(req.root, deleted, req.removed_defs, gone.defs, candidates, req.budget)
+    let scope_prefix: str = match repo {
+        .Some((_, rp)) => rp.clone(),
+        .None => "",
+    }
+    let res: ChangesResult = find_dangling_scoped(req.root, scope_prefix, deleted, req.removed_defs, gone.defs, candidates, req.budget)
     res.source = source
     res.since_ms = req.since_ms
     res.complete = complete

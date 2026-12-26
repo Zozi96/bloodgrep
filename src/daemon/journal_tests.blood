@@ -71,3 +71,21 @@ test "journal eviction prunes deleted entries along with live ones" {
     assert j.kind_of("gone_early.rs") is .None
     assert j.since_ms > 100
 }
+
+test "the definitions from before a change outlive the watch, and only those of changed files" {
+    let old: Vec<spoor.graph.DiffDefSnap> = [snap_in("a.py", "charge"), snap_in("b.py", "keep")]
+    let j: Journal = Journal.start(.None, 100)
+    assert j.note_kind("a.py", .Modified, 110, 1) && j.note_kind("new.py", .Added, 120, 0)
+    let kept: Journal = j.set_aside(200)
+    kept.defs = [old[0].clone()]
+    let now: Vec<spoor.graph.DiffDefSnap> = [snap_in("a.py", "bill"), snap_in("b.py", "keep"), snap_in("new.py", "fresh")]
+    let names: Vec<str> = []
+    for d in kept.defs_before(now) { names.push(d.name.clone()) }
+    assert names == ["charge", "keep"]
+    // Nobody pays for them twice while it is watched.
+    assert Journal.start(.Some(kept), 300).defs.len() == 0
+}
+
+priv fn snap_in(file: str, name: str) -> spoor.graph.DiffDefSnap {
+    spoor.graph.DiffDefSnap { file: file.clone(), enclosing: "", name: name.clone(), kind: "function", line: 1, sig_hash: 0, exported: true }
+}

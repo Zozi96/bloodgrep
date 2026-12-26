@@ -282,7 +282,7 @@ priv fn tools(id: std.json.Value) -> str {
         ("path", "string", "Root dir"),
         ("since_ms", "integer", "Epoch ms filter (0=all)"),
         ("deleted", "array", "Deleted rel paths (dangling)"),
-        ("removed_defs", "array", "Removed defs (dangling)"),
+        ("removed_defs", "array", "Removed defs (dangling; default: found)"),
         ("budget", "integer", "Tokens (2000, 0=all)"),
         ("no_daemon", "boolean", ""),
         ("json", "boolean", ""),

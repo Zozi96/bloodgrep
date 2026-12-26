@@ -145,10 +145,11 @@ pub fn RepoState.attach(
     if !skip_reconcile {
         let _ = state.reconcile(cache)
     }
-    // Capture attach-time definition snapshot baseline for `workspace_changes(mode="symbols")`.
+    // The definitions to compare with later, for what `symbols` and `dangling` say of changes.
     if state.ensure_graph_snap() {
         if state.graph_snap is .Some(snap) {
             state.base_def_snaps = collect_def_snaps(snap)
+            if before is .Some(j) { state.base_def_snaps = j.defs_before(state.base_def_snaps) }
         }
     }
     // What changed before this is not news of the daemon's own.
@@ -689,6 +690,26 @@ pub fn RepoState.changes(
     }
 }
 
+/// What to keep of the changes while no one watches: the journal, and what its files defined before.
+pub fn RepoState.set_aside(r: RepoState, now: u64) -> Journal {
+    let out: Journal = r.journal.set_aside(now)
+    out.defs = []
+    for d in r.base_def_snaps { if out.entries.lookup(d.file) is .Some(_) { out.defs.push(d.clone()) } }
+    out
+}
+
+/// The **Definitions** that went away with the changes since `since_ms` (0 = all).
+priv fn RepoState.gone_defs(r: RepoState, snap: spoor.graph.GraphSnapshot, since_ms: u64) -> spoor.graph.GoneDefs {
+    // With entries forgotten, only the definitions still know what changed.
+    let all: bool = since_ms == 0 && r.journal.since_ms > r.journal.began_ms
+    let changed: Set<str> = Set.new()
+    for e in r.journal.entries_since(since_ms) { let _ = changed.insert(e.rel.clone()) }
+    let before: Vec<spoor.graph.DiffDefSnap> = []
+    for d in r.base_def_snaps { if all || changed.contains(d.file) { before.push(d.clone()) } }
+    if before.len() == 0 { return spoor.graph.GoneDefs {} }
+    spoor.graph.gone_defs(before, collect_def_snaps(snap))
+}
+
 /// Put into `memory` what a page sent. Versions of another watch cannot be
 /// told any more, so that page is as good as never sent.
 pub fn RepoState.remember(r: RepoState, served: spoor.search.Served, mut memory: Memory) needs { std.sys.Fs, std.sys.Clock } {
@@ -1044,6 +1065,8 @@ pub fn RepoState.query_graph(
     } else if req.mode == "symbols_diff" {
         let cur: Vec<spoor.graph.DiffDefSnap> = collect_def_snaps(snap)
         spoor.graph.graph_symbol_diff_snaps(r.base_def_snaps, cur, req.budget_tokens, req.json)
+    } else if req.mode == "gone_defs" {
+        spoor.graph.gone_to_json(r.gone_defs(snap, req.param_u64))
     } else {
         return GraphResponse { ok: false, body: "unknown graph mode: ${req.mode}" }
     }

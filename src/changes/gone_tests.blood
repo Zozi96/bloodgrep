@@ -1,0 +1,47 @@
+namespace spoor.changes
+
+priv fn lost(name: str, bare: bool, dotted: bool, telling: bool) -> spoor.graph.GoneDef {
+    spoor.graph.GoneDef { name: name.clone(), homes: ["app/pay.py"], bare: bare, dotted: dotted, telling: telling }
+}
+
+priv fn found_in(file: str, text: str, g: spoor.graph.GoneDef) -> Vec<u64> {
+    let res: ChangesResult = find_dangling("/repo", [], [], [g.clone()], [(file.clone(), std.bytes.of_str(text))], 0)
+    let out: Vec<u64> = []
+    for dr in res.dangling { out.push(dr.line) }
+    out
+}
+
+test "a gone function: calls anywhere, bare names only where the file means it" {
+    let f: spoor.graph.GoneDef = lost("charge", true, true, false)
+    assert found_in("app/cart.py", "from app.pay import charge\nhooks = [charge]\n# charge\ns = 'charge'\n", f) == [1, 2]
+    assert found_in("app/cart.py", "from app import pay\npay.charge(1)\nrun(pay.charge)\n", f) == [2, 3]
+    assert found_in("app/cart.py", "from . import charge\ncharge(1)\n", f) == [1, 2]
+    assert found_in("app/cart.py", "from app.pay import (\n    charge,\n)\ncharge(1)\n", f) == [2, 4]
+    assert found_in("app/sum.py", "def add(charge):\n    return charge + 1\n", f) == []
+    assert found_in("app/pay.py", "TABLE = {1: charge}\n", f) == [1]
+    // Another module has one of the same name.
+    assert found_in("app/bank.py", "from bank.api import charge\ncharge(1)\nx = charge\n", f) == []
+}
+
+test "a gone member: only as a member, or called in its own file" {
+    let m: spoor.graph.GoneDef = lost("response", false, true, false)
+    assert found_in("app/view.py", "response = make()\nprint(response)\nresponse = till.response()\n", m) == [3]
+    assert found_in("app/view.py", "f(*...response)\nresponse()\n", m) == []
+    assert found_in("app/pay.py", "response()\n", m) == [1]
+}
+
+test "a gone type counts by its bare name, and nothing counts in a language that cannot call it" {
+    let t: spoor.graph.GoneDef = lost("Till", true, true, true)
+    assert found_in("app/view.py", "def f(t: Till): pass\n", t) == [1]
+    assert found_in("web/view.ts", "function f(t: Till) {}\nnew Till()\n", t) == []
+    let ts: spoor.graph.GoneDef = lost("Till", true, true, true)
+    ts.homes = ["web/till.ts"]
+    assert found_in("web/view.js", "new Till()\n", ts) == [1]
+    assert found_in("web/View.vue", "<script>\nnew Till()\n</script>\n", ts) == [2]
+}
+
+test "what was left out is said, with no more than five names" {
+    assert left_out(spoor.graph.GoneDefs {}) == ""
+    let said: str = left_out(spoor.graph.GoneDefs { elsewhere: ["a", "b", "c", "d", "e", "f", "g"], common: ["get"] })
+    assert said.contains("still defined elsewhere: a, b, c, d, e (+2)") && said.contains("too common a name: get")
+}

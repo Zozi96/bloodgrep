@@ -38,6 +38,14 @@ spoor changes [path] [--mode files|symbols|dangling] [--since MS]
     what changed under the daemon's watch, and what broke with it
 ```
 
+`changes --mode dangling` needs no names. It looks for uses of every file that
+was deleted and every definition that was renamed or removed since the daemon
+began to watch the repository. The note at the end of the answer says which
+names it left out, because they are still defined somewhere else or are as
+common as `get`. It goes by name and not by type, so read the lines before you
+change them. Pass one with `--removed-def` to look for it anyway. With
+`--deleted` or `--removed-def` the answer covers what you name.
+
 ## Symbols and the code graph
 
 ```text

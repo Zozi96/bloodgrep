@@ -222,7 +222,7 @@ pub struct ChangesResponse {
 pub struct GraphRequest {
     pub repo_root: str,
     pub rel_prefix: str = "",
-    /// `"explore" | "impact" | "call_path" | "file_deps" | "dead_code" | "arch_map" | "symbols_diff"`.
+    /// `"explore" | "impact" | "call_path" | "file_deps" | "dead_code" | "arch_map" | "symbols_diff" | "gone_defs"`.
     pub mode: str,
     pub target: str = "",
     pub target2: str = "",

@@ -1,0 +1,161 @@
+namespace spoor.graph
+
+// Definitions that went away since the daemon began to watch, and what can
+// still mean them. Without types, a bare `response` is no sign of the method
+// `response`, so each name says where it counts.
+
+/// A name that was defined and is not any more.
+pub struct GoneDef {
+    pub name: str,
+    /// The files that defined it.
+    pub homes: Vec<str> = [],
+    /// `name` by itself can mean it.
+    pub bare: bool = false,
+    /// `x.name`, `x->name` and `x::name` can mean it.
+    pub dotted: bool = false,
+    /// A bare `name` means it in any file. That of a function can be a variable.
+    pub telling: bool = false,
+}
+
+pub struct GoneDefs {
+    pub defs: Vec<GoneDef> = [],
+    /// Gone from one place, but still defined in another.
+    pub elsewhere: Vec<str> = [],
+    /// Members with a name that anything can have, such as `get`.
+    pub common: Vec<str> = [],
+}
+
+/// Names that the members of built-in types have as well.
+priv const COMMON_MEMBERS: [str; 88] = [
+    "add", "all", "any", "append", "apply", "bind", "call", "catch", "clear", "clone", "close", "constructor", "contains", "copy",
+    "count", "data", "date", "decode", "delete", "encode", "end", "entries", "equals", "error", "exec", "extend",
+    "filter", "find", "first", "foreach", "format", "get", "group", "has", "hash", "id", "index", "info", "init", "insert",
+    "items", "iter", "join", "key", "keys", "last", "len", "length", "load", "log", "lower", "map", "match", "max", "min",
+    "name", "new", "next", "open", "parse", "pop", "print", "push", "put", "read", "remove", "replace", "reverse",
+    "run", "search", "send", "set", "size", "sort", "split", "start", "stop", "strip", "sum", "test", "then",
+    "tostring", "trim", "type", "update", "upper", "value", "values",
+]
+
+priv fn is_common_member(name: str) -> bool {
+    let low: str = std.text.ascii_lower_str(name)
+    for c in COMMON_MEMBERS { if c == low { return true } }
+    false
+}
+
+priv fn is_member(d: DiffDefSnap) -> bool { !is_type_kind(d.kind) && (d.enclosing.len() > 0 || d.kind == "method") }
+
+priv fn is_telling(d: DiffDefSnap) -> bool {
+    if is_type_kind(d.kind) || d.kind == "macro" { return true }
+    d.kind == "constant" && d.name.len() > 0 && d.name.byte(0) >= 'A' && d.name.byte(0) <= 'Z'
+}
+
+/// `__eq__` and the like.
+priv fn is_protocol_name(name: str) -> bool { name.starts_with("__") && name.ends_with("__") }
+
+priv fn place_of(d: DiffDefSnap) -> str { "${d.file}\x00${is_member(d)}\x00${d.name}" }
+
+/// What of `before` is in none of `now`. `before` may be from some files only, but `now` has to be all there is.
+pub fn gone_defs(before: Vec<DiffDefSnap>, now: Vec<DiffDefSnap>) -> GoneDefs {
+    let names: Set<str> = Set.new()
+    for d in before { let _ = names.insert(d.name.clone()) }
+    // How many a file still has. Not by enclosing type: the methods of a renamed class are all still there.
+    let left: Map<str, u64> = Map.new()
+    let bare_now: Set<str> = Set.new()
+    let members_now: Set<str> = Set.new()
+    for d in now {
+        if !names.contains(d.name) { continue }
+        let k: str = place_of(d)
+        left.insert(k.clone(), (left.lookup(k) ?? 0) + 1)
+        let _ = if is_member(d) { members_now.insert(d.name.clone()) } else { bare_now.insert(d.name.clone()) }
+    }
+    let out: GoneDefs = GoneDefs {}
+    let elsewhere: Set<str> = Set.new()
+    let common: Set<str> = Set.new()
+    let at: Map<str, u64> = Map.new()
+    for d in before {
+        // The language calls these by itself, whoever defines them.
+        if is_protocol_name(d.name) { continue }
+        let k: str = place_of(d)
+        let n: u64 = left.lookup(k) ?? 0
+        if n > 0 { left.insert(k, n - 1); continue }
+        let member: bool = is_member(d)
+        if if member { members_now.contains(d.name) } else { bare_now.contains(d.name) } {
+            if elsewhere.insert(d.name.clone()) { out.elsewhere.push(d.name.clone()) }
+            continue
+        }
+        if member && is_common_member(d.name) {
+            if common.insert(d.name.clone()) { out.common.push(d.name.clone()) }
+            continue
+        }
+        let i: u64 = at.lookup(d.name) ?? {
+            at.insert(d.name.clone(), out.defs.len())
+            out.defs.push(GoneDef { name: d.name.clone() })
+            out.defs.len() - 1
+        }
+        let g: GoneDef = out.defs[i].clone()
+        if !g.homes.contains(d.file) { g.homes.push(d.file.clone()) }
+        if !member { g.bare = true }
+        if member || !members_now.contains(d.name) && !is_common_member(d.name) { g.dotted = true }
+        if is_telling(d) { g.telling = true }
+        out.defs[i] = move g
+    }
+    out.defs.sort_by_key({ (g: GoneDef) -> str => g.name.clone() })
+    out.elsewhere.sort()
+    out.common.sort()
+    out
+}
+
+priv fn write_names(mut w: std.json.Writer, key: str, names: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for n in names { w.str(n) }
+    w.end_array()
+}
+
+pub fn gone_to_json(g: GoneDefs) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("defs")
+    w.begin_array()
+    for d in g.defs {
+        w.begin_object()
+        w.field_str("name", d.name)
+        write_names(mut w, "homes", d.homes)
+        w.field_bool("bare", d.bare)
+        w.field_bool("dotted", d.dotted)
+        w.field_bool("telling", d.telling)
+        w.end_object()
+    }
+    w.end_array()
+    write_names(mut w, "elsewhere", g.elsewhere)
+    write_names(mut w, "common", g.common)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn names_at(v: std.json.Value, key: str) -> Vec<str> fails { std.NotFound } {
+    let list: std.json.Value = v.get(key)?
+    let out: Vec<str> = []
+    for i in 0..list.len() { if list.at(i)?.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// What `gone_to_json` wrote, or `.None`.
+pub fn gone_from_json(text: str) -> Option<GoneDefs> {
+    let .Ok(v) = (try std.json.Value.parse(text)) else { return .None }
+    try {
+        let defs: Vec<GoneDef> = []
+        let list: std.json.Value = v.get("defs")?
+        for i in 0..list.len() {
+            let d: std.json.Value = list.at(i)?
+            defs.push(GoneDef {
+                name: d.get("name")?.as_str() ?? "",
+                homes: names_at(d, "homes")?,
+                bare: d.get("bare")?.as_bool() ?? false,
+                dotted: d.get("dotted")?.as_bool() ?? false,
+                telling: d.get("telling")?.as_bool() ?? false,
+            })
+        }
+        .Some(GoneDefs { defs: defs, elsewhere: names_at(v, "elsewhere")?, common: names_at(v, "common")? })
+    } catch { std.NotFound { .. } => .None }
+}

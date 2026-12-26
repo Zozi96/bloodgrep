@@ -1,0 +1,55 @@
+namespace spoor.graph
+
+priv fn snap(file: str, enclosing: str, name: str, kind: str) -> DiffDefSnap {
+    DiffDefSnap { file: file.clone(), enclosing: enclosing.clone(), name: name.clone(), kind: kind.clone(), line: 1, sig_hash: 0, exported: true }
+}
+
+test "gone_defs tells renamed Definitions from moved, common and protocol names" {
+    let before: Vec<DiffDefSnap> = [
+        snap("a.py", "", "charge", "function"), snap("a.py", "", "keep", "function"), snap("a.py", "", "moved", "function"),
+        snap("a.py", "Box", "answer", "method"), snap("a.py", "Box", "get", "method"), snap("a.py", "Box", "__eq__", "method"),
+        snap("a.py", "", "LIMIT", "constant"), snap("a.py", "", "limit", "constant"), snap("a.py", "", "Till", "class"),
+    ]
+    let now: Vec<DiffDefSnap> = [snap("a.py", "", "keep", "function"), snap("b.py", "", "moved", "function"), snap("b.py", "", "answer", "function")]
+    let g: GoneDefs = gone_defs(before, now)
+    let names: Vec<str> = []
+    for d in g.defs { names.push(d.name.clone()) }
+    assert names == ["LIMIT", "Till", "answer", "charge", "limit"]
+    assert g.elsewhere == ["moved"] && g.common == ["get"]
+    let limit: GoneDef = g.defs[0].clone()
+    let till: GoneDef = g.defs[1].clone()
+    let answer: GoneDef = g.defs[2].clone()
+    let charge: GoneDef = g.defs[3].clone()
+    let small: GoneDef = g.defs[4].clone()
+    assert charge.bare && charge.dotted && !charge.telling && charge.homes == ["a.py"]
+    // The function `answer` in b.py is not the method that went away.
+    assert !answer.bare && answer.dotted
+    assert till.telling && limit.telling && !small.telling
+}
+
+test "gone_defs: the methods of a renamed class are still there, one of two overloads is not" {
+    let before: Vec<DiffDefSnap> = [snap("a.py", "", "Q", "class"), snap("a.py", "Q", "resolve", "method"), snap("a.py", "R", "resolve", "method")]
+    let now: Vec<DiffDefSnap> = [snap("a.py", "", "P", "class"), snap("a.py", "P", "resolve", "method"), snap("a.py", "R", "resolve", "method")]
+    let g: GoneDefs = gone_defs(before, now)
+    assert g.defs.len() == 1 && g.defs[0].name == "Q" && g.elsewhere.len() == 0
+    let fewer: GoneDefs = gone_defs(before, [snap("a.py", "", "Q", "class"), snap("a.py", "R", "resolve", "method")])
+    assert fewer.defs.len() == 0 && fewer.elsewhere == ["resolve"]
+}
+
+test "gone_defs: a function whose name a member still has does not count as one" {
+    let g: GoneDefs = gone_defs([snap("a.py", "", "render", "function")], [snap("b.py", "Page", "render", "method")])
+    assert g.defs.len() == 1 && g.defs[0].bare && !g.defs[0].dotted
+}
+
+test "gone_defs survive the trip through JSON, and anything else is refused" {
+    let g: GoneDefs = GoneDefs {
+        defs: [GoneDef { name: "a\"b", homes: ["x/y.py", "z.py"], bare: true, dotted: false, telling: true }],
+        elsewhere: ["e"], common: ["get", "set"],
+    }
+    let back: GoneDefs = gone_from_json(gone_to_json(g)) ?? GoneDefs {}
+    assert back.defs.len() == 1 && back.defs[0].name == "a\"b" && back.defs[0].homes == ["x/y.py", "z.py"]
+    assert back.defs[0].bare && !back.defs[0].dotted && back.defs[0].telling
+    assert back.elsewhere == ["e"] && back.common == ["get", "set"]
+    assert gone_from_json("unknown graph mode: gone_defs") is .None
+    assert gone_from_json("{\"defs\":[{}]}") is .None
+}

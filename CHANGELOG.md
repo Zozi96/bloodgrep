@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `spoor changes --mode dangling` reads the files itself instead of asking the daemon for them one at a time. On Django, looking for `mark_safe` (263 results) took 74 ms instead of 2.0 s.
+
+### Fixed
+
+- `spoor changes --mode dangling` and `workspace_changes` find what still uses a renamed or removed **Definition** without being given its name ([#25](https://github.com/Zozi96/spoor/issues/25)). Before, they only knew of deleted files. Names that are still defined somewhere else, or as common as `get`, are left out, and the note says so. `--deleted` and `--removed-def` still answer only what they are asked.
+- What a file defined before it changed is kept when the **Index** is built again, so `--mode symbols` and `--mode dangling` no longer forget earlier changes.
+
 ## [0.3.1] - 2026-12-26
 
 ### Changed

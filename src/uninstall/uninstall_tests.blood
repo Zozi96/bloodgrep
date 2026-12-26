@@ -240,8 +240,6 @@ test "plan deduplicates case-insensitive alias of the binary" {
 
         let p: Plan = plan(real_bin, .Some(real_dir.clone()), .None, .Some(upper_bin.clone()), .None)?
         if p.targets.len() != 1 {
-            let paths: str = ""
-            for t in p.targets { paths.push("[${t.path}] ") }
             let id1: Option<std.sys.FileId> = std.sys.Fs.lstat(real_bin)?.file_id()
             let id2: Option<std.sys.FileId> = std.sys.Fs.lstat(upper_bin)?.file_id()
             let k1: Option<EntryKey> = entry_key_of(real_bin, id1)
@@ -250,10 +248,13 @@ test "plan deduplicates case-insensitive alias of the binary" {
                 (.Some(a), .Some(b)) => "pid=${a.parent_id == b.parent_id} eid=${a.entry_id == b.entry_id} n1=${a.name} n2=${b.name} same=${same_entry(a, b)}",
                 _ => "k=none",
             }
-            let listing: str = ""
-            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(real_dir)? } catch { std.sys.IoError { .. } => [] }
-            for d in entries { listing.push("${d.name},") }
-            assert "targets=$paths$extra list=$listing" == "expected-1"
+            let n0: str = try { std.path.file_name(p.targets[0].path)? } catch { std.NotFound { .. } => "?" }
+            let n1: str = try { std.path.file_name(p.targets[1].path)? } catch { std.NotFound { .. } => "?" }
+            let d1: str = try { std.path.file_name(p.targets[0].parent_dir)? } catch { std.NotFound { .. } => "?" }
+            let d2: str = try { std.path.file_name(p.targets[1].parent_dir)? } catch { std.NotFound { .. } => "?" }
+            let peq: bool = p.targets[0].parent_id == p.targets[1].parent_id
+            let eeq: bool = p.targets[0].entry_id == p.targets[1].entry_id
+            assert "t0=$d1/$n0 t1=$d2/$n1 peq=$peq eeq=$eeq $extra" == "1"
         }
         assert p.targets.len() == 1
         assert p.skipped.len() == 0

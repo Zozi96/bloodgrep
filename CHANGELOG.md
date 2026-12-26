@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
 ### Changed
 
 - spoor is built with Blood **0.0.23** (was 0.0.22). Building from source needs that version, and Blood now keeps its build cache in `~/.cache/blood` instead of `.blood/` in the repository. Results and the **Index** format are the same, so no rebuild is needed.
@@ -148,7 +150,8 @@ First release under the name **spoor**. The tool was formerly released as bloodg
 - Subdirectory searches support `--fresh` together with `--no-daemon`.
 - Daemon hardened against denial-of-service inputs, and the Hermes integration flow YAML corrected. (Both from the final pre-rename pull request, as listed in the GitHub release notes.)
 
-[Unreleased]: https://github.com/Zozi96/spoor/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Zozi96/spoor/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Zozi96/spoor/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Zozi96/spoor/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Zozi96/spoor/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Zozi96/spoor/releases/tag/v0.1.0

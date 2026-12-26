@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does a coding agent leave leftovers after a rename, a move or a removal?
 
-Runs Claude Code on 30 fixed tasks over pinned releases of seven open source
+Runs Claude Code on 60 fixed tasks (45 direct, 15 compound) over pinned releases of seven open source
 projects, then looks for the old name in what the agent left behind. This is
 the gate of ADR-0008: if agents without spoor leave leftovers in under 10% of
 the tasks, there is no problem for the safety net to solve.
@@ -54,6 +54,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TIERS = ("code", "string", "config", "comment", "docs", "path")
+STYLES = ("direct", "compound")
 THRESHOLD = 0.10
 DOC_EXT = (".rst", ".md", ".txt", ".1")
 C_LIKE = (".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".proto", ".c", ".h", ".elm")
@@ -235,10 +236,12 @@ def scripted_edit(task, files, tiers):
 
 def cmd_check(args):
     corpora, tasks = load_tasks()
-    trees, bad = {}, 0
-    print(f"{'task':36}" + "".join(f"{t:>9}" for t in TIERS) + "  grader")
+    trees, bad, seen_ids, styles = {}, 0, set(), collections.Counter()
+    print(f"{'task':38}{'style':9}" + "".join(f"{t:>9}" for t in TIERS) + "  grader")
     for task in tasks:
         name = task["corpus"]
+        style = task.get("style", "direct")
+        styles[style] += 1
         if name not in trees:
             trees = {name: read_tree(fetch(name, corpora[name], args.cache))}
         files = trees[name]
@@ -247,6 +250,11 @@ def cmd_check(args):
         count = collections.Counter(h["tier"] for h in found)
         outside = sum(n for t, n in count.items() if t != "code")
         problems = []
+        if task["id"] in seen_ids:
+            problems.append("duplicate task id")
+        seen_ids.add(task["id"])
+        if style not in STYLES:
+            problems.append(f"unknown style {style!r}")
         if grade(task, files, before)[0] != "not_done":
             problems.append("untouched project passes as done")
         complete = scripted_edit(task, files, TIERS)
@@ -266,8 +274,9 @@ def cmd_check(args):
         if fresh:
             problems.append(f"the new name is already in use: {fresh}")
         bad += bool(problems)
-        print(f"{task['id']:36}" + "".join(f"{count[t] or '.':>9}" for t in TIERS) + "  " + ("; ".join(problems) or "ok"))
-    print(f"\n{len(tasks) - bad} of {len(tasks)} tasks ok")
+        print(f"{task['id']:38}{style:9}" + "".join(f"{count[t] or '.':>9}" for t in TIERS) + "  " + ("; ".join(problems) or "ok"))
+    style_summary = ", ".join(f"{styles[s]} {s}" for s in STYLES if styles[s])
+    print(f"\n{len(tasks) - bad} of {len(tasks)} tasks ok ({style_summary})")
     return 1 if bad else 0
 
 
@@ -291,7 +300,7 @@ def one_run(task, arm, n, args, pristine):
     run_dir = tempfile.mkdtemp(prefix="leftovers-")
     repo, env = os.path.join(run_dir, "repo"), agent_env(run_dir)
     base = os.path.join(args.out, f"{task['id']}.{arm}.{n}")
-    result = {"task": task["id"], "kind": task["kind"], "arm": arm, "n": n, "model": args.model}
+    result = {"task": task["id"], "kind": task["kind"], "style": task.get("style", "direct"), "arm": arm, "n": n, "model": args.model}
     try:
         shutil.copytree(pristine, repo, symlinks=True)
         cmd = [args.claude, "-p", "--model", args.model, "--output-format", "json", "--no-session-persistence",
@@ -443,7 +452,13 @@ def cmd_report(args):
     if not runs:
         print(f"no runs in {args.out}")
         return 1
-    total = len(load_tasks()[1])
+    tasks = load_tasks()[1]
+    total = len(tasks)
+    style_by_task = {t["id"]: t.get("style", "direct") for t in tasks}
+
+    def task_style(r):
+        return r.get("style") or style_by_task.get(r["task"], "direct")
+
     for arm in sorted({r["arm"] for r in runs}):
         mine = [r for r in runs if r["arm"] == arm]
         done = [r for r in mine if r["verdict"] in ("clean", "leftover")]
@@ -452,15 +467,19 @@ def cmd_report(args):
         print("   " + ", ".join(f"{verdicts[v]} {v}" for v in ("clean", "leftover", "not_done", "error") if verdicts[v]))
         if not done:
             continue
-        rows = [("any leftover", lambda r: r["left"]),
-                ("outside code (no language server sees it)", lambda r: any(h["tier"] != "code" for h in r["left"])),
-                ("in code, strings or config (may break)", lambda r: any(h["tier"] in ("code", "string", "config") for h in r["left"]))]
-        rows += [(f"any leftover, {k} tasks", None) for k in ("rename", "move", "remove")]
-        for label, wanted in rows:
-            some = done if wanted else [r for r in done if r["kind"] == label.split()[-2]]
+        rows = [("any leftover", done, lambda r: r["left"]),
+                ("outside code (no language server sees it)", done, lambda r: any(h["tier"] != "code" for h in r["left"])),
+                ("in code, strings or config (may break)", done, lambda r: any(h["tier"] in ("code", "string", "config") for h in r["left"]))]
+        for k in ("rename", "move", "remove"):
+            rows.append((f"any leftover, {k} tasks", [r for r in done if r["kind"] == k], lambda r: r["left"]))
+        for s in STYLES:
+            rows.append((f"any leftover, {s} tasks", [r for r in done if task_style(r) == s], lambda r: r["left"]))
+        for s in STYLES:
+            rows.append((f"outside code, {s} tasks", [r for r in done if task_style(r) == s], lambda r: any(h["tier"] != "code" for h in r["left"])))
+        for label, some, wanted in rows:
             if not some:
                 continue
-            p, low, high, n = share(some, wanted or (lambda r: r["left"]))
+            p, low, high, n = share(some, wanted)
             print(f"   {label:44} {p:6.1%} of {n} tasks  (95%: {low:.0%} to {high:.0%})")
         new = sorted({r["task"] for r in done if r["new"]})
         if new:

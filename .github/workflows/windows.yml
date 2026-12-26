@@ -95,6 +95,20 @@ jobs:
           }
           trap cleanup EXIT
 
+          fail=0
+          run_suite() {
+            label=$1; shift
+            echo "::group::$label"
+            if timeout 300 "$@"; then
+              echo "::endgroup::"
+            else
+              rc=$?
+              echo "::endgroup::"
+              echo "::error::$label failed with exit code $rc"
+              fail=1
+            fi
+          }
+
           echo "::group::Smoke checks"
           python tests/gen_fixture.py "$smoke_repo"
           ./spoor.exe search --scan --no-daemon SPOOR_NEEDLE "$smoke_repo"
@@ -106,10 +120,8 @@ jobs:
           ./spoor.exe daemon stop
           echo "::endgroup::"
 
-          echo "::group::MCP server (fresh unindexed fixture)"
           python tests/gen_fixture.py "$mcp_repo" > /dev/null
-          python tests/mcp_client.py ./spoor.exe "$mcp_repo"
-          echo "::endgroup::"
+          run_suite "MCP server (fresh unindexed fixture)" python tests/mcp_client.py ./spoor.exe "$mcp_repo"
 
           for suite in \
             tests/test_symbols.py \
@@ -123,17 +135,14 @@ jobs:
             tests/test_wave3_v030.py \
             tests/test_wave4_v030.py
           do
-            echo "::group::$suite"
-            timeout 300 python "$suite" ./spoor.exe
-            echo "::endgroup::"
+            run_suite "$suite" python "$suite" ./spoor.exe
           done
 
-          echo "::group::tests/test_cli.sh"
-          timeout 300 sh tests/test_cli.sh ./spoor.exe
-          echo "::endgroup::"
+          run_suite "tests/test_cli.sh" sh tests/test_cli.sh ./spoor.exe
 
           # tests/test_install.sh is POSIX-only (tests install.sh with POSIX sh, tar, and chmod).
           echo "Note: tests/test_install.sh is POSIX-only and skipped on Windows."
+          exit "$fail"
 
       - name: Smoke-test PowerShell zip packaging and checksum
         shell: pwsh

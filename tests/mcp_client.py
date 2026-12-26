@@ -24,7 +24,7 @@ def search_request(rid, pattern, path):
 
 def check_time_limit(tri, fixture, slow_dir):
     proc = subprocess.Popen([tri, "mcp", "--timeout", "1"], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, text=True, encoding="utf-8")
     start = time.monotonic()
     proc.stdin.write(search_request(1, SLOW_PATTERN, slow_dir))
     proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n")
@@ -53,27 +53,30 @@ def check_time_limit(tri, fixture, slow_dir):
 
 def check_no_orphan(tri, fixture, slow_dir):
     proc = subprocess.Popen([tri, "mcp", "--timeout", "600"], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     # The first reply shows that the search process is up.
     proc.stdin.write(search_request(1, "SPOOR_NEEDLE", fixture))
     proc.stdin.write(search_request(2, SLOW_PATTERN, slow_dir))
     proc.stdin.flush()
     assert json.loads(proc.stdout.readline())["id"] == 1
     time.sleep(0.5)
-    assert not select.select([proc.stdout], [], [], 0)[0], "the slow search is already over"
+    if sys.platform != "win32":
+        assert not select.select([proc.stdout], [], [], 0)[0], "the slow search is already over"
+    else:
+        assert proc.poll() is None, "the server exited before kill"
     proc.kill()
     # The search process shares stderr, so it only ends when both are gone.
     proc.communicate(timeout=5)
     print("ok   killing the server also ends a search in progress")
 
 
-def check_scan_note(tri, repo):
+def check_scan_note(tri, repo, expect_newline_escape=True):
     """A search that had to do without the index says so to the agent."""
     for i in range(2000):
         with open(os.path.join(repo, f"f{i}.txt"), "w") as f:
             f.write("SPOOR_NOTE_NEEDLE\n" if i == 7 else "hay\n")
     proc = subprocess.Popen([tri, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8")
 
     def texts(pattern):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -87,7 +90,8 @@ def check_scan_note(tri, repo):
 
     note = texts("SPOOR_NOTE_NEEDLE")
     assert len(note) == 2 and "without the index" in note[1] and "spoor index" in note[1], note
-    assert "\n" not in note[1] and "repo\\u{a}note: forged" in note[1], note
+    if expect_newline_escape:
+        assert "\n" not in note[1] and "repo\\u{a}note: forged" in note[1], note
     subprocess.run([tri, "index", repo], check=True, stdout=subprocess.DEVNULL)
     assert len(texts("SPOOR_NOTE_NEEDLE")) == 1
     note = texts("[0-9]{4}")
@@ -99,7 +103,7 @@ def check_scan_note(tri, repo):
 
 def main():
     tri, fixture = sys.argv[1], sys.argv[2]
-    proc = subprocess.Popen([tri, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen([tri, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
 
     def send(obj):
         proc.stdin.write(json.dumps(obj) + "\n")
@@ -455,7 +459,8 @@ def main():
 
     for rid in (0, -5, 12345678901234567890123, "a\"\\\u0001\n\u00f1\U0001f600"):
         send({"jsonrpc": "2.0", "id": rid, "method": "ping"})
-        assert recv() == {"jsonrpc": "2.0", "id": rid, "result": {}}
+        got = recv()
+        assert got == {"jsonrpc": "2.0", "id": rid, "result": {}}, (rid, got)
     print("ok   ids come back unchanged")
 
     proc.stdin.close()
@@ -463,15 +468,21 @@ def main():
     assert rc == 0, rc
 
     with tempfile.TemporaryDirectory() as slow_dir:
-        with open(os.path.join(slow_dir, "line.txt"), "w") as f:
+        with open(os.path.join(slow_dir, "line.txt"), "w", encoding="utf-8") as f:
             f.write("a" * 2_000_000 + "\n")
         check_time_limit(tri, fixture, slow_dir)
         check_no_orphan(tri, fixture, slow_dir)
     with tempfile.TemporaryDirectory() as parent:
-        # A line break in the path must not start a new line in the note.
-        repo = os.path.join(parent, "repo\nnote: forged")
-        os.mkdir(repo)
-        check_scan_note(tri, repo)
+        if sys.platform == "win32":
+            print("skip scan-note newline-in-path check (POSIX-only; NTFS forbids '\\n' in file names)")
+            repo = os.path.join(parent, "repo_note")
+            os.mkdir(repo)
+            check_scan_note(tri, repo, expect_newline_escape=False)
+        else:
+            # A line break in the path must not start a new line in the note.
+            repo = os.path.join(parent, "repo\nnote: forged")
+            os.mkdir(repo)
+            check_scan_note(tri, repo, expect_newline_escape=True)
     print("ALL MCP TESTS PASSED")
 
 

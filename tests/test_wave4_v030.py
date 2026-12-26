@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end verification for Wave 4 (v0.3.0):
-- `VERSION == "0.3.1"` across binary and all plugin manifests
+- `VERSION == "0.3.2"` across binary and all plugin manifests
 - EXACTLY 7 polymorphic MCP tools (`search_code`, `find_files`, `read_code`,
   `graph`, `workspace_changes`, `edit_code`, `index_manage`), legacy names
   rejected with `-32602`, `search_code` `v2` default + `v1` compat
@@ -97,7 +97,7 @@ def make_repo(repo):
 
 def check_version_and_manifests():
     pv = run(["--version"])
-    assert pv.returncode == 0 and pv.stdout.strip() == "spoor 0.3.1", (pv.stdout, pv.stderr)
+    assert pv.returncode == 0 and pv.stdout.strip() == "spoor 0.3.2", (pv.stdout, pv.stderr)
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     for rel in (
         "plugin.json",
@@ -110,10 +110,10 @@ def check_version_and_manifests():
         "integrations/opencode/package.json",
     ):
         txt = open(os.path.join(repo_root, rel)).read()
-        assert '"0.3.1"' in txt and '"0.2.0"' not in txt, (rel, txt)
-    assert "version: 0.3.1" in open(os.path.join(repo_root, "integrations/hermes/plugin.yaml")).read()
-    assert 'version: "0.3.1"' in open(os.path.join(repo_root, "package.blood")).read()
-    print("ok   VERSION == 0.3.1 across binary, package.blood, and all plugin manifests")
+        assert '"0.3.2"' in txt and '"0.2.0"' not in txt, (rel, txt)
+    assert "version: 0.3.2" in open(os.path.join(repo_root, "integrations/hermes/plugin.yaml")).read()
+    assert 'version: "0.3.2"' in open(os.path.join(repo_root, "package.blood")).read()
+    print("ok   VERSION == 0.3.2 across binary, package.blood, and all plugin manifests")
 
 
 def main():

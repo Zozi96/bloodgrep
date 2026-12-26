@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-26
+
 ### Changed
 
 - `spoor changes --mode dangling` reads the files itself instead of asking the daemon for them one at a time. On Django, looking for `mark_safe` (263 results) took 74 ms instead of 2.0 s.
@@ -161,7 +163,8 @@ First release under the name **spoor**. The tool was formerly released as bloodg
 - Subdirectory searches support `--fresh` together with `--no-daemon`.
 - Daemon hardened against denial-of-service inputs, and the Hermes integration flow YAML corrected. (Both from the final pre-rename pull request, as listed in the GitHub release notes.)
 
-[Unreleased]: https://github.com/Zozi96/spoor/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Zozi96/spoor/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/Zozi96/spoor/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Zozi96/spoor/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Zozi96/spoor/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Zozi96/spoor/compare/v0.1.0...v0.2.0

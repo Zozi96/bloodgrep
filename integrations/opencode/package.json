@@ -1,6 +1,6 @@
 {
   "name": "opencode-spoor",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Zero-dependency OpenCode plugin integrating spoor lifecycle and search redirection hooks",
   "type": "module",
   "main": "./index.js",

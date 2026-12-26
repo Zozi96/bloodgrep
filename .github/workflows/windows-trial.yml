@@ -1,5 +1,5 @@
-# Builds and tests spoor on Windows x64 to learn what does not work there yet
-# (ADR-0008). It publishes nothing. The job fails only if spoor does not build
+# Builds and tests spoor on Windows x64 to learn what does not work there
+# yet. It publishes nothing. The job fails only if spoor does not build
 # or start; everything else is listed in the job summary.
 name: Windows trial
 

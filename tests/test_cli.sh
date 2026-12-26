@@ -17,6 +17,17 @@ check() { # check <label> <expected> <actual>
 contains() { # contains <label> <haystack> <needle>
     case "$2" in *"$3"*) say "ok   $1" ;; *) say "FAIL $1: missing [$3]"; FAIL=1 ;; esac
 }
+# Linux queues an edit before the next search starts. macOS (FSEvents) reports
+# it a moment later, so there a search gets up to 2 s to see it.
+TRIES=1; [ "$(uname -s)" = Darwin ] && TRIES=40
+live() { # live <exit code to wait for> <search args...>; sets OUT and RC
+    WANT="$1"; shift; LEFT="$TRIES"
+    while :; do
+        OUT="$("$TRI" search "$@" 2>/dev/null)"; RC=$?; LEFT=$((LEFT - 1))
+        if [ "$RC" -eq "$WANT" ] || [ "$LEFT" -le 0 ]; then return 0; fi
+        sleep 0.05
+    done
+}
 lacks() { # lacks <label> <haystack> <needle>
     case "$2" in *"$3"*) say "FAIL $1: should not contain [$3]"; FAIL=1 ;; *) say "ok   $1" ;; esac
 }
@@ -166,11 +177,11 @@ same "replacement character as one branch" "$(printf 'KioskTask|\357\277\275')"
 printf 'pub const LATE: &str = "SPOOR_LATE_NEEDLE";\n' >> "$BIG/pkg07/file_0707.rs"
 printf '// SPOOR_NEW_NEEDLE\n' > "$BIG/pkg09/brand_new.rs"
 rm "$BIG/pkg34/file_1234.rs"
-OUT="$("$TRI" search SPOOR_LATE_NEEDLE "$BIG" --index 2>/dev/null)"
+live 0 SPOOR_LATE_NEEDLE "$BIG" --index
 contains "freshness: modified file found" "$OUT" "file_0707.rs"
-OUT="$("$TRI" search SPOOR_NEW_NEEDLE "$BIG" --index 2>/dev/null)"
+live 0 SPOOR_NEW_NEEDLE "$BIG" --index
 contains "freshness: new file found" "$OUT" "brand_new.rs"
-OUT="$("$TRI" search SPOOR_NEEDLE_BIG "$BIG" --index 2>/dev/null)"; RC=$?
+live 1 SPOOR_NEEDLE_BIG "$BIG" --index
 check "freshness: deleted file gone (exit 1)" 1 "$RC"
 
 # incremental index folds the changes in; status then reports clean
@@ -400,9 +411,11 @@ printf 'LIVE_EDIT_TOK\n' > "$WORK/live/a.txt"
 printf 'LIVE_NEW_TOK\n' > "$WORK/live/b.txt"
 rm "$WORK/live/sub/s.txt"
 sleep 0.05
-contains "daemon watcher sees modified file" "$("$TRI" search LIVE_EDIT_TOK "$WORK/live" -l 2>/dev/null)" "a.txt"
-contains "daemon watcher sees created file" "$("$TRI" search LIVE_NEW_TOK "$WORK/live" -l 2>/dev/null)" "b.txt"
-"$TRI" search LIVE_SUB_TOK "$WORK/live" -l >/dev/null 2>&1; RC=$?
+live 0 LIVE_EDIT_TOK "$WORK/live" -l
+contains "daemon watcher sees modified file" "$OUT" "a.txt"
+live 0 LIVE_NEW_TOK "$WORK/live" -l
+contains "daemon watcher sees created file" "$OUT" "b.txt"
+live 1 LIVE_SUB_TOK "$WORK/live" -l
 check "daemon watcher drops deleted file" 1 "$RC"
 
 # --no-daemon reads disk segments without walking; --fresh catches unpersisted edits

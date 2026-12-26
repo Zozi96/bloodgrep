@@ -1,0 +1,668 @@
+{
+  "corpora": {
+    "django": {
+      "language": "python",
+      "url": "https://files.pythonhosted.org/packages/source/d/django/django-6.0.tar.gz",
+      "sha256": "7b0c1f50c0759bbe6331c6a39c89ae022a84672674aeda908784617ef47d8e26",
+      "root": "django-6.0"
+    },
+    "hugo": {
+      "language": "go",
+      "url": "https://github.com/gohugoio/hugo/archive/refs/tags/v0.173.1.tar.gz",
+      "sha256": "24622a8315d0d328ce27656cfa542e7afadb33e9d268230e111d3a1cbf1fae59",
+      "root": "hugo-0.173.1"
+    },
+    "typeorm": {
+      "language": "typescript",
+      "url": "https://github.com/typeorm/typeorm/archive/refs/tags/1.1.4.tar.gz",
+      "sha256": "7ed566bcf9bafa62cf71581576402eb1851c84545a31eb8a8c87001e235fe6d2",
+      "root": "typeorm-1.1.4"
+    },
+    "ruff": {
+      "language": "rust",
+      "url": "https://github.com/astral-sh/ruff/archive/refs/tags/0.17.8.tar.gz",
+      "sha256": "53c5da87b7e8741be2d75889d4ad9481518e2877194fec9454d6f50446fe6965",
+      "root": "ruff-0.17.8"
+    }
+  },
+  "subsets": {
+    "smoke4": [
+      "django-comprehension-wsgi-pipeline",
+      "hugo-call-path-cli-build",
+      "typeorm-impact-shorten",
+      "ruff-debugging-target-version-fallback"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "django-comprehension-wsgi-pipeline",
+      "corpus": "django",
+      "category": "comprehension",
+      "prompt": "Trace Django's WSGI request pipeline from its public entry point through handler initialization, middleware loading and execution, URL resolution, and view dispatch. Identify the key files, definitions, and concrete behaviors: how `django.setup` is called, where middleware is loaded and invoked, and how the resolved URL match is attached to the request.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "django/core/wsgi.py",
+        "django/core/handlers/wsgi.py",
+        "django/core/handlers/base.py",
+        "django/urls/resolvers.py"
+      ],
+      "required_symbols": [
+        "get_wsgi_application",
+        "WSGIHandler",
+        "BaseHandler",
+        "resolve_request",
+        "URLResolver"
+      ],
+      "required_facts": [
+        {
+          "pattern": "set_prefix\\s*=\\s*False",
+          "regex": true,
+          "label": "set_prefix=False",
+          "corpus_anchor": "set_prefix=False"
+        },
+        "load_middleware",
+        "_middleware_chain",
+        "resolver_match"
+      ],
+      "verify_anchors": [
+        {"file": "django/core/wsgi.py", "text": "django.setup(set_prefix=False)"},
+        {"file": "django/core/handlers/wsgi.py", "text": "self.load_middleware()"},
+        {"file": "django/core/handlers/base.py", "text": "response = self._middleware_chain(request)"},
+        {"file": "django/core/handlers/base.py", "text": "request.resolver_match = resolver_match"},
+        {"file": "django/urls/resolvers.py", "text": "class URLResolver:"}
+      ]
+    },
+    {
+      "id": "django-comprehension-migrations-pipeline",
+      "corpus": "django",
+      "category": "comprehension",
+      "prompt": "Explain how Django's `migrate` management command coordinates schema migrations across the executor, loader, and recorder classes. Identify the key files, definitions, and concrete behaviors: when creating the `django_migrations` table is skipped, which exception is raised for mixed forwards and backwards plans, and how applied migrations are queried from the recorder.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "django/core/management/commands/migrate.py",
+        "django/db/migrations/executor.py",
+        "django/db/migrations/loader.py",
+        "django/db/migrations/recorder.py"
+      ],
+      "required_symbols": [
+        "MigrationExecutor",
+        "MigrationLoader",
+        "MigrationRecorder",
+        "migrate",
+        "ensure_schema"
+      ],
+      "required_facts": [
+        "ensure_schema",
+        "InvalidMigrationPlan",
+        "has_table",
+        "migration_qs"
+      ],
+      "verify_anchors": [
+        {"file": "django/core/management/commands/migrate.py", "text": "executor = MigrationExecutor(connection, self.migration_progress_callback)"},
+        {"file": "django/db/migrations/executor.py", "text": "self.recorder.ensure_schema()"},
+        {"file": "django/db/migrations/executor.py", "text": "raise InvalidMigrationPlan("},
+        {"file": "django/db/migrations/loader.py", "text": "class MigrationLoader:"},
+        {"file": "django/db/migrations/recorder.py", "text": "for migration in self.migration_qs"}
+      ]
+    },
+    {
+      "id": "django-call-path-cli-command",
+      "corpus": "django",
+      "category": "call_path",
+      "prompt": "Trace the 5-hop call path for running a Django management command from `execute_from_command_line` through `ManagementUtility`, command lookup, and `BaseCommand` down to the command's `handle` method.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "django/core/management/__init__.py",
+        "django/core/management/base.py"
+      ],
+      "required_symbols": [
+        "execute_from_command_line",
+        "ManagementUtility",
+        "fetch_command",
+        "BaseCommand",
+        "run_from_argv",
+        "handle"
+      ],
+      "required_hops": [
+        "execute_from_command_line",
+        "execute",
+        "fetch_command",
+        "run_from_argv",
+        "handle"
+      ],
+      "verify_anchors": [
+        {"file": "django/core/management/__init__.py", "text": "def execute_from_command_line(argv=None):"},
+        {"file": "django/core/management/__init__.py", "text": "self.fetch_command(subcommand).run_from_argv(self.argv)"},
+        {"file": "django/core/management/base.py", "text": "def run_from_argv(self, argv):"},
+        {"file": "django/core/management/base.py", "text": "output = self.handle(*args, **options)"}
+      ]
+    },
+    {
+      "id": "django-impact-constant-time-compare",
+      "corpus": "django",
+      "category": "impact",
+      "target_symbol": "constant_time_compare",
+      "prompt": "If we change the signature of `constant_time_compare` (defined in `django/utils/crypto.py`), which non-test production files directly call it? Exclude its defining file and test files from the JSON `files` array.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "django/contrib/auth/__init__.py",
+        "django/contrib/auth/hashers.py",
+        "django/contrib/auth/tokens.py",
+        "django/core/signing.py",
+        "django/middleware/csrf.py"
+      ],
+      "required_symbols": [
+        "constant_time_compare"
+      ],
+      "forbidden_files": [
+        "django/utils/crypto.py",
+        "tests/utils_tests/test_crypto.py"
+      ],
+      "verify_anchors": [
+        {"file": "django/contrib/auth/__init__.py", "text": "constant_time_compare("},
+        {"file": "django/contrib/auth/hashers.py", "text": "return constant_time_compare(encoded, encoded_2)"},
+        {"file": "django/contrib/auth/tokens.py", "text": "if constant_time_compare("},
+        {"file": "django/core/signing.py", "text": "if constant_time_compare(sig, self.signature(value, key)):"},
+        {"file": "django/middleware/csrf.py", "text": "return constant_time_compare(request_csrf_token, csrf_secret)"}
+      ]
+    },
+    {
+      "id": "django-debugging-csrf-origin",
+      "corpus": "django",
+      "category": "debugging",
+      "prompt": "An HTTPS POST request carries a valid CSRF cookie and token, omits the `Origin` header, and is still rejected by `CsrfViewMiddleware`. Inspect the middleware, global default settings, request host helpers, and domain matcher to identify what checks run, which rejection reason constants apply for a missing or non-HTTPS `Referer`, and which settings govern allowed hosts/domains.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "django/middleware/csrf.py",
+        "django/conf/global_settings.py",
+        "django/http/request.py",
+        "django/utils/http.py"
+      ],
+      "required_symbols": [
+        "CsrfViewMiddleware",
+        "process_view",
+        "_check_referer",
+        "get_host",
+        "is_same_domain"
+      ],
+      "required_facts": [
+        "REASON_NO_REFERER",
+        "REASON_INSECURE_REFERER",
+        "CSRF_TRUSTED_ORIGINS",
+        "CSRF_COOKIE_DOMAIN",
+        "CSRF_USE_SESSIONS"
+      ],
+      "verify_anchors": [
+        {"file": "django/middleware/csrf.py", "text": "raise RejectRequest(REASON_NO_REFERER)"},
+        {"file": "django/middleware/csrf.py", "text": "raise RejectRequest(REASON_INSECURE_REFERER)"},
+        {"file": "django/conf/global_settings.py", "text": "CSRF_TRUSTED_ORIGINS = []"},
+        {"file": "django/http/request.py", "text": "def get_host(self):"},
+        {"file": "django/utils/http.py", "text": "def is_same_domain(host, pattern):"}
+      ]
+    },
+    {
+      "id": "hugo-comprehension-build-phases",
+      "corpus": "hugo",
+      "category": "comprehension",
+      "prompt": "Explain the ordered build phases orchestrated by `HugoSites.Build` (from site building setup through page rendering and post-processing). Include how build locking is gated, what happens to build stats and warnings relative to deferred rendering, and where parallel page rendering runs.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "commands/hugobuilder.go",
+        "hugolib/hugo_sites_build.go",
+        "hugolib/site_render.go"
+      ],
+      "required_symbols": [
+        "buildSites",
+        "Build",
+        "process",
+        "assemble",
+        "render",
+        "renderDeferred",
+        "postProcess",
+        "renderPages"
+      ],
+      "required_facts": [
+        "NoBuildLock",
+        "writeBuildStats",
+        "printPathWarningsOnce",
+        "printUnusedTemplatesOnce"
+      ],
+      "verify_anchors": [
+        {"file": "commands/hugobuilder.go", "text": "err = h.Build(hugolib.BuildCfg{NoBuildLock: noBuildLock})"},
+        {"file": "hugolib/hugo_sites_build.go", "text": "if err := h.writeBuildStats(); err != nil {"},
+        {"file": "hugolib/hugo_sites_build.go", "text": "if err := h.printPathWarningsOnce(); err != nil {"},
+        {"file": "hugolib/hugo_sites_build.go", "text": "if err := h.printUnusedTemplatesOnce(); err != nil {"},
+        {"file": "hugolib/site_render.go", "text": "func (s *Site) renderPages(ctx *siteRenderContext) error {"}
+      ]
+    },
+    {
+      "id": "hugo-call-path-cli-build",
+      "corpus": "hugo",
+      "category": "call_path",
+      "prompt": "Trace the 5-hop Go call path from `rootCommand.Run` through `hugoBuilder` down to `HugoSites.Build`.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "commands/commandeer.go",
+        "commands/hugobuilder.go",
+        "hugolib/hugo_sites_build.go"
+      ],
+      "required_symbols": [
+        "Run",
+        "build",
+        "fullBuild",
+        "buildSites",
+        "Build"
+      ],
+      "required_hops": [
+        "Run",
+        "build",
+        "fullBuild",
+        "buildSites",
+        "Build"
+      ],
+      "verify_anchors": [
+        {"file": "commands/commandeer.go", "text": "err := b.build()"},
+        {"file": "commands/hugobuilder.go", "text": "if err := c.fullBuild(false); err != nil {"},
+        {"file": "commands/hugobuilder.go", "text": "if err := c.buildSites(noBuildLock); err != nil {"},
+        {"file": "hugolib/hugo_sites_build.go", "text": "func (h *HugoSites) Build(config BuildCfg, events ...fsnotify.Event) (err error) {"}
+      ]
+    },
+    {
+      "id": "hugo-call-path-render-page",
+      "corpus": "hugo",
+      "category": "call_path",
+      "prompt": "Trace the 5-hop Go call path from `HugoSites.render` through site page rendering workers down to `Site.renderForTemplate`.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "hugolib/hugo_sites_build.go",
+        "hugolib/site_render.go",
+        "hugolib/site.go"
+      ],
+      "required_symbols": [
+        "render",
+        "renderPages",
+        "pageRenderer",
+        "renderAndWritePage",
+        "renderForTemplate"
+      ],
+      "required_hops": [
+        "render",
+        "renderPages",
+        "pageRenderer",
+        "renderAndWritePage",
+        "renderForTemplate"
+      ],
+      "verify_anchors": [
+        {"file": "hugolib/hugo_sites_build.go", "text": "if err := s.renderPages(siteRenderContext); err != nil {"},
+        {"file": "hugolib/site_render.go", "text": "go pageRenderer(ctx, s, pages, results, wg)"},
+        {"file": "hugolib/site_render.go", "text": "if err := s.renderAndWritePage(&s.PathSpec.ProcessingStats.Pages, targetPath, p, d, templ); err != nil {"},
+        {"file": "hugolib/site.go", "text": "if err := s.renderForTemplate(ctx, p.Kind(), of.Name, d, renderBuffer, templ); err != nil {"}
+      ]
+    },
+    {
+      "id": "hugo-impact-make-path-relative",
+      "corpus": "hugo",
+      "category": "impact",
+      "target_symbol": "MakePathRelative",
+      "prompt": "Which non-test production files call `SourceFilesystem.MakePathRelative`? Exclude its defining file (`hugolib/filesystems/basefs.go`), test files, and unrelated `makePathRelative` helpers in other packages from the JSON `files` array.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "commands/server.go",
+        "tpl/openapi/openapi3/openapi3.go",
+        "resources/resource_transformers/tocss/dartsass/transform.go",
+        "internal/js/esbuild/resolve.go"
+      ],
+      "required_symbols": [
+        "MakePathRelative"
+      ],
+      "forbidden_files": [
+        "hugolib/filesystems/basefs.go",
+        "hugolib/filesystems/basefs_test.go",
+        "common/paths/path_test.go"
+      ],
+      "verify_anchors": [
+        {"file": "commands/server.go", "text": "sourceFs.MakePathRelative(fromPath, false)"},
+        {"file": "tpl/openapi/openapi3/openapi3.go", "text": "ns.deps.Assets.MakePathRelative("},
+        {"file": "resources/resource_transformers/tocss/dartsass/transform.go", "text": "t.c.sfs.MakePathRelative("},
+        {"file": "internal/js/esbuild/resolve.go", "text": "fs.MakePathRelative(importer, true)"}
+      ]
+    },
+    {
+      "id": "hugo-debugging-clean-destination-serial",
+      "corpus": "hugo",
+      "category": "debugging",
+      "prompt": "When `cleanDestinationDir` is enabled, why do static file copying and site building run sequentially instead of concurrently? Trace the deprecated config key mapping, the `CleanDestinationDir` struct fields controlling retention, and the recursive helper that removes stale files from the destination directory.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "commands/hugobuilder.go",
+        "config/commonConfig.go",
+        "config/allconfig/load.go",
+        "commands/commandeer.go"
+      ],
+      "required_symbols": [
+        "fullBuild",
+        "copyStaticTo",
+        "removeStale",
+        "CleanDestinationDir",
+        "Keep"
+      ],
+      "required_facts": [
+        "build.cleanDestinationDir.enable",
+        "v0.167.0",
+        "errgroup.Group",
+        "RemoveAll",
+        "keepFiles",
+        "keepDirs"
+      ],
+      "verify_anchors": [
+        {"file": "commands/hugobuilder.go", "text": "if cleanDestinationDir {"},
+        {"file": "commands/hugobuilder.go", "text": "func removeStale("},
+        {"file": "config/allconfig/load.go", "text": "\"Use build.cleanDestinationDir.enable instead.\", \"v0.167.0\""},
+        {"file": "config/commonConfig.go", "text": "type CleanDestinationDir struct {"},
+        {"file": "commands/commandeer.go", "text": "cmd.Flags().Bool(\"cleanDestinationDir\", false"}
+      ]
+    },
+    {
+      "id": "typeorm-comprehension-datasource-init",
+      "corpus": "typeorm",
+      "category": "comprehension",
+      "prompt": "Explain TypeORM's `DataSource.initialize` lifecycle across connection setup, metadata construction, entity validation, and post-connect schema actions. Include what happens if `buildMetadatas` fails after connecting and the order in which `dropSchema`, `migrationsRun`, and `synchronize` run.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "packages/typeorm/src/data-source/DataSource.ts",
+        "packages/typeorm/src/connection/ConnectionMetadataBuilder.ts",
+        "packages/typeorm/src/metadata-builder/EntityMetadataValidator.ts"
+      ],
+      "required_symbols": [
+        "initialize",
+        "buildMetadatas",
+        "ConnectionMetadataBuilder",
+        "EntityMetadataValidator",
+        "validateMany"
+      ],
+      "required_facts": [
+        "CannotConnectAlreadyConnectedError",
+        "validateIsolationLevel",
+        "destroy",
+        "dropSchema",
+        "migrationsRun",
+        "synchronize"
+      ],
+      "verify_anchors": [
+        {"file": "packages/typeorm/src/data-source/DataSource.ts", "text": "throw new CannotConnectAlreadyConnectedError()"},
+        {"file": "packages/typeorm/src/data-source/DataSource.ts", "text": "await this.buildMetadatas()"},
+        {"file": "packages/typeorm/src/data-source/DataSource.ts", "text": "await this.destroy()"},
+        {"file": "packages/typeorm/src/connection/ConnectionMetadataBuilder.ts", "text": "class ConnectionMetadataBuilder"},
+        {"file": "packages/typeorm/src/metadata-builder/EntityMetadataValidator.ts", "text": "validateMany("}
+      ]
+    },
+    {
+      "id": "typeorm-call-path-entity-save",
+      "corpus": "typeorm",
+      "category": "call_path",
+      "prompt": "Trace the 4-hop TypeScript call path when `EntityManager.save` persists entities through `EntityPersistExecutor` and `SubjectExecutor` down to `executeInsertOperations`.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "packages/typeorm/src/entity-manager/EntityManager.ts",
+        "packages/typeorm/src/persistence/EntityPersistExecutor.ts",
+        "packages/typeorm/src/persistence/SubjectExecutor.ts"
+      ],
+      "required_symbols": [
+        "save",
+        "EntityPersistExecutor",
+        "SubjectExecutor",
+        "execute",
+        "executeInsertOperations"
+      ],
+      "required_hops": [
+        "save",
+        "execute",
+        "execute",
+        "executeInsertOperations"
+      ],
+      "verify_anchors": [
+        {"file": "packages/typeorm/src/entity-manager/EntityManager.ts", "text": "return new EntityPersistExecutor("},
+        {"file": "packages/typeorm/src/persistence/EntityPersistExecutor.ts", "text": "await executor.execute()"},
+        {"file": "packages/typeorm/src/persistence/SubjectExecutor.ts", "text": "await this.executeInsertOperations()"}
+      ]
+    },
+    {
+      "id": "typeorm-impact-shorten",
+      "corpus": "typeorm",
+      "category": "impact",
+      "target_symbol": "shorten",
+      "prompt": "Which non-test production files directly call the `shorten` function exported from `packages/typeorm/src/util/StringUtils.ts`? Exclude its defining file, test files, option property names such as `{ shorten: true }`, and comments from the JSON `files` array.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "packages/typeorm/src/driver/DriverUtils.ts",
+        "packages/typeorm/src/metadata/EntityMetadata.ts"
+      ],
+      "required_symbols": [
+        "shorten",
+        "buildAlias"
+      ],
+      "forbidden_files": [
+        "packages/typeorm/src/util/StringUtils.ts",
+        "packages/typeorm/src/query-builder/RelationLoader.ts",
+        "packages/legacy-naming-strategies/src/legacy-oracle-naming-strategy.ts",
+        "packages/typeorm/test/github-issues/9544/issue-9544.test.ts"
+      ],
+      "verify_anchors": [
+        {"file": "packages/typeorm/src/driver/DriverUtils.ts", "text": "const shortenedAlias = shorten(newAlias)"},
+        {"file": "packages/typeorm/src/metadata/EntityMetadata.ts", "text": "this.tableNameWithoutPrefix = shorten("}
+      ]
+    },
+    {
+      "id": "typeorm-impact-find-options-utils",
+      "corpus": "typeorm",
+      "category": "impact",
+      "target_symbol": "FindOptionsUtils",
+      "prompt": "Which non-test production files directly use or call methods on `FindOptionsUtils`? Exclude its defining file (`packages/typeorm/src/find-options/FindOptionsUtils.ts`) and the barrel re-export file (`packages/typeorm/src/index.ts`) from the JSON `files` array.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "packages/typeorm/src/entity-manager/MongoEntityManager.ts",
+        "packages/typeorm/src/query-builder/RelationLoader.ts",
+        "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+        "packages/typeorm/src/repository/TreeRepository.ts"
+      ],
+      "required_symbols": [
+        "FindOptionsUtils"
+      ],
+      "forbidden_files": [
+        "packages/typeorm/src/find-options/FindOptionsUtils.ts",
+        "packages/typeorm/src/index.ts"
+      ],
+      "verify_anchors": [
+        {"file": "packages/typeorm/src/entity-manager/MongoEntityManager.ts", "text": "FindOptionsUtils.rejectJoinOption("},
+        {"file": "packages/typeorm/src/query-builder/RelationLoader.ts", "text": "FindOptionsUtils."},
+        {"file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts", "text": "FindOptionsUtils.rejectJoinOption("},
+        {"file": "packages/typeorm/src/repository/TreeRepository.ts", "text": "FindOptionsUtils.applyOptionsToTreeQueryBuilder("}
+      ]
+    },
+    {
+      "id": "typeorm-debugging-optimistic-lock",
+      "corpus": "typeorm",
+      "category": "debugging",
+      "prompt": "Queries configured with `lockMode: \"optimistic\"` fail in TypeORM depending on the query method called and the entity metadata. Inspect `SelectQueryBuilder` and the three optimistic-locking error classes to identify each error type, the exact metadata/version checks (`Date` vs numeric), and which multi-row/raw query methods reject optimistic locking.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+        "packages/typeorm/src/error/OptimisticLockCanNotBeUsedError.ts",
+        "packages/typeorm/src/error/NoVersionOrUpdateDateColumnError.ts",
+        "packages/typeorm/src/error/OptimisticLockVersionMismatchError.ts"
+      ],
+      "required_symbols": [
+        "SelectQueryBuilder",
+        "setLock",
+        "getMany",
+        "OptimisticLockCanNotBeUsedError",
+        "NoVersionOrUpdateDateColumnError",
+        "OptimisticLockVersionMismatchError"
+      ],
+      "required_facts": [
+        "metadata.versionColumn",
+        "metadata.updateDateColumn",
+        "getTime",
+        "getRawMany"
+      ],
+      "verify_anchors": [
+        {"file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts", "text": "throw new OptimisticLockCanNotBeUsedError()"},
+        {"file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts", "text": "throw new NoVersionOrUpdateDateColumnError(metadata.name)"},
+        {"file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts", "text": "throw new OptimisticLockVersionMismatchError("},
+        {"file": "packages/typeorm/src/error/OptimisticLockVersionMismatchError.ts", "text": "export class OptimisticLockVersionMismatchError extends TypeORMError"}
+      ]
+    },
+    {
+      "id": "ruff-comprehension-config-resolve",
+      "corpus": "ruff",
+      "category": "comprehension",
+      "prompt": "Explain Ruff's configuration discovery priority order starting in `crates/ruff/src/resolve.rs`. Identify when `PyprojectDiscoveryStrategy::Fixed` vs `PyprojectDiscoveryStrategy::Hierarchical` is selected, which `ConfigurationOrigin` variant applies to each branch, and how fallback `target-version` inference works when no `[tool.ruff]` section exists.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "crates/ruff/src/resolve.rs",
+        "crates/ruff_workspace/src/pyproject.rs",
+        "crates/ruff_workspace/src/resolver.rs"
+      ],
+      "required_symbols": [
+        "resolve",
+        "find_settings_toml",
+        "find_user_settings_toml",
+        "find_fallback_target_version",
+        "resolve_root_settings"
+      ],
+      "required_facts": [
+        "PyprojectDiscoveryStrategy::Fixed",
+        "PyprojectDiscoveryStrategy::Hierarchical",
+        "ConfigurationOrigin::UserSpecified",
+        "ConfigurationOrigin::Ancestor",
+        "ConfigurationOrigin::UserSettings"
+      ],
+      "verify_anchors": [
+        {"file": "crates/ruff/src/resolve.rs", "text": "ConfigurationOrigin::UserSpecified"},
+        {"file": "crates/ruff/src/resolve.rs", "text": "ConfigurationOrigin::Ancestor"},
+        {"file": "crates/ruff/src/resolve.rs", "text": "ConfigurationOrigin::UserSettings"},
+        {"file": "crates/ruff_workspace/src/pyproject.rs", "text": "pub fn find_settings_toml"},
+        {"file": "crates/ruff_workspace/src/resolver.rs", "text": "pub fn resolve_root_settings("}
+      ]
+    },
+    {
+      "id": "ruff-call-path-check-lint",
+      "corpus": "ruff",
+      "category": "call_path",
+      "prompt": "Trace the 5-hop Rust call path from `ruff::run` through command dispatch, CLI `check`, and `lint_path` down to `ruff_linter::linter::lint_only`.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "crates/ruff/src/lib.rs",
+        "crates/ruff/src/commands/check.rs",
+        "crates/ruff/src/diagnostics.rs",
+        "crates/ruff_linter/src/linter.rs"
+      ],
+      "required_symbols": [
+        "run",
+        "run_command",
+        "check",
+        "lint_path",
+        "lint_only"
+      ],
+      "required_hops": [
+        "run",
+        "run_command",
+        "check",
+        "lint_path",
+        "lint_only"
+      ],
+      "verify_anchors": [
+        {"file": "crates/ruff/src/lib.rs", "text": "run_command(args)"},
+        {"file": "crates/ruff/src/commands/check.rs", "text": "crate::diagnostics::lint_path("},
+        {"file": "crates/ruff/src/diagnostics.rs", "text": "let result = lint_only("},
+        {"file": "crates/ruff_linter/src/linter.rs", "text": "pub fn lint_only("}
+      ]
+    },
+    {
+      "id": "ruff-impact-check-path",
+      "corpus": "ruff",
+      "category": "impact",
+      "target_symbol": "check_path",
+      "prompt": "Which non-test production files call `ruff_linter::linter::check_path`? Exclude its defining file (`crates/ruff_linter/src/linter.rs`), test helpers, `#[cfg(test)]` modules, and comments/doc-comments from the JSON `files` array.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "crates/ruff_server/src/lint.rs",
+        "crates/ruff_wasm/src/lib.rs"
+      ],
+      "required_symbols": [
+        "check_path"
+      ],
+      "forbidden_files": [
+        "crates/ruff_linter/src/linter.rs",
+        "crates/ruff_server/src/fix.rs",
+        "crates/ruff_linter/src/test.rs",
+        "crates/ruff_linter/src/noqa.rs",
+        "crates/ruff_linter/src/rules/pyflakes/mod.rs",
+        "crates/ruff_linter/src/rules/ruff/rules/test_rules.rs"
+      ],
+      "verify_anchors": [
+        {"file": "crates/ruff_server/src/lint.rs", "text": "let diagnostics = check_path("},
+        {"file": "crates/ruff_wasm/src/lib.rs", "text": "let diagnostics = check_path("}
+      ]
+    },
+    {
+      "id": "ruff-debugging-target-version-fallback",
+      "corpus": "ruff",
+      "category": "debugging",
+      "prompt": "A repository has a `pyproject.toml` containing `requires-python` (with no `[tool.ruff]` table), and the user also has a user-level Ruff config specifying `target-version`. Explain why the CLI overrides the user config's `target-version` with the project's `requires-python`, why an ancestor project config with its own `target-version` is preserved, and how the server's `editor_only` path behaves differently.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "crates/ruff/src/resolve.rs",
+        "crates/ruff_workspace/src/configuration.rs",
+        "crates/ruff_workspace/src/pyproject.rs",
+        "crates/ruff_workspace/src/resolver.rs",
+        "crates/ruff_server/src/session/index/ruff_settings.rs"
+      ],
+      "required_symbols": [
+        "apply_fallbacks",
+        "find_fallback_target_version",
+        "resolve_root_settings",
+        "editor_only"
+      ],
+      "required_facts": [
+        "target_version.is_none()",
+        "ConfigurationOrigin::UserSettings",
+        "fallback_directory",
+        {
+          "pattern": "with_editor_settings\\(.*None\\)",
+          "regex": true,
+          "label": "with_editor_settings(..., None)",
+          "corpus_anchor": "with_editor_settings(transformer, root, None)"
+        }
+      ],
+      "verify_anchors": [
+        {"file": "crates/ruff/src/resolve.rs", "text": "fallback_directory: &cwd"},
+        {"file": "crates/ruff_workspace/src/configuration.rs", "text": "ConfigurationOrigin::Ancestor if self.target_version.is_none() =>"},
+        {"file": "crates/ruff_workspace/src/configuration.rs", "text": "ConfigurationOrigin::UserSettings { fallback_directory } => Some(fallback_directory)"},
+        {"file": "crates/ruff_workspace/src/resolver.rs", "text": "configuration.apply_fallbacks(origin, initial_config_path)"},
+        {"file": "crates/ruff_server/src/session/index/ruff_settings.rs", "text": "Self::with_editor_settings(transformer, root, None)"}
+      ]
+    },
+    {
+      "id": "ruff-debugging-cache-noqa-bypass",
+      "corpus": "ruff",
+      "category": "debugging",
+      "prompt": "Explain why `ruff check` can skip using the per-file cache even when `--no-cache` is not passed, how `PackageCacheMap::init` is gated, and how cache lookups decide whether a cached `FileCache` entry is still valid across the CLI, check command, diagnostics, and cache modules.\n\nEnd your response with a concise fenced ```json summary block containing keys \"files\" (array of repo-relative paths), \"symbols\" (array of exact definition names), and when applicable \"call_path\" (ordered array of symbols from caller to callee) and \"facts\" (array of concise verified findings).",
+      "required_files": [
+        "crates/ruff/src/lib.rs",
+        "crates/ruff/src/commands/check.rs",
+        "crates/ruff/src/diagnostics.rs",
+        "crates/ruff/src/cache.rs"
+      ],
+      "required_symbols": [
+        "check",
+        "lint_path",
+        "cache_key",
+        "get"
+      ],
+      "required_facts": [
+        {
+          "pattern": "noqa\\.is_enabled\\(\\)",
+          "regex": true,
+          "label": "noqa.is_enabled()",
+          "corpus_anchor": "Some(cache) if noqa.is_enabled()"
+        },
+        "cli.no_cache",
+        "PackageCacheMap::init",
+        {
+          "pattern": "file\\.key.*finish|hasher\\.finish",
+          "regex": true,
+          "label": "file.key != hasher.finish()",
+          "corpus_anchor": "file.key != hasher.finish()"
+        }
+      ],
+      "verify_anchors": [
+        {"file": "crates/ruff/src/lib.rs", "text": "let cache = !cli.no_cache;"},
+        {"file": "crates/ruff/src/commands/check.rs", "text": "Some(PackageCacheMap::init(&package_roots, &resolver))"},
+        {"file": "crates/ruff/src/diagnostics.rs", "text": "Some(cache) if noqa.is_enabled() =>"},
+        {"file": "crates/ruff/src/cache.rs", "text": "if file.key != hasher.finish() {"}
+      ]
+    }
+  ]
+}

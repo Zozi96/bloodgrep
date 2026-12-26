@@ -238,7 +238,23 @@ test "plan deduplicates case-insensitive alias of the binary" {
         let upper_bin: str = "$real_dir/SPOOR"
         if !exists_lstat(upper_bin) { return }
 
-        let p: Plan = plan(real_bin, .Some(real_dir), .None, .Some(upper_bin), .None)?
+        let p: Plan = plan(real_bin, .Some(real_dir.clone()), .None, .Some(upper_bin.clone()), .None)?
+        if p.targets.len() != 1 {
+            let paths: str = ""
+            for t in p.targets { paths.push("[${t.path}] ") }
+            let id1: Option<std.sys.FileId> = std.sys.Fs.lstat(real_bin)?.file_id()
+            let id2: Option<std.sys.FileId> = std.sys.Fs.lstat(upper_bin)?.file_id()
+            let k1: Option<EntryKey> = entry_key_of(real_bin, id1)
+            let k2: Option<EntryKey> = entry_key_of(upper_bin, id2)
+            let extra: str = match (k1, k2) {
+                (.Some(a), .Some(b)) => "pid=${a.parent_id == b.parent_id} eid=${a.entry_id == b.entry_id} n1=${a.name} n2=${b.name} same=${same_entry(a, b)}",
+                _ => "k=none",
+            }
+            let listing: str = ""
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(real_dir)? } catch { std.sys.IoError { .. } => [] }
+            for d in entries { listing.push("${d.name},") }
+            assert "targets=$paths$extra list=$listing" == "expected-1"
+        }
         assert p.targets.len() == 1
         assert p.skipped.len() == 0
         let res: Removed = execute(p)

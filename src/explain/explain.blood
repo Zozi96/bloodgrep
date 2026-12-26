@@ -163,14 +163,28 @@ priv fn stats_until(files: Vec<spoor.files.ScanRow>, deadline: u64) -> Option<Ve
 priv fn repo_of(root: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
     if spoor.index.find_index_root(root) is .Some(home) { return .Some(home) }
     let .Some(full) = spoor.index.resolved(root) else { return .None }
-    let end: u64 = full.len()
+    let full_n: str = spoor.files.normalize_sep(full)
+    let end: u64 = full_n.len()
     while end > 0 {
-        let dir: str = full[0..end].clone()
-        if (try std.sys.Fs.stat("$dir/.git")) is .Ok(_) {
-            return .Some((dir, if end < full.len() { full[end + 1..full.len()].clone() } else { "" }))
+        let dir: str = full_n[0..end].clone()
+        let git_path: str = if dir.ends_with("/") { "${dir}.git" } else { "$dir/.git" }
+        if (try std.sys.Fs.stat(git_path)) is .Ok(_) {
+            let prefix: str = if end < full_n.len() {
+                let start: u64 = if full_n.byte(end) == '/' { end + 1 } else { end }
+                full_n[start..full_n.len()].clone()
+            } else {
+                ""
+            }
+            return .Some((dir, prefix))
+        }
+        if std.os.target() is .Windows && end == 3 && std.text.is_ascii_alpha(full_n.byte(0)) && full_n.byte(1) == ':' {
+            break
         }
         end -= 1
-        while end > 0 && full.byte(end) != '/' { end -= 1 }
+        while end > 0 && full_n.byte(end) != '/' { end -= 1 }
+        if std.os.target() is .Windows && end == 2 && std.text.is_ascii_alpha(full_n.byte(0)) && full_n.byte(1) == ':' {
+            end = 3
+        }
     }
     .None
 }
